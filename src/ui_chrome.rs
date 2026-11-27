@@ -1,0 +1,471 @@
+//! Window chrome: title row with per-panel tab strips, window buttons,
+//! splitters, resize borders and the Quick Access sidebar.
+
+use crate::app::{Act, App, Popup, TITLE_H};
+use crate::commands::Cmd;
+use crate::fsutil::{self, Entry};
+use crate::i18n::tr;
+use crate::icons;
+use crate::layout::Splitter;
+use crate::tab::DragPaths;
+use crate::theme::glyph;
+use crate::widgets::{self, paint_glyph, paint_icon_button};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, ResizeDirection, Sense, Stroke, TextureId, Ui, Vec2};
+use std::path::{Path, PathBuf};
+
+const CONTROL_W: f32 = 46.0;
+const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+
+fn image(ui: &Ui, tex: Option<TextureId>, center: Pos2, side: f32) {
+    if let Some(t) = tex {
+        ui.painter().image(t, Rect::from_center_size(center, Vec2::splat(side)), UV, Color32::WHITE);
+    }
+}
+
+impl App {
+    pub fn draw(&mut self, ui: &mut Ui) {
+        let full = ui.max_rect();
+        let side_w = if self.sidebar_visible { self.sidebar_w } else { 0.0 };
+        let side = Rect::from_min_size(full.min, Vec2::new(side_w, full.height()));
+        let content = Rect::from_min_max(Pos2::new(full.left() + side_w, full.top()), full.max);
+
+        let mut panels = Vec::new();
+        let mut splitters = Vec::new();
+        self.root.layout(content, &mut Vec::new(), &mut panels, &mut splitters);
+        self.panel_rects = panels.clone();
+
+        for (id, r) in &panels {
+            let top = r.top() <= content.top() + 0.5;
+            let left_reserve = top && !self.sidebar_visible && r.left() <= content.left() + 0.5;
+            let controls = top && r.right() >= content.right() - 0.5;
+            self.draw_panel(ui, *id, *r, left_reserve, controls);
+        }
+        if self.sidebar_visible {
+            self.draw_sidebar(ui, side);
+            self.sidebar_resizer(ui, side);
+        }
+        self.draw_splitters(ui, &splitters);
+        self.resize_borders(ui, full);
+    }
+
+    /// Tab strip of a panel (in the title row when the panel touches the top).
+    pub fn draw_tab_strip(&mut self, ui: &mut Ui, id: u64, rect: Rect, left_reserve: bool, controls: bool) {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        ui.painter().rect_filled(rect, 0.0, p.chrome);
+        let mut x = rect.left() + 4.0;
+        if left_reserve {
+            self.chrome_buttons(ui, Pos2::new(x, rect.top()), true);
+            x += 70.0;
+        }
+        let right_reserved = if controls { CONTROL_W * 3.0 } else { 0.0 } + 34.0;
+        let Some(panel) = self.panel(id) else { return };
+        let n = panel.tabs.len();
+        let avail = (rect.right() - right_reserved - x - 40.0).max(60.0);
+        let tab_w = (avail / n as f32).clamp(70.0, 190.0);
+        let titles: Vec<(String, PathBuf)> = panel.tabs.iter().map(|t| (t.title(), t.path.clone())).collect();
+        let active_tab = panel.active;
+        let is_active_panel = id == self.active_panel;
+        let mods = ui.input(|i| i.modifiers);
+        let tab_top = rect.top() + 6.0;
+
+        for (i, (title, path)) in titles.iter().enumerate() {
+            let tr_rect = Rect::from_min_size(Pos2::new(x, tab_top), Vec2::new(tab_w, rect.bottom() - tab_top));
+            let resp = ui.interact(tr_rect, ui.id().with(("tab", id, i)), Sense::click_and_drag());
+            let active = i == active_tab;
+            if active {
+                let r = if round { CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 } } else { CornerRadius::ZERO };
+                ui.painter().rect_filled(tr_rect, r, p.bg);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(tr_rect.shrink2(Vec2::new(1.0, 3.0)), widgets::radius(round, 6), p.hover);
+            }
+            let tex = self.icons.item_icon(&icon_source(path), 32);
+            image(ui, tex, Pos2::new(tr_rect.left() + 18.0, tr_rect.center().y), 16.0);
+            let close_rect = Rect::from_center_size(Pos2::new(tr_rect.right() - 16.0, tr_rect.center().y), Vec2::splat(20.0));
+            let text_rect = Rect::from_min_max(Pos2::new(tr_rect.left() + 32.0, tr_rect.top()), Pos2::new(close_rect.left() - 4.0, tr_rect.bottom()));
+            let color = if active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.75) };
+            widgets::paint_truncated(ui, text_rect, widgets::simple_job(title, FontId::proportional(self.font_px()), color), false);
+            let close_resp = ui.interact(close_rect, ui.id().with(("tabclose", id, i)), Sense::click());
+            if active || resp.hovered() || close_resp.hovered() {
+                if close_resp.hovered() {
+                    ui.painter().rect_filled(close_rect, widgets::radius(round, 4), p.hover);
+                }
+                paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
+            }
+            if close_resp.clicked() || resp.middle_clicked() {
+                self.acts.push(Act::CloseTab(id, i));
+            } else if resp.clicked() {
+                self.acts.push(Act::ActivateTab(id, i));
+            } else if resp.secondary_clicked() {
+                let pos = resp.interact_pointer_pos().unwrap_or(tr_rect.left_bottom());
+                self.acts.push(Act::ActivateTab(id, i));
+                self.acts.push(Act::Popup(Popup::TabMenu { panel: id, tab: i, pos, sel: 0 }));
+            }
+            if let Some(payload) = resp.dnd_hover_payload::<DragPaths>() {
+                let _ = payload;
+                if !active {
+                    self.acts.push(Act::ActivateTab(id, i));
+                }
+            }
+            if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+                self.acts.push(Act::Drop(payload.0.clone(), path.clone(), mods));
+            }
+            if active && is_active_panel {
+                ui.painter().hline(tr_rect.x_range().shrink(8.0), tr_rect.top() + 0.5, Stroke::new(1.5_f32, p.accent.gamma_multiply(0.0)));
+            }
+            x += tab_w + 2.0;
+        }
+        // New tab
+        let plus = Rect::from_min_size(Pos2::new(x + 4.0, tab_top + 2.0), Vec2::new(28.0, 26.0));
+        let plus_resp = ui.interact(plus, ui.id().with(("plus", id)), Sense::click());
+        paint_icon_button(ui, &p, plus, &plus_resp, glyph::ADD, true, false, round);
+        if plus_resp.on_hover_text(tr("cmd.new_tab")).clicked() {
+            self.acts.push(Act::NewTabIn(id));
+        }
+
+        // Right side: tab list and window controls
+        let mut rx = rect.right();
+        if controls {
+            rx -= CONTROL_W * 3.0;
+            self.window_controls(ui, Rect::from_min_max(Pos2::new(rx, rect.top()), Pos2::new(rect.right(), rect.top() + 32.0)));
+        }
+        let list_btn = Rect::from_min_size(Pos2::new(rx - 34.0, rect.top() + 5.0), Vec2::new(28.0, 26.0));
+        let lr = ui.interact(list_btn, ui.id().with(("tablist", id)), Sense::click());
+        paint_icon_button(ui, &p, list_btn, &lr, glyph::CHEVRON_DOWN, true, false, round);
+        if lr.clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Popup(Popup::TabList { panel: id, pos: list_btn.left_bottom(), sel: 0 }));
+        }
+
+        // Empty space drags the window.
+        let drag = Rect::from_min_max(Pos2::new(plus.right() + 4.0, rect.top()), Pos2::new(list_btn.left() - 4.0, rect.bottom()));
+        if drag.width() > 4.0 {
+            let dr = ui.interact(drag, ui.id().with(("drag", id)), Sense::click_and_drag());
+            if dr.drag_started() {
+                self.acts.push(Act::StartDrag);
+            }
+            if dr.double_clicked() {
+                self.acts.push(Act::ToggleMaximize);
+            }
+        }
+    }
+
+    /// ≡ and sidebar toggle buttons.
+    fn chrome_buttons(&mut self, ui: &mut Ui, origin: Pos2, compact: bool) {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        let menu = Rect::from_min_size(origin + Vec2::new(4.0, 5.0), Vec2::new(28.0, 26.0));
+        let mr = ui.interact(menu, ui.id().with("hamburger"), Sense::click());
+        let open = matches!(self.popup, Some(Popup::Hamburger { .. }));
+        paint_icon_button(ui, &p, menu, &mr, glyph::MENU, true, open, round);
+        if mr.clicked() {
+            self.acts.push(Act::Popup(Popup::Hamburger { pos: menu.left_bottom() + Vec2::new(0.0, 2.0), sel: 0 }));
+        }
+        let px = if compact { origin.x + 36.0 } else { origin.x + self.sidebar_w - 40.0 };
+        let pane = Rect::from_min_size(Pos2::new(px, origin.y + 5.0), Vec2::new(28.0, 26.0));
+        let pr = ui.interact(pane, ui.id().with("pane_toggle"), Sense::click());
+        paint_icon_button(ui, &p, pane, &pr, glyph::PANE, true, false, round);
+        if pr.on_hover_text(tr("cmd.toggle_quick_access")).clicked() {
+            self.acts.push(Act::Cmd(Cmd::ToggleQuickAccess));
+        }
+    }
+
+    fn window_controls(&mut self, ui: &mut Ui, rect: Rect) {
+        let p = self.pal;
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        let items = [
+            (glyph::MINIMIZE, 0),
+            (if maximized { glyph::RESTORE } else { glyph::MAXIMIZE }, 1),
+            (glyph::WINDOW_CLOSE, 2),
+        ];
+        for (g, k) in items {
+            let r = Rect::from_min_size(Pos2::new(rect.left() + CONTROL_W * k as f32, rect.top()), Vec2::new(CONTROL_W, rect.height()));
+            let resp = ui.interact(r, ui.id().with(("wc", k)), Sense::click());
+            if resp.hovered() {
+                let fill = if k == 2 { Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { p.hover };
+                ui.painter().rect_filled(r, 0.0, fill);
+            }
+            let color = if k == 2 && resp.hovered() { Color32::WHITE } else { p.text };
+            paint_glyph(ui, r.center(), g, 10.0, color);
+            if resp.clicked() {
+                match k {
+                    0 => self.acts.push(Act::Cmd(Cmd::MinimizeWindow)),
+                    1 => self.acts.push(Act::ToggleMaximize),
+                    _ => self.acts.push(Act::Cmd(Cmd::CloseWindow)),
+                }
+            }
+        }
+    }
+
+    fn draw_splitters(&mut self, ui: &mut Ui, splitters: &[Splitter]) {
+        for s in splitters {
+            ui.painter().rect_filled(s.rect.shrink2(if s.vertical { Vec2::new(0.0, 2.0) } else { Vec2::new(2.0, 0.0) }), 0.0, self.pal.chrome);
+            let resp = ui.interact(s.rect, ui.id().with(("split", s.path.clone())), Sense::drag());
+            if resp.hovered() || resp.dragged() {
+                ui.ctx().set_cursor_icon(if s.vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
+            }
+            if resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    let ratio = if s.vertical {
+                        (pos.y - s.parent.top()) / s.parent.height()
+                    } else {
+                        (pos.x - s.parent.left()) / s.parent.width()
+                    };
+                    if let Some(r) = self.root.ratio_mut(&s.path) {
+                        *r = ratio.clamp(0.1, 0.9);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sidebar_resizer(&mut self, ui: &mut Ui, side: Rect) {
+        let r = Rect::from_min_max(Pos2::new(side.right() - 2.0, side.top() + TITLE_H), Pos2::new(side.right() + 3.0, side.bottom()));
+        let resp = ui.interact(r, ui.id().with("side_resize"), Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+        }
+        if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                self.sidebar_w = (pos.x - side.left()).clamp(140.0, 480.0);
+            }
+        }
+    }
+
+    fn resize_borders(&mut self, ui: &mut Ui, full: Rect) {
+        let maximized = ui.ctx().input(|i| i.viewport().maximized.unwrap_or(false));
+        if maximized || self.fullscreen {
+            return;
+        }
+        let b = 5.0;
+        let zones = [
+            (Rect::from_min_max(full.min, Pos2::new(full.left() + b, full.bottom())), ResizeDirection::West, CursorIcon::ResizeWest),
+            (Rect::from_min_max(Pos2::new(full.right() - b, full.top()), full.max), ResizeDirection::East, CursorIcon::ResizeEast),
+            (Rect::from_min_max(full.min, Pos2::new(full.right(), full.top() + 3.0)), ResizeDirection::North, CursorIcon::ResizeNorth),
+            (Rect::from_min_max(Pos2::new(full.left(), full.bottom() - b), full.max), ResizeDirection::South, CursorIcon::ResizeSouth),
+            (Rect::from_min_size(full.min, Vec2::splat(8.0)), ResizeDirection::NorthWest, CursorIcon::ResizeNorthWest),
+            (Rect::from_min_size(Pos2::new(full.right() - 8.0, full.top()), Vec2::splat(8.0)), ResizeDirection::NorthEast, CursorIcon::ResizeNorthEast),
+            (Rect::from_min_size(Pos2::new(full.left(), full.bottom() - 8.0), Vec2::splat(8.0)), ResizeDirection::SouthWest, CursorIcon::ResizeSouthWest),
+            (Rect::from_min_size(full.max - Vec2::splat(8.0), Vec2::splat(8.0)), ResizeDirection::SouthEast, CursorIcon::ResizeSouthEast),
+        ];
+        for (k, (r, dir, cursor)) in zones.into_iter().enumerate() {
+            let resp = ui.interact(r, ui.id().with(("border", k)), Sense::drag());
+            if resp.hovered() {
+                ui.ctx().set_cursor_icon(cursor);
+            }
+            if resp.drag_started() {
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ sidebar
+
+    fn draw_sidebar(&mut self, ui: &mut Ui, side: Rect) {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        ui.painter().rect_filled(side, 0.0, p.chrome);
+        self.chrome_buttons(ui, side.min, false);
+        let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + TITLE_H));
+        let dr = ui.interact(drag, ui.id().with("side_drag"), Sense::click_and_drag());
+        if dr.drag_started() {
+            self.acts.push(Act::StartDrag);
+        }
+        if dr.double_clicked() {
+            self.acts.push(Act::ToggleMaximize);
+        }
+
+        // Filter box
+        let fb = Rect::from_min_size(Pos2::new(side.left() + 8.0, side.top() + TITLE_H), Vec2::new(side.width() - 16.0, 26.0));
+        ui.painter().rect_filled(fb, widgets::radius(round, 5), p.bg);
+        paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, p.text_dim);
+        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(fb.left() + 26.0, fb.top() + 4.0), fb.max - Vec2::new(4.0, 2.0))));
+        fui.add(
+            egui::TextEdit::singleline(&mut self.sidebar_filter)
+                .frame(false)
+                .hint_text(egui::RichText::new(tr("sidebar.filter")).color(p.text_dim))
+                .desired_width(fb.width() - 34.0),
+        );
+
+        let body = Rect::from_min_max(Pos2::new(side.left(), fb.bottom() + 8.0), side.max);
+        let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
+        bui.set_clip_rect(body);
+        let q = self.sidebar_filter.trim().to_lowercase();
+        let current = self.tab().path.clone();
+        let mods = ui.input(|i| i.modifiers);
+        let row_h = (self.font_px() + 13.0).round();
+
+        egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink([false, false]).show(&mut bui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            let w = ui.available_width();
+
+            // Recents (opens a flyout)
+            let (hr, hresp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click());
+            self.section_header(ui, hr, &hresp, glyph::RECENT, &tr("sidebar.recents"), None);
+            if hresp.clicked() {
+                self.acts.push(Act::Popup(Popup::Recents { pos: Pos2::new(hr.right() - 4.0, hr.top()), sel: 0 }));
+            }
+            ui.add_space(6.0);
+
+            // Bookmarks
+            let open = self.section(ui, "bookmarks", glyph::STAR, &tr("sidebar.bookmarks"), row_h, self.state.bookmarks.is_empty());
+            if open {
+                let list = self.state.bookmarks.clone();
+                for b in list {
+                    let name = fsutil::display_name(&b);
+                    if !q.is_empty() && !name.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let tex = self.icons.item_icon(&icon_source(&b), 32);
+                    let resp = self.place_row(ui, row_h, tex, &name, current == b, None);
+                    self.place_actions(&resp, &b, mods);
+                    let bb = b.clone();
+                    let acts = &mut self.acts;
+                    resp.context_menu(|ui| {
+                        if ui.button(tr("sidebar.remove_bookmark")).clicked() {
+                            acts.push(Act::RemoveBookmark(bb.clone()));
+                            ui.close_menu();
+                        }
+                    });
+                }
+            }
+            ui.add_space(6.0);
+
+            // Storage
+            let open = self.section(ui, "storage", glyph::DRIVE, &tr("sidebar.storage"), row_h, false);
+            if open {
+                let drives = self.drives.lock().unwrap().clone();
+                for d in drives {
+                    let e = Entry::drive(&d);
+                    if !q.is_empty() && !e.name.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let tex = self.icons.item_icon(&d.root.to_string_lossy(), 32);
+                    let used = if d.total > 0 { Some(1.0 - d.free as f32 / d.total as f32) } else { None };
+                    let resp = self.place_row(ui, row_h + 8.0, tex, &e.name, current == d.root, used);
+                    let resp = resp.on_hover_text(crate::i18n::trf(
+                        "drive.space",
+                        &[("free", &fsutil::format_size(d.free)), ("total", &fsutil::format_size(d.total))],
+                    ));
+                    self.place_actions(&resp, &d.root, mods);
+                }
+            }
+            ui.add_space(6.0);
+
+            // Places
+            let open = self.section(ui, "places", glyph::FOLDER, &tr("sidebar.places"), row_h, false);
+            if open {
+                let mut places: Vec<(String, PathBuf, String)> = vec![(
+                    tr("place.this_pc"),
+                    PathBuf::new(),
+                    icons::this_pc_parsing_name().to_string(),
+                )];
+                for (key, path) in fsutil::known_folders() {
+                    let label = key.map(tr).unwrap_or_else(|| fsutil::display_name(&path));
+                    let src = if key == Some("place.recycle_bin") {
+                        icons::recycle_bin_parsing_name().to_string()
+                    } else {
+                        path.to_string_lossy().into_owned()
+                    };
+                    places.push((label, path, src));
+                }
+                for (label, path, src) in places {
+                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
+                        continue;
+                    }
+                    let tex = self.icons.item_icon(&src, 32);
+                    let resp = self.place_row(ui, row_h, tex, &label, current == path, None);
+                    self.place_actions(&resp, &path, mods);
+                }
+            }
+            ui.add_space(12.0);
+        });
+        let _ = round;
+    }
+
+    fn section_header(&self, ui: &Ui, r: Rect, resp: &egui::Response, g: char, title: &str, expanded: Option<bool>) {
+        let p = &self.pal;
+        if resp.hovered() {
+            ui.painter().rect_filled(r.shrink2(Vec2::new(6.0, 1.0)), widgets::radius(self.opts.round_corners, 5), p.hover);
+        }
+        paint_glyph(ui, Pos2::new(r.left() + 20.0, r.center().y), g, 13.0, p.section);
+        ui.painter().text(Pos2::new(r.left() + 36.0, r.center().y), Align2::LEFT_CENTER, title, FontId::proportional(self.font_px()), p.section);
+        let chevron = match expanded {
+            None => glyph::CHEVRON_RIGHT,
+            Some(true) => glyph::CHEVRON_DOWN,
+            Some(false) => glyph::CHEVRON_RIGHT,
+        };
+        paint_glyph(ui, Pos2::new(r.right() - 22.0, r.center().y), chevron, 11.0, p.section);
+    }
+
+    /// Collapsible section header; returns whether it is expanded.
+    fn section(&mut self, ui: &mut Ui, key: &str, g: char, title: &str, row_h: f32, empty: bool) -> bool {
+        let w = ui.available_width();
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click());
+        let open = !self.collapsed.contains(key) && !empty;
+        self.section_header(ui, r, &resp, g, title, Some(open));
+        if empty {
+            ui.painter().rect_filled(r, 0.0, self.pal.chrome.gamma_multiply(0.5));
+        }
+        if resp.clicked() && !empty {
+            if !self.collapsed.remove(key) {
+                self.collapsed.insert(key.to_string());
+            }
+        }
+        open
+    }
+
+    fn place_row(&self, ui: &mut Ui, h: f32, tex: Option<TextureId>, label: &str, current: bool, bar: Option<f32>) -> egui::Response {
+        let p = &self.pal;
+        let w = ui.available_width();
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+        let inner = r.shrink2(Vec2::new(6.0, 1.0));
+        if current {
+            ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover.gamma_multiply(0.7));
+        }
+        if resp.dnd_hover_payload::<DragPaths>().is_some() {
+            ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+        }
+        let cy = if bar.is_some() { r.top() + h * 0.4 } else { r.center().y };
+        image(ui, tex, Pos2::new(r.left() + 30.0, cy), 16.0);
+        let tr_ = Rect::from_min_max(Pos2::new(r.left() + 46.0, cy - 9.0), Pos2::new(r.right() - 8.0, cy + 9.0));
+        widgets::paint_truncated(ui, tr_, widgets::simple_job(label, FontId::proportional(self.font_px()), p.text), false);
+        if let Some(frac) = bar {
+            let br = Rect::from_min_size(Pos2::new(r.left() + 46.0, r.bottom() - 9.0), Vec2::new((r.width() - 80.0).clamp(40.0, 110.0), 4.0));
+            ui.painter().rect_filled(br, CornerRadius::same(1), p.control);
+            let fill = if frac > 0.9 { p.danger } else { p.accent };
+            ui.painter().rect_filled(Rect::from_min_size(br.min, Vec2::new(br.width() * frac.clamp(0.0, 1.0), br.height())), CornerRadius::same(1), fill);
+        }
+        resp
+    }
+
+    fn place_actions(&mut self, resp: &egui::Response, path: &Path, mods: egui::Modifiers) {
+        if resp.clicked() {
+            if mods.ctrl || mods.command {
+                self.acts.push(Act::NewTabAt(path.to_path_buf()));
+            } else {
+                self.acts.push(Act::NavigateActive(path.to_path_buf()));
+            }
+        }
+        if resp.middle_clicked() {
+            self.acts.push(Act::NewTabAt(path.to_path_buf()));
+        }
+        if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+            if !fsutil::is_this_pc(path) {
+                self.acts.push(Act::Drop(payload.0.clone(), path.to_path_buf(), mods));
+            }
+        }
+    }
+}
+
+/// Parsing name used to fetch the icon of a location.
+pub fn icon_source(path: &Path) -> String {
+    if fsutil::is_this_pc(path) {
+        icons::this_pc_parsing_name().to_string()
+    } else {
+        path.to_string_lossy().into_owned()
+    }
+}
+

@@ -1,0 +1,265 @@
+//! Colors, fonts and icon glyphs.
+//!
+//! Line icons come from the Windows system icon font (Segoe Fluent Icons on
+//! Windows 11, Segoe MDL2 Assets on Windows 10); no icon assets are bundled.
+
+use egui::{Color32, FontFamily, FontId};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    /// Content, toolbar, active tab, header and bottom bar.
+    pub bg: Color32,
+    /// Title row, sidebar, alternating rows, input boxes.
+    pub chrome: Color32,
+    pub alt_row: Color32,
+    pub accent: Color32,
+    pub text: Color32,
+    pub text_dim: Color32,
+    pub section: Color32,
+    pub icon_disabled: Color32,
+    pub control: Color32,
+    pub hover: Color32,
+    pub border: Color32,
+    pub danger: Color32,
+    pub popup: Color32,
+    pub highlight: Color32,
+}
+
+impl Palette {
+    pub fn dark() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x19, 0x1B, 0x1C),
+            chrome: Color32::from_rgb(0x1F, 0x22, 0x23),
+            alt_row: Color32::from_rgb(0x1F, 0x22, 0x24),
+            accent: Color32::from_rgb(0x00, 0x79, 0xA6),
+            text: Color32::from_rgb(0xDD, 0xDE, 0xE0),
+            text_dim: Color32::from_rgb(0x6B, 0x70, 0x78),
+            section: Color32::from_rgb(0xA3, 0xA5, 0xA6),
+            icon_disabled: Color32::from_rgb(0x46, 0x48, 0x49),
+            control: Color32::from_rgb(0x38, 0x3C, 0x3D),
+            hover: Color32::from_rgb(0x2A, 0x2E, 0x30),
+            border: Color32::from_rgb(0x30, 0x34, 0x36),
+            danger: Color32::from_rgb(0xFF, 0x66, 0x66),
+            popup: Color32::from_rgb(0x1F, 0x22, 0x23),
+            highlight: Color32::from_rgb(0x3D, 0xB8, 0xE8),
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            bg: Color32::from_rgb(0xFA, 0xFA, 0xFB),
+            chrome: Color32::from_rgb(0xEE, 0xF0, 0xF2),
+            alt_row: Color32::from_rgb(0xF2, 0xF4, 0xF6),
+            accent: Color32::from_rgb(0x00, 0x79, 0xA6),
+            text: Color32::from_rgb(0x1F, 0x22, 0x24),
+            text_dim: Color32::from_rgb(0x70, 0x76, 0x7E),
+            section: Color32::from_rgb(0x55, 0x5A, 0x60),
+            icon_disabled: Color32::from_rgb(0xB8, 0xBC, 0xC0),
+            control: Color32::from_rgb(0xD6, 0xDA, 0xDE),
+            hover: Color32::from_rgb(0xE2, 0xE6, 0xEA),
+            border: Color32::from_rgb(0xD0, 0xD4, 0xD8),
+            danger: Color32::from_rgb(0xE0, 0x40, 0x40),
+            popup: Color32::from_rgb(0xF6, 0xF7, 0xF8),
+            highlight: Color32::from_rgb(0x00, 0x79, 0xA6),
+        }
+    }
+
+    /// Text on top of the accent color.
+    pub fn on_accent(&self) -> Color32 {
+        Color32::WHITE
+    }
+}
+
+/// Icon glyphs (Segoe Fluent Icons / Segoe MDL2 Assets code points).
+pub mod glyph {
+    pub const MENU: char = '\u{E700}';
+    pub const PANE: char = '\u{E8A0}';
+    pub const BACK: char = '\u{E72B}';
+    pub const FORWARD: char = '\u{E72A}';
+    pub const UP: char = '\u{E74A}';
+    pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const CHEVRON_RIGHT: char = '\u{E76C}';
+    pub const CHEVRON_RIGHT_SMALL: char = '\u{E970}';
+    pub const CHEVRON_DOWN_SMALL: char = '\u{E96E}';
+    pub const ADD: char = '\u{E710}';
+    pub const CLOSE: char = '\u{E711}';
+    pub const MINIMIZE: char = '\u{E921}';
+    pub const MAXIMIZE: char = '\u{E922}';
+    pub const RESTORE: char = '\u{E923}';
+    pub const WINDOW_CLOSE: char = '\u{E8BB}';
+    pub const SEARCH: char = '\u{E721}';
+    pub const FILTER: char = '\u{E71C}';
+    pub const STAR: char = '\u{E734}';
+    pub const STAR_FILLED: char = '\u{E735}';
+    pub const RECENT: char = '\u{E823}';
+    pub const DRIVE: char = '\u{EDA2}';
+    pub const FOLDER: char = '\u{E8B7}';
+    pub const PAGE: char = '\u{E7C3}';
+    pub const LIST: char = '\u{E8FD}';
+    pub const TREE: char = '\u{E8A9}';
+    pub const GRID: char = '\u{F0E2}';
+    pub const ACCEPT: char = '\u{E8FB}';
+    pub const RETURN: char = '\u{E751}';
+    pub const SUBFOLDERS: char = '\u{E8F1}';
+    pub const SETTINGS: char = '\u{E713}';
+    pub const COMMAND: char = '\u{E756}';
+    pub const GOTO: char = '\u{E8AD}';
+    pub const SPLIT_RIGHT: char = '\u{E89F}';
+    pub const IMAGE: char = '\u{EB9F}';
+    pub const ZOOM_FIT: char = '\u{E9A6}';
+    pub const ONE_TO_ONE: char = '\u{E71F}';
+    pub const SORT: char = '\u{E8CB}';
+    pub const INSPECTOR: char = '\u{E7B3}';
+    pub const TABS: char = '\u{EC6C}';
+    pub const MISC: char = '\u{E712}';
+    pub const SCROLL: char = '\u{EC8F}';
+    pub const CLEAR_FILTER: char = '\u{E71C}';
+}
+
+pub fn icon_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("icons".into()))
+}
+
+pub fn mono_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Monospace)
+}
+
+const CJK_Y_OFFSET: f32 = 0.4;
+
+fn fonts_dir() -> PathBuf {
+    let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
+    PathBuf::from(windir).join("Fonts")
+}
+
+fn load(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index: u32) -> bool {
+    load_tweaked(fonts, name, file, index, 0.0)
+}
+
+/// `y_offset` (fraction of the font size) aligns fallback fonts whose
+/// vertical metrics differ from Segoe UI.
+fn load_tweaked(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index: u32, y_offset: f32) -> bool {
+    let Ok(bytes) = std::fs::read(fonts_dir().join(file)) else {
+        return false;
+    };
+    let mut data = egui::FontData::from_owned(bytes);
+    data.index = index;
+    data.tweak.y_offset_factor = y_offset;
+    fonts.font_data.insert(name.to_string(), Arc::new(data));
+    true
+}
+
+/// Segoe UI for Latin text with CJK fallbacks ordered for the UI language,
+/// Consolas for the inspector and the system icon font.
+pub fn install_fonts(ctx: &egui::Context, lang: &str) {
+    let mut fonts = egui::FontDefinitions::default();
+    let mut proportional: Vec<String> = Vec::new();
+    let mut mono: Vec<String> = Vec::new();
+
+    if load(&mut fonts, "segoe", "segoeui.ttf", 0) {
+        proportional.push("segoe".into());
+    }
+    if load(&mut fonts, "consolas", "consola.ttf", 0) {
+        mono.push("consolas".into());
+    }
+
+    let ja: &[(&str, &str)] = &[("yugothic", "YuGothM.ttc"), ("meiryo", "meiryo.ttc")];
+    let zh: &[(&str, &str)] = &[("yahei", "msyh.ttc")];
+    let ko: &[(&str, &str)] = &[("malgun", "malgun.ttf")];
+    let groups: Vec<&[(&str, &str)]> = match lang.split('-').next().unwrap_or("") {
+        "zh" => vec![zh, ja, ko],
+        "ko" => vec![ko, ja, zh],
+        _ => vec![ja, zh, ko],
+    };
+    for group in groups {
+        for (name, file) in group {
+            if load_tweaked(&mut fonts, name, file, 0, CJK_Y_OFFSET) {
+                proportional.push(name.to_string());
+                mono.push(name.to_string());
+                break;
+            }
+        }
+    }
+
+    let prop = fonts.families.entry(FontFamily::Proportional).or_default();
+    for (i, f) in proportional.iter().enumerate() {
+        prop.insert(i, f.clone());
+    }
+    let mon = fonts.families.entry(FontFamily::Monospace).or_default();
+    for (i, f) in mono.iter().enumerate() {
+        mon.insert(i, f.clone());
+    }
+
+    let icon_loaded = load(&mut fonts, "icons", "SegoeIcons.ttf", 0)
+        || load(&mut fonts, "icons", "segmdl2.ttf", 0);
+    let mut icon_family = Vec::new();
+    if icon_loaded {
+        icon_family.push("icons".to_string());
+    }
+    icon_family.extend(proportional.iter().cloned());
+    fonts
+        .families
+        .insert(FontFamily::Name("icons".into()), icon_family);
+
+    ctx.set_fonts(fonts);
+}
+
+/// Applies colors and metrics. `font_pt` is the UI font size in points
+/// (9pt = 12px at 96 DPI), `spacing` scales row heights.
+pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool, font_pt: f32) {
+    let px = font_pt * 96.0 / 72.0;
+    let mut style = (*ctx.style()).clone();
+    use egui::TextStyle::*;
+    style.text_styles = [
+        (Heading, FontId::proportional(px * 1.35)),
+        (Body, FontId::proportional(px)),
+        (Button, FontId::proportional(px)),
+        (Small, FontId::proportional(px * 0.9)),
+        (Monospace, FontId::monospace(px)),
+    ]
+    .into();
+    let mut v = if dark {
+        egui::Visuals::dark()
+    } else {
+        egui::Visuals::light()
+    };
+    v.panel_fill = p.bg;
+    v.window_fill = p.popup;
+    v.extreme_bg_color = p.chrome;
+    v.faint_bg_color = p.alt_row;
+    v.override_text_color = Some(p.text);
+    v.selection.bg_fill = p.accent;
+    v.selection.stroke = egui::Stroke::new(1.0_f32, p.on_accent());
+    v.hyperlink_color = p.highlight;
+    v.window_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.window_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_black_alpha(120),
+    };
+    v.popup_shadow = v.window_shadow;
+    v.widgets.noninteractive.bg_fill = p.bg;
+    v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, p.border);
+    v.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    v.widgets.inactive.bg_fill = p.control;
+    v.widgets.inactive.weak_bg_fill = p.chrome;
+    v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    v.widgets.hovered.bg_fill = p.hover;
+    v.widgets.hovered.weak_bg_fill = p.hover;
+    v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
+    v.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    v.widgets.active.bg_fill = p.accent;
+    v.widgets.active.weak_bg_fill = p.accent;
+    v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.on_accent());
+    v.text_cursor.stroke = egui::Stroke::new(1.5_f32, p.text);
+    style.visuals = v;
+    style.spacing.item_spacing = egui::vec2(6.0, 2.0);
+    style.spacing.button_padding = egui::vec2(6.0, 3.0);
+    style.spacing.interact_size.y = (px + 10.0).round();
+    style.interaction.selectable_labels = false;
+    style.interaction.tooltip_delay = 0.6;
+    ctx.set_style(style);
+}

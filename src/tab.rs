@@ -1,0 +1,798 @@
+//! State of one tab: a folder listing with history, sorting, filtering,
+//! selection, tree expansion and the "include subfolders" mode.
+
+use crate::fsutil::{self, Entry};
+use crate::settings::ViewMode;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime};
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+pub fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortKey {
+    Name,
+    Type,
+    Modified,
+    Folders,
+    Files,
+    Size,
+}
+
+/// Drag-and-drop payload: the dragged paths.
+#[derive(Clone, Debug)]
+pub struct DragPaths(pub Vec<PathBuf>);
+
+/// One visible row.
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub e: Entry,
+    pub depth: u16,
+    /// Character ranges of `e.name` that matched the filter.
+    pub hl: Vec<(usize, usize)>,
+}
+
+#[derive(Clone, Copy, Default, Debug)]
+pub struct Counts {
+    pub dirs: usize,
+    pub dirs_total: usize,
+    pub files: usize,
+    pub files_total: usize,
+}
+
+pub struct Rename {
+    pub path: PathBuf,
+    pub text: String,
+    pub first: bool,
+}
+
+struct LoadResult {
+    gen: u64,
+    result: Result<Vec<Entry>, String>,
+    mtime: Option<SystemTime>,
+}
+
+/// Background recursive listing used by "include subfolders".
+struct Walk {
+    results: Arc<Mutex<Vec<Entry>>>,
+    done: Arc<AtomicBool>,
+    cancel: Arc<AtomicBool>,
+    seen: usize,
+}
+
+impl Drop for Walk {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct ListOptions {
+    pub show_hidden: bool,
+    pub show_system: bool,
+}
+
+pub struct Tab {
+    pub id: u64,
+    pub path: PathBuf,
+    ctx: egui::Context,
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+    /// Deepest path visited below `path`, shown greyed in the breadcrumbs.
+    pub crumb_tail: Option<PathBuf>,
+    entries: Vec<Entry>,
+    pub rows: Vec<Row>,
+    pub counts: Counts,
+    dirty: bool,
+    last_list_opts: (bool, bool),
+    pub selected: HashSet<PathBuf>,
+    pub cursor: Option<usize>,
+    anchor: Option<usize>,
+    pub sort: SortKey,
+    pub ascending: bool,
+    pub filter: String,
+    pub hidden_types: HashSet<String>,
+    pub view: ViewMode,
+    pub zoom: u32,
+    pub subfolders: bool,
+    walk: Option<Walk>,
+    pub error: Option<String>,
+    loading: Option<Receiver<LoadResult>>,
+    load_gen: u64,
+    pub load_started: Instant,
+    dir_mtime: Option<SystemTime>,
+    last_check: Instant,
+    pub expanded: HashSet<PathBuf>,
+    children: HashMap<PathBuf, Vec<Entry>>,
+    pub scroll_to_cursor: bool,
+    select_after_load: Option<PathBuf>,
+    rename_after_load: Option<PathBuf>,
+    pub renaming: Option<Rename>,
+}
+
+impl Tab {
+    pub fn new(ctx: &egui::Context, path: PathBuf, view: ViewMode) -> Self {
+        let mut t = Tab {
+            id: next_id(),
+            path,
+            ctx: ctx.clone(),
+            back: Vec::new(),
+            forward: Vec::new(),
+            crumb_tail: None,
+            entries: Vec::new(),
+            rows: Vec::new(),
+            counts: Counts::default(),
+            dirty: true,
+            last_list_opts: (false, false),
+            selected: HashSet::new(),
+            cursor: None,
+            anchor: None,
+            sort: SortKey::Name,
+            ascending: true,
+            filter: String::new(),
+            hidden_types: HashSet::new(),
+            view,
+            zoom: view.default_zoom(),
+            subfolders: false,
+            walk: None,
+            error: None,
+            loading: None,
+            load_gen: 0,
+            load_started: Instant::now(),
+            dir_mtime: None,
+            last_check: Instant::now(),
+            expanded: HashSet::new(),
+            children: HashMap::new(),
+            scroll_to_cursor: false,
+            select_after_load: None,
+            rename_after_load: None,
+            renaming: None,
+        };
+        t.reload();
+        t
+    }
+
+    pub fn duplicate(&self) -> Tab {
+        let mut t = Tab::new(&self.ctx, self.path.clone(), self.view);
+        t.zoom = self.zoom;
+        t.sort = self.sort;
+        t.ascending = self.ascending;
+        t.back = self.back.clone();
+        t.forward = self.forward.clone();
+        t
+    }
+
+    pub fn title(&self) -> String {
+        fsutil::display_name(&self.path)
+    }
+
+    pub fn is_loading(&self) -> bool {
+        self.loading.is_some() || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
+    }
+
+    pub fn reload(&mut self) {
+        self.load_gen += 1;
+        let gen = self.load_gen;
+        let path = self.path.clone();
+        let ctx = self.ctx.clone();
+        let (tx, rx) = channel();
+        self.loading = Some(rx);
+        self.load_started = Instant::now();
+        std::thread::spawn(move || {
+            let mtime = if fsutil::is_this_pc(&path) {
+                None
+            } else {
+                std::fs::metadata(&path).and_then(|m| m.modified()).ok()
+            };
+            let result = fsutil::read_dir(&path).map_err(|e| e.to_string());
+            let _ = tx.send(LoadResult { gen, result, mtime });
+            ctx.request_repaint();
+        });
+        if self.subfolders {
+            self.start_walk();
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        self.children.clear();
+        self.reload();
+    }
+
+    pub fn reload_and_select(&mut self, path: PathBuf, rename: bool) {
+        if rename {
+            self.rename_after_load = Some(path);
+        } else {
+            self.select_after_load = Some(path);
+        }
+        self.reload();
+    }
+
+    fn change_path(&mut self, path: PathBuf, select: Option<PathBuf>) {
+        self.path = path;
+        self.filter.clear();
+        self.selected.clear();
+        self.cursor = None;
+        self.anchor = None;
+        self.entries.clear();
+        self.rows.clear();
+        self.counts = Counts::default();
+        self.error = None;
+        self.renaming = None;
+        self.expanded.clear();
+        self.children.clear();
+        self.hidden_types.clear();
+        self.walk = None;
+        self.select_after_load = select;
+        self.rename_after_load = None;
+        self.dir_mtime = None;
+        self.dirty = true;
+        self.reload();
+    }
+
+    fn update_tail(&mut self, old: &Path) {
+        if old.starts_with(&self.path) && old != self.path {
+            let keep = self
+                .crumb_tail
+                .as_ref()
+                .is_some_and(|t| t.starts_with(old));
+            if !keep {
+                self.crumb_tail = Some(old.to_path_buf());
+            }
+        } else if !self
+            .crumb_tail
+            .as_ref()
+            .is_some_and(|t| t.starts_with(&self.path) && *t != self.path)
+        {
+            self.crumb_tail = None;
+        }
+    }
+
+    pub fn navigate(&mut self, path: PathBuf) {
+        if path == self.path {
+            self.refresh();
+            return;
+        }
+        let old = std::mem::replace(&mut self.path, path.clone());
+        self.back.push(old.clone());
+        self.forward.clear();
+        self.update_tail(&old);
+        self.change_path(path, None);
+    }
+
+    pub fn go_back(&mut self) {
+        if let Some(p) = self.back.pop() {
+            let old = std::mem::replace(&mut self.path, p.clone());
+            self.forward.push(old.clone());
+            self.update_tail(&old);
+            self.change_path(p, Some(old));
+        }
+    }
+
+    pub fn go_forward(&mut self) {
+        if let Some(p) = self.forward.pop() {
+            let old = std::mem::replace(&mut self.path, p.clone());
+            self.back.push(old.clone());
+            self.update_tail(&old);
+            self.change_path(p, Some(old));
+        }
+    }
+
+    pub fn go_up(&mut self) {
+        let parent = if fsutil::is_this_pc(&self.path) {
+            return;
+        } else {
+            self.path.parent().map(Path::to_path_buf).unwrap_or_default()
+        };
+        let old = std::mem::replace(&mut self.path, parent.clone());
+        self.back.push(old.clone());
+        self.forward.clear();
+        self.update_tail(&old);
+        self.change_path(parent, Some(old));
+    }
+
+    pub fn set_view(&mut self, view: ViewMode) {
+        if self.view != view {
+            self.view = view;
+            self.zoom = view.default_zoom();
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_sort(&mut self, key: SortKey, ascending: bool) {
+        self.sort = key;
+        self.ascending = ascending;
+        self.dirty = true;
+    }
+
+    pub fn set_filter(&mut self, text: String) {
+        if text != self.filter {
+            self.filter = text;
+            self.dirty = true;
+        }
+    }
+
+    pub fn mark_dirty(&mut self) {
+        self.dirty = true;
+    }
+
+    pub fn toggle_subfolders(&mut self) {
+        self.subfolders = !self.subfolders;
+        if self.subfolders {
+            self.start_walk();
+        } else {
+            self.walk = None;
+        }
+        self.dirty = true;
+    }
+
+    fn start_walk(&mut self) {
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::new(AtomicBool::new(false));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let (r, d, c) = (results.clone(), done.clone(), cancel.clone());
+        let root = self.path.clone();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let mut last = Instant::now();
+            let mut batch = Vec::new();
+            for e in walkdir::WalkDir::new(&root).min_depth(2).follow_links(false).into_iter().flatten() {
+                if c.load(Ordering::Relaxed) {
+                    return;
+                }
+                if let Ok(md) = e.metadata() {
+                    batch.push(Entry::from_metadata(e.path().to_path_buf(), &md));
+                }
+                if last.elapsed() > Duration::from_millis(200) {
+                    r.lock().unwrap().append(&mut batch);
+                    ctx.request_repaint();
+                    last = Instant::now();
+                }
+            }
+            r.lock().unwrap().append(&mut batch);
+            d.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        });
+        self.walk = Some(Walk {
+            results,
+            done,
+            cancel,
+            seen: 0,
+        });
+    }
+
+    /// Integrates background results; `watch` enables change detection.
+    pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
+        if let Some(rx) = &self.loading {
+            match rx.try_recv() {
+                Ok(res) => {
+                    self.loading = None;
+                    if res.gen == self.load_gen {
+                        self.apply_load(res, opts);
+                    }
+                }
+                Err(TryRecvError::Disconnected) => self.loading = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(w) = &mut self.walk {
+            let r = w.results.lock().unwrap();
+            if r.len() != w.seen {
+                w.seen = r.len();
+                self.dirty = true;
+            }
+        }
+        if watch
+            && self.loading.is_none()
+            && self.renaming.is_none()
+            && !fsutil::is_this_pc(&self.path)
+            && self.last_check.elapsed() > Duration::from_millis(1000)
+        {
+            self.last_check = Instant::now();
+            let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
+            if m != self.dir_mtime {
+                self.reload();
+            }
+        }
+        let lo = (opts.show_hidden, opts.show_system);
+        if lo != self.last_list_opts {
+            self.last_list_opts = lo;
+            self.dirty = true;
+        }
+        if self.dirty {
+            self.rebuild(opts);
+        }
+    }
+
+    fn apply_load(&mut self, res: LoadResult, opts: &ListOptions) {
+        self.dir_mtime = res.mtime;
+        match res.result {
+            Ok(entries) => {
+                self.error = None;
+                self.entries = entries;
+            }
+            Err(e) => {
+                self.error = Some(e);
+                self.entries.clear();
+            }
+        }
+        // Refresh expanded tree folders as well.
+        let expanded: Vec<PathBuf> = self.expanded.iter().cloned().collect();
+        self.children.clear();
+        for p in expanded {
+            if let Ok(c) = fsutil::read_dir(&p) {
+                self.children.insert(p, c);
+            }
+        }
+        let (keep, select) = match self.select_after_load.take() {
+            Some(p) => (Some(p), true),
+            None => (self.cursor_path(), false),
+        };
+        let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+        let children_paths: HashSet<&PathBuf> =
+            self.children.values().flatten().map(|e| &e.path).collect();
+        self.selected
+            .retain(|p| existing.contains(p) || children_paths.contains(p));
+        self.rebuild(opts);
+        if let Some(k) = keep {
+            if let Some(i) = self.index_of(&k) {
+                self.cursor = Some(i);
+                self.anchor = Some(i);
+                if select {
+                    self.selected = HashSet::from([k]);
+                    self.scroll_to_cursor = true;
+                }
+            }
+        }
+        if let Some(r) = self.rename_after_load.take() {
+            if let Some(i) = self.index_of(&r) {
+                self.cursor = Some(i);
+                self.anchor = Some(i);
+                self.selected = HashSet::from([r.clone()]);
+                self.scroll_to_cursor = true;
+                self.renaming = Some(Rename {
+                    text: fsutil::display_name(&r),
+                    path: r,
+                    first: true,
+                });
+            }
+        }
+    }
+
+    fn visible(&self, e: &Entry, opts: &ListOptions) -> bool {
+        (opts.show_hidden || !e.hidden)
+            && (opts.show_system || !(e.system && e.hidden))
+            && (e.is_dir || !self.hidden_types.contains(&e.ext))
+    }
+
+    fn sorted(&self, mut list: Vec<Entry>, opts: &ListOptions) -> Vec<Entry> {
+        list.retain(|e| self.visible(e, opts));
+        let (key, asc) = (self.sort, self.ascending);
+        list.sort_by(|x, y| {
+            y.is_dir.cmp(&x.is_dir).then_with(|| {
+                let o = match key {
+                    SortKey::Name | SortKey::Folders | SortKey::Files => fsutil::natural_cmp(&x.name, &y.name),
+                    SortKey::Type => x.ext.cmp(&y.ext),
+                    SortKey::Modified => x.modified.cmp(&y.modified),
+                    SortKey::Size => x.size.cmp(&y.size),
+                };
+                let o = if asc { o } else { o.reverse() };
+                o.then_with(|| fsutil::natural_cmp(&x.name, &y.name))
+            })
+        });
+        list
+    }
+
+    fn rebuild(&mut self, opts: &ListOptions) {
+        let cur = self.cursor_path();
+        let query = self.filter.trim().to_lowercase();
+        let mut source = self.entries.clone();
+        if let Some(w) = &self.walk {
+            source.extend(w.results.lock().unwrap().iter().cloned());
+        }
+        let list = self.sorted(source, opts);
+        let mut rows = Vec::with_capacity(list.len());
+        let mut counts = Counts::default();
+        let tree = self.view == ViewMode::Tree;
+        self.push_rows(&list, 0, &query, tree, opts, &mut rows, &mut counts);
+        self.rows = rows;
+        self.counts = counts;
+        self.dirty = false;
+        self.cursor = cur.and_then(|p| self.index_of(&p));
+        if self.cursor.is_none() && query.is_empty() && !self.rows.is_empty() {
+            self.cursor = Some(0);
+        }
+        if !query.is_empty() && !self.rows.is_empty() && self.cursor.is_none() {
+            self.cursor = Some(0);
+            self.anchor = Some(0);
+            self.selected = HashSet::from([self.rows[0].e.path.clone()]);
+            self.scroll_to_cursor = true;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_rows(
+        &self,
+        list: &[Entry],
+        depth: u16,
+        query: &str,
+        tree: bool,
+        opts: &ListOptions,
+        rows: &mut Vec<Row>,
+        counts: &mut Counts,
+    ) {
+        for e in list {
+            if e.is_dir {
+                counts.dirs_total += 1;
+            } else {
+                counts.files_total += 1;
+            }
+            let hl = if query.is_empty() {
+                Some(Vec::new())
+            } else {
+                match_name(query, &e.name)
+            };
+            let Some(hl) = hl else {
+                if tree && e.is_dir && self.expanded.contains(&e.path) {
+                    // Keep expanded folders whose children match.
+                    let kids = self.sorted(self.children.get(&e.path).cloned().unwrap_or_default(), opts);
+                    let before = rows.len();
+                    rows.push(Row { e: e.clone(), depth, hl: Vec::new() });
+                    let mut c = Counts::default();
+                    self.push_rows(&kids, depth + 1, query, tree, opts, rows, &mut c);
+                    if rows.len() == before + 1 {
+                        rows.pop();
+                    }
+                }
+                continue;
+            };
+            if e.is_dir {
+                counts.dirs += 1;
+            } else {
+                counts.files += 1;
+            }
+            rows.push(Row { e: e.clone(), depth, hl });
+            if tree && e.is_dir && self.expanded.contains(&e.path) {
+                let kids = self.sorted(self.children.get(&e.path).cloned().unwrap_or_default(), opts);
+                self.push_rows(&kids, depth + 1, query, tree, opts, rows, counts);
+            }
+        }
+    }
+
+    pub fn index_of(&self, p: &Path) -> Option<usize> {
+        self.rows.iter().position(|r| r.e.path == p)
+    }
+
+    pub fn cursor_path(&self) -> Option<PathBuf> {
+        self.cursor_entry().map(|e| e.path.clone())
+    }
+
+    pub fn cursor_entry(&self) -> Option<&Entry> {
+        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &r.e)
+    }
+
+    pub fn selected_entries(&self) -> Vec<&Entry> {
+        self.rows
+            .iter()
+            .map(|r| &r.e)
+            .filter(|e| self.selected.contains(&e.path))
+            .collect()
+    }
+
+    /// The selection, or the cursor item when nothing is selected.
+    pub fn targets(&self) -> Vec<PathBuf> {
+        let sel: Vec<PathBuf> = self.selected_entries().iter().map(|e| e.path.clone()).collect();
+        if sel.is_empty() {
+            self.cursor_path().into_iter().collect()
+        } else {
+            sel
+        }
+    }
+
+    pub fn target_entries(&self) -> Vec<Entry> {
+        let sel: Vec<Entry> = self.selected_entries().into_iter().cloned().collect();
+        if sel.is_empty() {
+            self.cursor_entry().cloned().into_iter().collect()
+        } else {
+            sel
+        }
+    }
+
+    pub fn select_all(&mut self) {
+        self.selected = self.rows.iter().map(|r| r.e.path.clone()).collect();
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.selected.clear();
+    }
+
+    pub fn toggle_cursor_selection(&mut self) {
+        if let Some(p) = self.cursor_path() {
+            if !self.selected.remove(&p) {
+                self.selected.insert(p);
+            }
+        }
+    }
+
+    pub fn click(&mut self, i: usize, ctrl: bool, shift: bool) {
+        let Some(row) = self.rows.get(i) else { return };
+        let path = row.e.path.clone();
+        if ctrl {
+            if !self.selected.remove(&path) {
+                self.selected.insert(path);
+            }
+            self.anchor = Some(i);
+        } else if shift {
+            let a = self.anchor.or(self.cursor).unwrap_or(i);
+            self.select_range(a, i);
+        } else {
+            self.selected = HashSet::from([path]);
+            self.anchor = Some(i);
+        }
+        self.cursor = Some(i);
+    }
+
+    pub fn toggle_check(&mut self, i: usize) {
+        let Some(row) = self.rows.get(i) else { return };
+        let path = row.e.path.clone();
+        if !self.selected.remove(&path) {
+            self.selected.insert(path);
+        }
+        self.cursor = Some(i);
+        self.anchor = Some(i);
+    }
+
+    pub fn move_cursor(&mut self, target: isize, extend: bool) {
+        let n = self.rows.len();
+        if n == 0 {
+            return;
+        }
+        let new = target.clamp(0, n as isize - 1) as usize;
+        if extend {
+            let a = self.anchor.or(self.cursor).unwrap_or(new);
+            self.anchor = Some(a);
+            self.select_range(a, new);
+        } else {
+            self.selected = HashSet::from([self.rows[new].e.path.clone()]);
+            self.anchor = Some(new);
+        }
+        self.cursor = Some(new);
+        self.scroll_to_cursor = true;
+    }
+
+    fn select_range(&mut self, a: usize, b: usize) {
+        let (lo, hi) = (a.min(b), a.max(b).min(self.rows.len().saturating_sub(1)));
+        self.selected = self.rows[lo..=hi].iter().map(|r| r.e.path.clone()).collect();
+    }
+
+    pub fn start_rename(&mut self) {
+        let Some(p) = self.targets().first().cloned() else { return };
+        if fsutil::is_this_pc(&self.path) {
+            return;
+        }
+        if let Some(i) = self.index_of(&p) {
+            self.cursor = Some(i);
+            self.scroll_to_cursor = true;
+        }
+        self.renaming = Some(Rename {
+            text: fsutil::display_name(&p),
+            path: p,
+            first: true,
+        });
+    }
+
+    // -- tree
+
+    pub fn is_expanded(&self, p: &Path) -> bool {
+        self.expanded.contains(p)
+    }
+
+    pub fn expand(&mut self, p: &Path, recursive: bool) {
+        if !self.expanded.contains(p) {
+            let kids = fsutil::read_dir(p).unwrap_or_default();
+            self.children.insert(p.to_path_buf(), kids);
+            self.expanded.insert(p.to_path_buf());
+        }
+        if recursive {
+            let dirs: Vec<PathBuf> = self
+                .children
+                .get(p)
+                .map(|k| k.iter().filter(|e| e.is_dir).map(|e| e.path.clone()).collect())
+                .unwrap_or_default();
+            for d in dirs.into_iter().take(200) {
+                self.expand(&d, false);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn collapse(&mut self, p: &Path) {
+        self.expanded.retain(|e| !e.starts_with(p));
+        self.dirty = true;
+    }
+
+    /// Extensions present in the listing (for the types dropdown).
+    pub fn types(&self) -> Vec<String> {
+        let mut t: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|e| !e.is_dir)
+            .map(|e| e.ext.clone())
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        t.sort();
+        t
+    }
+}
+
+/// Case-insensitive match of `query` (already lower-case) against `name`.
+/// Wildcards `*` / `?` match the whole name; otherwise a substring match is
+/// tried first, then a subsequence match. Returns highlighted char ranges.
+pub fn match_name(query: &str, name: &str) -> Option<Vec<(usize, usize)>> {
+    if query.contains('*') || query.contains('?') {
+        return fsutil::Matcher::new(query).matches(name).then(Vec::new);
+    }
+    let n: Vec<char> = name.chars().flat_map(|c| c.to_lowercase().next()).collect();
+    let q: Vec<char> = query.chars().collect();
+    if q.is_empty() {
+        return Some(Vec::new());
+    }
+    if q.len() <= n.len() {
+        if let Some(start) = (0..=n.len() - q.len()).find(|&s| n[s..s + q.len()] == q[..]) {
+            return Some(vec![(start, start + q.len())]);
+        }
+    }
+    let mut ranges: Vec<(usize, usize)> = Vec::new();
+    let mut qi = 0;
+    for (i, c) in n.iter().enumerate() {
+        if qi < q.len() && *c == q[qi] {
+            match ranges.last_mut() {
+                Some(r) if r.1 == i => r.1 = i + 1,
+                _ => ranges.push((i, i + 1)),
+            }
+            qi += 1;
+        }
+    }
+    (qi == q.len() && q.iter().any(|c| !c.is_whitespace())).then_some(ranges)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn filter_matching() {
+        assert_eq!(match_name("fi", "file1.log"), Some(vec![(0, 2)]));
+        assert_eq!(match_name("log", "File1.LOG"), Some(vec![(6, 9)]));
+        assert_eq!(match_name("fl", "file1.log"), Some(vec![(0, 1), (2, 3)]));
+        assert_eq!(match_name("資料", "会議資料.docx"), Some(vec![(2, 4)]));
+        assert!(match_name("zz", "file1.log").is_none());
+        assert!(match_name("*.log", "a.log").is_some());
+        assert!(match_name("*.log", "a.txt").is_none());
+    }
+
+    #[test]
+    fn navigation_history_and_tail() {
+        let base = std::env::temp_dir().join(format!("filer_tab_{}", std::process::id()));
+        let deep = base.join("a").join("b");
+        std::fs::create_dir_all(&deep).unwrap();
+        let ctx = egui::Context::default();
+        let mut t = Tab::new(&ctx, deep.clone(), ViewMode::Details);
+        t.go_up();
+        assert_eq!(t.path, base.join("a"));
+        assert_eq!(t.crumb_tail.as_deref(), Some(deep.as_path()));
+        t.go_up();
+        assert_eq!(t.crumb_tail.as_deref(), Some(deep.as_path()));
+        t.go_back();
+        assert_eq!(t.path, base.join("a"));
+        t.go_forward();
+        assert_eq!(t.path, base);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+}

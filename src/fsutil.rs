@@ -1,0 +1,472 @@
+use crate::i18n::{tr, trf};
+use std::cmp::Ordering;
+use std::os::windows::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
+
+const ATTR_READONLY: u32 = 0x1;
+const ATTR_HIDDEN: u32 = 0x2;
+const ATTR_SYSTEM: u32 = 0x4;
+const ATTR_DIRECTORY: u32 = 0x10;
+const ATTR_REPARSE: u32 = 0x400;
+
+#[derive(Clone, Debug)]
+pub struct Entry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub size: u64,
+    pub modified: Option<SystemTime>,
+    pub hidden: bool,
+    pub system: bool,
+    /// Folder with its own icon (desktop.ini), or a link / junction.
+    pub custom_icon: bool,
+    /// Lower-case extension without the dot (empty for folders).
+    pub ext: String,
+    /// `(total, free)` bytes when the entry is a drive in "This PC".
+    pub drive: Option<(u64, u64)>,
+}
+
+impl Entry {
+    pub fn from_metadata(path: PathBuf, md: &std::fs::Metadata) -> Self {
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.to_string_lossy().into_owned());
+        let attrs = md.file_attributes();
+        let is_dir = attrs & ATTR_DIRECTORY != 0;
+        let ext = if is_dir {
+            String::new()
+        } else {
+            path.extension()
+                .map(|e| e.to_string_lossy().to_lowercase())
+                .unwrap_or_default()
+        };
+        Entry {
+            name,
+            is_dir,
+            size: if is_dir { 0 } else { md.len() },
+            modified: md.modified().ok(),
+            hidden: attrs & ATTR_HIDDEN != 0,
+            system: attrs & ATTR_SYSTEM != 0,
+            custom_icon: is_dir && attrs & (ATTR_READONLY | ATTR_SYSTEM | ATTR_REPARSE) != 0,
+            ext,
+            drive: None,
+            path,
+        }
+    }
+
+    pub fn drive(d: &crate::platform::DriveInfo) -> Self {
+        let label = if d.label.is_empty() {
+            tr(match d.kind {
+                crate::platform::DriveKind::Removable => "drive.removable",
+                crate::platform::DriveKind::Network => "drive.network",
+                crate::platform::DriveKind::CdRom => "drive.cdrom",
+                _ => "drive.local",
+            })
+        } else {
+            d.label.clone()
+        };
+        Entry {
+            name: format!("{label} ({}:)", d.letter),
+            path: d.root.clone(),
+            is_dir: true,
+            size: d.total,
+            modified: None,
+            hidden: false,
+            system: false,
+            custom_icon: true,
+            ext: String::new(),
+            drive: Some((d.total, d.free)),
+        }
+    }
+}
+
+/// The virtual "This PC" location is represented by an empty path.
+pub fn is_this_pc(path: &Path) -> bool {
+    path.as_os_str().is_empty()
+}
+
+pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
+    if is_this_pc(path) {
+        return Ok(crate::platform::list_drives().iter().map(Entry::drive).collect());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(path)? {
+        let Ok(entry) = entry else { continue };
+        let Ok(md) = entry.metadata() else { continue };
+        out.push(Entry::from_metadata(entry.path(), &md));
+    }
+    Ok(out)
+}
+
+pub fn is_hidden(md: &std::fs::Metadata) -> bool {
+    md.file_attributes() & ATTR_HIDDEN != 0
+}
+
+pub fn is_dir_md(md: &std::fs::Metadata) -> bool {
+    md.file_attributes() & ATTR_DIRECTORY != 0
+}
+
+/// Sub-folders of `path`, naturally sorted.
+pub fn list_subdirs(path: &Path, show_hidden: bool) -> Vec<PathBuf> {
+    let mut dirs: Vec<PathBuf> = match std::fs::read_dir(path) {
+        Ok(rd) => rd
+            .flatten()
+            .filter_map(|e| {
+                let md = e.metadata().ok()?;
+                (is_dir_md(&md) && (show_hidden || !is_hidden(&md))).then(|| e.path())
+            })
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    dirs.sort_by(|a, b| natural_cmp(&display_name(a), &display_name(b)));
+    dirs
+}
+
+/// Case-insensitive "natural" ordering: `file2` < `file10`.
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    loop {
+        match (ai.peek().copied(), bi.peek().copied()) {
+            (None, None) => return a.cmp(b),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(x), Some(y)) => {
+                if x.is_ascii_digit() && y.is_ascii_digit() {
+                    let mut na = String::new();
+                    while let Some(&c) = ai.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        na.push(c);
+                        ai.next();
+                    }
+                    let mut nb = String::new();
+                    while let Some(&c) = bi.peek() {
+                        if !c.is_ascii_digit() {
+                            break;
+                        }
+                        nb.push(c);
+                        bi.next();
+                    }
+                    let ta = na.trim_start_matches('0');
+                    let tb = nb.trim_start_matches('0');
+                    let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                } else {
+                    let ord = x.to_lowercase().cmp(y.to_lowercase());
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    ai.next();
+                    bi.next();
+                }
+            }
+        }
+    }
+}
+
+/// Space separated terms that must all match. Terms containing `*` or `?`
+/// are wildcards matched against the whole name; others are substrings.
+pub struct Matcher {
+    terms: Vec<Term>,
+}
+
+enum Term {
+    Contains(String),
+    Wild(Vec<char>),
+}
+
+impl Matcher {
+    pub fn new(query: &str) -> Self {
+        let terms = query
+            .split_whitespace()
+            .map(|t| {
+                let t = t.to_lowercase();
+                if t.contains('*') || t.contains('?') {
+                    Term::Wild(t.chars().collect())
+                } else {
+                    Term::Contains(t)
+                }
+            })
+            .collect();
+        Self { terms }
+    }
+
+    pub fn matches(&self, name: &str) -> bool {
+        if self.terms.is_empty() {
+            return true;
+        }
+        let lower = name.to_lowercase();
+        let mut chars: Option<Vec<char>> = None;
+        self.terms.iter().all(|t| match t {
+            Term::Contains(s) => lower.contains(s.as_str()),
+            Term::Wild(p) => wildcard(p, chars.get_or_insert_with(|| lower.chars().collect())),
+        })
+    }
+}
+
+fn wildcard(p: &[char], t: &[char]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<usize> = None;
+    let mut mark = 0usize;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some(pi);
+            mark = ti;
+            pi += 1;
+        } else if let Some(s) = star {
+            pi = s + 1;
+            mark += 1;
+            ti = mark;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+pub fn format_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    if bytes < 1024 {
+        return format!("{bytes} B");
+    }
+    let mut v = bytes as f64;
+    let mut u = 0;
+    while v >= 1024.0 && u < UNITS.len() - 1 {
+        v /= 1024.0;
+        u += 1;
+    }
+    if v < 10.0 {
+        format!("{v:.1} {}", UNITS[u])
+    } else {
+        format!("{v:.0} {}", UNITS[u])
+    }
+}
+
+pub fn format_time(t: SystemTime) -> String {
+    use chrono::Datelike;
+    let dt: chrono::DateTime<chrono::Local> = t.into();
+    let wd = dt.weekday().num_days_from_sunday();
+    let weekday = tr(&format!("weekday.{wd}"));
+    let date = dt.format(&tr("format.date")).to_string();
+    let time = dt.format("%-H:%M").to_string();
+    trf("format.datetime", &[("date", &date), ("weekday", &weekday), ("time", &time)])
+}
+
+pub fn type_label(e: &Entry) -> String {
+    if e.drive.is_some() {
+        tr("type.drive")
+    } else if e.is_dir {
+        tr("type.folder")
+    } else if e.ext.is_empty() {
+        tr("type.file")
+    } else {
+        trf("type.ext_file", &[("ext", &e.ext.to_uppercase())])
+    }
+}
+
+const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff"];
+pub fn is_image(e: &Entry) -> bool {
+    IMAGE_EXT.contains(&e.ext.as_str())
+}
+
+/// Name shown for a path: the last component, or the drive for roots.
+pub fn display_name(path: &Path) -> String {
+    if is_this_pc(path) {
+        return tr("place.this_pc");
+    }
+    match path.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => {
+            let s = path.to_string_lossy();
+            let t = s.trim_end_matches(['\\', '/']);
+            if t.is_empty() {
+                s.into_owned()
+            } else {
+                t.to_string()
+            }
+        }
+    }
+}
+
+/// Expands `%VAR%`, a leading `~` and surrounding quotes in a typed path.
+pub fn expand_path(input: &str) -> PathBuf {
+    let s = input.trim().trim_matches('"');
+    let mut out = String::new();
+    let mut rest = s;
+    while let Some(start) = rest.find('%') {
+        let after = &rest[start + 1..];
+        if let Some(end) = after.find('%') {
+            let var = &after[..end];
+            out.push_str(&rest[..start]);
+            match std::env::var(var) {
+                Ok(v) if !var.is_empty() => out.push_str(&v),
+                _ => {
+                    out.push('%');
+                    out.push_str(var);
+                    out.push('%');
+                }
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    out.push_str(rest);
+    if let Some(stripped) = out.strip_prefix('~') {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(stripped.trim_start_matches(['\\', '/']));
+        }
+    }
+    let p = PathBuf::from(&out);
+    // "C:" alone means the current dir of that drive; treat it as the root.
+    if out.len() == 2 && out.ends_with(':') {
+        return PathBuf::from(format!("{out}\\"));
+    }
+    p
+}
+
+/// A path inside `dir` named `name` that does not exist yet:
+/// `name`, `name (2)`, `name (3)`, ...
+pub fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    let first = dir.join(name);
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    let p = Path::new(name);
+    let (stem, ext) = match (is_dir, p.file_stem(), p.extension()) {
+        (false, Some(s), Some(e)) => (
+            s.to_string_lossy().into_owned(),
+            Some(e.to_string_lossy().into_owned()),
+        ),
+        _ => (name.to_string(), None),
+    };
+    for n in 2.. {
+        let candidate = match &ext {
+            Some(e) => format!("{stem} ({n}).{e}"),
+            None => format!("{stem} ({n})"),
+        };
+        let path = dir.join(candidate);
+        if std::fs::symlink_metadata(&path).is_err() {
+            return path;
+        }
+    }
+    unreachable!()
+}
+
+/// Returns the i18n key of the problem when `name` is not a valid file name.
+pub fn validate_name(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("error.name_empty");
+    }
+    if name == "." || name == ".." {
+        return Err("error.name_invalid");
+    }
+    if name
+        .chars()
+        .any(|c| matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') || c < ' ')
+    {
+        return Err("error.name_chars");
+    }
+    if name.ends_with('.') || name.ends_with(' ') {
+        return Err("error.name_trailing");
+    }
+    Ok(())
+}
+
+fn volume_key(p: &Path) -> String {
+    match p.components().next() {
+        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().to_lowercase(),
+        Some(c) => c.as_os_str().to_string_lossy().to_lowercase(),
+        None => String::new(),
+    }
+}
+
+pub fn same_volume(a: &Path, b: &Path) -> bool {
+    volume_key(a) == volume_key(b)
+}
+
+/// `(label key or None for the folder name, path)` of the standard places.
+pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
+    let home = dirs::home_dir();
+    let items: [(Option<&str>, Option<PathBuf>); 9] = [
+        (None, home.clone()),
+        (Some("place.desktop"), dirs::desktop_dir()),
+        (Some("place.downloads"), dirs::download_dir()),
+        (Some("place.documents"), dirs::document_dir()),
+        (Some("place.music"), dirs::audio_dir()),
+        (Some("place.pictures"), dirs::picture_dir()),
+        (Some("place.videos"), dirs::video_dir()),
+        (Some("place.recycle_bin"), Some(PathBuf::from(r"C:\$Recycle.Bin"))),
+        (Some("place.favorites"), home.map(|h| h.join("Favorites"))),
+    ];
+    items
+        .into_iter()
+        .filter_map(|(k, p)| p.filter(|p| p.exists()).map(|p| (k, p)))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_order() {
+        let mut v = vec!["file10.txt", "File2.txt", "file1.txt", "a", "B"];
+        v.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(v, vec!["a", "B", "file1.txt", "File2.txt", "file10.txt"]);
+    }
+
+    #[test]
+    fn matcher_terms_and_wildcards() {
+        let m = Matcher::new("*.TXT");
+        assert!(m.matches("readme.txt"));
+        assert!(!m.matches("readme.txt.bak"));
+        let m = Matcher::new("rep 2024");
+        assert!(m.matches("Report_2024.pdf"));
+        assert!(!m.matches("Report_2023.pdf"));
+        let m = Matcher::new("資料");
+        assert!(m.matches("会議資料.docx"));
+        let m = Matcher::new("a?c");
+        assert!(m.matches("abc"));
+        assert!(!m.matches("abbc"));
+    }
+
+    #[test]
+    fn name_validation() {
+        assert!(validate_name("ok name.txt").is_ok());
+        assert!(validate_name("日本語ファイル.txt").is_ok());
+        assert_eq!(validate_name("a:b"), Err("error.name_chars"));
+        assert_eq!(validate_name("trail."), Err("error.name_trailing"));
+        assert_eq!(validate_name("  "), Err("error.name_empty"));
+    }
+
+    #[test]
+    fn unique_names() {
+        let dir = std::env::temp_dir().join(format!("filer_test_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), b"x").unwrap();
+        assert_eq!(unique_target(&dir, "a.txt", false), dir.join("a (2).txt"));
+        assert_eq!(unique_target(&dir, "b.txt", false), dir.join("b.txt"));
+        std::fs::create_dir(dir.join("v1.2")).unwrap();
+        assert_eq!(unique_target(&dir, "v1.2", true), dir.join("v1.2 (2)"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn volumes() {
+        assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b\c")));
+        assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));
+    }
+}

@@ -1,0 +1,125 @@
+//! Small custom-painted widgets shared by the UI.
+
+use crate::theme::{icon_font, Palette};
+use egui::text::LayoutJob;
+use egui::{Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2};
+
+pub fn radius(round: bool, r: u8) -> CornerRadius {
+    if round {
+        CornerRadius::same(r)
+    } else {
+        CornerRadius::ZERO
+    }
+}
+
+pub fn paint_glyph(ui: &Ui, center: egui::Pos2, g: char, size: f32, color: Color32) {
+    ui.painter()
+        .text(center, Align2::CENTER_CENTER, g, icon_font(size), color);
+}
+
+/// Square icon button. `on` draws it in the pressed / accent state.
+pub fn icon_button(ui: &mut Ui, p: &Palette, g: char, side: f32, enabled: bool, on: bool, round: bool) -> Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), if enabled { Sense::click() } else { Sense::hover() });
+    paint_icon_button(ui, p, rect, &resp, g, enabled, on, round);
+    resp
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn paint_icon_button(ui: &Ui, p: &Palette, rect: Rect, resp: &Response, g: char, enabled: bool, on: bool, round: bool) {
+    if on {
+        ui.painter().rect_filled(rect.shrink(2.0), radius(round, 4), p.accent.gamma_multiply(0.55));
+    } else if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect.shrink(2.0), radius(round, 4), p.hover);
+    }
+    let color = if !enabled {
+        p.icon_disabled
+    } else if on {
+        p.text
+    } else {
+        p.text
+    };
+    paint_glyph(ui, rect.center(), g, (rect.height() * 0.46).clamp(10.0, 18.0), color);
+}
+
+/// iOS-style switch, read-only (the caller toggles the value on click).
+pub fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool) {
+    let r = rect.height() / 2.0;
+    let fill = if on { p.accent } else { p.control };
+    ui.painter().rect_filled(rect, CornerRadius::same(r as u8), fill);
+    let knob_x = if on { rect.right() - r } else { rect.left() + r };
+    let c = egui::pos2(knob_x, rect.center().y);
+    ui.painter().circle_filled(c, r - 3.0, if on { Color32::from_gray(235) } else { p.text_dim });
+    let g = if on { crate::theme::glyph::ACCEPT } else { crate::theme::glyph::CLOSE };
+    paint_glyph(ui, c, g, r * 0.9, if on { p.accent } else { p.control });
+}
+
+/// Rounded key label such as "Ctrl+T".
+pub fn chip(ui: &Ui, p: &Palette, right: f32, cy: f32, text: &str, font: FontId) -> f32 {
+    let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text_dim);
+    let w = galley.size().x + 12.0;
+    let rect = Rect::from_center_size(egui::pos2(right - w / 2.0, cy), Vec2::new(w, galley.size().y + 6.0));
+    ui.painter().rect(rect, CornerRadius::same(4), p.chrome, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
+    ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text_dim);
+    w
+}
+
+/// Text with highlighted character ranges.
+pub fn highlighted(text: &str, ranges: &[(usize, usize)], font: FontId, color: Color32, hl: Color32) -> LayoutJob {
+    let mut job = LayoutJob::default();
+    if ranges.is_empty() {
+        job.append(text, 0.0, TextFormat::simple(font, color));
+        return job;
+    }
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let byte_at = |ci: usize| chars.get(ci).map(|c| c.0).unwrap_or(text.len());
+    let mut pos = 0usize;
+    for &(s, e) in ranges {
+        let (bs, be) = (byte_at(s), byte_at(e));
+        if bs > pos {
+            job.append(&text[pos..bs], 0.0, TextFormat::simple(font.clone(), color));
+        }
+        if be > bs {
+            job.append(&text[bs..be], 0.0, TextFormat::simple(font.clone(), hl));
+        }
+        pos = be;
+    }
+    if pos < text.len() {
+        job.append(&text[pos..], 0.0, TextFormat::simple(font, color));
+    }
+    job
+}
+
+/// Draws a galley clipped to `max_w`, ending with "…" when it does not fit.
+pub fn paint_truncated(ui: &Ui, rect: Rect, job: LayoutJob, align_right: bool) {
+    let mut job = job;
+    job.wrap = egui::text::TextWrapping::truncate_at_width(rect.width().max(1.0));
+    let galley = ui.painter().layout_job(job);
+    let y = rect.center().y - galley.size().y / 2.0;
+    let x = if align_right {
+        rect.right() - galley.size().x
+    } else {
+        rect.left()
+    };
+    ui.painter().with_clip_rect(rect).galley(egui::pos2(x, y), galley, Color32::WHITE);
+}
+
+pub fn simple_job(text: &str, font: FontId, color: Color32) -> LayoutJob {
+    LayoutJob::simple_singleline(text.to_string(), font, color)
+}
+
+/// Three vertical dots ("more" menu).
+pub fn paint_more(ui: &Ui, center: egui::Pos2, color: Color32) {
+    for dy in [-5.0, 0.0, 5.0] {
+        ui.painter().circle_filled(center + Vec2::new(0.0, dy), 1.5, color);
+    }
+}
+
+/// Checkbox square used for selection boxes.
+pub fn paint_check(ui: &Ui, p: &Palette, rect: Rect, checked: bool) {
+    if checked {
+        ui.painter().rect_filled(rect, CornerRadius::same(3), p.accent);
+        paint_glyph(ui, rect.center(), crate::theme::glyph::ACCEPT, rect.height() * 0.75, Color32::WHITE);
+    } else {
+        ui.painter().rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, p.text_dim), StrokeKind::Inside);
+    }
+}

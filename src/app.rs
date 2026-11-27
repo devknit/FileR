@@ -1,0 +1,1362 @@
+//! Application state, command execution and keyboard handling.
+//! Rendering lives in `ui_chrome`, `ui_panel` and `ui_popups`.
+
+use crate::commands::{self, Cmd};
+use crate::folder_stats::FolderStats;
+use crate::fsutil::{self, Entry};
+use crate::i18n::{self, tr, trf};
+use crate::icons::IconCache;
+use crate::inspector::Inspector;
+use crate::layout::Node;
+use crate::ops::{self, Job, OpKind};
+use crate::palette::PaletteState;
+use crate::platform::{self, DriveInfo};
+use crate::settings::{ColorScheme, NewTabShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
+use crate::shell::ShellMenu;
+use crate::tab::{ListOptions, SortKey, Tab};
+use crate::theme::{self, Palette};
+use egui::{Context, Event, Key, Modifiers, Pos2, Rect};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+pub const TITLE_H: f32 = 36.0;
+pub const TOOLBAR_H: f32 = 30.0;
+pub const HEADER_H: f32 = 28.0;
+pub const BOTTOM_H: f32 = 36.0;
+const VK_V: i32 = 0x56;
+const VK_INSERT: i32 = 0x2D;
+const VK_APPS: i32 = 0x5D;
+
+pub struct Panel {
+    pub id: u64,
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub inspector: Option<Inspector>,
+    /// Rows per column (list view) / columns per row (icon views) from the last frame.
+    pub grid: (usize, usize),
+    pub page_rows: usize,
+}
+
+impl Panel {
+    pub fn new(tab: Tab) -> Self {
+        Self {
+            id: crate::tab::next_id(),
+            tabs: vec![tab],
+            active: 0,
+            inspector: None,
+            grid: (1, 1),
+            page_rows: 20,
+        }
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active.min(self.tabs.len() - 1)]
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        let i = self.active.min(self.tabs.len() - 1);
+        &mut self.tabs[i]
+    }
+}
+
+pub enum Popup {
+    Commands { st: PaletteState, open_cat: Option<commands::Cat> },
+    GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
+    Options { st: PaletteState },
+    Context { st: PaletteState, menu: ShellMenu, stack: Vec<usize>, paths: Vec<PathBuf> },
+    Hamburger { pos: Pos2, sel: usize },
+    TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
+    Folder { panel: u64, dir: PathBuf, pos: Pos2, sel: usize, items: Vec<PathBuf> },
+    History { panel: u64, pos: Pos2, sel: usize },
+    Types { panel: u64, pos: Pos2, sel: usize },
+    Recents { pos: Pos2, sel: usize },
+    PanelMenu { panel: u64, pos: Pos2, sel: usize },
+    ViewMenu { panel: u64, pos: Pos2, sel: usize },
+    TabList { panel: u64, pos: Pos2, sel: usize },
+}
+
+/// Deferred UI requests, applied after drawing.
+pub enum Act {
+    Cmd(Cmd),
+    ActivatePanel(u64),
+    ActivateTab(u64, usize),
+    CloseTab(u64, usize),
+    NewTabIn(u64),
+    Navigate(u64, PathBuf),
+    NavigateActive(PathBuf),
+    NewTabAt(PathBuf),
+    OpenEntryAt(u64, usize),
+    ContextMenu(u64, bool),
+    Drop(Vec<PathBuf>, PathBuf, Modifiers),
+    Rename(u64, PathBuf, String),
+    Popup(Popup),
+    StartDrag,
+    ToggleMaximize,
+    SortBy(u64, SortKey),
+    ToggleBookmarkPath(PathBuf),
+    RemoveBookmark(PathBuf),
+    ToggleExpand(u64, PathBuf),
+    SubmitAddress(u64, String),
+}
+
+pub struct Confirm {
+    pub paths: Vec<PathBuf>,
+    pub permanent: bool,
+}
+
+pub struct App {
+    pub ctx: Context,
+    pub hwnd: isize,
+    pub opts: Options,
+    pub state: State,
+    pub pal: Palette,
+    pub dark: bool,
+    pub panels: Vec<Panel>,
+    pub root: Node,
+    pub active_panel: u64,
+    pub panel_rects: Vec<(u64, Rect)>,
+    pub icons: IconCache,
+    pub stats: FolderStats,
+    pub drives: Arc<Mutex<Vec<DriveInfo>>>,
+    pub sidebar_visible: bool,
+    pub sidebar_w: f32,
+    pub sidebar_filter: String,
+    pub collapsed: HashSet<String>,
+    pub popup: Option<Popup>,
+    pub acts: Vec<Act>,
+    pub jobs: Vec<Job>,
+    pub clipboard: Option<(Vec<PathBuf>, bool)>,
+    pub cut_set: HashSet<PathBuf>,
+    pub toast: Option<(String, bool, Instant)>,
+    pub confirm: Option<Confirm>,
+    pub fullscreen: bool,
+    pub address_edit: Option<(u64, String, bool)>,
+    pub filter_focus: bool,
+    pub col_w: [f32; 5],
+    paste_key_down: bool,
+    insert_key_down: bool,
+    apps_key_down: bool,
+    pub popup_kind: Option<std::mem::Discriminant<Popup>>,
+    pub popup_age: u8,
+    last_paste: Instant,
+    applied: (String, f32, bool),
+    last_paths: HashMap<u64, PathBuf>,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, mut state: State, start: Option<PathBuf>) -> Self {
+        let ctx = cc.egui_ctx.clone();
+        crate::shell::com_init();
+        let lang = i18n::current();
+        theme::install_fonts(&ctx, &lang);
+        let dark = scheme_is_dark(&opts, &ctx);
+        let pal = if dark { Palette::dark() } else { Palette::light() };
+        theme::apply_style(&ctx, &pal, dark, opts.font_size);
+
+        let hwnd = window_handle(cc);
+        let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+        let mut panels = Vec::new();
+        let root = match (&start, opts.startup, state.session.take()) {
+            (None, Startup::LastSession, Some(saved)) => restore(&ctx, &saved, &mut panels),
+            _ => {
+                let path = match (start, opts.startup) {
+                    (Some(p), _) => p,
+                    (None, Startup::ThisPc) => PathBuf::new(),
+                    _ => home.clone(),
+                };
+                let p = Panel::new(Tab::new(&ctx, path, ViewMode::Details));
+                let id = p.id;
+                panels.push(p);
+                Node::Leaf(id)
+            }
+        };
+        if panels.is_empty() {
+            let p = Panel::new(Tab::new(&ctx, home, ViewMode::Details));
+            let id = p.id;
+            panels.push(p);
+            return Self::finish(ctx, hwnd, opts, state, pal, dark, panels, Node::Leaf(id), lang);
+        }
+        Self::finish(ctx, hwnd, opts, state, pal, dark, panels, root, lang)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish(
+        ctx: Context,
+        hwnd: isize,
+        opts: Options,
+        state: State,
+        pal: Palette,
+        dark: bool,
+        panels: Vec<Panel>,
+        root: Node,
+        lang: String,
+    ) -> Self {
+        let drives = Arc::new(Mutex::new(Vec::new()));
+        {
+            let drives = drives.clone();
+            let ctx = ctx.clone();
+            std::thread::spawn(move || loop {
+                let list = platform::list_drives();
+                *drives.lock().unwrap() = list;
+                ctx.request_repaint();
+                std::thread::sleep(Duration::from_secs(5));
+            });
+        }
+        let active_panel = panels[0].id;
+        let sidebar_visible = state.sidebar_visible.unwrap_or(true);
+        let sidebar_w = state.sidebar_w_or_default();
+        let collapsed = state.collapsed_sections.iter().cloned().collect();
+        let font = opts.font_size;
+        Self {
+            icons: IconCache::new(&ctx),
+            stats: FolderStats::new(&ctx),
+            ctx,
+            hwnd,
+            opts,
+            state,
+            pal,
+            dark,
+            panels,
+            root,
+            active_panel,
+            panel_rects: Vec::new(),
+            drives,
+            sidebar_visible,
+            sidebar_w,
+            sidebar_filter: String::new(),
+            collapsed,
+            popup: None,
+            acts: Vec::new(),
+            jobs: Vec::new(),
+            clipboard: None,
+            cut_set: HashSet::new(),
+            toast: None,
+            confirm: None,
+            fullscreen: false,
+            address_edit: None,
+            filter_focus: false,
+            col_w: [110.0, 150.0, 66.0, 66.0, 80.0],
+            paste_key_down: false,
+            insert_key_down: false,
+            apps_key_down: false,
+            popup_kind: None,
+            popup_age: 0,
+            last_paste: Instant::now(),
+            applied: (lang, font, dark),
+            last_paths: HashMap::new(),
+        }
+    }
+
+    // ------------------------------------------------------------ access
+
+    pub fn panel(&self, id: u64) -> Option<&Panel> {
+        self.panels.iter().find(|p| p.id == id)
+    }
+
+    pub fn panel_mut(&mut self, id: u64) -> Option<&mut Panel> {
+        self.panels.iter_mut().find(|p| p.id == id)
+    }
+
+    pub fn active(&self) -> &Panel {
+        self.panel(self.active_panel).unwrap_or(&self.panels[0])
+    }
+
+    pub fn active_mut(&mut self) -> &mut Panel {
+        let id = self.active_panel;
+        let i = self.panels.iter().position(|p| p.id == id).unwrap_or(0);
+        &mut self.panels[i]
+    }
+
+    pub fn tab(&self) -> &Tab {
+        self.active().tab()
+    }
+
+    pub fn tab_mut(&mut self) -> &mut Tab {
+        self.active_mut().tab_mut()
+    }
+
+    pub fn list_opts(&self) -> ListOptions {
+        ListOptions {
+            show_hidden: self.opts.show_hidden,
+            show_system: self.opts.show_system,
+        }
+    }
+
+    pub fn toast(&mut self, msg: String, error: bool) {
+        self.toast = Some((msg, error, Instant::now()));
+    }
+
+    pub fn font_px(&self) -> f32 {
+        self.opts.font_size * 96.0 / 72.0
+    }
+
+    pub fn row_h(&self, icon: f32) -> f32 {
+        let text = self.font_px() + 9.0 + self.opts.spacing * 8.0;
+        text.max(icon + 8.0).round()
+    }
+
+    pub fn is_bookmarked(&self, p: &Path) -> bool {
+        self.state.bookmarks.iter().any(|b| b == p)
+    }
+
+    fn new_tab_path(&self) -> PathBuf {
+        match self.opts.new_tab_show {
+            NewTabShow::Current => self.tab().path.clone(),
+            NewTabShow::Home => dirs::home_dir().unwrap_or_default(),
+            NewTabShow::ThisPc => PathBuf::new(),
+        }
+    }
+
+    // ------------------------------------------------------------ frame
+
+    fn poll(&mut self) {
+        let lo = self.list_opts();
+        let active = self.active_panel;
+        for p in &mut self.panels {
+            let pid = p.id;
+            let act = p.active;
+            for (i, t) in p.tabs.iter_mut().enumerate() {
+                t.poll(&lo, i == act);
+            }
+            let _ = (pid, active);
+        }
+        // Record visited folders as recents.
+        let mut visited = Vec::new();
+        for p in &self.panels {
+            let t = p.tab();
+            if t.error.is_none() && self.last_paths.get(&t.id) != Some(&t.path) {
+                visited.push((t.id, t.path.clone()));
+            }
+        }
+        for (id, path) in visited {
+            self.state.touch_recent(&path);
+            self.last_paths.insert(id, path);
+        }
+        self.icons.poll(&self.ctx);
+        self.stats.poll();
+        self.poll_jobs();
+        if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(6)) {
+            self.toast = None;
+        }
+    }
+
+    fn poll_jobs(&mut self) {
+        let mut finished = Vec::new();
+        self.jobs.retain(|j| {
+            let p = j.progress.lock().unwrap();
+            if p.finished {
+                finished.push((j.kind, j.count, p.errors.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed)));
+                false
+            } else {
+                true
+            }
+        });
+        if finished.is_empty() {
+            return;
+        }
+        for (kind, count, errors, cancelled) in finished {
+            if let Some(first) = errors.first() {
+                self.toast(trf("job.errors", &[("count", &errors.len()), ("first", first)]), true);
+            } else if cancelled {
+                self.toast(tr("job.cancelled"), false);
+            } else {
+                let key = match kind {
+                    OpKind::Copy => "job.copied",
+                    OpKind::Move => "job.moved",
+                    OpKind::Trash => "job.trashed",
+                    OpKind::Delete => "job.deleted",
+                };
+                self.toast(trf(key, &[("count", &count)]), false);
+            }
+        }
+        for p in &mut self.panels {
+            for t in &mut p.tabs {
+                t.refresh();
+            }
+        }
+        self.stats.clear();
+    }
+
+    fn apply_appearance(&mut self) {
+        let lang = i18n::current();
+        let dark = scheme_is_dark(&self.opts, &self.ctx);
+        if lang != self.applied.0 {
+            theme::install_fonts(&self.ctx, &lang);
+        }
+        if lang != self.applied.0 || (self.opts.font_size - self.applied.1).abs() > 0.01 || dark != self.applied.2 {
+            self.pal = if dark { Palette::dark() } else { Palette::light() };
+            self.dark = dark;
+            theme::apply_style(&self.ctx, &self.pal, dark, self.opts.font_size);
+            self.applied = (lang, self.opts.font_size, dark);
+        }
+    }
+
+    pub fn save_all(&mut self) {
+        self.state.session = Some(save_node(&self.root, &self.panels));
+        self.state.sidebar_visible = Some(self.sidebar_visible);
+        self.state.sidebar_width = Some(self.sidebar_w);
+        self.state.collapsed_sections = self.collapsed.iter().cloned().collect();
+        self.state.save();
+        self.opts.save();
+    }
+
+    // ------------------------------------------------------------ input
+
+    fn handle_keys(&mut self, ctx: &Context) {
+        let focused = ctx.input(|i| i.focused);
+        let v = platform::key_down(VK_V);
+        let ins = platform::key_down(VK_INSERT);
+        let v_edge = v && !self.paste_key_down;
+        let ins_edge = ins && !self.insert_key_down;
+        self.paste_key_down = v;
+        self.insert_key_down = ins;
+        let apps = platform::key_down(VK_APPS);
+        let apps_edge = apps && !self.apps_key_down;
+        self.apps_key_down = apps;
+
+        if self.popup.is_some() || self.confirm.is_some() {
+            return;
+        }
+
+        // Mouse side buttons: back / forward in the hovered panel.
+        let (x1, x2, hover) = ctx.input(|i| {
+            (
+                i.pointer.button_pressed(egui::PointerButton::Extra1),
+                i.pointer.button_pressed(egui::PointerButton::Extra2),
+                i.pointer.hover_pos(),
+            )
+        });
+        if x1 || x2 {
+            if let Some(pos) = hover {
+                if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
+                    self.active_panel = *id;
+                }
+            }
+            self.exec(if x1 { Cmd::Back } else { Cmd::Forward });
+        }
+
+        if self.filter_focus {
+            self.filter_keys(ctx);
+            return;
+        }
+        if apps_edge && focused && !ctx.wants_keyboard_input() {
+            self.exec(Cmd::ContextMenu);
+        }
+        if ctx.wants_keyboard_input() {
+            return;
+        }
+
+        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let mut cmds = Vec::new();
+        let mut typed = String::new();
+        let mut skip_text = false;
+        for ev in &events {
+            match ev {
+                Event::Key { key, pressed: true, modifiers, .. } => {
+                    skip_text = modifiers.ctrl || modifiers.alt || modifiers.command;
+                    if let Some(c) = self.key_command(*key, *modifiers) {
+                        cmds.push(c);
+                        skip_text = true;
+                    }
+                }
+                Event::Text(t) if !skip_text => typed.push_str(t),
+                Event::Text(_) => skip_text = false,
+                Event::Copy => cmds.push(Cmd::Copy),
+                Event::Cut => cmds.push(Cmd::Cut),
+                Event::Paste(_) => {
+                    if self.last_paste.elapsed() > Duration::from_millis(200) {
+                        self.last_paste = Instant::now();
+                        cmds.push(Cmd::Paste);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if focused && ((v_edge && (mods.ctrl || mods.command)) || (ins_edge && mods.shift)) && self.last_paste.elapsed() > Duration::from_millis(200) {
+            self.last_paste = Instant::now();
+            cmds.push(Cmd::Paste);
+        }
+        // Consume handled keys so egui widgets do not react to them.
+        ctx.input_mut(|i| {
+            i.events.retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)));
+        });
+        for c in cmds {
+            self.exec(c);
+        }
+        let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+        if !typed.is_empty() {
+            match self.opts.char_key_action {
+                crate::settings::CharKeyAction::TypeInFilter => {
+                    let t = self.tab_mut();
+                    let f = format!("{}{}", t.filter, typed);
+                    t.set_filter(f);
+                    self.filter_focus = true;
+                }
+                crate::settings::CharKeyAction::JumpToName => {
+                    let q = typed.to_lowercase();
+                    let t = self.tab_mut();
+                    if let Some(i) = t.rows.iter().position(|r| r.e.name.to_lowercase().starts_with(&q)) {
+                        t.move_cursor(i as isize, false);
+                    }
+                }
+                crate::settings::CharKeyAction::Ignore => {}
+            }
+        }
+    }
+
+    /// Plain navigation keys first, then the command table.
+    fn key_command(&mut self, key: Key, m: Modifiers) -> Option<Cmd> {
+        let view = self.tab().view;
+        let plain = !m.ctrl && !m.alt && !m.command;
+        let (rows_per_col, cols_per_row) = self.active().grid;
+        let cur = self.tab().cursor.map(|c| c as isize).unwrap_or(-1);
+        let step: Option<isize> = match (key, view) {
+            (Key::ArrowDown, v) if v.is_icons() => Some(cols_per_row as isize),
+            (Key::ArrowUp, v) if v.is_icons() => Some(-(cols_per_row as isize)),
+            (Key::ArrowRight, v) if v.is_icons() => Some(1),
+            (Key::ArrowLeft, v) if v.is_icons() => Some(-1),
+            (Key::ArrowRight, ViewMode::List) => Some(rows_per_col as isize),
+            (Key::ArrowLeft, ViewMode::List) => Some(-(rows_per_col as isize)),
+            (Key::ArrowDown, _) => Some(1),
+            (Key::ArrowUp, _) => Some(-1),
+            _ => None,
+        };
+        if let Some(s) = step {
+            if plain || m.ctrl || m.command {
+                let target = if cur < 0 { 0 } else { (cur + s).max(0) };
+                let t = self.tab_mut();
+                if m.ctrl || m.command {
+                    let n = t.rows.len() as isize;
+                    if n > 0 {
+                        t.cursor = Some(target.clamp(0, n - 1) as usize);
+                        t.scroll_to_cursor = true;
+                    }
+                } else {
+                    t.move_cursor(target, m.shift);
+                }
+                return None;
+            }
+        }
+        if key == Key::F10 && plain {
+            let pos = Pos2::new(8.0, TITLE_H);
+            self.popup = Some(Popup::Hamburger { pos, sel: 0 });
+            return None;
+        }
+        if key == Key::Escape && plain {
+            let t = self.tab_mut();
+            if !t.filter.is_empty() {
+                t.set_filter(String::new());
+            } else if t.subfolders {
+                t.toggle_subfolders();
+            } else {
+                t.clear_selection();
+            }
+            return None;
+        }
+        if key == Key::Backspace && plain && !self.tab().filter.is_empty() {
+            let t = self.tab_mut();
+            let mut f = t.filter.clone();
+            f.pop();
+            t.set_filter(f);
+            return None;
+        }
+        commands::lookup(key, m)
+    }
+
+    fn filter_keys(&mut self, ctx: &Context) {
+        let take = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        if take(Modifiers::NONE, Key::Escape) {
+            self.tab_mut().set_filter(String::new());
+            self.filter_focus = false;
+            return;
+        }
+        let mut moves: Vec<isize> = Vec::new();
+        if take(Modifiers::NONE, Key::ArrowDown) {
+            moves.push(1);
+        }
+        if take(Modifiers::NONE, Key::ArrowUp) {
+            moves.push(-1);
+        }
+        let page = self.active().page_rows as isize;
+        if take(Modifiers::NONE, Key::PageDown) {
+            moves.push(page);
+        }
+        if take(Modifiers::NONE, Key::PageUp) {
+            moves.push(-page);
+        }
+        let ctrl_enter = take(Modifiers::COMMAND, Key::Enter);
+        let enter = take(Modifiers::NONE, Key::Enter);
+        for m in moves {
+            let t = self.tab_mut();
+            let cur = t.cursor.map(|c| c as isize).unwrap_or(-1);
+            t.move_cursor((cur + m).max(0), false);
+        }
+        if ctrl_enter {
+            self.exec(Cmd::OpenInNewTab);
+        } else if enter {
+            self.exec(Cmd::Activate);
+        }
+    }
+
+    // ------------------------------------------------------------ commands
+
+    pub fn exec(&mut self, cmd: Cmd) {
+        let ctx = self.ctx.clone();
+        match cmd {
+            Cmd::ToggleSubfolders => self.tab_mut().toggle_subfolders(),
+            Cmd::ToggleInspector => {
+                let p = self.active_mut();
+                p.inspector = match p.inspector.take() {
+                    Some(_) => None,
+                    None => Some(Inspector::new(false)),
+                };
+            }
+            Cmd::ToggleInspectorLayout => {
+                let p = self.active_mut();
+                match &mut p.inspector {
+                    Some(i) => i.below = !i.below,
+                    None => p.inspector = Some(Inspector::new(true)),
+                }
+            }
+            Cmd::SplitRight | Cmd::SplitBottom => {
+                let path = self.tab().path.clone();
+                self.split(path, cmd == Cmd::SplitBottom);
+            }
+            Cmd::NewTab => {
+                let path = self.new_tab_path();
+                let view = self.tab().view;
+                let p = self.active_mut();
+                let at = (p.active + 1).min(p.tabs.len());
+                p.tabs.insert(at, Tab::new(&ctx, path, view));
+                p.active = at;
+            }
+            Cmd::CloseTab => {
+                let (id, i) = (self.active_panel, self.active().active);
+                self.close_tab(id, i);
+            }
+            Cmd::Options => self.popup = Some(Popup::Options { st: PaletteState::default() }),
+            Cmd::OpenFileExplorer => {
+                let p = self.tab().path.clone();
+                platform::open_in_explorer(&p);
+            }
+            Cmd::OpenConsole => {
+                let p = self.tab().path.clone();
+                if !fsutil::is_this_pc(&p) {
+                    platform::open_terminal(&p);
+                }
+            }
+            Cmd::ToggleExtensions => self.opts.show_extensions = !self.opts.show_extensions,
+            Cmd::ToggleHidden => self.opts.show_hidden = !self.opts.show_hidden,
+            Cmd::ToggleSystem => self.opts.show_system = !self.opts.show_system,
+            Cmd::Activate => self.activate_targets(),
+            Cmd::ToggleCursorSelection => self.tab_mut().toggle_cursor_selection(),
+            Cmd::OpenInNewTab => {
+                for e in self.tab().target_entries() {
+                    let dir = if e.is_dir { e.path.clone() } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
+                    self.open_tab_in(self.active_panel, dir);
+                }
+            }
+            Cmd::OpenInRightSplit | Cmd::OpenInBottomSplit => {
+                let dirs: Vec<PathBuf> = self
+                    .tab()
+                    .target_entries()
+                    .into_iter()
+                    .map(|e| if e.is_dir { e.path } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() })
+                    .collect();
+                for d in dirs {
+                    self.split(d, cmd == Cmd::OpenInBottomSplit);
+                }
+            }
+            Cmd::OpenInNewWindow => {
+                for e in self.tab().target_entries() {
+                    let dir = if e.is_dir { e.path } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
+                    platform::spawn_new_window(&dir);
+                }
+            }
+            Cmd::TreeOpen | Cmd::TreeOpenAll => {
+                if let Some(e) = self.tab().cursor_entry().cloned() {
+                    if self.tab().view != ViewMode::Tree {
+                        self.tab_mut().set_view(ViewMode::Tree);
+                    }
+                    if e.is_dir {
+                        self.tab_mut().expand(&e.path, cmd == Cmd::TreeOpenAll);
+                    }
+                }
+            }
+            Cmd::TreeClose => {
+                if let Some(e) = self.tab().cursor_entry().cloned() {
+                    let t = self.tab_mut();
+                    if e.is_dir && t.is_expanded(&e.path) {
+                        t.collapse(&e.path);
+                    } else if let Some(parent) = e.path.parent() {
+                        if t.is_expanded(parent) {
+                            let parent = parent.to_path_buf();
+                            t.collapse(&parent);
+                            if let Some(i) = t.index_of(&parent) {
+                                t.move_cursor(i as isize, false);
+                            }
+                        }
+                    }
+                }
+            }
+            Cmd::FolderDropdown => {
+                let dir = self.tab().path.clone();
+                let rect = self.panel_rect(self.active_panel);
+                let pos = rect.left_top() + egui::vec2(160.0, TITLE_H + TOOLBAR_H);
+                self.open_folder_dropdown(self.active_panel, dir, pos);
+            }
+            Cmd::TypesDropdown => {
+                let rect = self.panel_rect(self.active_panel);
+                let pos = Pos2::new(rect.center().x, rect.top() + TITLE_H + TOOLBAR_H + HEADER_H);
+                self.popup = Some(Popup::Types { panel: self.active_panel, pos, sel: 0 });
+            }
+            Cmd::Back => self.tab_mut().go_back(),
+            Cmd::Forward => self.tab_mut().go_forward(),
+            Cmd::Up => self.tab_mut().go_up(),
+            Cmd::AddressBar => {
+                let t = self.tab();
+                self.address_edit = Some((t.id, t.path.display().to_string(), true));
+            }
+            Cmd::Properties => {
+                let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
+                platform::show_properties(&target);
+            }
+            Cmd::ContextMenu => {
+                let bg = self.tab().targets().is_empty();
+                self.open_context_menu(self.active_panel, bg);
+            }
+            Cmd::Copy | Cmd::Cut => {
+                let paths = self.tab().targets();
+                self.set_clipboard(paths, cmd == Cmd::Cut);
+            }
+            Cmd::Paste => {
+                let dir = self.tab().path.clone();
+                if !fsutil::is_this_pc(&dir) && !self.tab().subfolders {
+                    self.paste(dir);
+                }
+            }
+            Cmd::Delete | Cmd::DeletePermanently => {
+                let paths = self.tab().targets();
+                let permanent = cmd == Cmd::DeletePermanently;
+                if paths.is_empty() || fsutil::is_this_pc(&self.tab().path) {
+                    return;
+                }
+                if permanent || self.opts.confirm_delete {
+                    self.confirm = Some(Confirm { paths, permanent });
+                } else {
+                    self.start_job(OpKind::Trash, paths, None);
+                }
+            }
+            Cmd::Rename => self.tab_mut().start_rename(),
+            Cmd::NewFolder => {
+                let dir = self.tab().path.clone();
+                if fsutil::is_this_pc(&dir) {
+                    return;
+                }
+                let target = fsutil::unique_target(&dir, &tr("newfolder.name"), true);
+                match std::fs::create_dir(&target) {
+                    Ok(()) => self.tab_mut().reload_and_select(target, true),
+                    Err(e) => self.toast(trf("error.create_folder", &[("error", &e)]), true),
+                }
+            }
+            Cmd::SelectAll => self.tab_mut().select_all(),
+            Cmd::CopyPath => {
+                let mut paths = self.tab().targets();
+                if paths.is_empty() {
+                    paths.push(self.tab().path.clone());
+                }
+                let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
+                self.ctx.copy_text(text);
+                self.toast(trf("status.path_copied", &[("count", &paths.len())]), false);
+            }
+            Cmd::ToggleBookmark => {
+                let p = self.tab().path.clone();
+                self.toggle_bookmark(p);
+            }
+            Cmd::Refresh => {
+                self.stats.clear();
+                self.icons.clear();
+                for p in &mut self.panels {
+                    for t in &mut p.tabs {
+                        t.refresh();
+                    }
+                }
+            }
+            Cmd::ViewDetails => self.tab_mut().set_view(ViewMode::Details),
+            Cmd::ViewTree => self.tab_mut().set_view(ViewMode::Tree),
+            Cmd::ViewList => self.tab_mut().set_view(ViewMode::List),
+            Cmd::ViewMediumIcons => self.tab_mut().set_view(ViewMode::MediumIcons),
+            Cmd::ViewLargeIcons => self.tab_mut().set_view(ViewMode::LargeIcons),
+            Cmd::ViewXlIcons => self.tab_mut().set_view(ViewMode::XlIcons),
+            Cmd::ZoomIn | Cmd::ZoomOut => {
+                let t = self.tab_mut();
+                t.zoom = if cmd == Cmd::ZoomIn { (t.zoom + 5).min(100) } else { t.zoom.saturating_sub(5) };
+            }
+            Cmd::SortName => self.sort_by(SortKey::Name),
+            Cmd::SortType => self.sort_by(SortKey::Type),
+            Cmd::SortModified => self.sort_by(SortKey::Modified),
+            Cmd::SortSize => self.sort_by(SortKey::Size),
+            Cmd::SortReverse => {
+                let t = self.tab_mut();
+                let (k, a) = (t.sort, t.ascending);
+                t.set_sort(k, !a);
+            }
+            Cmd::NextPanel | Cmd::PrevPanel => {
+                let mut ids = Vec::new();
+                self.root.leaves(&mut ids);
+                if let Some(i) = ids.iter().position(|&id| id == self.active_panel) {
+                    let n = ids.len() as isize;
+                    let d = if cmd == Cmd::NextPanel { 1 } else { -1 };
+                    self.active_panel = ids[((i as isize + d).rem_euclid(n)) as usize];
+                }
+            }
+            Cmd::PanelLeft | Cmd::PanelRight | Cmd::PanelAbove | Cmd::PanelBelow => {
+                let (dx, dy) = match cmd {
+                    Cmd::PanelLeft => (-1, 0),
+                    Cmd::PanelRight => (1, 0),
+                    Cmd::PanelAbove => (0, -1),
+                    _ => (0, 1),
+                };
+                if let Some(id) = crate::layout::neighbor(&self.panel_rects, self.active_panel, dx, dy) {
+                    self.active_panel = id;
+                }
+            }
+            Cmd::ClosePanel => {
+                let id = self.active_panel;
+                self.close_panel(id);
+            }
+            Cmd::NextTab | Cmd::PrevTab => {
+                let p = self.active_mut();
+                let n = p.tabs.len() as isize;
+                let d = if cmd == Cmd::NextTab { 1 } else { -1 };
+                p.active = ((p.active as isize + d).rem_euclid(n)) as usize;
+            }
+            Cmd::ShiftTabLeft | Cmd::ShiftTabRight => {
+                let p = self.active_mut();
+                let i = p.active;
+                let j = if cmd == Cmd::ShiftTabLeft { i.checked_sub(1) } else { (i + 1 < p.tabs.len()).then_some(i + 1) };
+                if let Some(j) = j {
+                    p.tabs.swap(i, j);
+                    p.active = j;
+                }
+            }
+            Cmd::TabMenu => {
+                let rect = self.panel_rect(self.active_panel);
+                let pos = rect.left_top() + egui::vec2(20.0 + 180.0 * self.active().active as f32, TITLE_H);
+                self.popup = Some(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0 });
+            }
+            Cmd::DuplicateTab => {
+                let p = self.active_mut();
+                let dup = p.tab().duplicate();
+                p.tabs.insert(p.active + 1, dup);
+                p.active += 1;
+            }
+            Cmd::DuplicateTabNewWindow => {
+                let path = self.tab().path.clone();
+                platform::spawn_new_window(&path);
+            }
+            Cmd::CloseOtherTabs | Cmd::CloseLeftTabs | Cmd::CloseRightTabs | Cmd::CloseAllTabs => {
+                let p = self.active_mut();
+                let i = p.active;
+                match cmd {
+                    Cmd::CloseOtherTabs => {
+                        let keep = p.tabs.remove(i);
+                        p.tabs = vec![keep];
+                        p.active = 0;
+                    }
+                    Cmd::CloseLeftTabs => {
+                        p.tabs.drain(..i);
+                        p.active = 0;
+                    }
+                    Cmd::CloseRightTabs => {
+                        p.tabs.truncate(i + 1);
+                    }
+                    _ => {
+                        let id = p.id;
+                        let n = p.tabs.len();
+                        for _ in 0..n {
+                            self.close_tab(id, 0);
+                        }
+                    }
+                }
+            }
+            Cmd::SelectTab(n) => {
+                let p = self.active_mut();
+                let i = (n as usize).saturating_sub(1);
+                if i < p.tabs.len() {
+                    p.active = i;
+                }
+            }
+            Cmd::GoTo => {
+                self.popup = Some(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new() })
+            }
+            Cmd::Commands => {
+                self.popup = Some(Popup::Commands { st: PaletteState::default(), open_cat: Some(commands::Cat::Quick) })
+            }
+            Cmd::CloseWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            Cmd::MinimizeWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
+            Cmd::ToggleFullscreen => {
+                self.fullscreen = !self.fullscreen;
+                self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
+            }
+            Cmd::ToggleQuickAccess => self.sidebar_visible = !self.sidebar_visible,
+            Cmd::OpenConfigFolder => {
+                if let Some(d) = crate::settings::config_dir() {
+                    let _ = std::fs::create_dir_all(d.join("locales"));
+                    platform::open_in_explorer(&d);
+                }
+            }
+            Cmd::ResetFontSize => self.opts.font_size = 9.0,
+            Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(20.0),
+            Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(7.0),
+            Cmd::ScrollSelectUp | Cmd::ScrollSelectDown => {
+                let page = self.active().page_rows.max(1) as isize;
+                let t = self.tab_mut();
+                let cur = t.cursor.map(|c| c as isize).unwrap_or(0);
+                let d = if cmd == Cmd::ScrollSelectDown { page } else { -page };
+                t.move_cursor((cur + d).max(0), false);
+            }
+            Cmd::SelectFirst => self.tab_mut().move_cursor(0, false),
+            Cmd::SelectLast => {
+                let n = self.tab().rows.len() as isize;
+                self.tab_mut().move_cursor(n - 1, false);
+            }
+        }
+    }
+
+    fn sort_by(&mut self, key: SortKey) {
+        let t = self.tab_mut();
+        let asc = if t.sort == key { !t.ascending } else { true };
+        t.set_sort(key, asc);
+    }
+
+    pub fn panel_rect(&self, id: u64) -> Rect {
+        self.panel_rects
+            .iter()
+            .find(|(p, _)| *p == id)
+            .map(|(_, r)| *r)
+            .unwrap_or_else(|| self.ctx.screen_rect())
+    }
+
+    fn activate_targets(&mut self) {
+        let targets = self.tab().target_entries();
+        let dirs: Vec<&Entry> = targets.iter().filter(|e| e.is_dir).collect();
+        if targets.len() == 1 && dirs.len() == 1 {
+            let p = dirs[0].path.clone();
+            self.tab_mut().navigate(p);
+            return;
+        }
+        for e in &targets {
+            if e.is_dir {
+                self.open_tab_in(self.active_panel, e.path.clone());
+            } else {
+                self.open_file(&e.path);
+            }
+        }
+    }
+
+    pub fn open_file(&mut self, path: &Path) {
+        match platform::shell_open(path) {
+            Ok(()) => self.state.touch_recent(path),
+            Err(e) => self.toast(trf("error.open", &[("error", &e)]), true),
+        }
+    }
+
+    pub fn open_tab_in(&mut self, panel: u64, path: PathBuf) {
+        let ctx = self.ctx.clone();
+        let view = self.tab().view;
+        if let Some(p) = self.panel_mut(panel) {
+            let at = (p.active + 1).min(p.tabs.len());
+            p.tabs.insert(at, Tab::new(&ctx, path, view));
+            p.active = at;
+        }
+    }
+
+    pub fn split(&mut self, path: PathBuf, below: bool) {
+        let view = self.tab().view;
+        let panel = Panel::new(Tab::new(&self.ctx, path, view));
+        let new_id = panel.id;
+        self.panels.push(panel);
+        self.root.split(self.active_panel, new_id, below);
+        self.active_panel = new_id;
+    }
+
+    pub fn close_panel(&mut self, id: u64) {
+        if self.root.remove(id) {
+            self.panels.retain(|p| p.id != id);
+            if self.active_panel == id {
+                let mut ids = Vec::new();
+                self.root.leaves(&mut ids);
+                self.active_panel = ids[0];
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, panel: u64, i: usize) {
+        let ctx = self.ctx.clone();
+        let only_panel = self.panels.len() == 1;
+        let Some(p) = self.panel_mut(panel) else { return };
+        if i >= p.tabs.len() {
+            return;
+        }
+        if p.tabs.len() == 1 {
+            if only_panel {
+                let home = dirs::home_dir().unwrap_or_default();
+                let view = p.tabs[0].view;
+                p.tabs[0] = Tab::new(&ctx, home, view);
+            } else {
+                self.close_panel(panel);
+            }
+            return;
+        }
+        p.tabs.remove(i);
+        if p.active >= p.tabs.len() || p.active > i {
+            p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
+        }
+    }
+
+    pub fn toggle_bookmark(&mut self, p: PathBuf) {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        if self.is_bookmarked(&p) {
+            self.state.bookmarks.retain(|b| *b != p);
+        } else {
+            self.state.bookmarks.push(p);
+        }
+        self.state.save();
+    }
+
+    pub fn open_folder_dropdown(&mut self, panel: u64, dir: PathBuf, pos: Pos2) {
+        let items = if fsutil::is_this_pc(&dir) {
+            platform::list_drives().into_iter().map(|d| d.root).collect()
+        } else {
+            fsutil::list_subdirs(&dir, self.opts.show_hidden)
+        };
+        self.popup = Some(Popup::Folder { panel, dir, pos, sel: 0, items });
+    }
+
+    // ------------------------------------------------------------ file ops
+
+    pub fn start_job(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
+        if !sources.is_empty() {
+            self.jobs.push(ops::start(kind, sources, dest, self.ctx.clone()));
+        }
+    }
+
+    fn set_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
+        if paths.is_empty() || fsutil::is_this_pc(&self.tab().path) {
+            return;
+        }
+        platform::clipboard_set_files(&paths, cut);
+        let n = paths.len();
+        self.cut_set = if cut { paths.iter().cloned().collect() } else { HashSet::new() };
+        self.clipboard = Some((paths, cut));
+        self.toast(trf(if cut { "status.cut" } else { "status.copied" }, &[("count", &n)]), false);
+    }
+
+    fn paste(&mut self, dest: PathBuf) {
+        let (paths, cut) = match platform::clipboard_get_files() {
+            Some((paths, sys_cut)) if !paths.is_empty() => {
+                let internal = matches!(&self.clipboard, Some((p, true)) if *p == paths);
+                (paths, sys_cut || internal)
+            }
+            _ => match &self.clipboard {
+                Some((p, c)) => (p.clone(), *c),
+                None => {
+                    self.toast(tr("status.clipboard_empty"), true);
+                    return;
+                }
+            },
+        };
+        if cut {
+            self.start_job(OpKind::Move, paths, Some(dest));
+            self.clipboard = None;
+            self.cut_set.clear();
+        } else {
+            self.start_job(OpKind::Copy, paths, Some(dest));
+        }
+    }
+
+    pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) {
+        if paths.is_empty() || !dest.is_dir() {
+            return;
+        }
+        let copy = if mods.ctrl || mods.command {
+            true
+        } else if mods.shift {
+            false
+        } else {
+            !fsutil::same_volume(&paths[0], &dest)
+        };
+        if paths.iter().any(|p| dest.starts_with(p)) {
+            self.toast(tr("error.into_itself"), true);
+            return;
+        }
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| copy || p.parent() != Some(dest.as_path())).collect();
+        self.start_job(if copy { OpKind::Copy } else { OpKind::Move }, paths, Some(dest));
+    }
+
+    fn rename(&mut self, panel: u64, old: PathBuf, name: String) {
+        let name = name.trim().to_string();
+        if name == fsutil::display_name(&old) {
+            return;
+        }
+        if let Err(k) = fsutil::validate_name(&name) {
+            self.toast(tr(k), true);
+            return;
+        }
+        let target = old.with_file_name(&name);
+        let case_only = target.to_string_lossy().to_lowercase() == old.to_string_lossy().to_lowercase();
+        if target.exists() && !case_only {
+            self.toast(trf("error.exists", &[("name", &name)]), true);
+            return;
+        }
+        match std::fs::rename(&old, &target) {
+            Ok(()) => {
+                if let Some(p) = self.panel_mut(panel) {
+                    p.tab_mut().reload_and_select(target, false);
+                }
+            }
+            Err(e) => self.toast(trf("error.rename", &[("error", &e)]), true),
+        }
+    }
+
+    pub fn open_context_menu(&mut self, panel: u64, background: bool) {
+        self.active_panel = panel;
+        let dir = self.tab().path.clone();
+        if fsutil::is_this_pc(&dir) && background {
+            return;
+        }
+        let paths = if background { Vec::new() } else { self.tab().targets() };
+        let menu = if background {
+            ShellMenu::for_background(self.hwnd, &dir)
+        } else if paths.is_empty() {
+            return;
+        } else {
+            ShellMenu::for_items(self.hwnd, &paths)
+        };
+        match menu {
+            Ok(menu) => {
+                self.popup = Some(Popup::Context { st: PaletteState::default(), menu, stack: Vec::new(), paths });
+            }
+            Err(e) => self.toast(e.message().to_string(), true),
+        }
+    }
+
+    // ------------------------------------------------------------ acts
+
+    fn apply_acts(&mut self) {
+        let acts = std::mem::take(&mut self.acts);
+        for a in acts {
+            match a {
+                Act::Cmd(c) => self.exec(c),
+                Act::ActivatePanel(id) => self.active_panel = id,
+                Act::ActivateTab(id, i) => {
+                    self.active_panel = id;
+                    if let Some(p) = self.panel_mut(id) {
+                        p.active = i.min(p.tabs.len() - 1);
+                    }
+                }
+                Act::CloseTab(id, i) => self.close_tab(id, i),
+                Act::NewTabIn(id) => {
+                    self.active_panel = id;
+                    self.exec(Cmd::NewTab);
+                }
+                Act::Navigate(id, path) => {
+                    self.active_panel = id;
+                    if let Some(p) = self.panel_mut(id) {
+                        p.tab_mut().navigate(path);
+                    }
+                }
+                Act::NavigateActive(path) => self.tab_mut().navigate(path),
+                Act::NewTabAt(path) => self.open_tab_in(self.active_panel, path),
+                Act::OpenEntryAt(id, i) => {
+                    self.active_panel = id;
+                    let Some(e) = self.tab().rows.get(i).map(|r| r.e.clone()) else { continue };
+                    if e.is_dir {
+                        self.tab_mut().navigate(e.path);
+                    } else {
+                        self.open_file(&e.path);
+                    }
+                }
+                Act::ContextMenu(id, bg) => self.open_context_menu(id, bg),
+                Act::Drop(paths, dest, mods) => self.drop_paths(paths, dest, mods),
+                Act::Rename(id, old, name) => self.rename(id, old, name),
+                Act::Popup(p) => self.popup = Some(p),
+                Act::StartDrag => self.ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
+                Act::ToggleMaximize => {
+                    let max = self.ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+                    self.ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!max));
+                }
+                Act::SortBy(id, key) => {
+                    self.active_panel = id;
+                    self.sort_by(key);
+                }
+                Act::ToggleBookmarkPath(p) => self.toggle_bookmark(p),
+                Act::RemoveBookmark(p) => {
+                    self.state.bookmarks.retain(|b| *b != p);
+                    self.state.save();
+                }
+                Act::ToggleExpand(id, path) => {
+                    if let Some(p) = self.panel_mut(id) {
+                        let t = p.tab_mut();
+                        if t.is_expanded(&path) {
+                            t.collapse(&path);
+                        } else {
+                            t.expand(&path, false);
+                        }
+                    }
+                }
+                Act::SubmitAddress(id, text) => {
+                    self.active_panel = id;
+                    let p = fsutil::expand_path(&text);
+                    if text.trim().is_empty() {
+                    } else if p.is_dir() {
+                        self.tab_mut().navigate(p);
+                    } else if p.is_file() {
+                        self.open_file(&p);
+                    } else {
+                        self.toast(trf("error.path_not_found", &[("path", &text)]), true);
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
+        if self.hwnd == 0 {
+            self.hwnd = frame_hwnd(frame);
+        }
+        self.apply_appearance();
+        self.poll();
+        ctx.request_repaint_after(Duration::from_millis(1000));
+
+        self.handle_keys(ctx);
+        self.handle_os_drop(ctx);
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(self.pal.bg))
+            .show(ctx, |ui| {
+                self.draw(ui);
+            });
+        self.draw_popups(ctx);
+        self.draw_confirm(ctx);
+        self.draw_toast(ctx);
+        self.apply_acts();
+
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.save_all();
+        }
+    }
+}
+
+impl App {
+    fn handle_os_drop(&mut self, ctx: &Context) {
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if dropped.is_empty() {
+            return;
+        }
+        let dest = self.tab().path.clone();
+        if fsutil::is_this_pc(&dest) {
+            return;
+        }
+        let mods = ctx.input(|i| i.modifiers);
+        self.drop_paths(dropped, dest, mods);
+    }
+}
+
+// ---------------------------------------------------------------- helpers
+
+fn scheme_is_dark(opts: &Options, ctx: &Context) -> bool {
+    if opts.follow_system_theme {
+        ctx.system_theme().map_or(true, |t| t == egui::Theme::Dark)
+    } else {
+        opts.color_scheme == ColorScheme::Dark
+    }
+}
+
+fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match cc.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+fn frame_hwnd(frame: &eframe::Frame) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    match frame.window_handle().map(|h| h.as_raw()) {
+        Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
+        _ => 0,
+    }
+}
+
+fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node {
+    match node {
+        SavedNode::Panel { tabs, active } => {
+            let tabs: Vec<Tab> = tabs
+                .iter()
+                .filter(|t| fsutil::is_this_pc(&t.path) || t.path.is_dir())
+                .map(|t| {
+                    let mut tab = Tab::new(ctx, t.path.clone(), t.view);
+                    tab.zoom = t.zoom;
+                    tab
+                })
+                .collect();
+            let tabs = if tabs.is_empty() {
+                vec![Tab::new(ctx, dirs::home_dir().unwrap_or_default(), ViewMode::Details)]
+            } else {
+                tabs
+            };
+            let mut it = tabs.into_iter();
+            let mut p = Panel::new(it.next().expect("at least one tab"));
+            p.tabs.extend(it);
+            p.active = (*active).min(p.tabs.len() - 1);
+            let id = p.id;
+            panels.push(p);
+            Node::Leaf(id)
+        }
+        SavedNode::Split { vertical, ratio, a, b } => Node::Split {
+            vertical: *vertical,
+            ratio: ratio.clamp(0.1, 0.9),
+            a: Box::new(restore(ctx, a, panels)),
+            b: Box::new(restore(ctx, b, panels)),
+        },
+    }
+}
+
+fn save_node(node: &Node, panels: &[Panel]) -> SavedNode {
+    match node {
+        Node::Leaf(id) => {
+            let p = panels.iter().find(|p| p.id == *id);
+            SavedNode::Panel {
+                tabs: p
+                    .map(|p| {
+                        p.tabs
+                            .iter()
+                            .map(|t| SavedTab { path: t.path.clone(), view: t.view, zoom: t.zoom })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                active: p.map_or(0, |p| p.active),
+            }
+        }
+        Node::Split { vertical, ratio, a, b } => SavedNode::Split {
+            vertical: *vertical,
+            ratio: *ratio,
+            a: Box::new(save_node(a, panels)),
+            b: Box::new(save_node(b, panels)),
+        },
+    }
+}
+
+impl State {
+    pub fn sidebar_w_or_default(&self) -> f32 {
+        self.sidebar_width.unwrap_or(188.0).clamp(140.0, 480.0)
+    }
+}

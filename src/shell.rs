@@ -1,0 +1,385 @@
+//! Windows Shell integration through COM: file icons and thumbnails, and the
+//! system context menu (enumerated so it can be drawn with our own UI).
+
+use std::ffi::OsStr;
+use std::os::windows::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
+
+use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, SIZE, WPARAM};
+use windows::Win32::Graphics::Gdi::{
+    DeleteObject, GetDC, GetDIBits, GetObjectW, ReleaseDC, BITMAP, BITMAPINFO, BITMAPINFOHEADER,
+    BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
+use windows::Win32::System::Com::{CoInitializeEx, COINIT_APARTMENTTHREADED};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+use windows::Win32::UI::Shell::{
+    ILFindLastID, ILFree, IContextMenu, IContextMenu2, IShellFolder, IShellItemImageFactory,
+    SHBindToParent, SHCreateItemFromParsingName, SHGetDesktopFolder, SHParseDisplayName,
+    CMF_CANRENAME, CMF_EXPLORE, CMF_NORMAL, CMINVOKECOMMANDINFO, CMINVOKECOMMANDINFOEX,
+    GCS_VERBW, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
+    SIIGBF_RESIZETOFIT,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
+    MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
+    MIIM_STRING, MIIM_SUBMENU, SW_SHOWNORMAL, WM_INITMENUPOPUP,
+};
+
+const CMIC_MASK_UNICODE: u32 = 0x4000;
+
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+/// Initializes COM for the calling thread (single-threaded apartment).
+pub fn com_init() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+/// RGBA pixels with premultiplied alpha.
+pub struct Image {
+    pub width: usize,
+    pub height: usize,
+    pub rgba: Vec<u8>,
+}
+
+unsafe fn bitmap_to_image(hbmp: HBITMAP) -> Option<(Image, bool)> {
+    let mut bm = BITMAP::default();
+    if GetObjectW(hbmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
+        return None;
+    }
+    let (w, h) = (bm.bmWidth, bm.bmHeight.abs());
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    let mut bi = BITMAPINFO::default();
+    bi.bmiHeader = BITMAPINFOHEADER {
+        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        biWidth: w,
+        biHeight: -h,
+        biPlanes: 1,
+        biBitCount: 32,
+        biCompression: BI_RGB.0,
+        ..Default::default()
+    };
+    let mut buf = vec![0u8; (w * h * 4) as usize];
+    let hdc = GetDC(HWND::default());
+    let lines = GetDIBits(hdc, hbmp, 0, h as u32, Some(buf.as_mut_ptr() as *mut _), &mut bi, DIB_RGB_COLORS);
+    ReleaseDC(HWND::default(), hdc);
+    if lines == 0 {
+        return None;
+    }
+    let has_alpha = buf.chunks_exact(4).any(|p| p[3] != 0);
+    // Shell bitmaps are usually premultiplied, but some (large folder icons)
+    // carry straight alpha: a color channel above alpha gives that away.
+    let straight = has_alpha && buf.chunks_exact(4).any(|p| p[0] > p[3] || p[1] > p[3] || p[2] > p[3]);
+    for px in buf.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        if !has_alpha {
+            px[3] = 255;
+        } else if straight {
+            let a = px[3] as u16;
+            for c in &mut px[..3] {
+                *c = ((*c as u16 * a + 127) / 255) as u8;
+            }
+        }
+    }
+    Some((
+        Image {
+            width: w as usize,
+            height: h as usize,
+            rgba: buf,
+        },
+        has_alpha,
+    ))
+}
+
+/// Icon (`thumbnail == false`) or thumbnail of a file system path or shell
+/// parsing name (e.g. `::{20D04FE0-...}` for This PC), `size` in pixels.
+pub fn item_image(path: &str, size: u32, thumbnail: bool, need_alpha: bool) -> Option<Image> {
+    unsafe {
+        let w = wide(OsStr::new(path));
+        let factory: IShellItemImageFactory =
+            SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
+        let flags: SIIGBF = if thumbnail {
+            SIIGBF_RESIZETOFIT | SIIGBF_BIGGERSIZEOK
+        } else {
+            SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
+        };
+        let hbmp = factory
+            .GetImage(SIZE { cx: size as i32, cy: size as i32 }, flags)
+            .ok()?;
+        let img = bitmap_to_image(hbmp);
+        let _ = DeleteObject(hbmp);
+        let _ = need_alpha;
+        img.map(|(i, _)| i)
+    }
+}
+
+// ---------------------------------------------------------------- context menu
+
+#[derive(Clone, Debug)]
+pub struct MenuItem {
+    pub id: u32,
+    pub text: String,
+    pub enabled: bool,
+    pub separator: bool,
+    pub verb: String,
+    pub submenu: Vec<MenuItem>,
+}
+
+/// A live shell context menu. Must be used and dropped on the UI thread.
+pub struct ShellMenu {
+    cm: IContextMenu,
+    hmenu: HMENU,
+    pub items: Vec<MenuItem>,
+    dir: PathBuf,
+}
+
+impl Drop for ShellMenu {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyMenu(self.hmenu);
+        }
+    }
+}
+
+struct Pidls(Vec<*mut ITEMIDLIST>);
+
+impl Drop for Pidls {
+    fn drop(&mut self) {
+        for p in &self.0 {
+            unsafe { ILFree(Some(*p as *const _)) };
+        }
+    }
+}
+
+fn parse(path: &Path) -> windows::core::Result<*mut ITEMIDLIST> {
+    let w = wide(path.as_os_str());
+    let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
+    unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)? };
+    Ok(pidl)
+}
+
+fn clean_text(s: &str) -> String {
+    let s = s.split('\t').next().unwrap_or("");
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            if chars.peek() == Some(&'&') {
+                out.push('&');
+                chars.next();
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    // Drop "(&X)" style accelerators that became "(X)".
+    if let Some(start) = out.rfind('(') {
+        let tail = &out[start..];
+        if tail.len() <= 4 && tail.ends_with(')') && tail.chars().nth(1).is_some_and(|c| c.is_ascii_alphanumeric()) {
+            out.truncate(start);
+        }
+    }
+    out.trim().to_string()
+}
+
+unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {
+    let mut buf = [0u16; 128];
+    let ok = cm
+        .GetCommandString(
+            (id - 1) as usize,
+            GCS_VERBW,
+            None,
+            windows::core::PSTR(buf.as_mut_ptr() as *mut u8),
+            buf.len() as u32,
+        )
+        .is_ok();
+    if !ok {
+        return String::new();
+    }
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU, depth: u32) -> Vec<MenuItem> {
+    let count = GetMenuItemCount(hmenu);
+    let mut items = Vec::new();
+    for i in 0..count.max(0) as u32 {
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_FTYPE | MIIM_ID | MIIM_STATE | MIIM_SUBMENU | MIIM_STRING | MIIM_BITMAP,
+            ..Default::default()
+        };
+        if GetMenuItemInfoW(hmenu, i, true, &mut mii).is_err() {
+            continue;
+        }
+        if mii.fType.0 & MFT_SEPARATOR.0 != 0 {
+            items.push(MenuItem {
+                id: 0,
+                text: String::new(),
+                enabled: false,
+                separator: true,
+                verb: String::new(),
+                submenu: Vec::new(),
+            });
+            continue;
+        }
+        let mut buf = vec![0u16; mii.cch as usize + 1];
+        mii.dwTypeData = PWSTR(buf.as_mut_ptr());
+        mii.cch = buf.len() as u32;
+        mii.fMask = MIIM_STRING;
+        let _ = GetMenuItemInfoW(hmenu, i, true, &mut mii);
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let text = clean_text(&String::from_utf16_lossy(&buf[..len]));
+        let owner_drawn = mii.fType.0 & MFT_OWNERDRAW.0 != 0;
+        if text.is_empty() && owner_drawn {
+            continue;
+        }
+
+        let mut full = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_ID | MIIM_STATE | MIIM_SUBMENU,
+            ..Default::default()
+        };
+        let _ = GetMenuItemInfoW(hmenu, i, true, &mut full);
+        let mut submenu = Vec::new();
+        if !full.hSubMenu.is_invalid() && depth < 4 {
+            if let Some(cm2) = cm2 {
+                let _ = cm2.HandleMenuMsg(
+                    WM_INITMENUPOPUP,
+                    WPARAM(full.hSubMenu.0 as usize),
+                    LPARAM(i as isize),
+                );
+            }
+            submenu = read_menu(cm, cm2, full.hSubMenu, depth + 1);
+            if submenu.iter().all(|m| m.separator) {
+                continue;
+            }
+        }
+        if text.is_empty() {
+            continue;
+        }
+        let id = full.wID;
+        let verb = if submenu.is_empty() && id >= 1 { verb_of(cm, id) } else { String::new() };
+        items.push(MenuItem {
+            id,
+            text,
+            enabled: full.fState.0 & MFS_DISABLED.0 == 0,
+            separator: false,
+            verb,
+            submenu,
+        });
+    }
+    // Collapse duplicate / leading / trailing separators.
+    let mut cleaned: Vec<MenuItem> = Vec::new();
+    for it in items {
+        if it.separator && cleaned.last().map_or(true, |l| l.separator) {
+            continue;
+        }
+        cleaned.push(it);
+    }
+    while cleaned.last().is_some_and(|l| l.separator) {
+        cleaned.pop();
+    }
+    cleaned
+}
+
+impl ShellMenu {
+    fn build(cm: IContextMenu, dir: PathBuf) -> windows::core::Result<Self> {
+        unsafe {
+            let hmenu = CreatePopupMenu()?;
+            cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)?;
+            let cm2: Option<IContextMenu2> = cm.cast().ok();
+            let items = read_menu(&cm, cm2.as_ref(), hmenu, 0);
+            Ok(Self { cm, hmenu, items, dir })
+        }
+    }
+
+    /// Menu for one or more items sharing the same parent folder.
+    pub fn for_items(hwnd: isize, paths: &[PathBuf]) -> windows::core::Result<Self> {
+        unsafe {
+            let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+            let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+            let parent: IShellFolder = SHBindToParent(first, None)?;
+            let children: Vec<*const ITEMIDLIST> =
+                pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+            let cm: IContextMenu = parent.GetUIObjectOf(HWND(hwnd as *mut _), &children, None)?;
+            let dir = paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
+            Self::build(cm, dir)
+        }
+    }
+
+    /// Menu for the empty area of a folder (New, Paste, View...).
+    pub fn for_background(hwnd: isize, dir: &Path) -> windows::core::Result<Self> {
+        unsafe {
+            let pidl = Pidls(vec![parse(dir)?]);
+            let desktop = SHGetDesktopFolder()?;
+            let folder: IShellFolder = if (*pidl.0[0]).mkid.cb == 0 {
+                desktop
+            } else {
+                desktop.BindToObject(pidl.0[0], None)?
+            };
+            let cm: IContextMenu = folder.CreateViewObject(HWND(hwnd as *mut _))?;
+            Self::build(cm, dir.to_path_buf())
+        }
+    }
+
+    pub fn invoke(&self, hwnd: isize, id: u32) -> windows::core::Result<()> {
+        let dir_w = wide(self.dir.as_os_str());
+        let ici = CMINVOKECOMMANDINFOEX {
+            cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+            fMask: CMIC_MASK_UNICODE,
+            hwnd: HWND(hwnd as *mut _),
+            lpVerb: PCSTR((id - 1) as usize as *const u8),
+            lpVerbW: PCWSTR((id - 1) as usize as *const u16),
+            lpDirectoryW: PCWSTR(dir_w.as_ptr()),
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        unsafe { self.cm.InvokeCommand(&ici as *const _ as *const CMINVOKECOMMANDINFO) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn accelerators_are_removed() {
+        assert_eq!(clean_text("&Open"), "Open");
+        assert_eq!(clean_text("開く(&O)"), "開く");
+        assert_eq!(clean_text("Cut && paste\tCtrl+X"), "Cut & paste");
+    }
+
+    #[test]
+    fn context_menu_for_a_file_and_a_folder_background() {
+        com_init();
+        let dir = std::env::temp_dir().join(format!("filer_menu_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("a.txt");
+        std::fs::write(&f, "x").unwrap();
+        let m = ShellMenu::for_items(0, &[f.clone()]).expect("item menu");
+        let verbs: Vec<&str> = m.items.iter().map(|i| i.verb.as_str()).collect();
+        assert!(!m.items.is_empty());
+        assert!(verbs.contains(&"open") || verbs.contains(&"properties"), "{verbs:?}");
+        let bg = ShellMenu::for_background(0, &dir).expect("background menu");
+        assert!(!bg.items.is_empty());
+        drop(m);
+        drop(bg);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn icons_for_files_and_virtual_folders() {
+        com_init();
+        let exe = std::env::current_exe().unwrap();
+        let img = item_image(&exe.to_string_lossy(), 32, false, false).expect("exe icon");
+        assert!(img.width >= 16 && img.rgba.len() == img.width * img.height * 4);
+        assert!(item_image("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 16, false, false).is_some());
+    }
+}

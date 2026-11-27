@@ -1,0 +1,212 @@
+//! User options (edited in the Options palette) and persistent state
+//! (bookmarks, recents, last session layout).
+
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Hash)]
+pub enum ViewMode {
+    Details,
+    Tree,
+    List,
+    MediumIcons,
+    LargeIcons,
+    XlIcons,
+}
+
+impl ViewMode {
+    /// Default content zoom (percent) for the view.
+    pub fn default_zoom(self) -> u32 {
+        match self {
+            ViewMode::Details => 0,
+            ViewMode::Tree => 10,
+            ViewMode::List => 20,
+            ViewMode::MediumIcons => 40,
+            ViewMode::LargeIcons => 65,
+            ViewMode::XlIcons => 90,
+        }
+    }
+
+    pub fn is_icons(self) -> bool {
+        matches!(self, ViewMode::MediumIcons | ViewMode::LargeIcons | ViewMode::XlIcons)
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            ViewMode::Details => "view.details",
+            ViewMode::Tree => "view.tree",
+            ViewMode::List => "view.list",
+            ViewMode::MediumIcons => "view.medium",
+            ViewMode::LargeIcons => "view.large",
+            ViewMode::XlIcons => "view.xl",
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum CharKeyAction {
+    TypeInFilter,
+    JumpToName,
+    Ignore,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum NewTabShow {
+    Current,
+    Home,
+    ThisPc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Startup {
+    LastSession,
+    Home,
+    ThisPc,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum ColorScheme {
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+#[serde(default)]
+pub struct Options {
+    pub language: String,
+    pub font_size: f32,
+    pub inspector_font_size: f32,
+    /// 0.0 = compact, 1.0 = roomy.
+    pub spacing: f32,
+    pub animations: bool,
+    pub round_corners: bool,
+    pub follow_system_theme: bool,
+    pub color_scheme: ColorScheme,
+    pub alternating_rows: bool,
+    /// How strongly inactive panels are dimmed (0 = not at all).
+    pub inactive_dim: f32,
+    pub show_extensions: bool,
+    pub show_hidden: bool,
+    pub show_system: bool,
+    pub path_breadcrumbs: bool,
+    pub highlight_recents: bool,
+    pub show_tooltips: bool,
+    pub folder_sizes: bool,
+    pub show_selection_boxes: bool,
+    pub single_click_open: bool,
+    pub double_click_parent: bool,
+    pub char_key_action: CharKeyAction,
+    pub new_tab_show: NewTabShow,
+    pub startup: Startup,
+    pub confirm_delete: bool,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            language: "auto".into(),
+            font_size: 9.0,
+            inspector_font_size: 10.0,
+            spacing: 0.5,
+            animations: true,
+            round_corners: true,
+            follow_system_theme: false,
+            color_scheme: ColorScheme::Dark,
+            alternating_rows: true,
+            inactive_dim: 0.45,
+            show_extensions: true,
+            show_hidden: false,
+            show_system: false,
+            path_breadcrumbs: true,
+            highlight_recents: false,
+            show_tooltips: true,
+            folder_sizes: true,
+            show_selection_boxes: true,
+            single_click_open: false,
+            double_click_parent: false,
+            char_key_action: CharKeyAction::TypeInFilter,
+            new_tab_show: NewTabShow::Current,
+            startup: Startup::LastSession,
+            confirm_delete: true,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct SavedTab {
+    pub path: PathBuf,
+    pub view: ViewMode,
+    pub zoom: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub enum SavedNode {
+    Panel { tabs: Vec<SavedTab>, active: usize },
+    Split { vertical: bool, ratio: f32, a: Box<SavedNode>, b: Box<SavedNode> },
+}
+
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct State {
+    pub bookmarks: Vec<PathBuf>,
+    pub recents: Vec<PathBuf>,
+    pub pinned_commands: Vec<String>,
+    pub session: Option<SavedNode>,
+    pub sidebar_visible: Option<bool>,
+    pub sidebar_width: Option<f32>,
+    pub collapsed_sections: Vec<String>,
+}
+
+impl State {
+    pub fn touch_recent(&mut self, p: &Path) {
+        if p.as_os_str().is_empty() {
+            return;
+        }
+        self.recents.retain(|r| r != p);
+        self.recents.insert(0, p.to_path_buf());
+        self.recents.truncate(60);
+    }
+}
+
+pub fn config_dir() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("FileR"))
+}
+
+fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
+    config_dir()
+        .map(|d| d.join(name))
+        .and_then(|f| std::fs::read_to_string(f).ok())
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_json<T: Serialize>(name: &str, value: &T) {
+    let Some(dir) = config_dir() else { return };
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let Ok(text) = serde_json::to_string_pretty(value) else { return };
+    let file = dir.join(name);
+    let tmp = file.with_extension("tmp");
+    if std::fs::write(&tmp, text).is_ok() {
+        let _ = std::fs::rename(&tmp, &file);
+    }
+}
+
+impl Options {
+    pub fn load() -> Self {
+        load_json("options.json")
+    }
+    pub fn save(&self) {
+        save_json("options.json", self);
+    }
+}
+
+impl State {
+    pub fn load() -> Self {
+        load_json("state.json")
+    }
+    pub fn save(&self) {
+        save_json("state.json", self);
+    }
+}

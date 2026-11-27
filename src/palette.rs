@@ -1,0 +1,479 @@
+//! The searchable popup list used for commands, GoTo, options and the shell
+//! context menu.
+
+use crate::theme::{glyph, icon_font, Palette};
+use crate::widgets::{self, chip, highlighted, paint_glyph, paint_switch};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2};
+
+#[derive(Clone)]
+pub enum RowIcon {
+    None,
+    Glyph(char),
+    Tex(TextureId),
+}
+
+#[derive(Clone)]
+pub enum RowRight {
+    None,
+    Chips(Vec<String>),
+    Switch(bool),
+    Stepper(String),
+    Slider(f32),
+    Choice(String),
+}
+
+#[derive(Clone)]
+pub struct PRow {
+    pub header: bool,
+    pub expanded: bool,
+    pub separator: bool,
+    /// Category label shown at the left in flattened search results.
+    pub category: Option<(char, String)>,
+    pub icon: RowIcon,
+    pub title: String,
+    pub hl: Vec<(usize, usize)>,
+    pub desc: Option<String>,
+    /// Dim text after the title (paths).
+    pub trail: Option<String>,
+    pub right: RowRight,
+    pub enabled: bool,
+    pub submenu: bool,
+    pub indent: f32,
+    pub bar: Option<f32>,
+    pub pinned: Option<bool>,
+}
+
+impl Default for PRow {
+    fn default() -> Self {
+        Self {
+            header: false,
+            expanded: false,
+            separator: false,
+            category: None,
+            icon: RowIcon::None,
+            title: String::new(),
+            hl: Vec::new(),
+            desc: None,
+            trail: None,
+            right: RowRight::None,
+            enabled: true,
+            submenu: false,
+            indent: 0.0,
+            bar: None,
+            pinned: None,
+        }
+    }
+}
+
+impl PRow {
+    fn selectable(&self) -> bool {
+        !self.separator
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum PEvent {
+    None,
+    Close,
+    Activate(usize),
+    Left(usize),
+    Right(usize),
+    Tab(usize),
+    CtrlEnter(usize),
+    SetValue(usize, f32),
+    TogglePin(usize),
+    /// Backspace with an empty query (go up a level).
+    Back,
+}
+
+#[derive(Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub sel: usize,
+    pub opened: bool,
+    scroll_to: bool,
+    last_query: String,
+}
+
+pub struct Spec<'a> {
+    pub id: &'a str,
+    pub placeholder: String,
+    pub footer: Vec<(Vec<&'static str>, String)>,
+    pub arrows_lr: bool,
+    pub nav_buttons: bool,
+    pub width: f32,
+    pub top: f32,
+    pub center_x: f32,
+    pub round: bool,
+    pub title: Option<String>,
+}
+
+const ROW_H: f32 = 26.0;
+const ROW_DESC_H: f32 = 42.0;
+
+fn row_height(r: &PRow) -> f32 {
+    if r.separator {
+        9.0
+    } else if r.header {
+        38.0
+    } else if r.desc.is_some() {
+        ROW_DESC_H
+    } else {
+        ROW_H
+    }
+}
+
+fn step(rows: &[PRow], from: usize, delta: isize) -> usize {
+    if rows.is_empty() {
+        return 0;
+    }
+    let n = rows.len() as isize;
+    let mut i = from as isize;
+    for _ in 0..rows.len() {
+        i = (i + delta).clamp(0, n - 1);
+        if rows[i as usize].selectable() {
+            return i as usize;
+        }
+        if i == 0 || i == n - 1 {
+            break;
+        }
+    }
+    from.min(rows.len() - 1)
+}
+
+pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec, rows: &[PRow]) -> PEvent {
+    let mut ev = PEvent::None;
+    if st.query != st.last_query {
+        st.last_query = st.query.clone();
+        st.sel = 0;
+        st.scroll_to = true;
+    }
+    if !rows.is_empty() {
+        st.sel = st.sel.min(rows.len() - 1);
+        if !rows[st.sel].selectable() {
+            st.sel = step(rows, st.sel, 1);
+        }
+    }
+
+    // Keyboard (consumed before the text field sees it).
+    let take = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+    if take(Modifiers::NONE, Key::Escape) {
+        return PEvent::Close;
+    }
+    if take(Modifiers::NONE, Key::ArrowDown) {
+        st.sel = step(rows, st.sel, 1);
+        st.scroll_to = true;
+    }
+    if take(Modifiers::NONE, Key::ArrowUp) {
+        st.sel = step(rows, st.sel, -1);
+        st.scroll_to = true;
+    }
+    if take(Modifiers::NONE, Key::PageDown) {
+        st.sel = step(rows, (st.sel + 8).min(rows.len().saturating_sub(1)), 0);
+        st.scroll_to = true;
+    }
+    if take(Modifiers::NONE, Key::PageUp) {
+        st.sel = step(rows, st.sel.saturating_sub(8), 0);
+        st.scroll_to = true;
+    }
+    if !rows.is_empty() {
+        if take(Modifiers::COMMAND, Key::Enter) {
+            ev = PEvent::CtrlEnter(st.sel);
+        } else if take(Modifiers::NONE, Key::Enter) {
+            ev = PEvent::Activate(st.sel);
+        } else if take(Modifiers::NONE, Key::Tab) {
+            ev = PEvent::Tab(st.sel);
+        } else if spec.arrows_lr && take(Modifiers::NONE, Key::ArrowRight) {
+            ev = PEvent::Right(st.sel);
+        } else if spec.arrows_lr && take(Modifiers::NONE, Key::ArrowLeft) {
+            ev = PEvent::Left(st.sel);
+        }
+    }
+    if st.query.is_empty() && take(Modifiers::NONE, Key::Backspace) {
+        ev = PEvent::Back;
+    }
+
+    let width = spec.width;
+    let pos = Pos2::new(spec.center_x - width / 2.0, spec.top);
+    let font = FontId::proportional(12.0);
+    let small = FontId::proportional(11.0);
+    let screen = ctx.screen_rect();
+    let max_list_h = (screen.bottom() - spec.top - 110.0).clamp(120.0, 430.0);
+
+    let area = egui::Area::new(egui::Id::new(("palette", spec.id)))
+        .order(egui::Order::Foreground)
+        .fixed_pos(pos)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.popup)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(widgets::radius(spec.round, 8))
+                .shadow(ctx.style().visuals.popup_shadow)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    // Search row
+                    ui.horizontal(|ui| {
+                        ui.set_height(36.0);
+                        ui.add_space(10.0);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
+                        paint_glyph(ui, r.center(), glyph::SEARCH, 13.0, p.text_dim);
+                        let te_w = width - if spec.nav_buttons { 150.0 } else { 80.0 };
+                        let te = ui.add(
+                            egui::TextEdit::singleline(&mut st.query)
+                                .id(egui::Id::new(("palette_query", spec.id)))
+                                .hint_text(egui::RichText::new(&spec.placeholder).color(p.text_dim))
+                                .frame(false)
+                                .desired_width(te_w)
+                                .font(font.clone()),
+                        );
+                        if !st.opened {
+                            te.request_focus();
+                            st.opened = true;
+                        } else if !te.has_focus() {
+                            te.request_focus();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.add_space(6.0);
+                            if widgets::icon_button(ui, p, glyph::CLOSE, 26.0, true, false, spec.round).clicked() {
+                                ev = PEvent::Close;
+                            }
+                        });
+                    });
+                    let sep_y = ui.cursor().top();
+                    ui.painter().hline(ui.max_rect().x_range(), sep_y, Stroke::new(1.0_f32, p.border));
+                    if let Some(t) = &spec.title {
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new(t).color(p.section).size(11.0));
+                        });
+                    }
+                    ui.add_space(4.0);
+
+                    egui::ScrollArea::vertical()
+                        .max_height(max_list_h)
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            for (i, r) in rows.iter().enumerate() {
+                                let h = row_height(r);
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width - 12.0, h), Sense::click());
+                                let rect = rect.translate(Vec2::new(6.0, 0.0));
+                                if r.separator {
+                                    ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.border));
+                                    continue;
+                                }
+                                if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                    st.sel = i;
+                                }
+                                let selected = i == st.sel;
+                                if selected && st.scroll_to {
+                                    ui.scroll_to_rect(rect, None);
+                                }
+                                paint_row(ui, p, rect, r, selected, &font, &small, spec.round, i, &mut ev, &resp);
+                                if resp.clicked() && matches!(ev, PEvent::None) {
+                                    ev = PEvent::Activate(i);
+                                }
+                            }
+                            if rows.is_empty() {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.add_space(14.0);
+                                    ui.label(egui::RichText::new(crate::i18n::tr("palette.no_results")).color(p.text_dim));
+                                });
+                                ui.add_space(8.0);
+                            }
+                        });
+                    st.scroll_to = false;
+
+                    // Footer hints
+                    ui.add_space(2.0);
+                    let fy = ui.cursor().top();
+                    ui.painter().hline(ui.max_rect().x_range(), fy, Stroke::new(1.0_f32, p.border));
+                    let (frect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+                    paint_footer(ui, p, frect, &spec.footer, &small);
+                });
+        });
+
+    let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+        && ctx
+            .input(|i| i.pointer.interact_pos())
+            .is_some_and(|pos| !area.response.rect.contains(pos));
+    if clicked_outside {
+        return PEvent::Close;
+    }
+    ev
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_row(
+    ui: &Ui,
+    p: &Palette,
+    rect: Rect,
+    r: &PRow,
+    selected: bool,
+    font: &FontId,
+    small: &FontId,
+    round: bool,
+    i: usize,
+    ev: &mut PEvent,
+    resp: &egui::Response,
+) {
+    let painter = ui.painter();
+    if selected {
+        let fill = if r.header { p.accent } else { p.accent.gamma_multiply(0.75) };
+        painter.rect_filled(rect, widgets::radius(round, 5), fill);
+    } else if resp.hovered() {
+        painter.rect_filled(rect, widgets::radius(round, 5), p.hover);
+    }
+    let text_color = if r.enabled { p.text } else { p.text_dim };
+    let desc_color = if selected { p.text.gamma_multiply(0.8) } else { p.text_dim };
+    let mut x = rect.left() + 8.0 + r.indent;
+
+    if let Some((g, label)) = &r.category {
+        paint_glyph(ui, Pos2::new(x + 8.0, rect.center().y), *g, 13.0, desc_color);
+        painter.text(Pos2::new(x + 22.0, rect.center().y), Align2::LEFT_CENTER, label, small.clone(), desc_color);
+        paint_glyph(ui, Pos2::new(x + 92.0, rect.center().y), glyph::CHEVRON_RIGHT_SMALL, 9.0, desc_color);
+        x += 104.0;
+    }
+
+    match &r.icon {
+        RowIcon::None => {
+            if r.header {
+                x += 0.0;
+            } else if r.category.is_none() {
+                x += 22.0;
+            }
+        }
+        RowIcon::Glyph(g) => {
+            paint_glyph(ui, Pos2::new(x + 8.0, rect.center().y), *g, 14.0, text_color);
+            x += 24.0;
+        }
+        RowIcon::Tex(t) => {
+            let ir = Rect::from_center_size(Pos2::new(x + 8.0, rect.center().y), Vec2::splat(16.0));
+            painter.image(*t, ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+            x += 24.0;
+        }
+    }
+
+    // Right side widgets
+    let mut right = rect.right() - 8.0;
+    match &r.right {
+        RowRight::None => {}
+        RowRight::Chips(chips) => {
+            for c in chips.iter().rev() {
+                let w = chip(ui, p, right, rect.center().y, c, small.clone());
+                right -= w + 6.0;
+            }
+        }
+        RowRight::Switch(on) => {
+            let sr = Rect::from_center_size(Pos2::new(right - 20.0, rect.center().y), Vec2::new(40.0, 20.0));
+            paint_switch(ui, p, sr, *on);
+            right -= 48.0;
+        }
+        RowRight::Stepper(v) => {
+            let sr = Rect::from_min_max(Pos2::new(right - 160.0, rect.center().y - 11.0), Pos2::new(right, rect.center().y + 11.0));
+            painter.rect(sr, widgets::radius(round, 11), p.bg, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
+            paint_glyph(ui, Pos2::new(sr.left() + 14.0, sr.center().y), '\u{E738}', 11.0, p.text);
+            paint_glyph(ui, Pos2::new(sr.right() - 14.0, sr.center().y), glyph::ADD, 11.0, p.text);
+            painter.text(sr.center(), Align2::CENTER_CENTER, v, font.clone(), p.text);
+            if resp.clicked() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if pos.x < sr.left() + 28.0 && pos.x >= sr.left() {
+                        *ev = PEvent::Left(i);
+                    } else if pos.x > sr.right() - 28.0 {
+                        *ev = PEvent::Right(i);
+                    }
+                }
+            }
+            right -= 168.0;
+        }
+        RowRight::Slider(f) => {
+            let sr = Rect::from_min_max(Pos2::new(right - 156.0, rect.center().y - 3.0), Pos2::new(right - 4.0, rect.center().y + 3.0));
+            painter.rect_filled(sr, CornerRadius::same(3), p.control);
+            let fx = sr.left() + sr.width() * f.clamp(0.0, 1.0);
+            painter.rect_filled(Rect::from_min_max(sr.min, Pos2::new(fx, sr.bottom())), CornerRadius::same(3), p.accent);
+            painter.circle_filled(Pos2::new(fx, sr.center().y), 8.0, p.accent);
+            if resp.clicked() || resp.dragged() {
+                if let Some(pos) = resp.interact_pointer_pos() {
+                    if pos.x >= sr.left() - 8.0 {
+                        *ev = PEvent::SetValue(i, ((pos.x - sr.left()) / sr.width()).clamp(0.0, 1.0));
+                    }
+                }
+            }
+            right -= 164.0;
+        }
+        RowRight::Choice(v) => {
+            let sr = Rect::from_min_max(Pos2::new(right - 160.0, rect.center().y - 11.0), Pos2::new(right, rect.center().y + 11.0));
+            painter.rect(sr, widgets::radius(round, 5), p.control, Stroke::NONE, StrokeKind::Inside);
+            painter.text(sr.center(), Align2::CENTER_CENTER, v, font.clone(), p.text);
+            paint_glyph(ui, Pos2::new(sr.right() - 12.0, sr.center().y), glyph::CHEVRON_RIGHT_SMALL, 9.0, p.text);
+            right -= 168.0;
+        }
+    }
+    if let Some(pinned) = r.pinned {
+        if selected {
+            let pr = Rect::from_center_size(Pos2::new(right - 12.0, rect.center().y), Vec2::splat(20.0));
+            paint_glyph(ui, pr.center(), if pinned { glyph::STAR_FILLED } else { glyph::STAR }, 13.0, p.text);
+            if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| pr.expand(4.0).contains(pos)) {
+                *ev = PEvent::TogglePin(i);
+            }
+            right -= 28.0;
+        }
+    }
+    if r.submenu || r.header {
+        let g = if r.header && r.expanded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT };
+        paint_glyph(ui, Pos2::new(rect.right() - 14.0, rect.center().y), g, 11.0, text_color);
+        right = right.min(rect.right() - 28.0);
+    }
+
+    let text_w = (right - x - 8.0).max(20.0);
+    let title_font = if r.header { FontId::proportional(12.5) } else { font.clone() };
+    if let Some(desc) = &r.desc {
+        let tr = Rect::from_min_size(Pos2::new(x, rect.top() + 5.0), Vec2::new(text_w, 17.0));
+        widgets::paint_truncated(ui, tr, highlighted(&r.title, &r.hl, title_font, text_color, p.highlight), false);
+        let dr = Rect::from_min_size(Pos2::new(x, rect.top() + 22.0), Vec2::new(text_w, 15.0));
+        widgets::paint_truncated(ui, dr, widgets::simple_job(desc, small.clone(), desc_color), false);
+    } else {
+        let mut job = highlighted(&r.title, &r.hl, title_font, text_color, p.highlight);
+        if let Some(t) = &r.trail {
+            job.append("   ", 0.0, egui::TextFormat::simple(small.clone(), desc_color));
+            job.append(t, 0.0, egui::TextFormat::simple(small.clone(), desc_color));
+        }
+        let tr = Rect::from_min_size(Pos2::new(x, rect.top()), Vec2::new(text_w, rect.height()));
+        widgets::paint_truncated(ui, tr, job, false);
+    }
+    if let Some(frac) = r.bar {
+        let br = Rect::from_min_size(Pos2::new(x, rect.bottom() - 5.0), Vec2::new(90.0, 3.0));
+        painter.rect_filled(br, CornerRadius::same(1), p.control);
+        let fill = if frac > 0.9 { p.danger } else { p.accent };
+        painter.rect_filled(Rect::from_min_size(br.min, Vec2::new(90.0 * frac, 3.0)), CornerRadius::same(1), fill);
+    }
+}
+
+fn paint_footer(ui: &Ui, p: &Palette, rect: Rect, hints: &[(Vec<&'static str>, String)], font: &FontId) {
+    // Measure first to center the whole line.
+    let mut parts: Vec<(Vec<f32>, f32)> = Vec::new();
+    let mut total = 0.0;
+    for (keys, label) in hints {
+        let mut ws = Vec::new();
+        for k in keys {
+            let g = ui.painter().layout_no_wrap(k.to_string(), font.clone(), p.text_dim);
+            ws.push(g.size().x + 12.0);
+            total += g.size().x + 16.0;
+        }
+        let lw = ui.painter().layout_no_wrap(label.clone(), font.clone(), p.text_dim).size().x;
+        parts.push((ws, lw));
+        total += lw + 18.0;
+    }
+    let mut x = rect.center().x - total / 2.0;
+    for ((keys, label), (ws, lw)) in hints.iter().zip(parts) {
+        for (k, w) in keys.iter().zip(ws) {
+            chip(ui, p, x + w, rect.center().y, k, font.clone());
+            x += w + 4.0;
+        }
+        ui.painter()
+            .text(Pos2::new(x + 2.0, rect.center().y), Align2::LEFT_CENTER, label, font.clone(), p.text_dim);
+        x += lw + 18.0;
+    }
+    let _ = icon_font(1.0);
+}

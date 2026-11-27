@@ -1,0 +1,308 @@
+//! Thin wrappers around the Win32 APIs FileR needs.
+
+use std::ffi::{OsStr, OsString};
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Storage::FileSystem::{
+    GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    RegisterClipboardFormatW, SetClipboardData,
+};
+use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS};
+use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+use windows_sys::Win32::UI::Shell::{
+    DragQueryFileW, ShellExecuteExW, ShellExecuteW, DROPFILES, SEE_MASK_INVOKEIDLIST,
+    SHELLEXECUTEINFOW,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
+
+const CF_UNICODETEXT: u32 = 13;
+const CF_HDROP: u32 = 15;
+const DRIVE_REMOVABLE: u32 = 2;
+const DRIVE_FIXED: u32 = 3;
+const DRIVE_REMOTE: u32 = 4;
+const DRIVE_CDROM: u32 = 5;
+const CREATE_NEW_CONSOLE: u32 = 0x10;
+
+fn wide(s: &OsStr) -> Vec<u16> {
+    s.encode_wide().chain(Some(0)).collect()
+}
+
+fn from_wide_buf(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
+}
+
+/// Process-wide setup: suppress "insert a disk" system dialogs when probing drives.
+pub fn init_process() {
+    unsafe {
+        SetErrorMode(SEM_FAILCRITICALERRORS);
+    }
+}
+
+/// Opens a file with its associated application.
+pub fn shell_open(path: &Path) -> Result<(), String> {
+    let file = wide(path.as_os_str());
+    let verb = wide(OsStr::new("open"));
+    let dir = path.parent().map(|p| wide(p.as_os_str()));
+    let r = unsafe {
+        ShellExecuteW(
+            null_mut(),
+            verb.as_ptr(),
+            file.as_ptr(),
+            null(),
+            dir.as_ref().map_or(null(), |d| d.as_ptr()),
+            SW_SHOWNORMAL,
+        )
+    };
+    if (r as isize) <= 32 {
+        Err(format!("ShellExecute error {}", r as isize))
+    } else {
+        Ok(())
+    }
+}
+
+/// Shows the shell "Properties" dialog of a file or folder.
+pub fn show_properties(path: &Path) {
+    let file = wide(path.as_os_str());
+    let verb = wide(OsStr::new("properties"));
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_INVOKEIDLIST;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.nShow = SW_SHOW;
+        ShellExecuteExW(&mut info);
+    }
+}
+
+pub fn open_in_explorer(dir: &Path) {
+    let _ = Command::new("explorer.exe").arg(dir).spawn();
+}
+
+pub fn open_terminal(dir: &Path) {
+    if Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
+        return;
+    }
+    let _ = Command::new("cmd.exe")
+        .arg("/K")
+        .current_dir(dir)
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn();
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DriveKind {
+    Fixed,
+    Removable,
+    Network,
+    CdRom,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+pub struct DriveInfo {
+    pub root: PathBuf,
+    pub letter: char,
+    pub label: String,
+    pub kind: DriveKind,
+    pub total: u64,
+    pub free: u64,
+}
+
+fn kind_of(t: u32) -> DriveKind {
+    match t {
+        DRIVE_FIXED => DriveKind::Fixed,
+        DRIVE_REMOVABLE => DriveKind::Removable,
+        DRIVE_REMOTE => DriveKind::Network,
+        DRIVE_CDROM => DriveKind::CdRom,
+        _ => DriveKind::Other,
+    }
+}
+
+/// Drive type of a root such as `C:\`.
+pub fn drive_kind(root: &str) -> DriveKind {
+    let w = wide(OsStr::new(root));
+    kind_of(unsafe { GetDriveTypeW(w.as_ptr()) })
+}
+
+/// Opens another FileR window (a new process) at `path`.
+pub fn spawn_new_window(path: &Path) {
+    if let Ok(exe) = std::env::current_exe() {
+        let _ = Command::new(exe).arg(path).spawn();
+    }
+}
+
+pub fn list_drives() -> Vec<DriveInfo> {
+    let mask = unsafe { GetLogicalDrives() };
+    let mut out = Vec::new();
+    for i in 0..26u32 {
+        if mask & (1 << i) == 0 {
+            continue;
+        }
+        let letter = (b'A' + i as u8) as char;
+        let root = format!("{letter}:\\");
+        let w = wide(OsStr::new(&root));
+        let kind = kind_of(unsafe { GetDriveTypeW(w.as_ptr()) });
+        let mut label_buf = [0u16; 261];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                w.as_ptr(),
+                label_buf.as_mut_ptr(),
+                label_buf.len() as u32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                0,
+            )
+        };
+        let label = if ok != 0 {
+            from_wide_buf(&label_buf)
+        } else {
+            String::new()
+        };
+        let (mut free, mut total) = (0u64, 0u64);
+        unsafe {
+            GetDiskFreeSpaceExW(w.as_ptr(), &mut free, &mut total, null_mut());
+        }
+        out.push(DriveInfo {
+            root: PathBuf::from(root),
+            letter,
+            label,
+            kind,
+            total,
+            free,
+        });
+    }
+    out
+}
+
+/// True while the given virtual key is physically held down.
+pub fn key_down(vk: i32) -> bool {
+    (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0
+}
+
+unsafe fn global_from_bytes(bytes: &[u8]) -> *mut core::ffi::c_void {
+    let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+    if h.is_null() {
+        return h;
+    }
+    let p = GlobalLock(h) as *mut u8;
+    if !p.is_null() {
+        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+        GlobalUnlock(h);
+    }
+    h
+}
+
+fn drop_effect_format() -> u32 {
+    let name = wide(OsStr::new("Preferred DropEffect"));
+    unsafe { RegisterClipboardFormatW(name.as_ptr()) }
+}
+
+/// Puts files on the system clipboard (CF_HDROP) so they can be pasted in
+/// Explorer and other apps. `cut` marks them as a move.
+pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
+    let mut list: Vec<u16> = Vec::new();
+    for p in paths {
+        list.extend(p.as_os_str().encode_wide());
+        list.push(0);
+    }
+    list.push(0);
+
+    let header = std::mem::size_of::<DROPFILES>();
+    let mut hdrop = vec![0u8; header + list.len() * 2];
+    let df = DROPFILES {
+        pFiles: header as u32,
+        pt: POINT { x: 0, y: 0 },
+        fNC: 0,
+        fWide: 1,
+    };
+    unsafe {
+        std::ptr::write_unaligned(hdrop.as_mut_ptr() as *mut DROPFILES, df);
+        std::ptr::copy_nonoverlapping(
+            list.as_ptr() as *const u8,
+            hdrop.as_mut_ptr().add(header),
+            list.len() * 2,
+        );
+    }
+
+    let effect: u32 = if cut { 2 } else { 5 };
+    let text: Vec<u16> = paths
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect::<Vec<_>>()
+        .join("\r\n")
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let text_bytes: Vec<u8> = text.iter().flat_map(|c| c.to_le_bytes()).collect();
+
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let h = global_from_bytes(&hdrop);
+        if !h.is_null() {
+            SetClipboardData(CF_HDROP, h);
+        }
+        let h = global_from_bytes(&effect.to_le_bytes());
+        if !h.is_null() {
+            SetClipboardData(drop_effect_format(), h);
+        }
+        let h = global_from_bytes(&text_bytes);
+        if !h.is_null() {
+            SetClipboardData(CF_UNICODETEXT, h);
+        }
+        CloseClipboard();
+    }
+    true
+}
+
+/// Files currently on the system clipboard and whether they were cut.
+pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP) == 0 {
+            return None;
+        }
+        if OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_HDROP);
+        if h.is_null() {
+            CloseClipboard();
+            return None;
+        }
+        let count = DragQueryFileW(h, u32::MAX, null_mut(), 0);
+        let mut paths = Vec::with_capacity(count as usize);
+        for i in 0..count {
+            let len = DragQueryFileW(h, i, null_mut(), 0);
+            let mut buf = vec![0u16; len as usize + 1];
+            DragQueryFileW(h, i, buf.as_mut_ptr(), len + 1);
+            paths.push(PathBuf::from(OsString::from_wide(&buf[..len as usize])));
+        }
+        let mut cut = false;
+        let he = GetClipboardData(drop_effect_format());
+        if !he.is_null() {
+            let p = GlobalLock(he) as *const u32;
+            if !p.is_null() {
+                let v = std::ptr::read_unaligned(p);
+                cut = v & 2 != 0 && v & 1 == 0;
+                GlobalUnlock(he);
+            }
+        }
+        CloseClipboard();
+        Some((paths, cut))
+    }
+}

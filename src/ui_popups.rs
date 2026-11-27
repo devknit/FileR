@@ -1,0 +1,1150 @@
+//! Popups: command / GoTo / options / context-menu palettes, dropdown menus,
+//! the delete confirmation and toasts.
+
+use crate::app::{App, Popup};
+use crate::commands::{self, Cat, Cmd};
+use crate::fsutil;
+use crate::i18n::{self, tr, trf};
+use crate::ops::OpKind;
+use crate::palette::{self, PEvent, PRow, RowIcon, RowRight, Spec};
+use crate::settings::{CharKeyAction, ColorScheme, NewTabShow, Startup, ViewMode};
+use crate::shell::MenuItem;
+use crate::tab::match_name;
+use crate::theme::glyph;
+use crate::ui_chrome::icon_source;
+use crate::widgets::{self, paint_glyph};
+use egui::{Align2, Color32, Context, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureId, Vec2};
+use std::path::{Path, PathBuf};
+
+struct DItem {
+    glyph: Option<char>,
+    tex: Option<TextureId>,
+    label: String,
+    shortcut: String,
+    enabled: bool,
+    sep: bool,
+    check: Option<bool>,
+}
+
+impl DItem {
+    fn new(label: impl Into<String>) -> Self {
+        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None }
+    }
+    fn sep() -> Self {
+        Self { sep: true, enabled: false, ..Self::new("") }
+    }
+    fn g(mut self, g: char) -> Self {
+        self.glyph = Some(g);
+        self
+    }
+    fn tex(mut self, t: Option<TextureId>) -> Self {
+        self.tex = t;
+        self
+    }
+    fn keys(mut self, k: &str) -> Self {
+        self.shortcut = k.to_string();
+        self
+    }
+    fn on(mut self, on: bool) -> Self {
+        self.enabled = on;
+        self
+    }
+    fn check(mut self, c: bool) -> Self {
+        self.check = Some(c);
+        self
+    }
+    fn cmd(c: Cmd) -> Self {
+        let info = commands::info(c);
+        Self::new(tr(&format!("cmd.{}", info.id))).keys(&info.keys.first().map(|k| commands::chip(k)).unwrap_or_default())
+    }
+}
+
+enum DResult {
+    None,
+    Close,
+    Chose(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Opt {
+    Language,
+    FontSize,
+    InspectorFontSize,
+    Spacing,
+    RoundCorners,
+    FollowSystem,
+    ColorScheme,
+    AlternatingRows,
+    InactiveDim,
+    ShowExtensions,
+    ShowHidden,
+    ShowSystem,
+    Breadcrumbs,
+    FolderSizes,
+    SelectionBoxes,
+    SingleClick,
+    DoubleClickParent,
+    CharKey,
+    NewTab,
+    Startup,
+    ConfirmDelete,
+    LocaleFolder,
+}
+
+const OPTS: [Opt; 22] = [
+    Opt::Language,
+    Opt::FontSize,
+    Opt::InspectorFontSize,
+    Opt::Spacing,
+    Opt::RoundCorners,
+    Opt::FollowSystem,
+    Opt::ColorScheme,
+    Opt::AlternatingRows,
+    Opt::InactiveDim,
+    Opt::ShowExtensions,
+    Opt::ShowHidden,
+    Opt::ShowSystem,
+    Opt::Breadcrumbs,
+    Opt::FolderSizes,
+    Opt::SelectionBoxes,
+    Opt::SingleClick,
+    Opt::DoubleClickParent,
+    Opt::CharKey,
+    Opt::NewTab,
+    Opt::Startup,
+    Opt::ConfirmDelete,
+    Opt::LocaleFolder,
+];
+
+fn opt_key(o: Opt) -> &'static str {
+    match o {
+        Opt::Language => "opt.language",
+        Opt::FontSize => "opt.font_size",
+        Opt::InspectorFontSize => "opt.inspector_font_size",
+        Opt::Spacing => "opt.spacing",
+        Opt::RoundCorners => "opt.round_corners",
+        Opt::FollowSystem => "opt.follow_system",
+        Opt::ColorScheme => "opt.color_scheme",
+        Opt::AlternatingRows => "opt.alternating_rows",
+        Opt::InactiveDim => "opt.inactive_dim",
+        Opt::ShowExtensions => "opt.show_extensions",
+        Opt::ShowHidden => "opt.show_hidden",
+        Opt::ShowSystem => "opt.show_system",
+        Opt::Breadcrumbs => "opt.breadcrumbs",
+        Opt::FolderSizes => "opt.folder_sizes",
+        Opt::SelectionBoxes => "opt.selection_boxes",
+        Opt::SingleClick => "opt.single_click",
+        Opt::DoubleClickParent => "opt.double_click_parent",
+        Opt::CharKey => "opt.char_key",
+        Opt::NewTab => "opt.new_tab",
+        Opt::Startup => "opt.startup",
+        Opt::ConfirmDelete => "opt.confirm_delete",
+        Opt::LocaleFolder => "opt.locale_folder",
+    }
+}
+
+enum GoTarget {
+    Header(&'static str),
+    Path(PathBuf),
+}
+
+impl App {
+    fn spec(&self, id: &'static str, placeholder: String, footer: Vec<(Vec<&'static str>, String)>, arrows: bool) -> Spec<'static> {
+        let screen = self.ctx.screen_rect();
+        let width = (screen.width() - 80.0).clamp(360.0, 720.0);
+        Spec {
+            id,
+            placeholder,
+            footer,
+            arrows_lr: arrows,
+            nav_buttons: false,
+            width,
+            top: screen.top() + 78.0,
+            center_x: screen.center().x,
+            round: self.opts.round_corners,
+            title: None,
+        }
+    }
+
+    fn basic_footer(&self) -> Vec<(Vec<&'static str>, String)> {
+        vec![
+            (vec!["Up", "Down"], tr("hint.navigate")),
+            (vec!["Enter"], tr("hint.use")),
+            (vec!["Escape"], tr("hint.dismiss")),
+        ]
+    }
+
+    pub fn draw_popups(&mut self, ctx: &Context) {
+        // egui skips painting an Area on its first (sizing) frame; keep
+        // repainting briefly so a popup opened from the keyboard shows up.
+        let kind = self.popup.as_ref().map(std::mem::discriminant);
+        if kind != self.popup_kind {
+            self.popup_kind = kind;
+            self.popup_age = 0;
+        }
+        if kind.is_some() && self.popup_age < 4 {
+            self.popup_age += 1;
+            ctx.request_repaint();
+        }
+        let Some(popup) = self.popup.take() else { return };
+        self.popup = match popup {
+            Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
+            Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
+            Popup::Options { st } => self.options_palette(ctx, st),
+            Popup::Context { st, menu, stack, paths } => self.context_palette(ctx, st, menu, stack, paths),
+            other => self.dropdown_popup(ctx, other),
+        };
+        if self.popup.is_none() {
+            self.opts.save();
+        }
+    }
+
+    // ------------------------------------------------------------ commands
+
+    fn commands_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut open_cat: Option<Cat>) -> Option<Popup> {
+        let q = st.query.trim().to_lowercase();
+        let pinned: Vec<String> = if self.state.pinned_commands.is_empty() {
+            commands::DEFAULT_QUICK.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.state.pinned_commands.clone()
+        };
+        let mut rows: Vec<PRow> = Vec::new();
+        let mut targets: Vec<Option<Result<Cat, Cmd>>> = Vec::new();
+        let cmd_row = |info: &commands::Info, hl: Vec<(usize, usize)>, cat_label: bool| -> PRow {
+            let title = tr(&format!("cmd.{}", info.id));
+            PRow {
+                title,
+                hl,
+                desc: Some(tr(&format!("cmd.{}.desc", info.id))),
+                right: RowRight::Chips(info.keys.iter().map(|k| commands::chip(k)).collect()),
+                category: cat_label.then(|| (info.cat.glyph(), tr(info.cat.key()))),
+                pinned: Some(pinned.iter().any(|p| p == info.id)),
+                ..Default::default()
+            }
+        };
+        if q.is_empty() {
+            for cat in Cat::ALL {
+                let open = open_cat == Some(cat);
+                rows.push(PRow {
+                    header: true,
+                    expanded: open,
+                    icon: RowIcon::Glyph(cat.glyph()),
+                    title: tr(cat.key()),
+                    ..Default::default()
+                });
+                targets.push(Some(Ok(cat)));
+                if open {
+                    let list: Vec<&commands::Info> = if cat == Cat::Quick {
+                        pinned.iter().filter_map(|id| commands::by_id(id)).collect()
+                    } else {
+                        commands::ALL.iter().filter(|i| i.cat == cat).collect()
+                    };
+                    for info in list {
+                        rows.push(PRow { indent: 22.0, ..cmd_row(info, Vec::new(), false) });
+                        targets.push(Some(Err(info.cmd)));
+                    }
+                }
+            }
+        } else {
+            let mut scored: Vec<(usize, &commands::Info, Vec<(usize, usize)>)> = Vec::new();
+            for info in commands::ALL {
+                let title = tr(&format!("cmd.{}", info.id));
+                let en = format!("{} {}", info.id.replace('_', " "), title);
+                if let Some(hl) = match_name(&q, &title) {
+                    let score = if hl.len() == 1 { 0 } else { hl.len() };
+                    scored.push((score, info, hl));
+                } else if match_name(&q, &en).is_some() || tr(&format!("cmd.{}.desc", info.id)).to_lowercase().contains(&q) {
+                    scored.push((100, info, Vec::new()));
+                }
+            }
+            scored.sort_by_key(|s| s.0);
+            for (_, info, hl) in scored {
+                rows.push(cmd_row(info, hl, true));
+                targets.push(Some(Err(info.cmd)));
+            }
+        }
+        let spec = self.spec("commands", tr("palette.commands"), self.basic_footer(), false);
+        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+            PEvent::Close => return None,
+            PEvent::Activate(i) | PEvent::Right(i) | PEvent::Tab(i) | PEvent::CtrlEnter(i) => match targets.get(i).cloned().flatten() {
+                Some(Ok(cat)) => {
+                    open_cat = if open_cat == Some(cat) { None } else { Some(cat) };
+                }
+                Some(Err(cmd)) => {
+                    self.exec(cmd);
+                    return match self.popup.take() {
+                        Some(p) => Some(p),
+                        None => None,
+                    };
+                }
+                None => {}
+            },
+            PEvent::TogglePin(i) => {
+                if let Some(Some(Err(cmd))) = targets.get(i) {
+                    let id = commands::info(*cmd).id.to_string();
+                    let mut list = pinned.clone();
+                    if let Some(k) = list.iter().position(|p| *p == id) {
+                        list.remove(k);
+                    } else {
+                        list.push(id);
+                    }
+                    self.state.pinned_commands = list;
+                    self.state.save();
+                }
+            }
+            _ => {}
+        }
+        Some(Popup::Commands { st, open_cat })
+    }
+
+    // ------------------------------------------------------------ goto
+
+    fn goto_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut collapsed: std::collections::HashSet<&'static str>) -> Option<Popup> {
+        let q = st.query.trim().to_string();
+        let mut rows: Vec<PRow> = Vec::new();
+        let mut targets: Vec<GoTarget> = Vec::new();
+        let looks_like_path = q.contains('\\') || q.contains('/') || q.contains(':') || q.starts_with('~') || q.starts_with('%');
+        if q.is_empty() {
+            let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| p.is_dir()).take(12).cloned().collect();
+            let drives = self.drives.lock().unwrap().clone();
+            let sections: [(&'static str, char, Vec<(PathBuf, String, Option<f32>)>); 3] = [
+                ("sidebar.recents", glyph::RECENT, recents.into_iter().map(|p| (p.clone(), fsutil::display_name(&p), None)).collect()),
+                (
+                    "sidebar.bookmarks",
+                    glyph::STAR,
+                    self.state.bookmarks.iter().map(|p| (p.clone(), fsutil::display_name(p), None)).collect(),
+                ),
+                (
+                    "sidebar.storage",
+                    glyph::DRIVE,
+                    drives
+                        .iter()
+                        .map(|d| {
+                            let e = fsutil::Entry::drive(d);
+                            let used = if d.total > 0 { Some(1.0 - d.free as f32 / d.total as f32) } else { None };
+                            (d.root.clone(), e.name, used)
+                        })
+                        .collect(),
+                ),
+            ];
+            for (key, g, items) in sections {
+                let open = !collapsed.contains(key);
+                rows.push(PRow { header: true, expanded: open, icon: RowIcon::Glyph(g), title: tr(key), ..Default::default() });
+                targets.push(GoTarget::Header(key));
+                if open {
+                    for (path, name, bar) in items {
+                        let tex = self.icons.item_icon(&icon_source(&path), 32);
+                        let trail = if bar.is_some() { None } else { Some(compact(&path)) };
+                        rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, trail, bar, indent: 14.0, ..Default::default() });
+                        targets.push(GoTarget::Path(path));
+                    }
+                }
+            }
+        } else if looks_like_path {
+            let expanded = fsutil::expand_path(&q);
+            let (dir, partial) = if q.ends_with('\\') || q.ends_with('/') || expanded.is_dir() && q.ends_with(':') {
+                (expanded.clone(), String::new())
+            } else {
+                (
+                    expanded.parent().map(Path::to_path_buf).unwrap_or_default(),
+                    expanded.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(),
+                )
+            };
+            if expanded.exists() {
+                let tex = self.icons.item_icon(&icon_source(&expanded), 32);
+                rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() });
+                targets.push(GoTarget::Path(expanded.clone()));
+            }
+            for sub in fsutil::list_subdirs(&dir, self.opts.show_hidden).into_iter().take(300) {
+                let name = fsutil::display_name(&sub);
+                if let Some(hl) = match_name(&partial, &name) {
+                    if sub == expanded {
+                        continue;
+                    }
+                    let tex = self.icons.item_icon(&icon_source(&sub), 32);
+                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail: Some(compact(&dir)), ..Default::default() });
+                    targets.push(GoTarget::Path(sub));
+                }
+            }
+        } else {
+            let mut pool: Vec<PathBuf> = self.state.recents.clone();
+            pool.extend(self.state.bookmarks.iter().cloned());
+            pool.extend(fsutil::known_folders().into_iter().map(|(_, p)| p));
+            let mut seen = std::collections::HashSet::new();
+            let ql = q.to_lowercase();
+            for p in pool {
+                if !seen.insert(p.clone()) || !p.exists() {
+                    continue;
+                }
+                let name = fsutil::display_name(&p);
+                if let Some(hl) = match_name(&ql, &name) {
+                    let tex = self.icons.item_icon(&icon_source(&p), 32);
+                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail: Some(compact(&p)), ..Default::default() });
+                    targets.push(GoTarget::Path(p));
+                }
+            }
+        }
+        let footer = vec![
+            (vec!["Up", "Down"], tr("hint.navigate")),
+            (vec!["Enter"], tr("hint.use")),
+            (vec!["Tab"], tr("hint.expand")),
+            (vec!["Ctrl+Enter"], tr("hint.open_in_panel")),
+            (vec!["Escape"], tr("hint.dismiss")),
+        ];
+        let spec = self.spec("goto", tr("palette.goto"), footer, false);
+        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+            PEvent::Close => return None,
+            PEvent::Activate(i) => match targets.get(i) {
+                Some(GoTarget::Header(k)) => {
+                    if !collapsed.remove(k) {
+                        collapsed.insert(k);
+                    }
+                }
+                Some(GoTarget::Path(p)) => {
+                    let p = p.clone();
+                    if p.is_dir() || fsutil::is_this_pc(&p) {
+                        self.tab_mut().navigate(p);
+                    } else {
+                        self.open_file(&p);
+                    }
+                    return None;
+                }
+                None => {}
+            },
+            PEvent::Tab(i) => {
+                if let Some(GoTarget::Path(p)) = targets.get(i) {
+                    st.query = format!("{}\\", p.display().to_string().trim_end_matches('\\'));
+                }
+            }
+            PEvent::CtrlEnter(i) => {
+                if let Some(GoTarget::Path(p)) = targets.get(i) {
+                    let p = p.clone();
+                    self.split(p, false);
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        Some(Popup::GoTo { st, collapsed })
+    }
+
+    // ------------------------------------------------------------ options
+
+    fn option_row(&self, o: Opt) -> PRow {
+        let o_ = &self.opts;
+        let onoff = RowRight::Switch;
+        let right = match o {
+            Opt::Language => {
+                let name = if o_.language == "auto" {
+                    tr("opt.language_auto")
+                } else {
+                    i18n::languages().into_iter().find(|(c, _)| *c == o_.language).map(|(_, n)| n).unwrap_or_else(|| o_.language.clone())
+                };
+                RowRight::Choice(name)
+            }
+            Opt::FontSize => RowRight::Stepper(format!("{}", o_.font_size)),
+            Opt::InspectorFontSize => RowRight::Stepper(format!("{}", o_.inspector_font_size)),
+            Opt::Spacing => RowRight::Slider(o_.spacing),
+            Opt::RoundCorners => onoff(o_.round_corners),
+            Opt::FollowSystem => onoff(o_.follow_system_theme),
+            Opt::ColorScheme => RowRight::Choice(tr(if o_.color_scheme == ColorScheme::Dark { "scheme.dark" } else { "scheme.light" })),
+            Opt::AlternatingRows => onoff(o_.alternating_rows),
+            Opt::InactiveDim => RowRight::Slider(o_.inactive_dim),
+            Opt::ShowExtensions => onoff(o_.show_extensions),
+            Opt::ShowHidden => onoff(o_.show_hidden),
+            Opt::ShowSystem => onoff(o_.show_system),
+            Opt::Breadcrumbs => onoff(o_.path_breadcrumbs),
+            Opt::FolderSizes => onoff(o_.folder_sizes),
+            Opt::SelectionBoxes => onoff(o_.show_selection_boxes),
+            Opt::SingleClick => onoff(o_.single_click_open),
+            Opt::DoubleClickParent => onoff(o_.double_click_parent),
+            Opt::CharKey => RowRight::Choice(tr(match o_.char_key_action {
+                CharKeyAction::TypeInFilter => "opt.char_key.filter",
+                CharKeyAction::JumpToName => "opt.char_key.jump",
+                CharKeyAction::Ignore => "opt.char_key.ignore",
+            })),
+            Opt::NewTab => RowRight::Choice(tr(match o_.new_tab_show {
+                NewTabShow::Current => "opt.location.current",
+                NewTabShow::Home => "opt.location.home",
+                NewTabShow::ThisPc => "place.this_pc",
+            })),
+            Opt::Startup => RowRight::Choice(tr(match o_.startup {
+                Startup::LastSession => "opt.location.last_session",
+                Startup::Home => "opt.location.home",
+                Startup::ThisPc => "place.this_pc",
+            })),
+            Opt::ConfirmDelete => onoff(o_.confirm_delete),
+            Opt::LocaleFolder => RowRight::Choice(tr("opt.open")),
+        };
+        PRow {
+            title: tr(opt_key(o)),
+            desc: Some(tr(&format!("{}.desc", opt_key(o)))),
+            right,
+            ..Default::default()
+        }
+    }
+
+    fn change_option(&mut self, o: Opt, dir: i32, value: Option<f32>) {
+        let d = if dir == 0 { 1 } else { dir };
+        let o_ = &mut self.opts;
+        match o {
+            Opt::Language => {
+                let mut codes: Vec<String> = vec!["auto".into()];
+                codes.extend(i18n::languages().into_iter().map(|(c, _)| c));
+                let i = codes.iter().position(|c| *c == o_.language).unwrap_or(0) as i32;
+                let n = codes.len() as i32;
+                o_.language = codes[((i + d).rem_euclid(n)) as usize].clone();
+                i18n::set_language(&o_.language);
+            }
+            Opt::FontSize => o_.font_size = (o_.font_size + d as f32).clamp(7.0, 20.0),
+            Opt::InspectorFontSize => o_.inspector_font_size = (o_.inspector_font_size + d as f32).clamp(7.0, 24.0),
+            Opt::Spacing => o_.spacing = value.unwrap_or((o_.spacing + 0.1 * d as f32).clamp(0.0, 1.0)),
+            Opt::InactiveDim => o_.inactive_dim = value.unwrap_or((o_.inactive_dim + 0.1 * d as f32).clamp(0.0, 1.0)),
+            Opt::RoundCorners => o_.round_corners = !o_.round_corners,
+            Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
+            Opt::ColorScheme => {
+                o_.color_scheme = if o_.color_scheme == ColorScheme::Dark { ColorScheme::Light } else { ColorScheme::Dark }
+            }
+            Opt::AlternatingRows => o_.alternating_rows = !o_.alternating_rows,
+            Opt::ShowExtensions => o_.show_extensions = !o_.show_extensions,
+            Opt::ShowHidden => o_.show_hidden = !o_.show_hidden,
+            Opt::ShowSystem => o_.show_system = !o_.show_system,
+            Opt::Breadcrumbs => o_.path_breadcrumbs = !o_.path_breadcrumbs,
+            Opt::FolderSizes => {
+                o_.folder_sizes = !o_.folder_sizes;
+                self.stats.clear();
+            }
+            Opt::SelectionBoxes => o_.show_selection_boxes = !o_.show_selection_boxes,
+            Opt::SingleClick => o_.single_click_open = !o_.single_click_open,
+            Opt::DoubleClickParent => o_.double_click_parent = !o_.double_click_parent,
+            Opt::CharKey => {
+                let all = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore];
+                let i = all.iter().position(|a| *a == o_.char_key_action).unwrap_or(0) as i32;
+                o_.char_key_action = all[((i + d).rem_euclid(3)) as usize];
+            }
+            Opt::NewTab => {
+                let all = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc];
+                let i = all.iter().position(|a| *a == o_.new_tab_show).unwrap_or(0) as i32;
+                o_.new_tab_show = all[((i + d).rem_euclid(3)) as usize];
+            }
+            Opt::Startup => {
+                let all = [Startup::LastSession, Startup::Home, Startup::ThisPc];
+                let i = all.iter().position(|a| *a == o_.startup).unwrap_or(0) as i32;
+                o_.startup = all[((i + d).rem_euclid(3)) as usize];
+            }
+            Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
+            Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
+        }
+    }
+
+    fn options_palette(&mut self, ctx: &Context, mut st: palette::PaletteState) -> Option<Popup> {
+        let q = st.query.trim().to_lowercase();
+        let mut ids = Vec::new();
+        let mut rows = Vec::new();
+        for o in OPTS {
+            let mut row = self.option_row(o);
+            let hl = match_name(&q, &row.title);
+            if q.is_empty() || hl.is_some() || row.desc.as_ref().is_some_and(|d| d.to_lowercase().contains(&q)) {
+                row.hl = hl.unwrap_or_default();
+                rows.push(row);
+                ids.push(o);
+            }
+        }
+        let footer = vec![
+            (vec!["Up", "Down"], tr("hint.navigate")),
+            (vec!["Left", "Right"], tr("hint.change")),
+            (vec!["Enter"], tr("hint.use")),
+            (vec!["Escape"], tr("hint.dismiss")),
+        ];
+        let spec = self.spec("options", tr("palette.options"), footer, true);
+        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+            PEvent::Close => return None,
+            PEvent::Activate(i) => self.change_option(ids[i], 0, None),
+            PEvent::Left(i) => self.change_option(ids[i], -1, None),
+            PEvent::Right(i) => self.change_option(ids[i], 1, None),
+            PEvent::SetValue(i, v) => self.change_option(ids[i], 0, Some(v)),
+            _ => {}
+        }
+        Some(Popup::Options { st })
+    }
+
+    // ------------------------------------------------------------ context menu
+
+    fn context_palette(
+        &mut self,
+        ctx: &Context,
+        mut st: palette::PaletteState,
+        menu: crate::shell::ShellMenu,
+        mut stack: Vec<usize>,
+        paths: Vec<PathBuf>,
+    ) -> Option<Popup> {
+        let q = st.query.trim().to_lowercase();
+        let mut level: &Vec<MenuItem> = &menu.items;
+        let mut crumbs = Vec::new();
+        for &i in &stack {
+            if let Some(it) = level.get(i) {
+                crumbs.push(it.text.clone());
+                level = &it.submenu;
+            }
+        }
+        let mut rows = Vec::new();
+        let mut targets: Vec<(Vec<usize>, bool)> = Vec::new();
+        if q.is_empty() {
+            for (i, it) in level.iter().enumerate() {
+                rows.push(PRow {
+                    separator: it.separator,
+                    title: it.text.clone(),
+                    enabled: it.enabled,
+                    submenu: !it.submenu.is_empty(),
+                    ..Default::default()
+                });
+                let mut p = stack.clone();
+                p.push(i);
+                targets.push((p, !it.submenu.is_empty()));
+            }
+        } else {
+            fn walk(items: &[MenuItem], path: &mut Vec<usize>, parent: &str, q: &str, rows: &mut Vec<PRow>, targets: &mut Vec<(Vec<usize>, bool)>) {
+                for (i, it) in items.iter().enumerate() {
+                    if it.separator {
+                        continue;
+                    }
+                    path.push(i);
+                    if it.submenu.is_empty() {
+                        if let Some(hl) = match_name(q, &it.text) {
+                            rows.push(PRow {
+                                title: it.text.clone(),
+                                hl,
+                                trail: (!parent.is_empty()).then(|| parent.to_string()),
+                                enabled: it.enabled,
+                                ..Default::default()
+                            });
+                            targets.push((path.clone(), false));
+                        }
+                    } else {
+                        walk(&it.submenu, path, &it.text, q, rows, targets);
+                    }
+                    path.pop();
+                }
+            }
+            walk(&menu.items, &mut Vec::new(), "", &q, &mut rows, &mut targets);
+        }
+        let mut spec = self.spec("context", tr("palette.context"), self.basic_footer(), true);
+        if !crumbs.is_empty() {
+            spec.title = Some(crumbs.join(" › "));
+        }
+        let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
+        let mut invoke: Option<Vec<usize>> = None;
+        match ev {
+            PEvent::Close => return None,
+            PEvent::Back | PEvent::Left(_) => {
+                stack.pop();
+                st.sel = 0;
+            }
+            PEvent::Activate(i) | PEvent::Right(i) | PEvent::Tab(i) => {
+                if let Some((path, sub)) = targets.get(i).cloned() {
+                    if sub {
+                        stack = path;
+                        st.sel = 0;
+                        st.query.clear();
+                    } else if !matches!(ev, PEvent::Right(_)) {
+                        invoke = Some(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(path) = invoke {
+            let mut level: &Vec<MenuItem> = &menu.items;
+            let mut item: Option<&MenuItem> = None;
+            for i in path {
+                item = level.get(i);
+                if let Some(it) = item {
+                    level = &it.submenu;
+                }
+            }
+            if let Some(it) = item {
+                if !it.enabled {
+                    return Some(Popup::Context { st, menu, stack, paths });
+                }
+                match it.verb.as_str() {
+                    "rename" => self.exec(Cmd::Rename),
+                    "copy" => self.exec(Cmd::Copy),
+                    "cut" => self.exec(Cmd::Cut),
+                    "paste" => self.exec(Cmd::Paste),
+                    "delete" => self.exec(Cmd::Delete),
+                    "properties" => self.exec(Cmd::Properties),
+                    _ => {
+                        if let Err(e) = menu.invoke(self.hwnd, it.id) {
+                            self.toast(e.message().to_string(), true);
+                        }
+                    }
+                }
+            }
+            for p in &mut self.panels {
+                p.tab_mut().reload();
+            }
+            return None;
+        }
+        Some(Popup::Context { st, menu, stack, paths })
+    }
+
+    // ------------------------------------------------------------ dropdowns
+
+    fn dropdown(&mut self, ctx: &Context, key: &str, pos: Pos2, sel: &mut usize, items: &[DItem]) -> DResult {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        let font = FontId::proportional(self.font_px());
+        let selectable: Vec<usize> = items.iter().enumerate().filter(|(_, d)| !d.sep && d.enabled).map(|(i, _)| i).collect();
+        let mut result = DResult::None;
+        let take = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
+        if take(Key::Escape) {
+            return DResult::Close;
+        }
+        if !selectable.is_empty() {
+            let cur = selectable.iter().position(|&i| i == *sel).unwrap_or(0);
+            if take(Key::ArrowDown) {
+                *sel = selectable[(cur + 1).min(selectable.len() - 1)];
+            }
+            if take(Key::ArrowUp) {
+                *sel = selectable[cur.saturating_sub(1)];
+            }
+            if !selectable.contains(sel) {
+                *sel = selectable[0];
+            }
+            if take(Key::Enter) || take(Key::Space) {
+                return DResult::Chose(*sel);
+            }
+        }
+        let galley_w = |s: &str| ctx.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x);
+        let label_w = items.iter().map(|d| galley_w(&d.label)).fold(0.0, f32::max);
+        let key_w = items.iter().map(|d| galley_w(&d.shortcut)).fold(0.0, f32::max);
+        let width = (label_w + key_w + 80.0).clamp(160.0, 520.0);
+        let row_h = (self.font_px() + 14.0).round();
+        let screen = ctx.screen_rect();
+        let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + 12.0;
+        let max_h = (screen.height() - 40.0).min(520.0);
+        let x = pos.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
+        let y = if pos.y + total_h.min(max_h) > screen.bottom() - 8.0 { (pos.y - total_h.min(max_h)).max(screen.top() + 4.0) } else { pos.y };
+        let area = egui::Area::new(egui::Id::new(("dropdown", key)))
+            .order(egui::Order::Foreground)
+            .fixed_pos(Pos2::new(x, y))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(round, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(6.0)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 0.0;
+                            for (i, d) in items.iter().enumerate() {
+                                if d.sep {
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+                                    ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, p.border));
+                                    continue;
+                                }
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), if d.enabled { Sense::click() } else { Sense::hover() });
+                                if d.enabled && resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                    *sel = i;
+                                }
+                                if d.enabled && *sel == i {
+                                    ui.painter().rect_filled(r, widgets::radius(round, 5), p.accent);
+                                }
+                                let color = if !d.enabled { p.text_dim } else { p.text };
+                                let mut x = r.left() + 10.0;
+                                if let Some(c) = d.check {
+                                    if c {
+                                        paint_glyph(ui, Pos2::new(x + 6.0, r.center().y), glyph::ACCEPT, 11.0, color);
+                                    }
+                                    x += 20.0;
+                                }
+                                if let Some(g) = d.glyph {
+                                    paint_glyph(ui, Pos2::new(x + 7.0, r.center().y), g, 13.0, color);
+                                    x += 24.0;
+                                } else if let Some(t) = d.tex {
+                                    ui.painter().image(t, Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                                    x += 24.0;
+                                }
+                                let lr = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(r.right() - key_w - 16.0, r.bottom()));
+                                widgets::paint_truncated(ui, lr, widgets::simple_job(&d.label, font.clone(), color), false);
+                                if !d.shortcut.is_empty() {
+                                    ui.painter().text(Pos2::new(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, &d.shortcut, font.clone(), p.text_dim);
+                                }
+                                if resp.clicked() {
+                                    result = DResult::Chose(i);
+                                }
+                            }
+                        });
+                    });
+            });
+        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos));
+        if outside && matches!(result, DResult::None) {
+            return DResult::Close;
+        }
+        result
+    }
+
+    fn dropdown_popup(&mut self, ctx: &Context, popup: Popup) -> Option<Popup> {
+        match popup {
+            Popup::Hamburger { pos, mut sel } => {
+                let items = vec![
+                    DItem::cmd(Cmd::GoTo).g(glyph::GOTO).keys("Ctrl+P  F4"),
+                    DItem::cmd(Cmd::Commands).g(glyph::COMMAND),
+                    DItem::cmd(Cmd::Options).g(glyph::SETTINGS),
+                    DItem::sep(),
+                    DItem::cmd(Cmd::OpenConfigFolder).g(glyph::FOLDER),
+                    DItem::sep(),
+                    DItem::new(format!("FILER v{}", env!("CARGO_PKG_VERSION"))).on(false),
+                ];
+                match self.dropdown(ctx, "hamburger", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        let cmd = match i {
+                            0 => Cmd::GoTo,
+                            1 => Cmd::Commands,
+                            2 => Cmd::Options,
+                            4 => Cmd::OpenConfigFolder,
+                            _ => return None,
+                        };
+                        self.exec(cmd);
+                        self.popup.take()
+                    }
+                    DResult::None => Some(Popup::Hamburger { pos, sel }),
+                }
+            }
+            Popup::TabMenu { panel, tab, pos, mut sel } => {
+                let cmds = [
+                    Some(Cmd::ShiftTabLeft),
+                    Some(Cmd::ShiftTabRight),
+                    None,
+                    Some(Cmd::DuplicateTab),
+                    Some(Cmd::DuplicateTabNewWindow),
+                    None,
+                    Some(Cmd::CloseTab),
+                    Some(Cmd::CloseOtherTabs),
+                    Some(Cmd::CloseLeftTabs),
+                    Some(Cmd::CloseRightTabs),
+                    Some(Cmd::CloseAllTabs),
+                ];
+                let n = self.panel(panel).map_or(0, |p| p.tabs.len());
+                let items: Vec<DItem> = cmds
+                    .iter()
+                    .map(|c| match c {
+                        None => DItem::sep(),
+                        Some(c) => {
+                            let enabled = match c {
+                                Cmd::ShiftTabLeft | Cmd::CloseLeftTabs => tab > 0,
+                                Cmd::ShiftTabRight | Cmd::CloseRightTabs => tab + 1 < n,
+                                Cmd::CloseOtherTabs => n > 1,
+                                _ => true,
+                            };
+                            DItem::cmd(*c).on(enabled)
+                        }
+                    })
+                    .collect();
+                match self.dropdown(ctx, "tabmenu", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        self.active_panel = panel;
+                        if let Some(p) = self.panel_mut(panel) {
+                            p.active = tab.min(p.tabs.len().saturating_sub(1));
+                        }
+                        if let Some(c) = cmds[i] {
+                            self.exec(c);
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::TabMenu { panel, tab, pos, sel }),
+                }
+            }
+            Popup::TabList { panel, pos, mut sel } => {
+                let tabs: Vec<(String, PathBuf, bool)> = self
+                    .panel(panel)
+                    .map(|p| p.tabs.iter().enumerate().map(|(i, t)| (t.title(), t.path.clone(), i == p.active)).collect())
+                    .unwrap_or_default();
+                let items: Vec<DItem> = tabs
+                    .iter()
+                    .map(|(t, path, active)| DItem::new(t.clone()).tex(self.icons.item_icon(&icon_source(path), 32)).check(*active))
+                    .collect();
+                match self.dropdown(ctx, "tablist", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(p) = self.panel_mut(panel) {
+                            p.active = i;
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::TabList { panel, pos, sel }),
+                }
+            }
+            Popup::Folder { panel, dir, pos, mut sel, items } => {
+                let list: Vec<DItem> = if items.is_empty() {
+                    vec![DItem::new(tr("dropdown.no_subfolders")).on(false)]
+                } else {
+                    items
+                        .iter()
+                        .map(|p| {
+                            let label = if fsutil::is_this_pc(&dir) { fsutil::Entry::drive(&crate::platform::DriveInfo { root: p.clone(), letter: p.to_string_lossy().chars().next().unwrap_or('?'), label: String::new(), kind: crate::platform::drive_kind(&p.to_string_lossy()), total: 0, free: 0 }).name } else { fsutil::display_name(p) };
+                            DItem::new(label).tex(self.icons.item_icon(&icon_source(p), 32))
+                        })
+                        .collect()
+                };
+                match self.dropdown(ctx, "folder", pos, &mut sel, &list) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(p) = items.get(i) {
+                            self.active_panel = panel;
+                            self.tab_mut().navigate(p.clone());
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::Folder { panel, dir, pos, sel, items }),
+                }
+            }
+            Popup::History { panel, pos, mut sel } => {
+                let (back, fwd, cur) = self
+                    .panel(panel)
+                    .map(|p| (p.tab().back.clone(), p.tab().forward.clone(), p.tab().path.clone()))
+                    .unwrap_or_default();
+                let mut paths: Vec<PathBuf> = fwd.iter().cloned().collect();
+                paths.push(cur.clone());
+                paths.extend(back.iter().rev().cloned());
+                let items: Vec<DItem> = paths
+                    .iter()
+                    .map(|p| DItem::new(fsutil::display_name(p)).tex(self.icons.item_icon(&icon_source(p), 32)).check(*p == cur))
+                    .collect();
+                match self.dropdown(ctx, "history", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        self.active_panel = panel;
+                        let fwd_n = fwd.len();
+                        if i < fwd_n {
+                            for _ in 0..(fwd_n - i) {
+                                self.tab_mut().go_forward();
+                            }
+                        } else if i > fwd_n {
+                            for _ in 0..(i - fwd_n) {
+                                self.tab_mut().go_back();
+                            }
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::History { panel, pos, sel }),
+                }
+            }
+            Popup::Types { panel, pos, mut sel } => {
+                let (types, hidden) = self
+                    .panel(panel)
+                    .map(|p| (p.tab().types(), p.tab().hidden_types.clone()))
+                    .unwrap_or_default();
+                let mut items = vec![DItem::new(tr("dropdown.all_types")).check(hidden.is_empty()), DItem::sep()];
+                for t in &types {
+                    let label = if t.is_empty() { tr("type.file") } else { trf("type.ext_file", &[("ext", &t.to_uppercase())]) };
+                    items.push(DItem::new(label).check(!hidden.contains(t)));
+                }
+                match self.dropdown(ctx, "types", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(p) = self.panel_mut(panel) {
+                            let tab = p.tab_mut();
+                            if i == 0 {
+                                tab.hidden_types.clear();
+                            } else if let Some(t) = types.get(i - 2) {
+                                if !tab.hidden_types.remove(t) {
+                                    tab.hidden_types.insert(t.clone());
+                                }
+                            }
+                            tab.mark_dirty();
+                        }
+                        Some(Popup::Types { panel, pos, sel })
+                    }
+                    DResult::None => Some(Popup::Types { panel, pos, sel }),
+                }
+            }
+            Popup::Recents { pos, mut sel } => {
+                let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| p.exists()).take(25).cloned().collect();
+                let items: Vec<DItem> = if recents.is_empty() {
+                    vec![DItem::new(tr("dropdown.no_recents")).on(false)]
+                } else {
+                    recents.iter().map(|p| DItem::new(fsutil::display_name(p)).tex(self.icons.item_icon(&icon_source(p), 32)).keys(&compact(p.parent().unwrap_or(p)))).collect()
+                };
+                match self.dropdown(ctx, "recents", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(p) = recents.get(i).cloned() {
+                            if p.is_dir() {
+                                self.tab_mut().navigate(p);
+                            } else {
+                                self.open_file(&p);
+                            }
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::Recents { pos, sel }),
+                }
+            }
+            Popup::PanelMenu { panel, pos, mut sel } => {
+                let multi = self.panels.len() > 1;
+                let inspector = self.panel(panel).is_some_and(|p| p.inspector.is_some());
+                let cmds: Vec<Option<Cmd>> = vec![
+                    Some(Cmd::SplitRight),
+                    Some(Cmd::SplitBottom),
+                    Some(Cmd::ClosePanel),
+                    None,
+                    Some(Cmd::ToggleInspector),
+                    Some(Cmd::ToggleSubfolders),
+                    None,
+                    Some(Cmd::ToggleHidden),
+                    Some(Cmd::ToggleExtensions),
+                    None,
+                    Some(Cmd::NewFolder),
+                    Some(Cmd::CopyPath),
+                    Some(Cmd::OpenFileExplorer),
+                    Some(Cmd::OpenConsole),
+                    Some(Cmd::Properties),
+                ];
+                let items: Vec<DItem> = cmds
+                    .iter()
+                    .map(|c| match c {
+                        None => DItem::sep(),
+                        Some(Cmd::ClosePanel) => DItem::cmd(Cmd::ClosePanel).on(multi),
+                        Some(Cmd::ToggleInspector) => DItem::cmd(Cmd::ToggleInspector).check(inspector),
+                        Some(Cmd::ToggleHidden) => DItem::cmd(Cmd::ToggleHidden).check(self.opts.show_hidden),
+                        Some(Cmd::ToggleExtensions) => DItem::cmd(Cmd::ToggleExtensions).check(self.opts.show_extensions),
+                        Some(c) => DItem::cmd(*c),
+                    })
+                    .collect();
+                match self.dropdown(ctx, "panelmenu", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        self.active_panel = panel;
+                        if let Some(c) = cmds[i] {
+                            self.exec(c);
+                        }
+                        self.popup.take()
+                    }
+                    DResult::None => Some(Popup::PanelMenu { panel, pos, sel }),
+                }
+            }
+            Popup::ViewMenu { panel, pos, mut sel } => {
+                let current = self.panel(panel).map(|p| p.tab().view).unwrap_or(ViewMode::Details);
+                let views = [
+                    (ViewMode::Details, Cmd::ViewDetails),
+                    (ViewMode::Tree, Cmd::ViewTree),
+                    (ViewMode::List, Cmd::ViewList),
+                    (ViewMode::MediumIcons, Cmd::ViewMediumIcons),
+                    (ViewMode::LargeIcons, Cmd::ViewLargeIcons),
+                    (ViewMode::XlIcons, Cmd::ViewXlIcons),
+                ];
+                let mut items: Vec<DItem> = views.iter().map(|(v, c)| DItem::cmd(*c).check(*v == current)).collect();
+                items.push(DItem::sep());
+                items.push(DItem::cmd(Cmd::ZoomIn));
+                items.push(DItem::cmd(Cmd::ZoomOut));
+                let y = pos.y - (items.len() as f32 * (self.font_px() + 14.0)) - 20.0;
+                match self.dropdown(ctx, "viewmenu", Pos2::new(pos.x, y), &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        self.active_panel = panel;
+                        let c = if i < views.len() { views[i].1 } else if i == views.len() + 1 { Cmd::ZoomIn } else { Cmd::ZoomOut };
+                        self.exec(c);
+                        if i > views.len() { Some(Popup::ViewMenu { panel, pos, sel }) } else { None }
+                    }
+                    DResult::None => Some(Popup::ViewMenu { panel, pos, sel }),
+                }
+            }
+            other => Some(other),
+        }
+    }
+
+    // ------------------------------------------------------------ dialogs
+
+    pub fn draw_confirm(&mut self, ctx: &Context) {
+        let Some(c) = &self.confirm else { return };
+        ctx.request_repaint();
+        let p = self.pal;
+        let msg = if c.paths.len() == 1 {
+            let name = fsutil::display_name(&c.paths[0]);
+            trf(if c.permanent { "confirm.delete_one" } else { "confirm.trash_one" }, &[("name", &name)])
+        } else {
+            trf(if c.permanent { "confirm.delete_many" } else { "confirm.trash_many" }, &[("count", &c.paths.len())])
+        };
+        let permanent = c.permanent;
+        let mut result = None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("confirm"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 80.0).min(460.0));
+                        ui.label(egui::RichText::new(tr("confirm.title")).strong().size(self.font_px() * 1.15));
+                        ui.add_space(6.0);
+                        ui.label(&msg);
+                        if permanent {
+                            ui.colored_label(p.danger, tr("confirm.irreversible"));
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new(tr("common.ok")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                result = Some(true);
+                            }
+                            if ui.add(egui::Button::new(tr("common.cancel")).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                result = Some(false);
+                            }
+                        });
+                    });
+            });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            result = Some(true);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(false);
+        }
+        if let Some(ok) = result {
+            let c = self.confirm.take().unwrap();
+            if ok {
+                self.start_job(if c.permanent { OpKind::Delete } else { OpKind::Trash }, c.paths, None);
+            }
+        }
+    }
+
+    pub fn draw_toast(&mut self, ctx: &Context) {
+        let Some((msg, err, _)) = &self.toast else { return };
+        let p = self.pal;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -50.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, if *err { p.danger } else { p.border }))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 6))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(screen.width() * 0.7);
+                        ui.label(egui::RichText::new(msg).color(if *err { p.danger } else { p.text }));
+                    });
+            });
+    }
+}
+
+/// Short display of a path for secondary text.
+fn compact(p: &Path) -> String {
+    let s = p.display().to_string();
+    if let Some(home) = dirs::home_dir() {
+        if let Ok(rest) = p.strip_prefix(&home) {
+            return format!("~\\{}", rest.display());
+        }
+    }
+    s
+}

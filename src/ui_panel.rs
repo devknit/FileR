@@ -1,0 +1,1095 @@
+//! A panel: tab strip, toolbar with breadcrumbs, the listing (details, tree,
+//! list, icons), the bottom bar and the inspector.
+
+use crate::app::{Act, App, Panel, Popup, BOTTOM_H, HEADER_H, TITLE_H, TOOLBAR_H};
+use crate::commands::Cmd;
+use crate::folder_stats::FolderStats;
+use crate::fsutil::{self, Entry};
+use crate::i18n::{tr, trf};
+use crate::icons::IconCache;
+use crate::settings::{Options, ViewMode};
+use crate::tab::{DragPaths, SortKey, Tab};
+use crate::theme::{glyph, Palette};
+use crate::widgets::{self, highlighted, paint_glyph, paint_icon_button};
+use egui::{Align2, Color32, CornerRadius, FontId, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+const PAD: f32 = 12.0;
+
+/// Icon edge in points for a content zoom percentage.
+pub fn zoom_px(zoom: u32) -> f32 {
+    let z = zoom.min(100) as f32 / 100.0;
+    (16.0 + 240.0 * z * z).round()
+}
+
+struct Ctx<'a> {
+    pal: Palette,
+    opts: &'a Options,
+    icons: &'a mut IconCache,
+    stats: &'a mut FolderStats,
+    acts: &'a mut Vec<Act>,
+    cut: &'a HashSet<PathBuf>,
+    col_w: &'a mut [f32; 5],
+    font_px: f32,
+    row_h: f32,
+    panel: u64,
+    active: bool,
+    mods: Modifiers,
+    ppp: f32,
+}
+
+impl App {
+    pub fn draw_panel(&mut self, ui: &mut Ui, id: u64, rect: Rect, left_reserve: bool, controls: bool) {
+        let active = id == self.active_panel;
+        let pressed_here = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
+        if pressed_here && !active && self.popup.is_none() {
+            self.acts.push(Act::ActivatePanel(id));
+        }
+        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TITLE_H));
+        self.draw_tab_strip(ui, id, header, left_reserve, controls);
+
+        let below = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), rect.max);
+        ui.painter().rect_filled(below, 0.0, self.pal.bg);
+        let Some(pi) = self.panels.iter().position(|p| p.id == id) else { return };
+
+        // Inspector placement
+        let (main, insp_rect) = match &self.panels[pi].inspector {
+            Some(i) if i.below => {
+                let h = (below.height() * 0.45).round();
+                (
+                    Rect::from_min_max(below.min, Pos2::new(below.right(), below.bottom() - h)),
+                    Some(Rect::from_min_max(Pos2::new(below.left(), below.bottom() - h), below.max)),
+                )
+            }
+            Some(_) => {
+                let w = (below.width() * 0.42).round();
+                (
+                    Rect::from_min_max(below.min, Pos2::new(below.right() - w, below.bottom())),
+                    Some(Rect::from_min_max(Pos2::new(below.right() - w, below.top()), below.max)),
+                )
+            }
+            None => (below, None),
+        };
+
+        let toolbar = Rect::from_min_size(main.min, Vec2::new(main.width(), TOOLBAR_H));
+        let bottom_h = if active { BOTTOM_H } else { 0.0 };
+        let list = Rect::from_min_max(Pos2::new(main.left(), toolbar.bottom()), Pos2::new(main.right(), main.bottom() - bottom_h));
+        let bottom = Rect::from_min_max(Pos2::new(main.left(), list.bottom()), main.max);
+
+        self.draw_toolbar(ui, pi, toolbar);
+        self.draw_listing(ui, pi, list);
+        if active {
+            self.draw_bottom_bar(ui, pi, bottom);
+        }
+        if !active && self.opts.inactive_dim > 0.0 {
+            let a = (self.opts.inactive_dim * 200.0) as u8;
+            let c = self.pal.bg;
+            ui.painter().rect_filled(Rect::from_min_max(toolbar.min, main.max), 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a));
+        }
+
+        if let Some(ir) = insp_rect {
+            let entry = self.panels[pi].tab().cursor_entry().cloned();
+            let font = self.opts.inspector_font_size;
+            let round = self.opts.round_corners;
+            let pal = self.pal;
+            let App { panels, icons, .. } = self;
+            let insp = panels[pi].inspector.as_mut().unwrap();
+            let mut iui = ui.new_child(egui::UiBuilder::new().max_rect(ir).id_salt(("insp", id)));
+            iui.set_clip_rect(ir);
+            match insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons) {
+                crate::inspector::Event::Close => panels[pi].inspector = None,
+                crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
+                crate::inspector::Event::None => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ toolbar
+
+    fn draw_toolbar(&mut self, ui: &mut Ui, pi: usize, r: Rect) {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        let id = self.panels[pi].id;
+        let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(6.0, 1.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt(("toolbar", id)));
+        tui.spacing_mut().item_spacing.x = 2.0;
+        let (can_back, can_fwd, can_up, subfolders, path, tab_id) = {
+            let t = self.panels[pi].tab();
+            (!t.back.is_empty(), !t.forward.is_empty(), !fsutil::is_this_pc(&t.path), t.subfolders, t.path.clone(), t.id)
+        };
+        let s = 28.0;
+        if widgets::icon_button(&mut tui, &p, glyph::BACK, s, can_back, false, round).on_hover_text(tr("cmd.back")).clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Cmd(Cmd::Back));
+        }
+        if widgets::icon_button(&mut tui, &p, glyph::FORWARD, s, can_fwd, false, round).on_hover_text(tr("cmd.forward")).clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Cmd(Cmd::Forward));
+        }
+        if widgets::icon_button(&mut tui, &p, glyph::UP, s, can_up, false, round).on_hover_text(tr("cmd.up")).clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Cmd(Cmd::Up));
+        }
+        let hist = widgets::icon_button(&mut tui, &p, glyph::CHEVRON_DOWN, s, can_back || can_fwd, false, round);
+        if hist.on_hover_text(tr("toolbar.history")).clicked() {
+            self.acts.push(Act::Popup(Popup::History { panel: id, pos: tui.min_rect().right_bottom(), sel: 0 }));
+        }
+        separator(&tui, &p);
+        if widgets::icon_button(&mut tui, &p, glyph::SUBFOLDERS, s, can_up, subfolders, round)
+            .on_hover_text(tr("cmd.toggle_subfolders"))
+            .clicked()
+        {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Cmd(Cmd::ToggleSubfolders));
+        }
+        let marked = self.is_bookmarked(&path);
+        if widgets::icon_button(&mut tui, &p, if marked { glyph::STAR_FILLED } else { glyph::STAR }, s, can_up, false, round)
+            .on_hover_text(tr("cmd.toggle_bookmark"))
+            .clicked()
+        {
+            self.acts.push(Act::ToggleBookmarkPath(path.clone()));
+        }
+        separator(&tui, &p);
+
+        let crumbs_left = tui.cursor().left();
+        let more_rect = Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::new(26.0, 26.0));
+        let crumbs = Rect::from_min_max(Pos2::new(crumbs_left + 4.0, r.top() + 2.0), Pos2::new(more_rect.left() - 6.0, r.bottom() - 2.0));
+
+        let editing = matches!(&self.address_edit, Some((t, _, _)) if *t == tab_id);
+        if editing {
+            let (_, text, first) = self.address_edit.as_mut().unwrap();
+            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(crumbs));
+            ui.painter().rect_filled(crumbs, widgets::radius(round, 5), p.chrome);
+            let te_id = egui::Id::new(("address", tab_id));
+            let resp = cui.add(
+                egui::TextEdit::singleline(text)
+                    .id(te_id)
+                    .frame(false)
+                    .margin(egui::Margin::symmetric(8, 4))
+                    .desired_width(crumbs.width()),
+            );
+            if *first {
+                *first = false;
+                resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), te_id) {
+                    let n = text.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                    state.store(ui.ctx(), te_id);
+                }
+            }
+            if resp.lost_focus() {
+                let submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                let text = text.clone();
+                self.address_edit = None;
+                if submit {
+                    self.acts.push(Act::SubmitAddress(id, text));
+                }
+            }
+        } else {
+            self.draw_crumbs(ui, pi, crumbs);
+        }
+
+        let mr = ui.interact(more_rect, ui.id().with(("more", id)), Sense::click());
+        paint_icon_button(ui, &p, more_rect, &mr, '\u{0}', true, false, round);
+        widgets::paint_more(ui, more_rect.center(), p.text);
+        if mr.clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Popup(Popup::PanelMenu { panel: id, pos: more_rect.left_bottom(), sel: 0 }));
+        }
+    }
+
+    fn draw_crumbs(&mut self, ui: &mut Ui, pi: usize, area: Rect) {
+        let p = self.pal;
+        let id = self.panels[pi].id;
+        let t = self.panels[pi].tab();
+        let segs = crumb_segments(&t.path, t.crumb_tail.as_deref(), self.opts.path_breadcrumbs);
+        let font = FontId::proportional(self.font_px());
+        let sep_w = 18.0;
+        let widths: Vec<f32> = segs
+            .iter()
+            .map(|s| ui.painter().layout_no_wrap(s.label.clone(), font.clone(), p.text).size().x + 10.0)
+            .collect();
+        let mut start = 0;
+        let total = |from: usize| widths[from..].iter().sum::<f32>() + sep_w * (widths.len() - from) as f32;
+        while start + 1 < segs.len() && total(start) > area.width() {
+            start += 1;
+        }
+        // Clicking the empty area opens the address bar.
+        let bg = ui.interact(area, ui.id().with(("crumbs", id)), Sense::click());
+        if bg.clicked() {
+            let tab_id = t.id;
+            let text = t.path.display().to_string();
+            self.address_edit = Some((tab_id, text, true));
+            self.acts.push(Act::ActivatePanel(id));
+        }
+        let painter = ui.painter().with_clip_rect(area);
+        let mut x = area.left();
+        let last_current = segs.iter().rposition(|s| !s.tail).unwrap_or(0);
+        for i in start..segs.len() {
+            let s = &segs[i];
+            let w = widths[i];
+            let r = Rect::from_min_size(Pos2::new(x, area.top()), Vec2::new(w, area.height()));
+            let resp = ui.interact(r.intersect(area), ui.id().with(("crumb", id, i)), Sense::click());
+            if resp.hovered() {
+                painter.rect_filled(r.shrink2(Vec2::new(0.0, 2.0)), widgets::radius(self.opts.round_corners, 4), p.hover);
+            }
+            let color = if s.tail {
+                p.icon_disabled
+            } else if i == last_current {
+                p.text
+            } else {
+                p.text_dim
+            };
+            painter.text(r.center(), Align2::CENTER_CENTER, &s.label, font.clone(), color);
+            if resp.clicked() {
+                self.acts.push(Act::Navigate(id, s.path.clone()));
+            }
+            if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+                let mods = ui.input(|i| i.modifiers);
+                self.acts.push(Act::Drop(payload.0.clone(), s.path.clone(), mods));
+            }
+            x += w;
+            if i + 1 < segs.len() || !s.tail {
+                let sr = Rect::from_min_size(Pos2::new(x, area.top()), Vec2::new(sep_w, area.height()));
+                let sresp = ui.interact(sr.intersect(area), ui.id().with(("crumbsep", id, i)), Sense::click());
+                if sresp.hovered() {
+                    painter.rect_filled(sr.shrink2(Vec2::new(0.0, 2.0)), widgets::radius(self.opts.round_corners, 4), p.hover);
+                }
+                painter.text(sr.center(), Align2::CENTER_CENTER, glyph::CHEVRON_RIGHT_SMALL, crate::theme::icon_font(9.0), p.text_dim);
+                if sresp.clicked() {
+                    self.acts.push(Act::ActivatePanel(id));
+                    self.acts.push(Act::Popup(Popup::Folder {
+                        panel: id,
+                        dir: s.path.clone(),
+                        pos: sr.left_bottom(),
+                        sel: 0,
+                        items: if fsutil::is_this_pc(&s.path) {
+                            crate::platform::list_drives().into_iter().map(|d| d.root).collect()
+                        } else {
+                            fsutil::list_subdirs(&s.path, self.opts.show_hidden)
+                        },
+                    }));
+                }
+                x += sep_w;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ listing
+
+    fn draw_listing(&mut self, ui: &mut Ui, pi: usize, area: Rect) {
+        let font_px = self.font_px();
+        let view = self.panels[pi].tab().view;
+        let zoom = self.panels[pi].tab().zoom;
+        let icon = zoom_px(zoom);
+        let row_h = self.row_h(if view.is_icons() { 16.0 } else { icon });
+        let ppp = ui.ctx().pixels_per_point();
+        let mods = ui.input(|i| i.modifiers);
+        let active = self.panels[pi].id == self.active_panel;
+
+        // Ctrl + wheel zooms the content.
+        let zoom_delta = ui.input(|i| i.zoom_delta());
+        if zoom_delta != 1.0 && ui.rect_contains_pointer(area) {
+            let t = self.panels[pi].tab_mut();
+            t.zoom = if zoom_delta > 1.0 { (t.zoom + 5).min(100) } else { t.zoom.saturating_sub(5) };
+        }
+
+        let App { panels, icons, stats, acts, opts, cut_set, col_w, pal, .. } = self;
+        let panel: &mut Panel = &mut panels[pi];
+        let mut cx = Ctx {
+            pal: *pal,
+            opts,
+            icons,
+            stats,
+            acts,
+            cut: cut_set,
+            col_w,
+            font_px,
+            row_h,
+            panel: panel.id,
+            active,
+            mods,
+            ppp,
+        };
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("list", panel.id)).layout(egui::Layout::top_down(egui::Align::Min)));
+        lui.set_clip_rect(area);
+
+        if let Some(err) = panel.tab().error.clone() {
+            lui.painter().text(area.center_top() + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, format!("⚠ {err}"), FontId::proportional(font_px), cx.pal.danger);
+        }
+        match view {
+            ViewMode::Details | ViewMode::Tree => {
+                let header = Rect::from_min_size(area.min, Vec2::new(area.width(), HEADER_H));
+                let cols = column_layout(&mut cx, header);
+                draw_header(&mut lui, &mut cx, panel.tab_mut(), header, &cols);
+                let body = Rect::from_min_max(Pos2::new(area.left(), header.bottom()), area.max);
+                panel.page_rows = ((body.height() / row_h) as usize).max(1);
+                draw_details(&mut lui, &mut cx, panel.tab_mut(), body, &cols, view == ViewMode::Tree, icon);
+            }
+            ViewMode::List => {
+                let rows_per_col = draw_list_view(&mut lui, &mut cx, panel.tab_mut(), area, icon);
+                panel.grid.0 = rows_per_col.max(1);
+                panel.page_rows = rows_per_col.max(1);
+            }
+            _ => {
+                let per_row = draw_icons_view(&mut lui, &mut cx, panel.tab_mut(), area, icon);
+                panel.grid.1 = per_row.max(1);
+                panel.page_rows = per_row.max(1) * 3;
+            }
+        }
+    }
+
+    // ------------------------------------------------------------ bottom bar
+
+    fn draw_bottom_bar(&mut self, ui: &mut Ui, pi: usize, r: Rect) {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        let id = self.panels[pi].id;
+        let font = FontId::proportional(self.font_px());
+        ui.painter().rect_filled(r, 0.0, p.bg);
+        let inner = r.shrink2(Vec2::new(6.0, 4.0));
+
+        // Filter box
+        let filter_w = (inner.width() * 0.4).clamp(150.0, 320.0);
+        let fb = Rect::from_min_size(inner.min, Vec2::new(filter_w, inner.height()));
+        ui.painter().rect_filled(fb, widgets::radius(round, 6), p.chrome);
+        paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, p.text_dim);
+        let (total, has_filter, subfolders, loading) = {
+            let t = self.panels[pi].tab();
+            (t.counts.dirs_total + t.counts.files_total, !t.filter.is_empty(), t.subfolders, t.is_loading())
+        };
+        let buttons = if has_filter { 5 } else { 1 };
+        let btn_w = 26.0;
+        let te_rect = Rect::from_min_max(Pos2::new(fb.left() + 26.0, fb.top() + 3.0), Pos2::new(fb.right() - btn_w * buttons as f32 - 4.0, fb.bottom() - 2.0));
+        let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(te_rect).id_salt(("filter", id)));
+        let te_id = egui::Id::new(("filter_te", id));
+        let mut text = self.panels[pi].tab().filter.clone();
+        let resp = fui.add(
+            egui::TextEdit::singleline(&mut text)
+                .id(te_id)
+                .frame(false)
+                .font(font.clone())
+                .hint_text(egui::RichText::new(trf("filter.hint", &[("count", &total)])).color(p.text_dim))
+                .desired_width(te_rect.width()),
+        );
+        if self.filter_focus && id == self.active_panel {
+            if !resp.has_focus() {
+                resp.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), te_id) {
+                    let n = text.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(n))));
+                    state.store(ui.ctx(), te_id);
+                }
+            }
+        }
+        if resp.gained_focus() {
+            self.filter_focus = true;
+        }
+        if resp.lost_focus() {
+            self.filter_focus = false;
+        }
+        if resp.changed() {
+            self.panels[pi].tab_mut().set_filter(text);
+        }
+        let mut bx = fb.right() - btn_w - 2.0;
+        let mut add_btn = |ui: &mut Ui, g: char, on: bool, tip: String| -> bool {
+            let br = Rect::from_min_size(Pos2::new(bx, fb.top() + 1.0), Vec2::new(btn_w, fb.height() - 2.0));
+            bx -= btn_w;
+            let resp = ui.interact(br, ui.id().with(("fbtn", id, g as u32)), Sense::click());
+            paint_icon_button(ui, &p, br, &resp, g, true, on, round);
+            resp.on_hover_text(tip).clicked()
+        };
+        if has_filter {
+            if add_btn(ui, glyph::CLOSE, false, tr("filter.clear")) {
+                self.panels[pi].tab_mut().set_filter(String::new());
+                self.filter_focus = false;
+            }
+            if add_btn(ui, glyph::RETURN, false, tr("cmd.activate")) {
+                self.acts.push(Act::Cmd(Cmd::Activate));
+            }
+            if add_btn(ui, glyph::ACCEPT, false, tr("filter.select_matches")) {
+                self.panels[pi].tab_mut().select_all();
+            }
+            if add_btn(ui, glyph::CLEAR_FILTER, false, tr("filter.types")) {
+                self.acts.push(Act::Cmd(Cmd::TypesDropdown));
+            }
+        }
+        if add_btn(ui, glyph::SUBFOLDERS, subfolders, tr("cmd.toggle_subfolders")) {
+            self.acts.push(Act::Cmd(Cmd::ToggleSubfolders));
+        }
+
+        // Right cluster: counts, folders-first, view, zoom
+        let t = self.panels[pi].tab();
+        let c = t.counts;
+        let dirs = if has_filter { format!("{}/{}", c.dirs, c.dirs_total) } else { c.dirs_total.to_string() };
+        let files = if has_filter { format!("{}/{}", c.files, c.files_total) } else { c.files_total.to_string() };
+        let sel = t.selected.len();
+        let view_label = tr(t.view.label_key());
+        let zoom = t.zoom;
+        let view_glyph = match t.view {
+            ViewMode::Details => glyph::LIST,
+            ViewMode::Tree => glyph::TREE,
+            ViewMode::List => glyph::LIST,
+            _ => glyph::GRID,
+        };
+        let galley = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), p.text).size().x;
+        let sel_text = if sel > 1 { trf("status.selected", &[("count", &sel)]) } else { String::new() };
+        let cluster_w = 24.0 + galley(&dirs) + 30.0 + galley(&files) + 18.0 + 34.0 + 26.0 + galley(&view_label) + 16.0 + 50.0;
+        let cl = Rect::from_min_max(Pos2::new(inner.right() - cluster_w, inner.top()), inner.max);
+        ui.painter().rect_filled(cl, widgets::radius(round, 6), p.chrome);
+        let mut x = cl.left() + 10.0;
+        let cy = cl.center().y;
+        paint_glyph(ui, Pos2::new(x + 8.0, cy), glyph::FOLDER, 13.0, p.text);
+        x += 20.0;
+        ui.painter().text(Pos2::new(x, cy), Align2::LEFT_CENTER, &dirs, font.clone(), p.text);
+        x += galley(&dirs) + 12.0;
+        paint_glyph(ui, Pos2::new(x + 8.0, cy), glyph::PAGE, 13.0, p.text);
+        x += 20.0;
+        ui.painter().text(Pos2::new(x, cy), Align2::LEFT_CENTER, &files, font.clone(), p.text);
+        x += galley(&files) + 10.0;
+        let ff = Rect::from_min_size(Pos2::new(x, cl.top() + 1.0), Vec2::new(28.0, cl.height() - 2.0));
+        let ffr = ui.interact(ff, ui.id().with(("ff", id)), Sense::click());
+        paint_icon_button(ui, &p, ff, &ffr, glyph::SORT, true, false, round);
+        if ffr.on_hover_text(tr("cmd.sort_reverse")).clicked() {
+            self.acts.push(Act::Cmd(Cmd::SortReverse));
+        }
+        x += 34.0;
+        ui.painter().vline(x - 3.0, cl.y_range().shrink(5.0), Stroke::new(1.0_f32, p.border));
+        let vr = Rect::from_min_size(Pos2::new(x, cl.top() + 1.0), Vec2::new(26.0 + galley(&view_label) + 8.0, cl.height() - 2.0));
+        let vresp = ui.interact(vr, ui.id().with(("viewbtn", id)), Sense::click());
+        if vresp.hovered() {
+            ui.painter().rect_filled(vr, widgets::radius(round, 4), p.hover);
+        }
+        paint_glyph(ui, Pos2::new(vr.left() + 12.0, cy), view_glyph, 13.0, p.text);
+        ui.painter().text(Pos2::new(vr.left() + 26.0, cy), Align2::LEFT_CENTER, &view_label, font.clone(), p.text);
+        if vresp.clicked() {
+            self.acts.push(Act::Popup(Popup::ViewMenu { panel: id, pos: vr.left_top(), sel: 0 }));
+        }
+        let zr = Rect::from_min_max(Pos2::new(cl.right() - 44.0, cl.top() + 2.0), cl.max - Vec2::new(3.0, 2.0));
+        let zresp = ui.interact(zr, ui.id().with(("zoom", id)), Sense::click());
+        ui.painter().rect_filled(zr, widgets::radius(round, 4), if zoom > 0 { p.accent } else { p.control });
+        ui.painter().text(zr.center(), Align2::CENTER_CENTER, format!("{zoom}%"), font.clone(), if zoom > 0 { Color32::WHITE } else { p.text });
+        if zresp.on_hover_text(tr("bottom.zoom")).clicked() {
+            let t = self.panels[pi].tab_mut();
+            t.zoom = t.view.default_zoom();
+        }
+
+        // Middle: selection, jobs, loading
+        let mid = Rect::from_min_max(Pos2::new(fb.right() + 10.0, inner.top()), Pos2::new(cl.left() - 10.0, inner.bottom()));
+        let mut mx = mid.left();
+        if loading {
+            let sp = Rect::from_center_size(Pos2::new(mx + 9.0, mid.center().y), Vec2::splat(14.0));
+            egui::Spinner::new().size(14.0).color(p.text_dim).paint_at(ui, sp);
+            mx += 24.0;
+        }
+        if !sel_text.is_empty() {
+            ui.painter().text(Pos2::new(mx, mid.center().y), Align2::LEFT_CENTER, &sel_text, font.clone(), p.text_dim);
+            mx += galley(&sel_text) + 12.0;
+        }
+        for job in &self.jobs {
+            if mx + 120.0 > mid.right() {
+                break;
+            }
+            let jr = Rect::from_min_size(Pos2::new(mx, mid.center().y - 3.0), Vec2::new(90.0, 6.0));
+            ui.painter().rect_filled(jr, CornerRadius::same(3), p.control);
+            ui.painter().rect_filled(Rect::from_min_size(jr.min, Vec2::new(90.0 * job.fraction(), 6.0)), CornerRadius::same(3), p.accent);
+            let xr = Rect::from_center_size(Pos2::new(jr.right() + 12.0, mid.center().y), Vec2::splat(18.0));
+            let xresp = ui.interact(xr, ui.id().with(("jobx", mx as i32)), Sense::click());
+            paint_glyph(ui, xr.center(), glyph::CLOSE, 9.0, if xresp.hovered() { p.text } else { p.text_dim });
+            if xresp.on_hover_text(tr("job.cancel")).clicked() {
+                job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            mx += 120.0;
+        }
+    }
+}
+
+fn separator(ui: &Ui, p: &Palette) {
+    let x = ui.cursor().left() + 4.0;
+    let r = ui.max_rect();
+    ui.painter().vline(x, (r.center().y - 9.0)..=(r.center().y + 9.0), Stroke::new(1.0_f32, p.border));
+    // reserve the space
+    let _ = ui;
+}
+
+struct Crumb {
+    label: String,
+    path: PathBuf,
+    tail: bool,
+}
+
+fn compact_roots() -> Vec<PathBuf> {
+    let mut v: Vec<PathBuf> = [
+        dirs::home_dir(),
+        dirs::desktop_dir(),
+        dirs::document_dir(),
+        dirs::download_dir(),
+        dirs::picture_dir(),
+        dirs::audio_dir(),
+        dirs::video_dir(),
+        dirs::data_local_dir(),
+        dirs::data_dir(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    v.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
+    v
+}
+
+fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool) -> Vec<Crumb> {
+    if fsutil::is_this_pc(path) {
+        let mut v = vec![Crumb { label: fsutil::display_name(path), path: PathBuf::new(), tail: false }];
+        if let (true, Some(t)) = (show_tail, tail) {
+            let mut acc = Vec::new();
+            for a in t.ancestors() {
+                acc.push(a.to_path_buf());
+            }
+            for a in acc.into_iter().rev() {
+                v.push(Crumb { label: fsutil::display_name(&a), path: a, tail: true });
+            }
+        }
+        return v;
+    }
+    let full = match (show_tail, tail) {
+        (true, Some(t)) if t.starts_with(path) => t.to_path_buf(),
+        _ => path.to_path_buf(),
+    };
+    let root = compact_roots().into_iter().find(|r| path.starts_with(r));
+    let mut ancestors: Vec<PathBuf> = full.ancestors().map(Path::to_path_buf).collect();
+    ancestors.reverse();
+    let mut out = Vec::new();
+    for a in ancestors {
+        if let Some(r) = &root {
+            if !a.starts_with(r) {
+                continue;
+            }
+        }
+        let is_tail = a.components().count() > path.components().count();
+        out.push(Crumb { label: fsutil::display_name(&a), path: a, tail: is_tail });
+    }
+    out
+}
+
+// ---------------------------------------------------------------- columns
+
+struct Cols {
+    check: Option<Rect>,
+    name: (f32, f32),
+    rest: [(f32, f32); 5],
+}
+
+fn column_layout(cx: &mut Ctx, header: Rect) -> Cols {
+    let left = header.left() + PAD;
+    let right = header.right() - PAD;
+    let check_w = if cx.opts.show_selection_boxes { 26.0 } else { 0.0 };
+    let total = right - left - check_w;
+    let mut w = *cx.col_w;
+    let wanted: f32 = w.iter().sum();
+    let min_name = 120.0;
+    if total - wanted < min_name {
+        let scale = ((total - min_name) / wanted).clamp(0.25, 1.0);
+        for v in &mut w {
+            *v *= scale;
+        }
+    }
+    let rest_w: f32 = w.iter().sum();
+    let name_l = left + check_w;
+    let name_r = right - rest_w;
+    let mut x = name_r;
+    let mut rest = [(0.0, 0.0); 5];
+    for (k, v) in w.iter().enumerate() {
+        rest[k] = (x, x + v);
+        x += v;
+    }
+    Cols {
+        check: (check_w > 0.0).then(|| Rect::from_center_size(Pos2::new(left + 10.0, header.center().y), Vec2::splat(14.0))),
+        name: (name_l, name_r),
+        rest,
+    }
+}
+
+const COL_KEYS: [(&str, SortKey); 5] = [
+    ("col.type", SortKey::Type),
+    ("col.modified", SortKey::Modified),
+    ("col.folders", SortKey::Folders),
+    ("col.files", SortKey::Files),
+    ("col.size", SortKey::Size),
+];
+
+fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, cols: &Cols) {
+    let p = cx.pal;
+    let font = FontId::proportional(cx.font_px);
+    if let Some(cr) = cols.check {
+        let all = !tab.rows.is_empty() && tab.selected.len() >= tab.rows.len();
+        let resp = ui.interact(cr.expand(4.0), ui.id().with(("checkall", tab.id)), Sense::click());
+        widgets::paint_check(ui, &p, cr, all);
+        if resp.clicked() {
+            if all {
+                tab.clear_selection();
+            } else {
+                tab.select_all();
+            }
+        }
+    }
+    let mut items: Vec<(f32, f32, &str, SortKey)> = vec![(cols.name.0, cols.name.1, "col.name", SortKey::Name)];
+    for (k, (key, sk)) in COL_KEYS.iter().enumerate() {
+        items.push((cols.rest[k].0, cols.rest[k].1, key, *sk));
+    }
+    for (k, (l, rgt, key, sk)) in items.iter().enumerate() {
+        let cr = Rect::from_min_max(Pos2::new(*l, r.top()), Pos2::new(*rgt, r.bottom()));
+        let resp = ui.interact(cr, ui.id().with(("hdr", tab.id, k)), Sense::click());
+        if resp.hovered() {
+            ui.painter().rect_filled(cr.shrink2(Vec2::new(1.0, 3.0)), widgets::radius(cx.opts.round_corners, 4), p.hover);
+        }
+        let sorted = tab.sort == *sk;
+        let color = if sorted { p.text } else { p.text_dim };
+        let mut text_r = cr.shrink2(Vec2::new(8.0, 0.0));
+        if sorted {
+            let g = if tab.ascending { glyph::UP } else { '\u{E74B}' };
+            paint_glyph(ui, Pos2::new(text_r.right() - 6.0, cr.center().y), g, 10.0, p.text);
+            text_r.max.x -= 16.0;
+        }
+        if *sk == SortKey::Type {
+            let fr = Rect::from_center_size(Pos2::new(text_r.right() - 6.0, cr.center().y), Vec2::new(18.0, 20.0));
+            let fresp = ui.interact(fr, ui.id().with(("typefilter", tab.id)), Sense::click());
+            let on = !tab.hidden_types.is_empty();
+            paint_glyph(ui, fr.center(), glyph::FILTER, 12.0, if on || fresp.hovered() { p.accent } else { p.text_dim });
+            if fresp.clicked() {
+                cx.acts.push(Act::ActivatePanel(cx.panel));
+                cx.acts.push(Act::Cmd(Cmd::TypesDropdown));
+            }
+            text_r.max.x -= 20.0;
+        }
+        widgets::paint_truncated(ui, text_r, widgets::simple_job(&tr(key), font.clone(), color), false);
+        if resp.clicked() {
+            cx.acts.push(Act::SortBy(cx.panel, *sk));
+        }
+        if k > 0 {
+            ui.painter().vline(*l, (r.center().y - 7.0)..=(r.center().y + 7.0), Stroke::new(1.0_f32, p.border));
+            // Drag the left edge of a column to resize it.
+            let hr = Rect::from_center_size(Pos2::new(*l, r.center().y), Vec2::new(6.0, r.height()));
+            let hresp = ui.interact(hr, ui.id().with(("colsize", tab.id, k)), Sense::drag());
+            if hresp.hovered() || hresp.dragged() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            }
+            if hresp.dragged() {
+                let d = hresp.drag_delta().x;
+                cx.col_w[k - 1] = (cx.col_w[k - 1] - d).clamp(36.0, 400.0);
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------- rows
+
+fn scroll_offset(ui: &Ui, id: egui::Id, cursor: Option<usize>, want: bool, item_h: f32, view_h: f32) -> Option<f32> {
+    if !want {
+        return None;
+    }
+    let c = cursor? as f32;
+    let state = egui::scroll_area::State::load(ui.ctx(), id)?;
+    let off = state.offset.y;
+    let top = c * item_h;
+    let bottom = top + item_h;
+    if top < off {
+        Some(top)
+    } else if bottom > off + view_h {
+        Some(bottom - view_h)
+    } else {
+        None
+    }
+}
+
+fn display_name(e: &Entry, opts: &Options) -> String {
+    if !opts.show_extensions && !e.is_dir && !e.ext.is_empty() {
+        e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| e.name.clone())
+    } else {
+        e.name.clone()
+    }
+}
+
+/// Common interactions of an item (row or tile). Returns true when it was
+/// double-clicked (or single-clicked with "single-click to open").
+fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response) {
+    let e = tab.rows[i].e.clone();
+    let is_sel = tab.selected.contains(&e.path);
+    if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
+        if !cx.active {
+            cx.acts.push(Act::ActivatePanel(cx.panel));
+        }
+        tab.click(i, cx.mods.ctrl || cx.mods.command, cx.mods.shift);
+    }
+    let open = resp.double_clicked() || (cx.opts.single_click_open && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
+    if open {
+        cx.acts.push(Act::OpenEntryAt(cx.panel, i));
+    }
+    if resp.secondary_clicked() {
+        cx.acts.push(Act::ContextMenu(cx.panel, false));
+    }
+    if resp.middle_clicked() && e.is_dir {
+        cx.acts.push(Act::ActivatePanel(cx.panel));
+        cx.acts.push(Act::NewTabAt(e.path.clone()));
+    }
+    if resp.drag_started() {
+        let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
+        resp.dnd_set_drag_payload(DragPaths(paths));
+    }
+    if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+        let dest = if e.is_dir && !payload.0.contains(&e.path) { e.path.clone() } else { tab.path.clone() };
+        cx.acts.push(Act::Drop(payload.0.clone(), dest, cx.mods));
+    }
+    let _ = ui;
+}
+
+fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
+    if resp.clicked() {
+        if !cx.active {
+            cx.acts.push(Act::ActivatePanel(cx.panel));
+        }
+        tab.clear_selection();
+    }
+    if resp.double_clicked() && cx.opts.double_click_parent {
+        cx.acts.push(Act::ActivatePanel(cx.panel));
+        cx.acts.push(Act::Cmd(Cmd::Up));
+    }
+    if resp.secondary_clicked() {
+        tab.clear_selection();
+        cx.acts.push(Act::ContextMenu(cx.panel, true));
+    }
+    if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+        cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
+    }
+    let _ = ui;
+}
+
+fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId) {
+    let Some(rn) = tab.renaming.as_mut() else { return };
+    let id = egui::Id::new(("rename", tab.id));
+    ui.painter().rect(r, CornerRadius::same(3), cx.pal.bg, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 1.0))));
+    let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
+    if rn.first {
+        rn.first = false;
+        resp.request_focus();
+        let is_dir = rn.path.is_dir();
+        let n = if is_dir {
+            rn.text.chars().count()
+        } else {
+            Path::new(&rn.text).file_stem().map(|s| s.to_string_lossy().chars().count()).unwrap_or(0)
+        };
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+            state.store(ui.ctx(), id);
+        }
+    } else if resp.lost_focus() {
+        let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        let (path, text) = (rn.path.clone(), rn.text.clone());
+        tab.renaming = None;
+        if !cancel {
+            cx.acts.push(Act::Rename(cx.panel, path, text));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Cols, tree: bool, icon: f32) {
+    let p = cx.pal;
+    let row_h = cx.row_h;
+    let font = FontId::proportional(cx.font_px);
+    let n = tab.rows.len();
+    let bg = ui.interact(body, ui.id().with(("listbg", tab.id)), Sense::click());
+    background_interact(ui, cx, tab, &bg);
+
+    let scroll_id = egui::Id::new(("rows", tab.id));
+    let offset = scroll_offset(ui, ui.id().with(scroll_id), tab.cursor, tab.scroll_to_cursor, row_h, body.height());
+    tab.scroll_to_cursor = false;
+    let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
+    let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
+    if let Some(o) = offset {
+        area = area.vertical_scroll_offset(o);
+    }
+    let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
+    let mut rename_rect = None;
+    area.show_rows(&mut sui, row_h, n, |ui, range| {
+        for i in range {
+            let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
+            let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(body.right() - PAD + 4.0, r.bottom()));
+            let e = tab.rows[i].e.clone();
+            let depth = tab.rows[i].depth;
+            let selected = tab.selected.contains(&e.path);
+            let rad = widgets::radius(cx.opts.round_corners, 4);
+            if selected {
+                ui.painter().rect_filled(row, rad, p.accent);
+            } else if resp.dnd_hover_payload::<DragPaths>().is_some() && e.is_dir {
+                ui.painter().rect_filled(row, rad, p.accent.gamma_multiply(0.5));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(row, rad, p.hover);
+            } else if cx.opts.alternating_rows && i % 2 == 1 {
+                ui.painter().rect_filled(row, rad, p.alt_row);
+            }
+            if tab.cursor == Some(i) && !selected && cx.active {
+                ui.painter().rect_stroke(row, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+            }
+            let text_color = if selected { p.on_accent() } else { p.text };
+            let dim = if selected { p.on_accent().gamma_multiply(0.85) } else { p.text_dim };
+            let faded = cx.cut.contains(&e.path) || e.hidden;
+            let text_color = if faded { text_color.gamma_multiply(0.55) } else { text_color };
+
+            if let Some(cr) = cols.check {
+                let crr = Rect::from_center_size(Pos2::new(cr.center().x, r.center().y), cr.size());
+                if resp.hovered() || (selected && tab.selected.len() > 1) {
+                    let cresp = ui.interact(crr.expand(3.0), ui.id().with(("check", i)), Sense::click());
+                    widgets::paint_check(ui, &p, crr, selected);
+                    if cresp.clicked() {
+                        tab.toggle_check(i);
+                    }
+                }
+            }
+            let mut x = cols.name.0 + 4.0;
+            if tree {
+                x += depth as f32 * 18.0;
+                if e.is_dir {
+                    let chev = Rect::from_center_size(Pos2::new(x + 6.0, r.center().y), Vec2::splat(16.0));
+                    let open = tab.is_expanded(&e.path);
+                    let cresp = ui.interact(chev, ui.id().with(("chev", i)), Sense::click());
+                    paint_glyph(ui, chev.center(), if open { glyph::CHEVRON_DOWN_SMALL } else { glyph::CHEVRON_RIGHT_SMALL }, 9.0, if cresp.hovered() { p.text } else { dim });
+                    if cresp.clicked() {
+                        cx.acts.push(Act::ToggleExpand(cx.panel, e.path.clone()));
+                    }
+                }
+                x += 16.0;
+            }
+            let tex = cx.icons.entry_icon(&e, (icon * cx.ppp).round() as u32);
+            if let Some(t) = tex {
+                let ir = Rect::from_center_size(Pos2::new(x + icon / 2.0, r.center().y), Vec2::splat(icon));
+                ui.painter().image(t, ir, UV, if faded { Color32::from_white_alpha(130) } else { Color32::WHITE });
+            }
+            x += icon + 8.0;
+            let name_r = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(cols.name.1 - 6.0, r.bottom()));
+            if renaming.as_ref() == Some(&e.path) {
+                rename_rect = Some(Rect::from_min_max(Pos2::new(x - 4.0, r.top() + 2.0), Pos2::new(cols.name.1, r.bottom() - 2.0)));
+            } else {
+                let name = display_name(&e, cx.opts);
+                let job = highlighted(&name, &tab.rows[i].hl, font.clone(), text_color, if selected { Color32::WHITE } else { p.highlight });
+                widgets::paint_truncated(ui, name_r, job, false);
+            }
+            // Other columns
+            let cell = |k: usize| Rect::from_min_max(Pos2::new(cols.rest[k].0 + 8.0, r.top()), Pos2::new(cols.rest[k].1 - 8.0, r.bottom()));
+            let ty = fsutil::type_label(&e);
+            widgets::paint_truncated(ui, cell(0), widgets::simple_job(&ty, font.clone(), dim), false);
+            if let Some(m) = e.modified {
+                widgets::paint_truncated(ui, cell(1), widgets::simple_job(&fsutil::format_time(m), font.clone(), dim), false);
+            }
+            let (folders, files, size) = if let Some((total, free)) = e.drive {
+                ("--".to_string(), "--".to_string(), format!("{} / {}", fsutil::format_size(total - free), fsutil::format_size(total)))
+            } else if e.is_dir {
+                match cx.stats.get(&e.path, cx.opts.folder_sizes) {
+                    Some(s) => (
+                        if s.dirs > 0 { s.dirs.to_string() } else { "--".into() },
+                        if s.files > 0 { s.files.to_string() } else { "--".into() },
+                        s.size.filter(|&b| b > 0).map(fsutil::format_size).unwrap_or_else(|| "--".into()),
+                    ),
+                    None => ("".into(), "".into(), "".into()),
+                }
+            } else {
+                ("--".into(), "--".into(), fsutil::format_size(e.size))
+            };
+            widgets::paint_truncated(ui, cell(2), widgets::simple_job(&folders, font.clone(), dim), false);
+            widgets::paint_truncated(ui, cell(3), widgets::simple_job(&files, font.clone(), dim), false);
+            widgets::paint_truncated(ui, cell(4), widgets::simple_job(&size, font.clone(), dim), true);
+
+            item_interact(ui, cx, tab, i, &resp);
+        }
+    });
+    if let Some(rr) = rename_rect {
+        // Dim everything else while renaming.
+        let c = p.bg;
+        ui.painter().rect_filled(body, 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150));
+        rename_field(ui, cx, tab, rr, &font);
+    }
+}
+
+fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f32) -> usize {
+    let p = cx.pal;
+    let row_h = cx.row_h;
+    let font = FontId::proportional(cx.font_px);
+    let body = area.shrink2(Vec2::new(PAD - 4.0, 6.0));
+    let rows_per_col = ((body.height() - 14.0) / row_h).floor().max(1.0) as usize;
+    let col_w = (220.0 + icon * 2.0).min(360.0);
+    let n = tab.rows.len();
+    let ncols = n.div_ceil(rows_per_col);
+    let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click());
+    background_interact(ui, cx, tab, &bg);
+
+    let scroll_id = egui::Id::new(("listcols", tab.id));
+    let mut area_sc = egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, false]);
+    if tab.scroll_to_cursor {
+        if let (Some(c), Some(state)) = (tab.cursor, egui::scroll_area::State::load(ui.ctx(), ui.id().with(scroll_id))) {
+            let x = (c / rows_per_col) as f32 * col_w;
+            let off = state.offset.x;
+            if x < off {
+                area_sc = area_sc.horizontal_scroll_offset(x);
+            } else if x + col_w > off + body.width() {
+                area_sc = area_sc.horizontal_scroll_offset(x + col_w - body.width());
+            }
+        }
+        tab.scroll_to_cursor = false;
+    }
+    let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
+    let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
+    let mut rename_rect = None;
+    area_sc.show_viewport(&mut sui, |ui, viewport| {
+        ui.set_min_size(Vec2::new(ncols as f32 * col_w, body.height() - 14.0));
+        let origin = ui.min_rect().min;
+        let first = (viewport.left() / col_w).floor().max(0.0) as usize;
+        let last = ((viewport.right() / col_w).ceil() as usize).min(ncols);
+        for c in first..last {
+            for rr in 0..rows_per_col {
+                let i = c * rows_per_col + rr;
+                if i >= n {
+                    break;
+                }
+                let r = Rect::from_min_size(origin + Vec2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h));
+                let resp = ui.interact(r, ui.id().with(("li", i)), Sense::click_and_drag());
+                let e = tab.rows[i].e.clone();
+                let selected = tab.selected.contains(&e.path);
+                let rad = widgets::radius(cx.opts.round_corners, 4);
+                if selected {
+                    ui.painter().rect_filled(r, rad, p.accent);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, rad, p.hover);
+                }
+                if tab.cursor == Some(i) && !selected && cx.active {
+                    ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+                }
+                if let Some(t) = cx.icons.entry_icon(&e, (icon * cx.ppp).round() as u32) {
+                    ui.painter().image(t, Rect::from_center_size(Pos2::new(r.left() + 6.0 + icon / 2.0, r.center().y), Vec2::splat(icon)), UV, Color32::WHITE);
+                }
+                let nr = Rect::from_min_max(Pos2::new(r.left() + icon + 14.0, r.top()), r.max - Vec2::new(4.0, 0.0));
+                if renaming.as_ref() == Some(&e.path) {
+                    rename_rect = Some(nr);
+                } else {
+                    let color = if selected { p.on_accent() } else { p.text };
+                    let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
+                    widgets::paint_truncated(ui, nr, job, false);
+                }
+                item_interact(ui, cx, tab, i, &resp);
+            }
+        }
+    });
+    if let Some(rr) = rename_rect {
+        rename_field(ui, cx, tab, rr, &font);
+    }
+    rows_per_col
+}
+
+fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f32) -> usize {
+    let p = cx.pal;
+    let font = FontId::proportional(cx.font_px);
+    let small = FontId::proportional(cx.font_px * 0.92);
+    let body = area.shrink2(Vec2::new(PAD - 4.0, 6.0));
+    let tile_w = (icon + 32.0).max(84.0);
+    let tile_h = icon + cx.font_px * 3.4 + 22.0;
+    let per_row = ((body.width() - 12.0) / tile_w).floor().max(1.0) as usize;
+    let n = tab.rows.len();
+    let nrows = n.div_ceil(per_row);
+    let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click());
+    background_interact(ui, cx, tab, &bg);
+
+    let scroll_id = egui::Id::new(("tiles", tab.id));
+    let cursor_row = tab.cursor.map(|c| c / per_row);
+    let offset = scroll_offset(ui, ui.id().with(scroll_id), cursor_row, tab.scroll_to_cursor, tile_h, body.height());
+    tab.scroll_to_cursor = false;
+    let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
+    let mut sa = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
+    if let Some(o) = offset {
+        sa = sa.vertical_scroll_offset(o);
+    }
+    let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
+    let mut rename_rect = None;
+    let px = (icon * cx.ppp).round() as u32;
+    sa.show_rows(&mut sui, tile_h, nrows, |ui, range| {
+        for row in range {
+            let (rr, _) = ui.allocate_exact_size(Vec2::new(body.width(), tile_h), Sense::hover());
+            for c in 0..per_row {
+                let i = row * per_row + c;
+                if i >= n {
+                    break;
+                }
+                let r = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * tile_w, rr.top()), Vec2::new(tile_w - 6.0, tile_h - 6.0));
+                let resp = ui.interact(r, ui.id().with(("tile", i)), Sense::click_and_drag());
+                let e = tab.rows[i].e.clone();
+                let selected = tab.selected.contains(&e.path);
+                let rad = widgets::radius(cx.opts.round_corners, 6);
+                if selected {
+                    ui.painter().rect_filled(r, rad, p.accent);
+                } else if resp.hovered() {
+                    ui.painter().rect_filled(r, rad, p.hover);
+                }
+                if tab.cursor == Some(i) && !selected && cx.active {
+                    ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+                }
+                let ir = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 8.0 + icon / 2.0), Vec2::splat(icon));
+                let tex = if icon > 40.0 { cx.icons.entry_thumb(&e, px) } else { None }.or_else(|| cx.icons.entry_icon(&e, px.min(256)));
+                if let Some(t) = tex {
+                    if let Some(meta) = ui.ctx().tex_manager().read().meta(t) {
+                        let [w, h] = meta.size;
+                        let s = (icon / w.max(h) as f32).min(4.0);
+                        let size = Vec2::new(w as f32 * s, h as f32 * s);
+                        ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, Color32::WHITE);
+                    }
+                }
+                let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + cx.font_px * 2.6));
+                if renaming.as_ref() == Some(&e.path) {
+                    rename_rect = Some(Rect::from_min_size(nr.min, Vec2::new(nr.width(), cx.font_px + 8.0)));
+                } else {
+                    let color = if selected { p.on_accent() } else { p.text };
+                    let mut job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
+                    job.wrap = egui::text::TextWrapping { max_width: nr.width(), max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
+                    job.halign = egui::Align::Center;
+                    let g = ui.painter().layout_job(job);
+                    ui.painter().galley(Pos2::new(nr.center().x, nr.top()), g, Color32::WHITE);
+                    let sub = if e.is_dir {
+                        cx.stats.get(&e.path, cx.opts.folder_sizes).and_then(|s| s.size).filter(|&b| b > 0).map(fsutil::format_size).unwrap_or_else(|| "--".into())
+                    } else {
+                        fsutil::format_size(e.size)
+                    };
+                    ui.painter().text(Pos2::new(nr.center().x, r.bottom() - 8.0), Align2::CENTER_BOTTOM, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
+                }
+                item_interact(ui, cx, tab, i, &resp);
+            }
+        }
+    });
+    if let Some(rr) = rename_rect {
+        rename_field(ui, cx, tab, rr, &font);
+    }
+    per_row
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zoom_curve() {
+        assert_eq!(zoom_px(0), 16.0);
+        assert!(zoom_px(10) < 20.0);
+        assert!(zoom_px(65) > 100.0 && zoom_px(65) < 130.0);
+        assert_eq!(zoom_px(100), 256.0);
+    }
+
+    #[test]
+    fn crumbs_start_at_known_folder_and_keep_tail() {
+        let home = dirs::home_dir().unwrap();
+        let docs = home.join("Documents");
+        let deep = docs.join("a").join("b");
+        let segs = crumb_segments(&docs.join("a"), Some(&deep), true);
+        let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
+        assert_eq!(labels.last(), Some(&"b"));
+        assert!(segs.last().unwrap().tail);
+        assert!(!segs[segs.len() - 2].tail);
+        assert!(segs.len() <= 4, "{labels:?}");
+    }
+}

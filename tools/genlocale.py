@@ -1,0 +1,273 @@
+"""Generates locales/en.json and locales/ja.json from one bilingual table so
+both catalogs always have exactly the same keys. Run from the repo root."""
+import json
+
+T = {}
+
+
+def t(k, en, ja):
+    T[k] = (en, ja)
+
+
+t("_language_name", "English", "日本語")
+t("format.date", "%Y/%m/%d", "%Y/%m/%d")
+t("format.datetime", "{date} ({weekday}) {time}", "{date} ({weekday}) {time}")
+for i, (en, ja) in enumerate(zip(["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], ["日", "月", "火", "水", "木", "金", "土"])):
+    t(f"weekday.{i}", en, ja)
+t("type.folder", "File folder", "ファイル フォルダー")
+t("type.file", "File", "ファイル")
+t("type.ext_file", "{ext} File", "{ext} ファイル")
+t("type.drive", "Drive", "ドライブ")
+t("place.this_pc", "This PC", "PC")
+t("place.desktop", "Desktop", "デスクトップ")
+t("place.documents", "Documents", "ドキュメント")
+t("place.downloads", "Downloads", "ダウンロード")
+t("place.pictures", "Pictures", "ピクチャ")
+t("place.music", "Music", "ミュージック")
+t("place.videos", "Videos", "ビデオ")
+t("place.recycle_bin", "Recycle Bin", "ごみ箱")
+t("place.favorites", "Favorites", "お気に入り")
+t("drive.local", "Local Disk", "ローカル ディスク")
+t("drive.removable", "Removable Disk", "リムーバブル ディスク")
+t("drive.network", "Network Drive", "ネットワーク ドライブ")
+t("drive.cdrom", "CD/DVD Drive", "CD/DVD ドライブ")
+t("drive.space", "{free} free of {total}", "空き {free} / 合計 {total}")
+t("col.name", "Name", "名前")
+t("col.type", "Type", "種類")
+t("col.modified", "Date Modified", "更新日時")
+t("col.folders", "Folders", "フォルダー")
+t("col.files", "Files", "ファイル")
+t("col.size", "Size", "サイズ")
+t("view.details", "Details", "詳細")
+t("view.tree", "Tree", "ツリー")
+t("view.list", "List", "一覧")
+t("view.medium", "M Icons", "中アイコン")
+t("view.large", "L Icons", "大アイコン")
+t("view.xl", "XL Icons", "特大アイコン")
+t("sidebar.filter", "Filter Quick Access...", "クイック アクセスを絞り込み...")
+t("sidebar.recents", "Recents", "最近使った項目")
+t("sidebar.bookmarks", "Bookmarks", "ブックマーク")
+t("sidebar.storage", "Storage", "ストレージ")
+t("sidebar.places", "Places", "場所")
+t("sidebar.remove_bookmark", "Remove bookmark", "ブックマークを削除")
+t("toolbar.history", "History", "履歴")
+t("filter.hint", "Filter {count} files...", "{count} 件を絞り込み...")
+t("filter.clear", "Clear filter", "フィルターを解除")
+t("filter.select_matches", "Select all matches", "一致した項目をすべて選択")
+t("filter.types", "Filter by type", "種類で絞り込み")
+t("bottom.zoom", "Content zoom (click to reset)", "表示の拡大率 (クリックでリセット)")
+t("status.loading", "Loading…", "読み込み中…")
+t("status.items", "{count} items", "{count} 個の項目")
+t("status.selected", "{count} selected", "{count} 個を選択")
+t("status.copied", "Copied {count} items", "{count} 個の項目をコピーしました")
+t("status.cut", "Cut {count} items", "{count} 個の項目を切り取りました")
+t("status.clipboard_empty", "There are no files on the clipboard", "クリップボードにファイルがありません")
+t("status.path_copied", "Copied {count} paths", "{count} 件のパスをコピーしました")
+t("palette.commands", "Select a command...", "コマンドを選択...")
+t("palette.goto", "Open or expand a folder...", "フォルダーを開くか展開...")
+t("palette.options", "Select an option...", "オプションを選択...")
+t("palette.context", "Select a system command...", "システム コマンドを選択...")
+t("palette.no_results", "No results", "該当なし")
+t("hint.navigate", "to navigate", "で移動")
+t("hint.use", "to use", "で実行")
+t("hint.dismiss", "to dismiss", "で閉じる")
+t("hint.expand", "to expand", "で展開")
+t("hint.open_in_panel", "to open in panel", "でパネルに開く")
+t("hint.change", "to change", "で変更")
+t("dropdown.no_subfolders", "(no subfolders)", "(サブフォルダーなし)")
+t("dropdown.all_types", "All types", "すべての種類")
+t("dropdown.no_recents", "(no recent items)", "(最近使った項目はありません)")
+t("inspector.close", "Close inspector", "インスペクターを閉じる")
+t("inspector.right", "Inspector on the right", "インスペクターを右に表示")
+t("inspector.below", "Inspector below", "インスペクターを下に表示")
+t("inspector.line_numbers", "Line numbers", "行番号")
+t("inspector.wrap", "Wrap lines", "行の折り返し")
+t("inspector.fit", "Fit to view", "全体を表示")
+t("inspector.actual_size", "Actual size", "実際のサイズ")
+t("inspector.none", "Nothing to inspect", "表示する項目がありません")
+t("inspector.items", "{count} items", "{count} 項目")
+t("inspector.lines", "{count} lines", "{count} 行")
+t("inspector.truncated", "(beginning only)", "(先頭のみ)")
+t("inspector.filter_lines", "Filter {count} lines...", "{count} 行を絞り込み...")
+t("newfolder.name", "New folder", "新しいフォルダー")
+t("job.copied", "Copied {count} items", "{count} 項目をコピーしました")
+t("job.moved", "Moved {count} items", "{count} 項目を移動しました")
+t("job.trashed", "Moved {count} items to the Recycle Bin", "{count} 項目をごみ箱に移動しました")
+t("job.deleted", "Deleted {count} items", "{count} 項目を削除しました")
+t("job.cancel", "Cancel", "キャンセル")
+t("job.cancelled", "Operation cancelled", "操作をキャンセルしました")
+t("job.errors", "{count} errors occurred: {first}", "{count} 件のエラーが発生しました: {first}")
+t("confirm.title", "Delete", "削除の確認")
+t("confirm.trash_one", 'Move "{name}" to the Recycle Bin?', "「{name}」をごみ箱に移動しますか?")
+t("confirm.trash_many", "Move {count} items to the Recycle Bin?", "{count} 個の項目をごみ箱に移動しますか?")
+t("confirm.delete_one", 'Permanently delete "{name}"?', "「{name}」を完全に削除しますか?")
+t("confirm.delete_many", "Permanently delete {count} items?", "{count} 個の項目を完全に削除しますか?")
+t("confirm.irreversible", "This cannot be undone.", "この操作は元に戻せません。")
+t("common.ok", "OK", "OK")
+t("common.cancel", "Cancel", "キャンセル")
+t("error.name_empty", "Please enter a name", "名前を入力してください")
+t("error.name_invalid", "This name cannot be used", "この名前は使用できません")
+t("error.name_chars", 'A file name can\'t contain any of: \\ / : * ? " < > |', 'ファイル名に次の文字は使えません: \\ / : * ? " < > |')
+t("error.name_trailing", "A name can't end with a period or a space", "名前の末尾にピリオドや空白は使えません")
+t("error.into_itself", "A folder can't be copied or moved into itself", "フォルダーをそれ自身の中にコピー/移動することはできません")
+t("error.symlink_skipped", "Skipped symbolic link", "シンボリックリンクはスキップしました")
+t("error.path_not_found", "Path not found: {path}", "パスが見つかりません: {path}")
+t("error.exists", '"{name}" already exists', "「{name}」は既に存在します")
+t("error.rename", "Could not rename: {error}", "名前を変更できませんでした: {error}")
+t("error.create_folder", "Could not create folder: {error}", "フォルダーを作成できませんでした: {error}")
+t("error.open", "Could not open: {error}", "開けませんでした: {error}")
+t("scheme.dark", "Dark", "ダーク")
+t("scheme.light", "Light", "ライト")
+
+cats = {
+    "quick": ("Quick", "クイック"),
+    "folder": ("Folder", "フォルダー"),
+    "view": ("View", "表示"),
+    "sort": ("Sort", "並べ替え"),
+    "inspector": ("Inspector", "インスペクター"),
+    "panels": ("Panels", "パネル"),
+    "tabs": ("Tabs", "タブ"),
+    "goto": ("Go To", "移動"),
+    "misc": ("Misc", "その他"),
+    "options": ("Options", "オプション"),
+    "scroll": ("Scroll", "スクロール"),
+}
+for k, (en, ja) in cats.items():
+    t(f"cat.{k}", en, ja)
+
+opts = {
+    "language": ("Language", "言語", "Language of the user interface. Add languages by placing JSON files in the language files folder.", "画面の表示言語。言語ファイルのフォルダーに JSON を置くと言語を追加できます。"),
+    "font_size": ("Font Size", "フォント サイズ", "Determines the scale of the whole UI.", "UI 全体の大きさを決めます。"),
+    "inspector_font_size": ("Inspector Font Size", "インスペクターのフォント サイズ", "Font size used to display text contents in the inspector.", "インスペクターでテキストを表示するときの文字サイズ。"),
+    "spacing": ("Spacing", "行間", "Defines the space between items in a list.", "一覧の項目どうしの間隔。"),
+    "round_corners": ("Round Corners", "角を丸くする", "Applies rounding to the corners of popups, buttons and selections.", "ポップアップ、ボタン、選択範囲の角を丸くします。"),
+    "follow_system": ("System Light / Dark Scheme", "システムのライト/ダークに従う", "Automatically adapt between light and dark color schemes based on system settings.", "システム設定に合わせてライト/ダークを自動で切り替えます。"),
+    "color_scheme": ("Color Scheme", "配色", "Applies a color palette to all UI elements.", "すべての UI 要素に適用する配色。"),
+    "alternating_rows": ("Alternating Row Colors", "行の背景を交互に変える", "Applies alternating row colors to improve readability.", "読みやすさのため、行の背景色を交互に変えます。"),
+    "inactive_dim": ("Inactive Panel Contents Opacity", "非アクティブなパネルの暗さ", "Dims inactive panel contents to make the active panel stand out.", "アクティブなパネルが目立つよう、他のパネルの内容を暗くします。"),
+    "show_extensions": ("Show File Extension", "拡張子を表示", "Toggle the visibility of file extensions.", "ファイルの拡張子を表示します。"),
+    "show_hidden": ("Show Hidden Files", "隠しファイルを表示", "Toggle the visibility of hidden files.", "隠しファイルを表示します。"),
+    "show_system": ("Show System Files", "システム ファイルを表示", "Toggle the visibility of protected system files.", "保護されたシステム ファイルを表示します。"),
+    "breadcrumbs": ("Display Path Breadcrumbs", "パンくずに履歴を表示", "Show previously visited subfolders in the address bar.", "以前に開いたサブフォルダーをアドレスバーに薄く表示します。"),
+    "folder_sizes": ("Calculate Folder Sizes", "フォルダー サイズを計算", "Calculates folder sizes on local disks by scanning their contents.", "ローカル ディスク上のフォルダーの中身を走査してサイズを計算します。"),
+    "selection_boxes": ("Show Selection Boxes", "選択ボックスを表示", "Toggle visibility of checkboxes when selecting multiple items.", "複数選択用のチェックボックスを表示します。"),
+    "single_click": ("Single-click To Open", "シングルクリックで開く", "Open items with a single click.", "シングルクリックで項目を開きます。"),
+    "double_click_parent": ("Double-click To Parent", "ダブルクリックで上へ", "Go to the parent folder by double clicking the background.", "何もない所をダブルクリックすると上のフォルダーへ移動します。"),
+    "char_key": ("Character Key Action", "文字キーの動作", "Determines the action when you press character keys without modifiers.", "修飾キーなしで文字キーを押したときの動作。"),
+    "new_tab": ("New Tab Show", "新しいタブの場所", "Location to open in a new tab.", "新しいタブで開く場所。"),
+    "startup": ("Load On Startup", "起動時に開く場所", "Previous session or a location to load on startup.", "起動時に前回のセッションを復元するか、指定の場所を開きます。"),
+    "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
+    "locale_folder": ("Language Files Folder", "言語ファイルのフォルダー", "Open the folder where additional <language-code>.json files can be placed.", "追加の言語ファイル (<言語コード>.json) を置くフォルダーを開きます。"),
+}
+for k, (en, ja, den, dja) in opts.items():
+    t(f"opt.{k}", en, ja)
+    t(f"opt.{k}.desc", den, dja)
+t("opt.language_auto", "Automatic (system)", "自動 (システムの言語)")
+t("opt.char_key.filter", "Type In Filter", "フィルターに入力")
+t("opt.char_key.jump", "Jump To Name", "名前へジャンプ")
+t("opt.char_key.ignore", "Do Nothing", "何もしない")
+t("opt.location.current", "Current", "現在のフォルダー")
+t("opt.location.home", "Home", "ホーム")
+t("opt.location.last_session", "Last Session", "前回のセッション")
+t("opt.open", "Open", "開く")
+
+C = {
+    "toggle_subfolders": ("Toggle Subfolders", "サブフォルダーを含める", "Include files and folders from subfolders in the current listing.", "サブフォルダー内のファイルとフォルダーも一覧に含めます。"),
+    "toggle_inspector": ("Toggle Inspector", "インスペクターの切り替え", "Toggle inspector in the currently active panel.", "アクティブなパネルのインスペクターを開閉します。"),
+    "split_right": ("Split Right", "右に分割", "Split current panel to the right.", "現在のパネルを右に分割します。"),
+    "split_bottom": ("Split Bottom", "下に分割", "Split current panel to the bottom.", "現在のパネルを下に分割します。"),
+    "new_tab": ("Open New Tab", "新しいタブを開く", "Open a new tab based on the New Tab Show setting.", "「新しいタブの場所」の設定に従って新しいタブを開きます。"),
+    "close_tab": ("Close Tab", "タブを閉じる", "Close the current tab. If it is the only tab in the panel, this will close the panel.", "現在のタブを閉じます。パネル内の唯一のタブならパネルを閉じます。"),
+    "options": ("Options", "オプション", "Open the options to adjust settings of this program.", "このプログラムの設定を変更します。"),
+    "open_file_explorer": ("Open File Explorer", "エクスプローラーで開く", "Open the OS file explorer on the current path.", "現在の場所を Windows のエクスプローラーで開きます。"),
+    "open_console": ("Open Console", "コンソールを開く", "Open a console on the current path.", "現在の場所でコンソールを開きます。"),
+    "toggle_extensions": ("Toggle File Extension", "拡張子の表示切り替え", "Toggle the visibility of file extensions.", "ファイルの拡張子の表示を切り替えます。"),
+    "toggle_hidden": ("Toggle Hidden Files", "隠しファイルの表示切り替え", "Toggle the visibility of hidden files.", "隠しファイルの表示を切り替えます。"),
+    "toggle_system": ("Toggle System Files", "システム ファイルの表示切り替え", "Toggle the visibility of system files.", "システム ファイルの表示を切り替えます。"),
+    "activate": ("Activate", "開く", "Open selected files or folders. Multiple folders open in separate tabs.", "選択したファイルやフォルダーを開きます。複数のフォルダーは別々のタブで開きます。"),
+    "toggle_cursor_selection": ("Toggle File Cursor Selection", "カーソル位置の選択を切り替え", "Toggle selection of the item at the cursor without affecting other selections.", "他の選択はそのままに、カーソル位置の項目の選択を切り替えます。"),
+    "open_in_new_tab": ("Open In New Tab", "新しいタブで開く", "Open selected folders in new tabs. For files, opens containing folders.", "選択したフォルダーを新しいタブで開きます。ファイルの場合は親フォルダーを開きます。"),
+    "open_in_right_split": ("Open In Right Split", "右に分割して開く", "Open selected folders in new panels to the right.", "選択したフォルダーを右側の新しいパネルで開きます。"),
+    "open_in_bottom_split": ("Open In Bottom Split", "下に分割して開く", "Open selected folders in new panels to the bottom.", "選択したフォルダーを下側の新しいパネルで開きます。"),
+    "open_in_new_window": ("Open In New Window", "新しいウィンドウで開く", "Open selected folders in new windows.", "選択したフォルダーを新しいウィンドウで開きます。"),
+    "tree_open": ("Open In Tree", "ツリーで展開", "Expand selected folders in the tree.", "選択したフォルダーをツリーで展開します。"),
+    "tree_close": ("Close In Tree", "ツリーで折りたたむ", "Collapse selected folders in the tree.", "選択したフォルダーをツリーで折りたたみます。"),
+    "tree_open_all": ("Open All In Tree", "ツリーですべて展開", "Expand selected folders and their subfolders in the tree.", "選択したフォルダーとそのサブフォルダーをツリーで展開します。"),
+    "folder_dropdown": ("Open Folder Dropdown", "フォルダーのドロップダウン", "Open the dropdown of subfolders.", "サブフォルダーのドロップダウンを開きます。"),
+    "types_dropdown": ("Open Types Dropdown", "種類のドロップダウン", "Open the dropdown to toggle visibility for specific file types.", "ファイルの種類ごとの表示を切り替えるドロップダウンを開きます。"),
+    "back": ("Back", "戻る", "Go to the previous folder in the history.", "履歴の前のフォルダーに戻ります。"),
+    "forward": ("Forward", "進む", "Go to the next folder in the history.", "履歴の次のフォルダーに進みます。"),
+    "up": ("Up To Folder", "上のフォルダーへ", "Open the parent of the current folder.", "現在のフォルダーの親を開きます。"),
+    "address_bar": ("Open Address Bar", "アドレスバーを編集", "Edit the current path.", "現在のパスを編集します。"),
+    "properties": ("Inspect", "プロパティ", "Open the system properties window for the selected items.", "選択した項目のプロパティを表示します。"),
+    "context_menu": ("Open Context Menu", "コンテキスト メニューを開く", "Open the system context menu for the selected items.", "選択した項目のシステム コンテキスト メニューを開きます。"),
+    "copy": ("Copy", "コピー", "Copy selected items to the clipboard.", "選択した項目をクリップボードにコピーします。"),
+    "cut": ("Cut", "切り取り", "Cut selected items to the clipboard.", "選択した項目を切り取ります。"),
+    "paste": ("Paste", "貼り付け", "Paste files from the system clipboard into the current folder.", "クリップボードのファイルを現在のフォルダーに貼り付けます。"),
+    "delete": ("Delete", "削除", "Move selected items to the Recycle Bin.", "選択した項目をごみ箱に移動します。"),
+    "delete_permanently": ("Delete Permanently", "完全に削除", "Delete selected items without using the Recycle Bin.", "ごみ箱を使わずに選択した項目を削除します。"),
+    "rename": ("Rename", "名前の変更", "Rename the item under the cursor.", "カーソル位置の項目の名前を変更します。"),
+    "new_folder": ("New Folder", "新しいフォルダー", "Create a new folder in the current folder.", "現在のフォルダーに新しいフォルダーを作成します。"),
+    "select_all": ("Select All", "すべて選択", "Select every item in the listing.", "一覧のすべての項目を選択します。"),
+    "copy_path": ("Copy Path", "パスのコピー", "Copy the paths of selected items as text.", "選択した項目のパスを文字列としてコピーします。"),
+    "toggle_bookmark": ("Toggle Bookmark", "ブックマークの切り替え", "Add or remove the current folder from bookmarks.", "現在のフォルダーをブックマークに追加/削除します。"),
+    "refresh": ("Refresh", "最新の情報に更新", "Reload all listings.", "すべての一覧を読み込み直します。"),
+    "view_details": ("View Details", "詳細表示", "Display files with detailed information and metadata.", "ファイルを詳細情報付きで表示します。"),
+    "view_tree": ("View Tree", "ツリー表示", "Display files in a hierarchical view with expandable folders.", "フォルダーを展開できる階層表示にします。"),
+    "view_list": ("View List", "一覧表示", "Display files in compact columns for quick scanning.", "ファイルを詰めた段組みで表示します。"),
+    "view_medium_icons": ("View Medium Icons", "中アイコン表示", "Display files as medium sized icons.", "中くらいのアイコンで表示します。"),
+    "view_large_icons": ("View Large Icons", "大アイコン表示", "Show files as large icons for easier recognition.", "大きいアイコンで表示します。"),
+    "view_xl_icons": ("View XL Icons", "特大アイコン表示", "Show files with extra large icons.", "特大のアイコンで表示します。"),
+    "zoom_in": ("Zoom In Content", "拡大", "Increase size of file icons in the current listing.", "一覧のアイコンを大きくします。"),
+    "zoom_out": ("Zoom Out Content", "縮小", "Decrease size of file icons in the current listing.", "一覧のアイコンを小さくします。"),
+    "sort_name": ("Sort By Name", "名前で並べ替え", "Sort contents by name, treating digits as numbers.", "名前で並べ替えます (数字は数値として比較)。"),
+    "sort_type": ("Sort By Type", "種類で並べ替え", "Sort contents by file type.", "ファイルの種類で並べ替えます。"),
+    "sort_modified": ("Sort By Date Modified", "更新日時で並べ替え", "Sort contents by last modified date.", "更新日時で並べ替えます。"),
+    "sort_size": ("Sort By Size", "サイズで並べ替え", "Sort contents by size.", "サイズで並べ替えます。"),
+    "sort_reverse": ("Reverse Sort Order", "並び順を反転", "Switch between ascending and descending order.", "昇順と降順を切り替えます。"),
+    "toggle_inspector_layout": ("Toggle Inspector Layout", "インスペクターの配置切り替え", "Toggle inspector layout between horizontal and vertical.", "インスペクターの配置を右/下で切り替えます。"),
+    "next_panel": ("Select Next Panel", "次のパネル", "Select the next panel.", "次のパネルを選択します。"),
+    "prev_panel": ("Select Previous Panel", "前のパネル", "Select the previous panel.", "前のパネルを選択します。"),
+    "panel_left": ("Select Left Panel", "左のパネル", "Select the panel to the left.", "左のパネルを選択します。"),
+    "panel_right": ("Select Right Panel", "右のパネル", "Select the panel to the right.", "右のパネルを選択します。"),
+    "panel_above": ("Select Panel Above", "上のパネル", "Select the panel above.", "上のパネルを選択します。"),
+    "panel_below": ("Select Panel Below", "下のパネル", "Select the panel below.", "下のパネルを選択します。"),
+    "close_panel": ("Close Panel", "パネルを閉じる", "Close the current panel.", "現在のパネルを閉じます。"),
+    "next_tab": ("Select Next Tab", "次のタブ", "Select the next tab.", "次のタブを選択します。"),
+    "prev_tab": ("Select Previous Tab", "前のタブ", "Select the previous tab.", "前のタブを選択します。"),
+    "shift_tab_left": ("Shift Tab Left", "タブを左へ移動", "Move the current tab to the left.", "現在のタブを左へ移動します。"),
+    "shift_tab_right": ("Shift Tab Right", "タブを右へ移動", "Move the current tab to the right.", "現在のタブを右へ移動します。"),
+    "tab_menu": ("Tab Menu", "タブ メニュー", "Open the menu for the selected tab.", "選択中のタブのメニューを開きます。"),
+    "duplicate_tab": ("Duplicate Tab", "タブを複製", "Duplicate the current tab in the same folder.", "現在のタブを同じフォルダーで複製します。"),
+    "duplicate_tab_new_window": ("Duplicate Tab To New Window", "タブを新しいウィンドウに複製", "Open the current folder in a new window.", "現在のフォルダーを新しいウィンドウで開きます。"),
+    "close_other_tabs": ("Close Other Tabs", "他のタブを閉じる", "Close every other tab in the panel.", "パネル内の他のタブをすべて閉じます。"),
+    "close_left_tabs": ("Close Left Tabs", "左のタブを閉じる", "Close tabs to the left of the current one.", "現在のタブより左のタブを閉じます。"),
+    "close_right_tabs": ("Close Right Tabs", "右のタブを閉じる", "Close tabs to the right of the current one.", "現在のタブより右のタブを閉じます。"),
+    "close_all_tabs": ("Close All Tabs", "すべてのタブを閉じる", "Close every tab in the panel.", "パネル内のすべてのタブを閉じます。"),
+    "goto": ("GoTo", "移動", "Open or expand a folder by name or path.", "名前やパスでフォルダーを開きます。"),
+    "commands": ("Commands", "コマンド", "Search and run commands.", "コマンドを検索して実行します。"),
+    "close_window": ("Close Window", "ウィンドウを閉じる", "Close the currently opened window.", "現在のウィンドウを閉じます。"),
+    "minimize_window": ("Minimize Window", "ウィンドウを最小化", "Minimize the currently opened window.", "現在のウィンドウを最小化します。"),
+    "toggle_fullscreen": ("Toggle Fullscreen", "全画面表示の切り替え", "Toggle fullscreen mode.", "全画面表示を切り替えます。"),
+    "toggle_quick_access": ("Toggle Quick Access", "クイック アクセスの切り替え", "Toggle the Quick Access sidebar.", "クイック アクセスのサイドバーを開閉します。"),
+    "open_config_folder": ("Open Config Folder", "設定フォルダーを開く", "Open the folder with options and language files.", "設定と言語ファイルのフォルダーを開きます。"),
+    "reset_font_size": ("Reset Font Size", "フォント サイズをリセット", "Reset the main font size and restore the original UI scale.", "フォント サイズを既定に戻します。"),
+    "font_size_up": ("Increase Font Size", "フォントを大きく", "Increase the main font size.", "フォント サイズを大きくします。"),
+    "font_size_down": ("Decrease Font Size", "フォントを小さく", "Decrease the main font size.", "フォント サイズを小さくします。"),
+    "scroll_select_up": ("Scroll Select Up", "1 ページ上を選択", "Scroll up by a page and select an item.", "1 ページ上にスクロールして項目を選択します。"),
+    "scroll_select_down": ("Scroll Select Down", "1 ページ下を選択", "Scroll down by a page and select an item.", "1 ページ下にスクロールして項目を選択します。"),
+    "select_first": ("Select First", "先頭を選択", "Select the first item.", "先頭の項目を選択します。"),
+    "select_last": ("Select Last", "末尾を選択", "Select the last item.", "末尾の項目を選択します。"),
+}
+for n in range(1, 9):
+    C[f"select_tab_{n}"] = (f"Select Tab {n}", f"{n} 番目のタブ", f"Select the tab #{n} if it exists.", f"{n} 番目のタブがあれば選択します。")
+for k, (en, ja, den, dja) in C.items():
+    t(f"cmd.{k}", en, ja)
+    t(f"cmd.{k}.desc", den, dja)
+
+for lang, idx in (("en", 0), ("ja", 1)):
+    data = {k: v[idx] for k, v in T.items()}
+    with open(f"locales/{lang}.json", "w", encoding="utf-8", newline="\n") as f:
+        json.dump(data, f, ensure_ascii=False, indent=2)
+        f.write("\n")
+print(len(T), "keys")
