@@ -163,6 +163,7 @@ impl App {
             center_x: screen.center().x,
             round: self.opts.round_corners,
             title: None,
+            anchor: None,
         }
     }
 
@@ -191,7 +192,7 @@ impl App {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
             Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
             Popup::Options { st } => self.options_palette(ctx, st),
-            Popup::Context { st, menu, stack, paths } => self.context_palette(ctx, st, menu, stack, paths),
+            Popup::Context { st, menu, stack, paths, anchor, icons } => self.context_palette(ctx, st, menu, stack, paths, anchor, icons),
             other => self.dropdown_popup(ctx, other),
         };
         if self.popup.is_none() {
@@ -577,6 +578,8 @@ impl App {
         menu: crate::shell::ShellMenu,
         mut stack: Vec<usize>,
         paths: Vec<PathBuf>,
+        anchor: Pos2,
+        icons: std::collections::HashMap<Vec<usize>, egui::TextureHandle>,
     ) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
         let mut level: &Vec<MenuItem> = &menu.items;
@@ -589,17 +592,19 @@ impl App {
         }
         let mut rows = Vec::new();
         let mut targets: Vec<(Vec<usize>, bool)> = Vec::new();
+        let icon_of = |path: &Vec<usize>| icons.get(path).map(|t| RowIcon::Tex(t.id())).unwrap_or(RowIcon::None);
         if q.is_empty() {
             for (i, it) in level.iter().enumerate() {
+                let mut p = stack.clone();
+                p.push(i);
                 rows.push(PRow {
                     separator: it.separator,
                     title: it.text.clone(),
                     enabled: it.enabled,
                     submenu: !it.submenu.is_empty(),
+                    icon: icon_of(&p),
                     ..Default::default()
                 });
-                let mut p = stack.clone();
-                p.push(i);
                 targets.push((p, !it.submenu.is_empty()));
             }
         } else {
@@ -627,8 +632,19 @@ impl App {
                 }
             }
             walk(&menu.items, &mut Vec::new(), "", &q, &mut rows, &mut targets);
+            for (r, (p, _)) in rows.iter_mut().zip(&targets) {
+                r.icon = icon_of(p);
+            }
         }
-        let mut spec = self.spec("context", tr("palette.context"), self.basic_footer(), true);
+        // A compact menu at the pointer, as wide as its longest item.
+        let font = FontId::proportional(12.0);
+        let longest = rows
+            .iter()
+            .map(|r| ctx.fonts(|f| f.layout_no_wrap(r.title.clone(), font.clone(), Color32::WHITE).size().x) + if r.trail.is_some() { 90.0 } else { 0.0 })
+            .fold(0.0, f32::max);
+        let mut spec = self.spec("context", tr("palette.context"), Vec::new(), true);
+        spec.width = (longest + 80.0).clamp(260.0, 460.0);
+        spec.anchor = Some(anchor);
         if !crumbs.is_empty() {
             spec.title = Some(crumbs.join(" › "));
         }
@@ -664,7 +680,7 @@ impl App {
             }
             if let Some(it) = item {
                 if !it.enabled {
-                    return Some(Popup::Context { st, menu, stack, paths });
+                    return Some(Popup::Context { st, menu, stack, paths, anchor, icons });
                 }
                 match it.verb.as_str() {
                     "rename" => self.exec(Cmd::Rename),
@@ -685,7 +701,7 @@ impl App {
             }
             return None;
         }
-        Some(Popup::Context { st, menu, stack, paths })
+        Some(Popup::Context { st, menu, stack, paths, anchor, icons })
     }
 
     // ------------------------------------------------------------ dropdowns
@@ -1054,8 +1070,106 @@ impl App {
                     DResult::None => Some(Popup::ViewMenu { panel, pos, sel }),
                 }
             }
+            Popup::FolderOrder { panel, pos, mut sel } => {
+                let current = self.panel(panel).map(|p| p.tab().folder_order);
+                let items: Vec<DItem> = crate::tab::FolderOrder::ALL
+                    .iter()
+                    .map(|o| DItem::new(tr(o.label_key())).check(Some(*o) == current))
+                    .collect();
+                let y = pos.y - items.len() as f32 * (self.font_px() + 14.0) - 18.0;
+                match self.dropdown(ctx, "folderorder", Pos2::new(pos.x, y), &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(p) = self.panel_mut(panel) {
+                            p.tab_mut().set_folder_order(crate::tab::FolderOrder::ALL[i]);
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::FolderOrder { panel, pos, sel }),
+                }
+            }
+            Popup::Zoom { panel, pos } => {
+                if self.zoom_slider(ctx, panel, pos) {
+                    Some(Popup::Zoom { panel, pos })
+                } else {
+                    None
+                }
+            }
             other => Some(other),
         }
+    }
+
+    /// Slider that runs seamlessly from details to extra large icons.
+    /// Returns false when the popup should close.
+    fn zoom_slider(&mut self, ctx: &Context, panel: u64, anchor: Pos2) -> bool {
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::NONE, Key::Enter)) {
+            return false;
+        }
+        let Some((zoom, view)) = self.panel(panel).map(|pn| (pn.tab().zoom, pn.tab().view)) else {
+            return false;
+        };
+        let step = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+            5
+        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
+            -5
+        } else {
+            0
+        };
+        let mut new_zoom: Option<u32> = (step != 0).then(|| (zoom as i32 + step).clamp(0, 100) as u32);
+        let width = 340.0;
+        let height = 74.0;
+        let pos = Pos2::new((anchor.x - width).max(4.0), anchor.y - height - 8.0);
+        let font = FontId::proportional(self.font_px() * 0.92);
+        let area = egui::Area::new(egui::Id::new("zoom_slider"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(round, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(12.0)
+                    .show(ui, |ui| {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width - 24.0, height - 24.0), Sense::click_and_drag());
+                        let track = Rect::from_min_max(Pos2::new(r.left() + 8.0, r.top() + 10.0), Pos2::new(r.right() - 8.0, r.top() + 14.0));
+                        ui.painter().rect_filled(track, egui::CornerRadius::same(2), p.control);
+                        let fx = track.left() + track.width() * zoom as f32 / 100.0;
+                        ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(fx, track.bottom())), egui::CornerRadius::same(2), p.accent);
+                        ui.painter().circle_filled(Pos2::new(fx, track.center().y), 8.0, p.accent);
+                        let labels = [
+                            (0u32, ViewMode::Details),
+                            (20, ViewMode::List),
+                            (40, ViewMode::MediumIcons),
+                            (60, ViewMode::LargeIcons),
+                            (80, ViewMode::XlIcons),
+                        ];
+                        for (z, v) in labels {
+                            let x = track.left() + track.width() * z as f32 / 100.0;
+                            ui.painter().vline(x, (track.bottom() + 3.0)..=(track.bottom() + 8.0), Stroke::new(1.0_f32, p.text_dim));
+                            let color = if v == view { p.text } else { p.text_dim };
+                            ui.painter().text(Pos2::new(x, track.bottom() + 12.0), Align2::LEFT_TOP, tr(v.label_key()), font.clone(), color);
+                        }
+                        if resp.dragged() || resp.clicked() {
+                            if let Some(pt) = resp.interact_pointer_pos() {
+                                let f = ((pt.x - track.left()) / track.width()).clamp(0.0, 1.0);
+                                new_zoom = Some((f * 100.0).round() as u32);
+                            }
+                        }
+                        if let Some(delta) = resp.hover_pos().map(|_| ui.input(|i| i.raw_scroll_delta.y)).filter(|d| *d != 0.0) {
+                            new_zoom = Some((zoom as f32 + delta.signum() * 5.0).clamp(0.0, 100.0) as u32);
+                        }
+                    });
+            });
+        if let Some(z) = new_zoom {
+            if let Some(pn) = self.panel_mut(panel) {
+                pn.tab_mut().set_zoom(z);
+            }
+        }
+        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pt| !area.response.rect.contains(pt));
+        !outside
     }
 
     // ------------------------------------------------------------ dialogs

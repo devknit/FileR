@@ -65,7 +65,14 @@ pub enum Popup {
     Commands { st: PaletteState, open_cat: Option<commands::Cat> },
     GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
     Options { st: PaletteState },
-    Context { st: PaletteState, menu: ShellMenu, stack: Vec<usize>, paths: Vec<PathBuf> },
+    Context {
+        st: PaletteState,
+        menu: ShellMenu,
+        stack: Vec<usize>,
+        paths: Vec<PathBuf>,
+        anchor: Pos2,
+        icons: HashMap<Vec<usize>, egui::TextureHandle>,
+    },
     Hamburger { pos: Pos2, sel: usize },
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
     Folder { panel: u64, dir: PathBuf, pos: Pos2, sel: usize, items: Vec<PathBuf> },
@@ -75,6 +82,8 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
+    FolderOrder { panel: u64, pos: Pos2, sel: usize },
+    Zoom { panel: u64, pos: Pos2 },
 }
 
 /// Deferred UI requests, applied after drawing.
@@ -99,6 +108,7 @@ pub enum Act {
     RemoveBookmark(PathBuf),
     ToggleExpand(u64, PathBuf),
     SubmitAddress(u64, String),
+    DropTab { from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool },
 }
 
 pub struct Confirm {
@@ -139,6 +149,8 @@ pub struct App {
     insert_key_down: bool,
     apps_key_down: bool,
     pub popup_kind: Option<std::mem::Discriminant<Popup>>,
+    /// Tab strip geometry of each panel from the last frame: (first tab x, tab width, count).
+    pub strips: HashMap<u64, (f32, f32, usize)>,
     pub popup_age: u8,
     last_paste: Instant,
     applied: (String, f32, bool),
@@ -242,6 +254,7 @@ impl App {
             insert_key_down: false,
             apps_key_down: false,
             popup_kind: None,
+            strips: HashMap::new(),
             popup_age: 0,
             last_paste: Instant::now(),
             applied: (lang, font, dark),
@@ -792,7 +805,14 @@ impl App {
             Cmd::ViewXlIcons => self.tab_mut().set_view(ViewMode::XlIcons),
             Cmd::ZoomIn | Cmd::ZoomOut => {
                 let t = self.tab_mut();
-                t.zoom = if cmd == Cmd::ZoomIn { (t.zoom + 5).min(100) } else { t.zoom.saturating_sub(5) };
+                let z = if cmd == Cmd::ZoomIn { t.zoom + 5 } else { t.zoom.saturating_sub(5) };
+                t.set_zoom(z);
+            }
+            Cmd::CycleFoldersOrder => {
+                let t = self.tab_mut();
+                let next = t.folder_order.next();
+                t.set_folder_order(next);
+                self.toast(tr(next.label_key()), false);
             }
             Cmd::SortName => self.sort_by(SortKey::Name),
             Cmd::SortType => self.sort_by(SortKey::Type),
@@ -1017,6 +1037,63 @@ impl App {
         }
     }
 
+    /// Moves (or copies) a dragged tab into a strip, a panel, or a new split.
+    pub fn drop_tab(&mut self, from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool) {
+        use crate::tab::TabZone;
+        let Some(src) = self.panel(from) else { return };
+        if index >= src.tabs.len() || self.panel(to).is_none() {
+            return;
+        }
+        let splitting = !matches!(zone, TabZone::Strip(_) | TabZone::Center);
+        let only_tab = src.tabs.len() == 1;
+        if from == to && only_tab && !copy {
+            return; // nothing would change (or the panel would split with itself)
+        }
+        if from == to && zone == TabZone::Center && !copy {
+            return;
+        }
+        let tab = if copy {
+            src.tabs[index].duplicate()
+        } else {
+            let p = self.panel_mut(from).unwrap();
+            let t = p.tabs.remove(index);
+            if p.active > index || p.active >= p.tabs.len() {
+                p.active = p.active.saturating_sub(1);
+            }
+            t
+        };
+        let mut target_index = None;
+        if splitting {
+            let (vertical, new_first) = match zone {
+                TabZone::Left => (false, true),
+                TabZone::Right => (false, false),
+                TabZone::Top => (true, true),
+                _ => (true, false),
+            };
+            let panel = Panel::new(tab);
+            let new_id = panel.id;
+            self.panels.push(panel);
+            self.root.split_side(to, new_id, vertical, new_first);
+            self.active_panel = new_id;
+        } else if let Some(p) = self.panel_mut(to) {
+            let at = match zone {
+                TabZone::Strip(i) => {
+                    let i = if from == to && !copy && i > index { i - 1 } else { i };
+                    i.min(p.tabs.len())
+                }
+                _ => p.tabs.len(),
+            };
+            p.tabs.insert(at, tab);
+            p.active = at;
+            target_index = Some(at);
+            self.active_panel = to;
+        }
+        let _ = target_index;
+        if !copy && self.panel(from).is_some_and(|p| p.tabs.is_empty()) {
+            self.close_panel(from);
+        }
+    }
+
     pub fn toggle_bookmark(&mut self, p: PathBuf) {
         if p.as_os_str().is_empty() {
             return;
@@ -1138,9 +1215,28 @@ impl App {
         } else {
             ShellMenu::for_items(self.hwnd, &paths)
         };
+        // Open at the pointer when it is over the panel, else near its top left.
+        let rect = self.panel_rect(panel);
+        let anchor = self
+            .ctx
+            .input(|i| i.pointer.hover_pos())
+            .filter(|p| rect.contains(*p))
+            .unwrap_or(rect.left_top() + egui::vec2(160.0, TITLE_H + TOOLBAR_H + HEADER_H + 20.0));
         match menu {
             Ok(menu) => {
-                self.popup = Some(Popup::Context { st: PaletteState::default(), menu, stack: Vec::new(), paths });
+                let mut icons = HashMap::new();
+                fn walk(ctx: &Context, items: &[crate::shell::MenuItem], path: &mut Vec<usize>, out: &mut HashMap<Vec<usize>, egui::TextureHandle>) {
+                    for (i, it) in items.iter().enumerate() {
+                        path.push(i);
+                        if let Some(img) = &it.icon {
+                            out.insert(path.clone(), crate::icons::texture(ctx, &format!("menu-{path:?}"), img));
+                        }
+                        walk(ctx, &it.submenu, path, out);
+                        path.pop();
+                    }
+                }
+                walk(&self.ctx, &menu.items, &mut Vec::new(), &mut icons);
+                self.popup = Some(Popup::Context { st: PaletteState::default(), menu, stack: Vec::new(), paths, anchor, icons });
             }
             Err(e) => self.toast(e.message().to_string(), true),
         }
@@ -1210,6 +1306,7 @@ impl App {
                         }
                     }
                 }
+                Act::DropTab { from, index, to, zone, copy } => self.drop_tab(from, index, to, zone, copy),
                 Act::SubmitAddress(id, text) => {
                     self.active_panel = id;
                     let p = fsutil::expand_path(&text);

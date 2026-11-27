@@ -83,18 +83,26 @@ impl Node {
 
     /// Replaces leaf `id` by a split containing it and `new_id`.
     pub fn split(&mut self, id: u64, new_id: u64, vertical: bool) -> bool {
+        self.split_side(id, new_id, vertical, false)
+    }
+
+    /// Like `split`; `new_first` puts the new leaf left of / above `id`.
+    pub fn split_side(&mut self, id: u64, new_id: u64, vertical: bool, new_first: bool) -> bool {
         match self {
             Node::Leaf(l) if *l == id => {
+                let (a, b) = if new_first { (new_id, id) } else { (id, new_id) };
                 *self = Node::Split {
                     vertical,
                     ratio: 0.5,
-                    a: Box::new(Node::Leaf(id)),
-                    b: Box::new(Node::Leaf(new_id)),
+                    a: Box::new(Node::Leaf(a)),
+                    b: Box::new(Node::Leaf(b)),
                 };
                 true
             }
             Node::Leaf(_) => false,
-            Node::Split { a, b, .. } => a.split(id, new_id, vertical) || b.split(id, new_id, vertical),
+            Node::Split { a, b, .. } => {
+                a.split_side(id, new_id, vertical, new_first) || b.split_side(id, new_id, vertical, new_first)
+            }
         }
     }
 

@@ -23,7 +23,19 @@ impl ViewMode {
             ViewMode::List => 20,
             ViewMode::MediumIcons => 40,
             ViewMode::LargeIcons => 65,
-            ViewMode::XlIcons => 90,
+            ViewMode::XlIcons => 85,
+        }
+    }
+
+    /// The zoom slider runs seamlessly from details to extra large icons;
+    /// each view owns a range of it. The tree view keeps its own layout.
+    pub fn for_zoom(zoom: u32) -> ViewMode {
+        match zoom {
+            0..=19 => ViewMode::Details,
+            20..=39 => ViewMode::List,
+            40..=59 => ViewMode::MediumIcons,
+            60..=79 => ViewMode::LargeIcons,
+            _ => ViewMode::XlIcons,
         }
     }
 

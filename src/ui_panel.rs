@@ -292,7 +292,8 @@ impl App {
         let zoom_delta = ui.input(|i| i.zoom_delta());
         if zoom_delta != 1.0 && ui.rect_contains_pointer(area) {
             let t = self.panels[pi].tab_mut();
-            t.zoom = if zoom_delta > 1.0 { (t.zoom + 5).min(100) } else { t.zoom.saturating_sub(5) };
+            let z = if zoom_delta > 1.0 { t.zoom + 5 } else { t.zoom.saturating_sub(5) };
+            t.set_zoom(z);
         }
 
         let App { panels, icons, stats, acts, opts, cut_set, col_w, pal, .. } = self;
@@ -450,9 +451,16 @@ impl App {
         x += galley(&files) + 10.0;
         let ff = Rect::from_min_size(Pos2::new(x, cl.top() + 1.0), Vec2::new(28.0, cl.height() - 2.0));
         let ffr = ui.interact(ff, ui.id().with(("ff", id)), Sense::click());
-        paint_icon_button(ui, &p, ff, &ffr, glyph::SORT, true, false, round);
-        if ffr.on_hover_text(tr("cmd.sort_reverse")).clicked() {
-            self.acts.push(Act::Cmd(Cmd::SortReverse));
+        let order = self.panels[pi].tab().folder_order;
+        paint_icon_button(ui, &p, ff, &ffr, glyph::FOLDER, true, false, round);
+        let mark = match order {
+            crate::tab::FolderOrder::FoldersFirst => glyph::UP,
+            crate::tab::FolderOrder::FilesFirst => '\u{E74B}',
+            crate::tab::FolderOrder::Mixed => glyph::SORT,
+        };
+        paint_glyph(ui, ff.right_bottom() + Vec2::new(-7.0, -8.0), mark, 8.0, p.accent);
+        if ffr.on_hover_text(tr(order.label_key())).clicked() {
+            self.acts.push(Act::Popup(Popup::FolderOrder { panel: id, pos: ff.left_top(), sel: 0 }));
         }
         x += 34.0;
         ui.painter().vline(x - 3.0, cl.y_range().shrink(5.0), Stroke::new(1.0_f32, p.border));
@@ -467,12 +475,30 @@ impl App {
             self.acts.push(Act::Popup(Popup::ViewMenu { panel: id, pos: vr.left_top(), sel: 0 }));
         }
         let zr = Rect::from_min_max(Pos2::new(cl.right() - 44.0, cl.top() + 2.0), cl.max - Vec2::new(3.0, 2.0));
-        let zresp = ui.interact(zr, ui.id().with(("zoom", id)), Sense::click());
+        let zresp = ui.interact(zr, ui.id().with(("zoom", id)), Sense::click_and_drag());
         ui.painter().rect_filled(zr, widgets::radius(round, 4), if zoom > 0 { p.accent } else { p.control });
         ui.painter().text(zr.center(), Align2::CENTER_CENTER, format!("{zoom}%"), font.clone(), if zoom > 0 { Color32::WHITE } else { p.text });
+        if zresp.hovered() || zresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if zresp.dragged() {
+            // Dragging the box sideways scrubs the zoom.
+            let acc_id = ui.id().with(("zoom_acc", id));
+            let acc = ui.data_mut(|d| {
+                let v = d.get_temp_mut_or(acc_id, 0.0f32);
+                *v += zresp.drag_delta().x * 0.5;
+                let whole = v.trunc();
+                *v -= whole;
+                whole
+            });
+            if acc != 0.0 {
+                let t = self.panels[pi].tab_mut();
+                let z = (t.zoom as f32 + acc).clamp(0.0, 100.0) as u32;
+                t.set_zoom(z);
+            }
+        }
         if zresp.on_hover_text(tr("bottom.zoom")).clicked() {
-            let t = self.panels[pi].tab_mut();
-            t.zoom = t.view.default_zoom();
+            self.acts.push(Act::Popup(Popup::Zoom { panel: id, pos: zr.right_top() }));
         }
 
         // Middle: selection, jobs, loading
@@ -861,10 +887,14 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
                 }
                 x += 16.0;
             }
-            let tex = cx.icons.entry_icon(&e, (icon * cx.ppp).round() as u32);
+            let px = (icon * cx.ppp).round() as u32;
+            let tex = cx.icons.entry_icon(&e, px);
+            let ir = Rect::from_center_size(Pos2::new(x + icon / 2.0, r.center().y), Vec2::splat(icon));
             if let Some(t) = tex {
-                let ir = Rect::from_center_size(Pos2::new(x + icon / 2.0, r.center().y), Vec2::splat(icon));
                 ui.painter().image(t, ir, UV, if faded { Color32::from_white_alpha(130) } else { Color32::WHITE });
+            }
+            if let Some(o) = cx.icons.overlay(&e, px) {
+                ui.painter().image(o, ir, UV, Color32::WHITE);
             }
             x += icon + 8.0;
             let name_r = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(cols.name.1 - 6.0, r.bottom()));
@@ -964,8 +994,13 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 if tab.cursor == Some(i) && !selected && cx.active {
                     ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
                 }
-                if let Some(t) = cx.icons.entry_icon(&e, (icon * cx.ppp).round() as u32) {
-                    ui.painter().image(t, Rect::from_center_size(Pos2::new(r.left() + 6.0 + icon / 2.0, r.center().y), Vec2::splat(icon)), UV, Color32::WHITE);
+                let px = (icon * cx.ppp).round() as u32;
+                let ir = Rect::from_center_size(Pos2::new(r.left() + 6.0 + icon / 2.0, r.center().y), Vec2::splat(icon));
+                if let Some(t) = cx.icons.entry_icon(&e, px) {
+                    ui.painter().image(t, ir, UV, Color32::WHITE);
+                }
+                if let Some(o) = cx.icons.overlay(&e, px) {
+                    ui.painter().image(o, ir, UV, Color32::WHITE);
                 }
                 let nr = Rect::from_min_max(Pos2::new(r.left() + icon + 14.0, r.top()), r.max - Vec2::new(4.0, 0.0));
                 if renaming.as_ref() == Some(&e.path) {
@@ -1040,6 +1075,9 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                         let size = Vec2::new(w as f32 * s, h as f32 * s);
                         ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, Color32::WHITE);
                     }
+                }
+                if let Some(o) = cx.icons.overlay(&e, px) {
+                    ui.painter().image(o, ir, UV, Color32::WHITE);
                 }
                 let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + cx.font_px * 2.6));
                 if renaming.as_ref() == Some(&e.path) {

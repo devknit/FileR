@@ -127,6 +127,7 @@ pub enum Cmd {
     SortModified,
     SortSize,
     SortReverse,
+    CycleFoldersOrder,
     // Inspector
     ToggleInspectorLayout,
     // Panels
@@ -237,6 +238,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::SortModified, "sort_modified", Sort, []),
     c!(Cmd::SortSize, "sort_size", Sort, []),
     c!(Cmd::SortReverse, "sort_reverse", Sort, []),
+    c!(Cmd::CycleFoldersOrder, "cycle_folders_order", Sort, []),
     c!(Cmd::ToggleInspectorLayout, "toggle_inspector_layout", Inspector, ["Shift+Space"]),
     c!(Cmd::NextPanel, "next_panel", Panels, ["Tab"]),
     c!(Cmd::PrevPanel, "prev_panel", Panels, ["Shift+Tab"]),

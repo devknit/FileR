@@ -45,7 +45,68 @@ impl App {
             self.sidebar_resizer(ui, side);
         }
         self.draw_splitters(ui, &splitters);
+        self.tab_drop_targets(ui);
         self.resize_borders(ui, full);
+    }
+
+    /// While a tab is dragged: highlight where it would land and apply the
+    /// drop when the button is released.
+    fn tab_drop_targets(&mut self, ui: &mut Ui) {
+        use crate::tab::{TabDrag, TabZone};
+        let ctx = ui.ctx().clone();
+        let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(&ctx) else { return };
+        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        let p = self.pal;
+        let target = self.panel_rects.iter().find(|(_, r)| r.contains(pos)).copied();
+        let mut zone_rect = None;
+        let mut drop = None;
+        if let Some((pid, r)) = target {
+            let zone = if pos.y < r.top() + TITLE_H {
+                let (start, w, n) = self.strips.get(&pid).copied().unwrap_or((r.left(), 150.0, 0));
+                let i = (((pos.x - start) / (w + 2.0)) + 0.5).floor().clamp(0.0, n as f32) as usize;
+                let x = start + i as f32 * (w + 2.0) - 1.0;
+                zone_rect = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + TITLE_H)));
+                TabZone::Strip(i)
+            } else {
+                let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+                let fx = (pos.x - body.left()) / body.width();
+                let fy = (pos.y - body.top()) / body.height();
+                let (zone, zr) = if fx < 0.25 {
+                    (TabZone::Left, Rect::from_min_max(body.min, Pos2::new(body.center().x, body.bottom())))
+                } else if fx > 0.75 {
+                    (TabZone::Right, Rect::from_min_max(Pos2::new(body.center().x, body.top()), body.max))
+                } else if fy < 0.25 {
+                    (TabZone::Top, Rect::from_min_max(body.min, Pos2::new(body.right(), body.center().y)))
+                } else if fy > 0.75 {
+                    (TabZone::Bottom, Rect::from_min_max(Pos2::new(body.left(), body.center().y), body.max))
+                } else {
+                    (TabZone::Center, body)
+                };
+                zone_rect = Some(zr.shrink(4.0));
+                zone
+            };
+            drop = Some((pid, zone));
+        }
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tab_drop")));
+        if let Some(zr) = zone_rect {
+            painter.rect_filled(zr, widgets::radius(self.opts.round_corners, 6), p.accent.gamma_multiply(0.35));
+            painter.rect_stroke(zr, widgets::radius(self.opts.round_corners, 6), Stroke::new(1.5_f32, p.accent), egui::StrokeKind::Inside);
+        }
+        // The dragged tab follows the pointer.
+        if let Some(title) = self.panel(drag.panel).and_then(|pn| pn.tabs.get(drag.index)).map(|t| t.title()) {
+            let font = FontId::proportional(self.font_px());
+            let galley = painter.layout_no_wrap(title, font, p.text);
+            let r = Rect::from_min_size(pos + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(20.0, 10.0));
+            painter.rect(r, widgets::radius(self.opts.round_corners, 6), p.bg, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+            painter.galley(r.min + Vec2::new(10.0, 5.0), galley, p.text);
+        }
+        if ctx.input(|i| i.pointer.any_released()) {
+            egui::DragAndDrop::clear_payload(&ctx);
+            if let Some((to, zone)) = drop {
+                let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+                self.acts.push(Act::DropTab { from: drag.panel, index: drag.index, to, zone, copy });
+            }
+        }
     }
 
     /// Tab strip of a panel (in the title row when the panel touches the top).
@@ -68,6 +129,7 @@ impl App {
         let is_active_panel = id == self.active_panel;
         let mods = ui.input(|i| i.modifiers);
         let tab_top = rect.top() + 6.0;
+        self.strips.insert(id, (x, tab_w, n));
 
         for (i, (title, path)) in titles.iter().enumerate() {
             let tr_rect = Rect::from_min_size(Pos2::new(x, tab_top), Vec2::new(tab_w, rect.bottom() - tab_top));
@@ -91,6 +153,9 @@ impl App {
                     ui.painter().rect_filled(close_rect, widgets::radius(round, 4), p.hover);
                 }
                 paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
+            }
+            if resp.drag_started() {
+                resp.dnd_set_drag_payload(crate::tab::TabDrag { panel: id, index: i });
             }
             if close_resp.clicked() || resp.middle_clicked() {
                 self.acts.push(Act::CloseTab(id, i));

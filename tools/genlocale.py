@@ -116,6 +116,9 @@ t("error.exists", '"{name}" already exists', "「{name}」は既に存在しま�
 t("error.rename", "Could not rename: {error}", "名前を変更できませんでした: {error}")
 t("error.create_folder", "Could not create folder: {error}", "フォルダーを作成できませんでした: {error}")
 t("error.open", "Could not open: {error}", "開けませんでした: {error}")
+t("order.folders_first", "Folders first, then files", "フォルダーが先、ファイルが後")
+t("order.files_first", "Files first, then folders", "ファイルが先、フォルダーが後")
+t("order.mixed", "Files and folders mixed", "ファイルとフォルダーを混在")
 t("scheme.dark", "Dark", "ダーク")
 t("scheme.light", "Light", "ライト")
 
@@ -224,6 +227,7 @@ C = {
     "sort_type": ("Sort By Type", "種類で並べ替え", "Sort contents by file type.", "ファイルの種類で並べ替えます。"),
     "sort_modified": ("Sort By Date Modified", "更新日時で並べ替え", "Sort contents by last modified date.", "更新日時で並べ替えます。"),
     "sort_size": ("Sort By Size", "サイズで並べ替え", "Sort contents by size.", "サイズで並べ替えます。"),
+    "cycle_folders_order": ("Cycle Folders Sort Order", "フォルダーの並び順を切り替え", "Cycle how folders and files are sorted: folders first, files first or mixed together.", "フォルダーとファイルの並べ方を、フォルダーが先・ファイルが先・混在の順に切り替えます。"),
     "sort_reverse": ("Reverse Sort Order", "並び順を反転", "Switch between ascending and descending order.", "昇順と降順を切り替えます。"),
     "toggle_inspector_layout": ("Toggle Inspector Layout", "インスペクターの配置切り替え", "Toggle inspector layout between horizontal and vertical.", "インスペクターの配置を右/下で切り替えます。"),
     "next_panel": ("Select Next Panel", "次のパネル", "Select the next panel.", "次のパネルを選択します。"),

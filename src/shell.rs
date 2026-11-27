@@ -20,6 +20,12 @@ use windows::Win32::UI::Shell::{
     GCS_VERBW, SIIGBF, SIIGBF_BIGGERSIZEOK, SIIGBF_ICONONLY,
     SIIGBF_RESIZETOFIT,
 };
+use windows::Win32::Foundation::{ERROR_SUCCESS, S_OK};
+use windows::Win32::Storage::FileSystem::GetFileAttributesW;
+use windows::Win32::System::Com::{CLSIDFromString, CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ};
+use windows::Win32::UI::Shell::{IShellIconOverlayIdentifier, ISIOI_ICONFILE, ISIOI_ICONINDEX};
+use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
     MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
@@ -40,6 +46,7 @@ pub fn com_init() {
 }
 
 /// RGBA pixels with premultiplied alpha.
+#[derive(Debug)]
 pub struct Image {
     pub width: usize,
     pub height: usize,
@@ -119,6 +126,129 @@ pub fn item_image(path: &str, size: u32, thumbnail: bool, need_alpha: bool) -> O
     }
 }
 
+// ---------------------------------------------------------------- overlays
+
+/// One registered icon overlay handler (TortoiseGit, OneDrive, ...).
+struct OverlayHandler {
+    obj: IShellIconOverlayIdentifier,
+    priority: i32,
+    file: Vec<u16>,
+    index: i32,
+}
+
+/// All overlay handlers registered under `ShellIconOverlayIdentifiers`.
+///
+/// The Windows shell only uses the first ~15 of them, so with OneDrive and
+/// others installed, TortoiseGit's "modified" / "added" states never show
+/// up through `SHGetFileInfo`. Asking every handler directly (as some file
+/// managers do) shows them all. Must be created and used on one STA thread.
+pub struct Overlays {
+    handlers: Vec<OverlayHandler>,
+}
+
+const OVERLAY_KEY: &str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers";
+
+impl Overlays {
+    pub fn load() -> Self {
+        let mut handlers = Vec::new();
+        unsafe {
+            let key = wide(OsStr::new(OVERLAY_KEY));
+            let mut hkey = HKEY::default();
+            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                return Self { handlers };
+            }
+            let mut names = Vec::new();
+            for i in 0.. {
+                let mut buf = [0u16; 256];
+                let mut len = buf.len() as u32;
+                if RegEnumKeyExW(hkey, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None) != ERROR_SUCCESS {
+                    break;
+                }
+                names.push(buf[..len as usize].to_vec());
+            }
+            for name in names {
+                let mut sub = name.clone();
+                sub.push(0);
+                let mut data = [0u16; 64];
+                let mut size = (data.len() * 2) as u32;
+                if RegGetValueW(hkey, PCWSTR(sub.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(data.as_mut_ptr() as *mut _), Some(&mut size)) != ERROR_SUCCESS {
+                    continue;
+                }
+                let Ok(clsid) = CLSIDFromString(PCWSTR(data.as_ptr())) else { continue };
+                let Ok(obj) = CoCreateInstance::<_, IShellIconOverlayIdentifier>(&clsid, None, CLSCTX_INPROC_SERVER) else {
+                    continue;
+                };
+                let mut file = vec![0u16; 260];
+                let (mut index, mut flags) = (0i32, 0u32);
+                if obj.GetOverlayInfo(&mut file, &mut index, &mut flags).is_err() || flags & ISIOI_ICONFILE == 0 {
+                    continue;
+                }
+                if flags & ISIOI_ICONINDEX == 0 {
+                    index = 0;
+                }
+                let priority = obj.GetPriority().unwrap_or(100);
+                handlers.push(OverlayHandler { obj, priority, file, index });
+            }
+            let _ = RegCloseKey(hkey);
+        }
+        Self { handlers }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn count(&self) -> usize {
+        self.handlers.len()
+    }
+
+    /// 1-based handler number of the overlay to show on `path`, 0 for none.
+    pub fn index_for(&self, path: &str) -> u8 {
+        let w = wide(OsStr::new(path));
+        let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
+        if attrs == u32::MAX {
+            return 0;
+        }
+        let mut best: Option<(i32, usize)> = None;
+        for (i, h) in self.handlers.iter().enumerate() {
+            // S_OK = member, S_FALSE = not a member (both are "success").
+            let hr = unsafe { (Interface::vtable(&h.obj).IsMemberOf)(Interface::as_raw(&h.obj), PCWSTR(w.as_ptr()), attrs) };
+            if hr == S_OK && best.map_or(true, |(p, _)| h.priority < p) {
+                best = Some((h.priority, i));
+            }
+        }
+        best.map_or(0, |(_, i)| (i + 1).min(255) as u8)
+    }
+
+    /// The overlay icon of handler `id` (1-based) at `px` pixels.
+    pub fn image(&self, id: u8, px: u32) -> Option<Image> {
+        let h = self.handlers.get((id as usize).checked_sub(1)?)?;
+        let mut name = [0u16; 260];
+        let n = h.file.iter().position(|&c| c == 0).unwrap_or(h.file.len()).min(259);
+        name[..n].copy_from_slice(&h.file[..n]);
+        let mut icons = [HICON::default()];
+        let got = unsafe { PrivateExtractIconsW(&name, h.index, px as i32, px as i32, Some(&mut icons), None, 0) };
+        if got == 0 || got == u32::MAX || icons[0].is_invalid() {
+            return None;
+        }
+        let img = unsafe { icon_to_image(icons[0]) };
+        unsafe {
+            let _ = DestroyIcon(icons[0]);
+        }
+        img
+    }
+}
+
+unsafe fn icon_to_image(icon: HICON) -> Option<Image> {
+    let mut ii = ICONINFO::default();
+    GetIconInfo(icon, &mut ii).ok()?;
+    let img = bitmap_to_image(ii.hbmColor).map(|(i, _)| i);
+    if !ii.hbmColor.is_invalid() {
+        let _ = DeleteObject(ii.hbmColor);
+    }
+    if !ii.hbmMask.is_invalid() {
+        let _ = DeleteObject(ii.hbmMask);
+    }
+    img
+}
+
 // ---------------------------------------------------------------- context menu
 
 #[derive(Clone, Debug)]
@@ -129,6 +259,8 @@ pub struct MenuItem {
     pub separator: bool,
     pub verb: String,
     pub submenu: Vec<MenuItem>,
+    /// Bitmap the shell extension attached to the item (`hbmpItem`).
+    pub icon: Option<std::sync::Arc<Image>>,
 }
 
 /// A live shell context menu. Must be used and dropped on the UI thread.
@@ -188,6 +320,16 @@ fn clean_text(s: &str) -> String {
     out.trim().to_string()
 }
 
+/// Converts a menu item bitmap; the HBMMENU_* constants (callback / system
+/// glyphs) are small integers, not real bitmaps.
+unsafe fn menu_bitmap(h: HBITMAP) -> Option<std::sync::Arc<Image>> {
+    let v = h.0 as isize;
+    if (-1..=11).contains(&v) {
+        return None;
+    }
+    bitmap_to_image(h).map(|(i, _)| std::sync::Arc::new(i))
+}
+
 unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {
     let mut buf = [0u16; 128];
     let ok = cm
@@ -226,9 +368,11 @@ unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU
                 separator: true,
                 verb: String::new(),
                 submenu: Vec::new(),
+                icon: None,
             });
             continue;
         }
+        let icon = menu_bitmap(mii.hbmpItem);
         let mut buf = vec![0u16; mii.cch as usize + 1];
         mii.dwTypeData = PWSTR(buf.as_mut_ptr());
         mii.cch = buf.len() as u32;
@@ -273,6 +417,7 @@ unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU
             separator: false,
             verb,
             submenu,
+            icon,
         });
     }
     // Collapse duplicate / leading / trailing separators.
@@ -348,6 +493,15 @@ impl ShellMenu {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_handlers_load() {
+        com_init();
+        let o = Overlays::load();
+        // Every Windows install registers a few (EnhancedStorageShell, Offline Files, ...).
+        assert!(o.count() > 0);
+        assert_eq!(o.index_for("C:\\Windows\\no-such-file.xyz"), 0);
+    }
 
     #[test]
     fn accelerators_are_removed() {

@@ -16,6 +16,34 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// Where folders go relative to files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FolderOrder {
+    FoldersFirst,
+    FilesFirst,
+    Mixed,
+}
+
+impl FolderOrder {
+    pub const ALL: [FolderOrder; 3] = [FolderOrder::FoldersFirst, FolderOrder::FilesFirst, FolderOrder::Mixed];
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            FolderOrder::FoldersFirst => "order.folders_first",
+            FolderOrder::FilesFirst => "order.files_first",
+            FolderOrder::Mixed => "order.mixed",
+        }
+    }
+
+    pub fn next(self) -> FolderOrder {
+        match self {
+            FolderOrder::FoldersFirst => FolderOrder::FilesFirst,
+            FolderOrder::FilesFirst => FolderOrder::Mixed,
+            FolderOrder::Mixed => FolderOrder::FoldersFirst,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SortKey {
     Name,
@@ -24,6 +52,25 @@ pub enum SortKey {
     Folders,
     Files,
     Size,
+}
+
+/// Drag-and-drop payload: a tab being dragged.
+#[derive(Clone, Copy, Debug)]
+pub struct TabDrag {
+    pub panel: u64,
+    pub index: usize,
+}
+
+/// Where a dragged tab is dropped on a panel.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum TabZone {
+    /// Into the tab strip at this position.
+    Strip(usize),
+    Center,
+    Left,
+    Right,
+    Top,
+    Bottom,
 }
 
 /// Drag-and-drop payload: the dragged paths.
@@ -96,6 +143,7 @@ pub struct Tab {
     anchor: Option<usize>,
     pub sort: SortKey,
     pub ascending: bool,
+    pub folder_order: FolderOrder,
     pub filter: String,
     pub hidden_types: HashSet<String>,
     pub view: ViewMode,
@@ -135,6 +183,7 @@ impl Tab {
             anchor: None,
             sort: SortKey::Name,
             ascending: true,
+            folder_order: FolderOrder::FoldersFirst,
             filter: String::new(),
             hidden_types: HashSet::new(),
             view,
@@ -163,6 +212,7 @@ impl Tab {
         t.zoom = self.zoom;
         t.sort = self.sort;
         t.ascending = self.ascending;
+        t.folder_order = self.folder_order;
         t.back = self.back.clone();
         t.forward = self.forward.clone();
         t
@@ -302,6 +352,24 @@ impl Tab {
             self.zoom = view.default_zoom();
             self.dirty = true;
         }
+    }
+
+    /// Sets the content zoom; outside the tree view the zoom also picks the
+    /// view (details, list, icons), so the slider changes it seamlessly.
+    pub fn set_zoom(&mut self, zoom: u32) {
+        self.zoom = zoom.min(100);
+        if self.view != ViewMode::Tree {
+            let v = ViewMode::for_zoom(self.zoom);
+            if v != self.view {
+                self.view = v;
+                self.dirty = true;
+            }
+        }
+    }
+
+    pub fn set_folder_order(&mut self, order: FolderOrder) {
+        self.folder_order = order;
+        self.dirty = true;
     }
 
     pub fn set_sort(&mut self, key: SortKey, ascending: bool) {
@@ -472,9 +540,14 @@ impl Tab {
 
     fn sorted(&self, mut list: Vec<Entry>, opts: &ListOptions) -> Vec<Entry> {
         list.retain(|e| self.visible(e, opts));
-        let (key, asc) = (self.sort, self.ascending);
+        let (key, asc, order) = (self.sort, self.ascending, self.folder_order);
         list.sort_by(|x, y| {
-            y.is_dir.cmp(&x.is_dir).then_with(|| {
+            let group = match order {
+                FolderOrder::FoldersFirst => y.is_dir.cmp(&x.is_dir),
+                FolderOrder::FilesFirst => x.is_dir.cmp(&y.is_dir),
+                FolderOrder::Mixed => std::cmp::Ordering::Equal,
+            };
+            group.then_with(|| {
                 let o = match key {
                     SortKey::Name | SortKey::Folders | SortKey::Files => fsutil::natural_cmp(&x.name, &y.name),
                     SortKey::Type => x.ext.cmp(&y.ext),

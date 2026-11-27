@@ -106,6 +106,8 @@ pub struct Spec<'a> {
     pub center_x: f32,
     pub round: bool,
     pub title: Option<String>,
+    /// Place the popup at this point (context menus) instead of the top center.
+    pub anchor: Option<Pos2>,
 }
 
 const ROW_H: f32 = 26.0;
@@ -194,11 +196,20 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     }
 
     let width = spec.width;
-    let pos = Pos2::new(spec.center_x - width / 2.0, spec.top);
+    let est_h = 44.0 + rows.iter().map(row_height).sum::<f32>().min(430.0) + if spec.footer.is_empty() { 0.0 } else { 30.0 };
+    let pos = match spec.anchor {
+        Some(a) => {
+            let screen = ctx.screen_rect();
+            let x = a.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
+            let y = if a.y + est_h > screen.bottom() - 8.0 { (a.y - est_h).max(screen.top() + 4.0) } else { a.y };
+            Pos2::new(x, y)
+        }
+        None => Pos2::new(spec.center_x - width / 2.0, spec.top),
+    };
     let font = FontId::proportional(12.0);
     let small = FontId::proportional(11.0);
     let screen = ctx.screen_rect();
-    let max_list_h = (screen.bottom() - spec.top - 110.0).clamp(120.0, 430.0);
+    let max_list_h = (screen.bottom() - pos.y - 110.0).clamp(120.0, 430.0);
 
     let area = egui::Area::new(egui::Id::new(("palette", spec.id)))
         .order(egui::Order::Foreground)
@@ -287,10 +298,12 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
 
                     // Footer hints
                     ui.add_space(2.0);
-                    let fy = ui.cursor().top();
-                    ui.painter().hline(ui.max_rect().x_range(), fy, Stroke::new(1.0_f32, p.border));
-                    let (frect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
-                    paint_footer(ui, p, frect, &spec.footer, &small);
+                    if !spec.footer.is_empty() {
+                        let fy = ui.cursor().top();
+                        ui.painter().hline(ui.max_rect().x_range(), fy, Stroke::new(1.0_f32, p.border));
+                        let (frect, _) = ui.allocate_exact_size(Vec2::new(width, 28.0), Sense::hover());
+                        paint_footer(ui, p, frect, &spec.footer, &small);
+                    }
                 });
         });
 

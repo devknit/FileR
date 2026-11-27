@@ -211,7 +211,7 @@ mod tests {
         ];
         let prefixes = [
             "bottom.", "cat.", "cmd.", "col.", "common.", "confirm.", "drive.", "dropdown.", "error.",
-            "filter.", "format.", "hint.", "inspector.", "job.", "newfolder.", "opt.", "palette.",
+            "filter.", "format.", "hint.", "inspector.", "job.", "newfolder.", "opt.", "order.", "palette.",
             "place.", "scheme.", "sidebar.", "status.", "toolbar.", "type.", "view.", "weekday.",
         ];
         let mut missing = BTreeSet::new();
