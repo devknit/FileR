@@ -1065,6 +1065,7 @@ impl App {
                                 hl,
                                 trail: (!parent.is_empty()).then(|| parent.to_string()),
                                 enabled: it.enabled,
+                                action: verb_cmd(&it.verb).is_none().then_some(glyph::BLOCKED),
                                 ..Default::default()
                             });
                             targets.push((path.clone(), false));
