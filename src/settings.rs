@@ -183,6 +183,9 @@ pub struct State {
     pub sidebar_visible: Option<bool>,
     pub sidebar_width: Option<f32>,
     pub collapsed_sections: Vec<String>,
+    /// Context menu items each shell extension class (CLSID) was seen to
+    /// add, kept so they can be shown after the extension is ignored.
+    pub extension_items: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl State {

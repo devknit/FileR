@@ -18,11 +18,38 @@ enum Job {
     Build { id: u64, hwnd: isize, target: Target },
     Invoke { id: u64, hwnd: isize, cmd: u32 },
     Close { id: u64 },
+    Probe { hwnd: isize, target: Target, clsids: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool> },
 }
 
 pub enum Reply {
     Ready { token: u64, items: Vec<MenuItem> },
     Failed { token: u64, error: String },
+    /// Top-level items one context menu handler adds for the probed target.
+    Probed { clsid: String, items: Vec<String> },
+    ProbeDone,
+}
+
+/// Top-level labels of a menu ("7-Zip ›" for a submenu), for comparing.
+fn labels(items: &[MenuItem]) -> Vec<String> {
+    items
+        .iter()
+        .filter(|i| !i.separator)
+        .map(|i| if i.submenu.is_empty() { i.text.clone() } else { format!("{} ›", i.text) })
+        .collect()
+}
+
+/// Items of `with` that `without` lacks, counting duplicates.
+fn missing(with: &[String], without: &[String]) -> Vec<String> {
+    let mut rest: Vec<&String> = without.iter().collect();
+    let mut out = Vec::new();
+    for l in with {
+        if let Some(i) = rest.iter().position(|r| *r == l) {
+            rest.remove(i);
+        } else {
+            out.push(l.clone());
+        }
+    }
+    out
 }
 
 /// Menus are built by one resident STA thread, as Explorer does: the shell
@@ -89,6 +116,41 @@ impl Worker {
                             release(m);
                         }
                     }
+                    Ok(Job::Probe { hwnd, target, clsids, cancel }) => {
+                        // What each handler adds: the menu with it, minus the
+                        // menu built while it is refused on this thread. The
+                        // shell initializes the handlers itself, and builds
+                        // stay one at a time on this thread.
+                        let build = |release: &dyn Fn(ShellMenu)| {
+                            let m = match &target {
+                                Target::Items(paths) => ShellMenu::for_items(hwnd, paths),
+                                Target::Background(dir) => ShellMenu::for_background(hwnd, dir),
+                            };
+                            m.ok().map(|m| {
+                                let l = labels(&m.items);
+                                release(m);
+                                l
+                            })
+                        };
+                        if let Some(full) = build(&release) {
+                            for clsid in clsids {
+                                // A menu the user asked for goes first.
+                                if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                    break;
+                                }
+                                let Some(cookie) = crate::shell_block::refuse_on_this_thread(&clsid) else { continue };
+                                let without = build(&release);
+                                crate::shell_block::revoke(cookie);
+                                if let Some(without) = without {
+                                    let _ = replies.send(Reply::Probed { clsid, items: missing(&full, &without) });
+                                    ctx.request_repaint();
+                                }
+                                shell::pump_messages();
+                            }
+                        }
+                        let _ = replies.send(Reply::ProbeDone);
+                        ctx.request_repaint();
+                    }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
@@ -128,6 +190,8 @@ pub struct MenuService {
     shown: HashMap<u64, u64>,
     pending: HashMap<u64, Pending>,
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Stops a running probe (set when a menu is requested).
+    probe_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     replies_tx: Sender<Reply>,
     replies: Receiver<Reply>,
     ctx: egui::Context,
@@ -144,6 +208,7 @@ impl MenuService {
             shown: HashMap::new(),
             pending: HashMap::new(),
             keep,
+            probe_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             replies_tx,
             replies,
             ctx: ctx.clone(),
@@ -153,6 +218,9 @@ impl MenuService {
 
     /// Starts building a menu; the result arrives through `poll`.
     pub fn request(&mut self, hwnd: isize, target: Target) -> u64 {
+        // The probe's current build finishes (well under a second); the rest
+        // is skipped so this menu is not held up.
+        self.probe_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         let token = self.next;
         self.next += 1;
         self.pending.insert(token, Pending { hwnd, target, attempts: 0, last: std::time::Instant::now() });
@@ -168,6 +236,14 @@ impl MenuService {
         p.last = std::time::Instant::now();
         let _ = self.worker.tx.send(Job::Build { id, hwnd: p.hwnd, target: p.target.clone() });
         self.attempts.insert(id, (token, self.worker.clone()));
+    }
+
+    /// Finds out, for each context menu handler, which items it adds to the
+    /// menu of `target`. Results arrive through `poll` as `Probed`.
+    pub fn probe(&mut self, hwnd: isize, target: Target, clsids: Vec<String>) {
+        self.probe_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.probe_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let _ = self.worker.tx.send(Job::Probe { hwnd, target, clsids, cancel: self.probe_cancel.clone() });
     }
 
     pub fn invoke(&mut self, token: u64, hwnd: isize, cmd: u32) {
@@ -207,6 +283,10 @@ impl MenuService {
         for r in replies {
             let id = match &r {
                 Reply::Ready { token, .. } | Reply::Failed { token, .. } => *token,
+                Reply::Probed { .. } | Reply::ProbeDone => {
+                    out.push(r);
+                    continue;
+                }
             };
             let Some((token, worker)) = self.attempts.get(&id).cloned() else { continue };
             let wanted = self.pending.contains_key(&token);
@@ -221,6 +301,7 @@ impl MenuService {
                     self.attempts.remove(&id);
                     let _ = worker.tx.send(Job::Close { id });
                 }
+                Reply::Probed { .. } | Reply::ProbeDone => {}
                 Reply::Failed { error, .. } => {
                     self.attempts.remove(&id);
                     if wanted || self.shown.get(&token) == Some(&id) {
@@ -255,6 +336,13 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_items_count_duplicates() {
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(missing(&s(&["Open", "WinMerge", "Copy", "WinMerge"]), &s(&["Open", "Copy", "WinMerge"])), s(&["WinMerge"]));
+        assert!(missing(&s(&["Open"]), &s(&["Open"])).is_empty());
+    }
+
+    #[test]
     fn menus_are_built_off_the_calling_thread() {
         let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         let ctx = egui::Context::default();
@@ -274,6 +362,7 @@ mod tests {
                             return items;
                         }
                         Reply::Failed { error, .. } => panic!("{error}"),
+                        Reply::Probed { .. } | Reply::ProbeDone => {}
                     }
                 }
                 assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");

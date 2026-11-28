@@ -151,38 +151,201 @@ fn file_name(path: &str) -> String {
     path.trim_matches('"').rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
 }
 
-/// Paths of the DLLs loaded in this process that are not part of Windows
-/// or FileR itself: the shell extensions (and the like) one may ignore.
-pub fn loaded_third_party() -> Vec<String> {
-    #[link(name = "kernel32")]
-    unsafe extern "system" {
-        fn K32EnumProcessModules(p: isize, mods: *mut isize, cb: u32, needed: *mut u32) -> i32;
-        fn GetModuleFileNameW(m: isize, buf: *mut u16, n: u32) -> u32;
-        fn GetCurrentProcess() -> isize;
+/// Registers a refusing class object for one class on this thread, for as
+/// long as the returned cookie is not revoked (used to find out what a
+/// context menu handler contributes).
+pub fn refuse_on_this_thread(clsid: &str) -> Option<u32> {
+    let w = wide(clsid);
+    let guid = unsafe { CLSIDFromString(PCWSTR(w.as_ptr())) }.ok()?;
+    let factory: IClassFactory = Refuse.into();
+    unsafe { CoRegisterClassObject(&guid, &factory, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE) }.ok()
+}
+
+pub fn revoke(cookie: u32) {
+    let _ = unsafe { windows::Win32::System::Com::CoRevokeClassObject(cookie) };
+}
+
+/// What a shell extension class is registered for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Role {
+    ContextMenu,
+    DragDrop,
+    PropertySheet,
+    Overlay,
+    Thumbnail,
+    Preview,
+    Icon,
+}
+
+impl Role {
+    pub fn label_key(self) -> &'static str {
+        match self {
+            Role::ContextMenu => "role.context_menu",
+            Role::DragDrop => "role.drag_drop",
+            Role::PropertySheet => "role.property_sheet",
+            Role::Overlay => "role.overlay",
+            Role::Thumbnail => "role.thumbnail",
+            Role::Preview => "role.preview",
+            Role::Icon => "role.icon",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ExtClass {
+    pub clsid: String,
+    pub name: String,
+    pub roles: std::collections::BTreeSet<Role>,
+}
+
+/// A DLL that serves shell extensions, with what they are registered for.
+#[derive(Clone, Debug)]
+pub struct ExtDll {
+    pub path: String,
+    pub file: String,
+    pub windows: bool,
+    pub classes: Vec<ExtClass>,
+}
+
+struct Key(HKEY);
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn open(root: HKEY, path: &str) -> Option<Key> {
+    let mut k = HKEY::default();
+    let w = wide(path);
+    (unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), 0, KEY_READ, &mut k) } == ERROR_SUCCESS).then_some(Key(k))
+}
+
+fn subkeys(k: &Key) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut index = 0u32;
+    loop {
+        let mut name = [0u16; 512];
+        let mut len = name.len() as u32;
+        let r = unsafe { RegEnumKeyExW(k.0, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None) };
+        if r != ERROR_SUCCESS {
+            break;
+        }
+        out.push(String::from_utf16_lossy(&name[..len as usize]));
+        index += 1;
+    }
+    out
+}
+
+/// Default value of `sub` under `k` ("" = the key itself).
+fn default_value(k: &Key, sub: &str) -> Option<String> {
+    let w = wide(sub);
+    let mut buf = [0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        RegGetValueW(
+            k.0,
+            if sub.is_empty() { PCWSTR::null() } else { PCWSTR(w.as_ptr()) },
+            PCWSTR::null(),
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
+            None,
+            Some(buf.as_mut_ptr() as *mut _),
+            Some(&mut size),
+        )
+    };
+    if ok != ERROR_SUCCESS {
+        return None;
+    }
+    let n = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]))
+}
+
+/// The registered shell extensions, grouped by the DLL that serves them.
+/// Reads the shellex keys of every file type and folder kind and the icon
+/// overlay list; takes a fraction of a second, so run it off the UI thread.
+pub fn scan_extensions() -> Vec<ExtDll> {
+    use std::collections::{BTreeSet, HashMap};
+    let mut roles: HashMap<String, BTreeSet<Role>> = HashMap::new();
+    let mut add = |clsid: &str, role: Role| {
+        let c = clsid.trim().to_uppercase();
+        if c.starts_with('{') {
+            roles.entry(c).or_default().insert(role);
+        }
+    };
+    let handler_lists = [
+        ("ContextMenuHandlers", Role::ContextMenu),
+        ("DragDropHandlers", Role::DragDrop),
+        ("PropertySheetHandlers", Role::PropertySheet),
+    ];
+    let single = [
+        ("{e357fccd-a995-4576-b01f-234630154e96}", Role::Thumbnail),
+        ("{BB2E617C-0920-11d1-9A0B-00C04FC2D6C1}", Role::Thumbnail),
+        ("{8895b1c6-b41f-4c1c-a562-0d564250836f}", Role::Preview),
+        ("IconHandler", Role::Icon),
+    ];
+    let mut scan_shellex = |shellex: &Key| {
+        for (list, role) in handler_lists {
+            if let Some(l) = open(shellex.0, list) {
+                for entry in subkeys(&l) {
+                    let id = if entry.starts_with('{') { entry.clone() } else { default_value(&l, &entry).unwrap_or_default() };
+                    add(&id, role);
+                }
+            }
+        }
+        for (sub, role) in single {
+            if let Some(id) = default_value(shellex, sub) {
+                add(&id, role);
+            }
+        }
+    };
+    let mut bases: Vec<String> = Vec::new();
+    if let Some(hkcr) = open(HKEY_CLASSES_ROOT, "") {
+        bases.extend(subkeys(&hkcr).into_iter().filter(|k| !k.eq_ignore_ascii_case("CLSID")));
+    }
+    bases.push("Directory\\Background".into());
+    if let Some(sfa) = open(HKEY_CLASSES_ROOT, "SystemFileAssociations") {
+        bases.extend(subkeys(&sfa).into_iter().map(|k| format!("SystemFileAssociations\\{k}")));
+    }
+    for base in &bases {
+        if let Some(shellex) = open(HKEY_CLASSES_ROOT, &format!("{base}\\shellex")) {
+            scan_shellex(&shellex);
+        }
+    }
+    if let Some(ov) = open(
+        windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
+        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers",
+    ) {
+        for entry in subkeys(&ov) {
+            if let Some(id) = default_value(&ov, &entry) {
+                add(&id, Role::Overlay);
+            }
+        }
     }
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
-    let exe = std::env::current_exe().map(|p| p.to_string_lossy().to_lowercase()).unwrap_or_default();
-    let mut mods = vec![0isize; 1024];
-    let mut needed = 0u32;
-    let ok = unsafe { K32EnumProcessModules(GetCurrentProcess(), mods.as_mut_ptr(), (mods.len() * 8) as u32, &mut needed) };
-    if ok == 0 {
-        return Vec::new();
+    let mut dlls: HashMap<String, ExtDll> = HashMap::new();
+    let Some(clsid_root) = open(HKEY_CLASSES_ROOT, "CLSID") else { return Vec::new() };
+    for (clsid, r) in roles {
+        let Some(path) = default_value(&clsid_root, &format!("{clsid}\\InprocServer32")) else { continue };
+        let path = path.trim_matches('"').to_string();
+        let file = path.rsplit(['\\', '/']).next().unwrap_or("").to_string();
+        if file.is_empty() {
+            continue;
+        }
+        let name = default_value(&clsid_root, &clsid).filter(|n| !n.trim().is_empty()).unwrap_or_else(|| clsid.clone());
+        let e = dlls.entry(file.to_lowercase()).or_insert_with(|| ExtDll {
+            windows: path.to_lowercase().starts_with(&windir),
+            path: path.clone(),
+            file: file.clone(),
+            classes: Vec::new(),
+        });
+        e.classes.push(ExtClass { clsid, name, roles: r });
     }
-    let n = (needed as usize / 8).min(mods.len());
-    let mut out: Vec<String> = mods[..n]
-        .iter()
-        .filter_map(|&m| {
-            let mut buf = [0u16; 520];
-            let len = unsafe { GetModuleFileNameW(m, buf.as_mut_ptr(), buf.len() as u32) } as usize;
-            (len > 0).then(|| String::from_utf16_lossy(&buf[..len]))
-        })
-        .filter(|p| {
-            let l = p.to_lowercase();
-            !l.starts_with(&windir) && l != exe
-        })
-        .collect();
-    out.sort_by_key(|p| file_name(p));
-    out.dedup();
+    let mut out: Vec<ExtDll> = dlls.into_values().collect();
+    for d in &mut out {
+        // Context menu handlers first: they are what one mostly ignores.
+        d.classes.sort_by_key(|c| (!c.roles.contains(&Role::ContextMenu), c.name.to_lowercase()));
+    }
+    out.sort_by_key(|d| d.file.to_lowercase());
     out
 }
 
@@ -193,6 +356,13 @@ mod tests {
         // shell32.dll serves many classes on every Windows install.
         let c = super::classes_of(&["shell32.dll".to_string()]);
         assert!(!c.is_empty());
+    }
+
+    #[test]
+    fn scan_finds_the_builtin_zip_folder_menu() {
+        // zipfldr.dll ("Compressed (zipped) Folder") ships with Windows.
+        let all = super::scan_extensions();
+        assert!(all.iter().any(|d| d.windows && !d.classes.is_empty()));
     }
 
     #[test]

@@ -230,7 +230,7 @@ impl App {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
             Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
             Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
-            Popup::IgnoredExtensions { st } => self.ignored_extensions_palette(ctx, st),
+            Popup::IgnoredExtensions { st, probed } => self.ignored_extensions_palette(ctx, st, probed),
             Popup::Context { st, token, items, stack, paths, anchor, icons } => {
                 let next = self.context_palette(ctx, st, token, items, stack, paths, anchor, icons);
                 if next.is_none() {
@@ -796,7 +796,7 @@ impl App {
         match ev {
             PEvent::Close => return None,
             PEvent::Activate(i) if ids[i] == Opt::IgnoredExtensions => {
-                return Some(Popup::IgnoredExtensions { st: palette::PaletteState::default() });
+                return Some(Popup::IgnoredExtensions { st: palette::PaletteState::default(), probed: false });
             }
             PEvent::Activate(i) => {
                 let o = ids[i];
@@ -819,17 +819,64 @@ impl App {
         Some(Popup::Options { st, choice })
     }
 
-    /// Edits the shell extensions kept out of FileR (`shell_block`).
-    fn ignored_extensions_palette(&mut self, ctx: &Context, mut st: palette::PaletteState) -> Option<Popup> {
+    /// One line on a shell extension DLL: the items it adds to the context
+    /// menu (as last seen), its class names and what they are registered for.
+    fn ext_desc(&self, d: Option<&crate::shell_block::ExtDll>) -> String {
+        use crate::shell_block::Role;
+        let Some(d) = d else { return tr("ignored.not_registered") };
+        let mut parts = Vec::new();
+        let menus: Vec<&crate::shell_block::ExtClass> = d.classes.iter().filter(|c| c.roles.contains(&Role::ContextMenu)).collect();
+        if !menus.is_empty() {
+            let known: Vec<&Vec<String>> = menus.iter().filter_map(|c| self.state.extension_items.get(&c.clsid)).collect();
+            let items: Vec<String> = known.iter().flat_map(|v| v.iter().cloned()).collect();
+            if !items.is_empty() {
+                parts.push(trf("ignored.items", &[("items", &items.join(", "))]));
+            } else if self.ext_probing {
+                parts.push(tr("ignored.probing"));
+            } else if !known.is_empty() {
+                parts.push(tr("ignored.no_items"));
+            }
+        }
+        let first = d.classes.first().map(|c| c.name.clone()).unwrap_or_default();
+        parts.push(if d.classes.len() > 1 {
+            trf("ignored.more_classes", &[("name", &first), ("count", &(d.classes.len() - 1))])
+        } else {
+            first
+        });
+        let roles: std::collections::BTreeSet<Role> = d.classes.iter().flat_map(|c| c.roles.iter().copied()).collect();
+        parts.push(roles.iter().map(|r| tr(r.label_key())).collect::<Vec<_>>().join("・"));
+        if let Some(folder) = Path::new(&d.path).parent() {
+            parts.push(folder.display().to_string());
+        }
+        parts.join("  |  ")
+    }
+
+    /// Edits the shell extensions kept out of FileR (`shell_block`). Each
+    /// extension shows what it is registered for and which context menu
+    /// items it adds, so one can tell what ignoring it removes.
+    fn ignored_extensions_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut probed: bool) -> Option<Popup> {
         enum Target {
             None,
             Add(String),
             Remove(String),
         }
+        self.ensure_ext_scan();
+        if !probed && self.ext_scan.is_some() {
+            self.probe_extensions();
+            probed = true;
+        }
+        let scan = self.ext_scan.clone();
+        let find = |file: &str| scan.as_ref().and_then(|s| s.iter().find(|d| d.file.eq_ignore_ascii_case(file)));
         let q = st.query.trim().to_string();
         let ql = q.to_lowercase();
         let listed = self.opts.ignored_shell_extensions.clone();
         let is_listed = |name: &str| listed.iter().any(|l| l.eq_ignore_ascii_case(name));
+        let matches = |d: &crate::shell_block::ExtDll| -> Option<Vec<(usize, usize)>> {
+            if let Some(hl) = match_name(&ql, &d.file) {
+                return Some(hl);
+            }
+            d.classes.iter().any(|c| c.name.to_lowercase().contains(&ql)).then(Vec::new)
+        };
         let mut rows = Vec::new();
         let mut targets = Vec::new();
         // A full DLL file name ("Example64.dll") can be added as typed.
@@ -841,25 +888,44 @@ impl App {
         targets.push(Target::None);
         for name in &listed {
             if let Some(hl) = match_name(&ql, name) {
-                rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title: name.clone(), hl, desc: Some(tr("ignored.remove_hint")), indent: 14.0, ..Default::default() });
+                let desc = format!("{}  |  {}", tr("ignored.remove_hint"), self.ext_desc(find(name)));
+                rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title: name.clone(), hl, desc: Some(desc), indent: 14.0, ..Default::default() });
                 targets.push(Target::Remove(name.clone()));
             }
         }
-        rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::EXTENSION), title: tr("ignored.loaded"), ..Default::default() });
-        targets.push(Target::None);
-        for path in crate::shell_block::loaded_third_party() {
-            let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if is_listed(&name) {
-                continue;
+        match &scan {
+            None => {
+                rows.push(PRow { title: tr("ignored.scanning"), enabled: false, indent: 14.0, ..Default::default() });
+                targets.push(Target::None);
             }
-            if let Some(hl) = match_name(&ql, &name) {
-                let folder = Path::new(&path).parent().map(|p| p.display().to_string()).unwrap_or_default();
-                rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: name.clone(), hl, desc: Some(folder), indent: 14.0, ..Default::default() });
-                targets.push(Target::Add(name));
+            Some(all) => {
+                use crate::shell_block::Role;
+                let sections = [
+                    ("ignored.third_party", false),
+                    ("ignored.windows", true),
+                ];
+                for (key, windows) in sections {
+                    rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::EXTENSION), title: tr(key), ..Default::default() });
+                    targets.push(Target::None);
+                    for d in all.iter().filter(|d| d.windows == windows && !is_listed(&d.file)) {
+                        // Windows' own extensions are many; only list the menu ones.
+                        if windows && !d.classes.iter().any(|c| c.roles.contains(&Role::ContextMenu)) {
+                            continue;
+                        }
+                        let Some(hl) = matches(d) else { continue };
+                        rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: d.file.clone(), hl, desc: Some(self.ext_desc(Some(d))), indent: 14.0, ..Default::default() });
+                        targets.push(Target::Add(d.file.clone()));
+                    }
+                }
             }
         }
         let mut spec = self.spec("ignored", tr("ignored.placeholder"), self.basic_footer(), false);
-        spec.title = Some(trf("ignored.status", &[("count", &crate::shell_block::blocked_classes())]));
+        let mut title = trf("ignored.status", &[("count", &crate::shell_block::blocked_classes())]);
+        if let Some(name) = &self.ext_sample {
+            title.push(' ');
+            title.push_str(&trf("ignored.sample", &[("name", name)]));
+        }
+        spec.title = Some(title);
         match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
             PEvent::Close => return Some(Popup::Options { st: palette::PaletteState::default(), choice: None }),
             PEvent::Activate(i) => match targets.get(i) {
@@ -878,7 +944,7 @@ impl App {
             },
             _ => {}
         }
-        Some(Popup::IgnoredExtensions { st })
+        Some(Popup::IgnoredExtensions { st, probed })
     }
 
     // ------------------------------------------------------------ context menu

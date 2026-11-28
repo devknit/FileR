@@ -66,7 +66,7 @@ pub enum Popup {
     Commands { st: PaletteState, open_cat: Option<commands::Cat> },
     GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
     Options { st: PaletteState, choice: Option<(u8, egui::Rect, usize)> },
-    IgnoredExtensions { st: PaletteState },
+    IgnoredExtensions { st: PaletteState, probed: bool },
     Context {
         st: PaletteState,
         token: u64,
@@ -131,6 +131,13 @@ pub struct App {
     pub icons: IconCache,
     pub stats: FolderStats,
     pub menus: MenuService,
+    /// Registered shell extensions (looked up when the ignore list is edited).
+    pub ext_scan: Option<std::sync::Arc<Vec<crate::shell_block::ExtDll>>>,
+    ext_scan_rx: Option<std::sync::mpsc::Receiver<Vec<crate::shell_block::ExtDll>>>,
+    /// Context menu items of the handlers are being looked up.
+    pub ext_probing: bool,
+    /// Name of the item whose context menu the items were taken from.
+    pub ext_sample: Option<String>,
     /// Menu being built: token, anchor, target paths, request time.
     pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant)>,
     /// The "still waiting for the shell" notice was shown for this token.
@@ -235,6 +242,10 @@ impl App {
             icons: IconCache::new(&ctx),
             stats: FolderStats::new(&ctx),
             menus: MenuService::new(&ctx),
+            ext_scan: None,
+            ext_scan_rx: None,
+            ext_probing: false,
+            ext_sample: None,
             pending_menu: None,
             menu_wait_noted: 0,
             ctx,
@@ -1313,8 +1324,58 @@ impl App {
                         self.toast(error, true);
                     }
                 }
+                Reply::Probed { clsid, items } => {
+                    self.state.extension_items.insert(clsid, items);
+                }
+                Reply::ProbeDone => self.ext_probing = false,
             }
         }
+        if let Some(rx) = &self.ext_scan_rx {
+            if let Ok(list) = rx.try_recv() {
+                self.ext_scan = Some(std::sync::Arc::new(list));
+                self.ext_scan_rx = None;
+            }
+        }
+    }
+
+    /// Starts looking up the registered shell extensions (once).
+    pub fn ensure_ext_scan(&mut self) {
+        if self.ext_scan.is_some() || self.ext_scan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::shell_block::scan_extensions());
+            ctx.request_repaint();
+        });
+        self.ext_scan_rx = Some(rx);
+    }
+
+    /// Looks up which items each (not ignored) context menu handler adds to
+    /// the menu of the selected item, the first file, or the folder itself.
+    pub fn probe_extensions(&mut self) {
+        let Some(scan) = self.ext_scan.clone() else { return };
+        let ignored: Vec<String> = self.opts.ignored_shell_extensions.iter().map(|d| d.to_lowercase()).collect();
+        let clsids: Vec<String> = scan
+            .iter()
+            .filter(|d| !ignored.contains(&d.file.to_lowercase()))
+            .flat_map(|d| d.classes.iter())
+            .filter(|c| c.roles.contains(&crate::shell_block::Role::ContextMenu))
+            .map(|c| c.clsid.clone())
+            .collect();
+        let t = self.tab();
+        if fsutil::is_this_pc(&t.path) {
+            return;
+        }
+        let file = t.targets().first().cloned().or_else(|| t.rows.iter().find(|r| !r.e.is_dir).map(|r| r.e.path.clone()));
+        let (target, name) = match file {
+            Some(f) => (Target::Items(vec![f.clone()]), fsutil::display_name(&f)),
+            None => (Target::Background(t.path.clone()), fsutil::display_name(&t.path)),
+        };
+        self.ext_sample = Some(name);
+        self.ext_probing = true;
+        self.menus.probe(self.hwnd, target, clsids);
     }
 
     // ------------------------------------------------------------ acts
