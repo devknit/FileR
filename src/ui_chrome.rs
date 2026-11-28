@@ -168,6 +168,8 @@ impl App {
             }
             if let Some(payload) = resp.dnd_hover_payload::<DragPaths>() {
                 let _ = payload;
+                crate::tab::set_drop_hint(ui.ctx(), Some(path.clone()));
+                ui.painter().rect_filled(tr_rect, widgets::radius(round, 6), p.accent.gamma_multiply(0.35));
                 if !active {
                     self.acts.push(Act::ActivateTab(id, i));
                 }
@@ -507,6 +509,9 @@ impl App {
     }
 
     fn place_actions(&mut self, resp: &egui::Response, path: &Path, mods: egui::Modifiers) {
+        if resp.dnd_hover_payload::<DragPaths>().is_some() {
+            crate::tab::set_drop_hint(&resp.ctx, (!fsutil::is_this_pc(path)).then(|| path.to_path_buf()));
+        }
         if resp.clicked() {
             if mods.ctrl || mods.command {
                 self.acts.push(Act::NewTabAt(path.to_path_buf()));

@@ -523,6 +523,72 @@ impl ShellMenu {
     }
 }
 
+/// Premultiplied RGBA → a top-down 32-bit DIB (premultiplied BGRA).
+unsafe fn image_to_hbitmap(img: &Image) -> Option<HBITMAP> {
+    use windows::Win32::Graphics::Gdi::CreateDIBSection;
+    let bmi = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: img.width as i32,
+            biHeight: -(img.height as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits: *mut core::ffi::c_void = std::ptr::null_mut();
+    let hbmp = CreateDIBSection(None, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).ok()?;
+    let dst = std::slice::from_raw_parts_mut(bits as *mut u8, img.width * img.height * 4);
+    for (d, s) in dst.chunks_exact_mut(4).zip(img.rgba.chunks_exact(4)) {
+        d[0] = s[2];
+        d[1] = s[1];
+        d[2] = s[0];
+        d[3] = s[3];
+    }
+    Some(hbmp)
+}
+
+/// Drags `paths` (items of one folder) out with Windows' own drag and drop,
+/// so other programs can take them; `image` becomes the drag image. Runs a
+/// modal loop until the drop (or Escape) and returns the effect (1 copy,
+/// 2 move, 4 link, 0 none).
+pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>) -> windows::core::Result<u32> {
+    use windows::Win32::Foundation::{COLORREF, POINT};
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::UI::Shell::{IDragSourceHelper, SHDoDragDrop, CLSID_DragDropHelper, SHDRAGIMAGE};
+    unsafe {
+        let parent_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
+        let same: Vec<&PathBuf> = paths.iter().filter(|p| p.parent().map(Path::to_path_buf) == parent_dir).collect();
+        let pidls = Pidls(same.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+        let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+        let parent: IShellFolder = SHBindToParent(first, None)?;
+        let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+        let data: IDataObject = parent.GetUIObjectOf(HWND(hwnd as *mut _), &children, None)?;
+        if let Some(img) = image {
+            if let (Ok(helper), Some(hbmp)) = (
+                CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER),
+                image_to_hbitmap(img),
+            ) {
+                let shdi = SHDRAGIMAGE {
+                    sizeDragImage: SIZE { cx: img.width as i32, cy: img.height as i32 },
+                    ptOffset: POINT { x: img.width as i32 / 2, y: img.height as i32 / 2 },
+                    hbmpDragImage: hbmp,
+                    crColorKey: COLORREF(0xFFFF_FFFF),
+                };
+                // On success the helper owns the bitmap.
+                if helper.InitializeFromBitmap(&shdi, &data).is_err() {
+                    let _ = DeleteObject(hbmp);
+                }
+            }
+        }
+        let effect = SHDoDragDrop(HWND(hwnd as *mut _), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
+        Ok(effect.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

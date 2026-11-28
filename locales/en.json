@@ -207,6 +207,8 @@
   "ignored.not_registered": "Not registered as a shell extension",
   "ignored.sample": "Items are those shown when right-clicking \"{name}\".",
   "role.context_menu": "Context menu",
+  "drag.copy_to": "+ Copy to {name}",
+  "drag.move_to": "→ Move to {name}",
   "ignore_item.button": "Ignore the extension that adds this item",
   "ignore_item.finding": "Finding the extension that adds \"{label}\"...",
   "ignore_item.found": "\"{label}\" is added by {dll}.",

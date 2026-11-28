@@ -186,6 +186,8 @@ pub struct State {
     /// Context menu items each shell extension class (CLSID) was seen to
     /// add, kept so they can be shown after the extension is ignored.
     pub extension_items: std::collections::BTreeMap<String, Vec<String>>,
+    /// Sort order and folder order per folder (lower-case path).
+    pub folder_views: std::collections::BTreeMap<String, crate::tab::FolderView>,
 }
 
 impl State {

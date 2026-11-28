@@ -77,6 +77,7 @@ fn main() -> eframe::Result {
     let opts = settings::Options::load();
     shell_block::configure(&opts.ignored_shell_extensions);
     let state = settings::State::load();
+    tab::load_folder_views(&state.folder_views);
     i18n::init(settings::config_dir().map(|d| d.join("locales")));
     i18n::set_language(&opts.language);
 

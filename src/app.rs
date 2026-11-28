@@ -173,6 +173,8 @@ pub struct App {
     applied_misc: Option<(bool, bool, bool)>,
     /// Window corner rounding as last applied (needs the window handle).
     applied_corners: Option<bool>,
+    /// A drag handed to Windows ate the button release; send egui one.
+    inject_release: bool,
     last_paths: HashMap<u64, PathBuf>,
 }
 
@@ -288,6 +290,7 @@ impl App {
             applied: (lang, font, dark),
             applied_misc: None,
             applied_corners: None,
+            inject_release: false,
             last_paths: HashMap::new(),
         }
     }
@@ -477,7 +480,78 @@ impl App {
         self.popup = Some(Popup::GoTo { st, collapsed: HashSet::new() });
     }
 
+    /// While files are dragged: the dragged item under the pointer with what
+    /// dropping would do ("+ Copy to Downloads"), as File Pilot shows it.
+    /// Once the pointer leaves the window, Windows' own drag and drop takes
+    /// over so other programs can take the files.
+    fn draw_drag(&mut self, ctx: &Context) {
+        let hint = crate::tab::take_drop_hint(ctx);
+        let Some(payload) = egui::DragAndDrop::payload::<crate::tab::DragPaths>(ctx) else { return };
+        let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else { return };
+        if !ctx.input(|i| i.pointer.primary_down()) {
+            return;
+        }
+        let paths = payload.0.clone();
+        if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
+            let image = crate::shell::item_image(&paths[0].to_string_lossy(), 96, true, true);
+            let effect = crate::shell::drag_out(self.hwnd, &paths, image.as_ref());
+            egui::DragAndDrop::clear_payload(ctx);
+            ctx.stop_dragging();
+            self.inject_release = true;
+            ctx.request_repaint();
+            if let Ok(e) = effect {
+                if e != 0 {
+                    for p in &mut self.panels {
+                        p.tab_mut().reload();
+                    }
+                }
+            }
+            return;
+        }
+        let p = self.pal;
+        let mods = ctx.input(|i| i.modifiers);
+        let label = match hint.and_then(|h| h.0) {
+            Some(dest) => {
+                let name = fsutil::display_name(&dest);
+                Some(if crate::tab::drop_copies(&paths, &dest, mods) {
+                    trf("drag.copy_to", &[("name", &name)])
+                } else {
+                    trf("drag.move_to", &[("name", &name)])
+                })
+            }
+            None => None,
+        };
+        let tex = self.icons.item_icon(&crate::ui_chrome::icon_source(&paths[0]), 96);
+        // Painted on a layer of its own without widgets, so the rows and
+        // tabs under the pointer keep seeing it (an Area here would take
+        // the hit test and hide every drop target).
+        {
+            {
+                let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("drag_overlay")));
+                let card = egui::Rect::from_min_size(pointer + egui::vec2(-50.0, -50.0), egui::vec2(100.0, 100.0));
+                painter.rect(card, widgets::rr(4), egui::Color32::from_rgba_unmultiplied(250, 250, 250, 235), egui::Stroke::new(1.0_f32, egui::Color32::from_gray(200)), egui::StrokeKind::Inside);
+                if let Some(t) = tex {
+                    painter.image(t, card.shrink(10.0), egui::Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), egui::Color32::WHITE);
+                }
+                if paths.len() > 1 {
+                    let c = card.right_top() + egui::vec2(-4.0, 4.0);
+                    painter.circle_filled(c, 11.0, p.accent);
+                    painter.text(c, egui::Align2::CENTER_CENTER, paths.len().to_string(), egui::FontId::proportional(11.0), egui::Color32::WHITE);
+                }
+                if let Some(text) = &label {
+                    let font = egui::FontId::proportional(11.0);
+                    let galley = painter.layout_no_wrap(text.clone(), font, egui::Color32::from_gray(20));
+                    let at = card.center_bottom() + egui::vec2(-6.0, 6.0);
+                    let r = egui::Rect::from_min_size(at, galley.size() + egui::vec2(10.0, 4.0));
+                    painter.rect(r, widgets::rr(2), egui::Color32::WHITE, egui::Stroke::new(1.0_f32, egui::Color32::from_gray(160)), egui::StrokeKind::Inside);
+                    painter.galley(r.min + egui::vec2(5.0, 2.0), galley, egui::Color32::from_gray(20));
+                }
+            }
+        }
+    }
+
     pub fn save_all(&mut self) {
+        self.state.folder_views = crate::tab::saved_folder_views();
         self.state.session = Some(save_node(&self.root, &self.panels));
         self.state.sidebar_visible = Some(self.sidebar_visible);
         self.state.sidebar_width = Some(self.sidebar_w);
@@ -1226,13 +1300,7 @@ impl App {
         if paths.is_empty() || !dest.is_dir() {
             return;
         }
-        let copy = if mods.ctrl || mods.command {
-            true
-        } else if mods.shift {
-            false
-        } else {
-            !fsutil::same_volume(&paths[0], &dest)
-        };
+        let copy = crate::tab::drop_copies(&paths, &dest, mods);
         if paths.iter().any(|p| dest.starts_with(p)) {
             self.toast(tr("error.into_itself"), true);
             return;
@@ -1483,6 +1551,21 @@ impl App {
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
+        if std::mem::take(&mut self.inject_release) {
+            let pos = raw_input.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerMoved(p) => Some(*p),
+                _ => None,
+            });
+            raw_input.events.push(egui::Event::PointerButton {
+                pos: pos.unwrap_or(Pos2::ZERO),
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: raw_input.modifiers,
+            });
+        }
+    }
+
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         if self.hwnd == 0 {
             self.hwnd = frame_hwnd(frame);
@@ -1509,6 +1592,7 @@ impl App {
         self.draw_popups(ctx);
         self.draw_confirm(ctx);
         self.draw_toast(ctx);
+        self.draw_drag(ctx);
         self.apply_acts();
 
         if ctx.input(|i| i.viewport().close_requested()) {

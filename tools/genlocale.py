@@ -197,6 +197,8 @@ t("ignored.more_classes", "{name} and {count} more", "{name} ほか {count} 件"
 t("ignored.not_registered", "Not registered as a shell extension", "シェル拡張として登録されていません")
 t("ignored.sample", "Items are those shown when right-clicking \"{name}\".", "項目は「{name}」を右クリックしたときのものです。")
 t("role.context_menu", "Context menu", "右クリックメニュー")
+t("drag.copy_to", "+ Copy to {name}", "＋ {name} へコピー")
+t("drag.move_to", "→ Move to {name}", "→ {name} へ移動")
 t("ignore_item.button", "Ignore the extension that adds this item", "この項目を出している拡張を無視")
 t("ignore_item.finding", "Finding the extension that adds \"{label}\"...", "「{label}」を出している拡張を調べています...")
 t("ignore_item.found", "\"{label}\" is added by {dll}.", "「{label}」は {dll} が出しています。")

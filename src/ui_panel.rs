@@ -804,9 +804,23 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
+    if let Some(payload) = resp.dnd_hover_payload::<DragPaths>() {
+        tab.drag_over_item = true;
+        // A folder takes the drop; a file (or an item being dragged) cannot.
+        let into = e.is_dir && !payload.0.contains(&e.path);
+        crate::tab::set_drop_hint(ui.ctx(), into.then(|| e.path.clone()));
+        if !into {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
+        let rad = widgets::radius(cx.opts.round_corners, 4);
+        ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+    }
     if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
-        let dest = if e.is_dir && !payload.0.contains(&e.path) { e.path.clone() } else { tab.path.clone() };
-        cx.acts.push(Act::Drop(payload.0.clone(), dest, cx.mods));
+        // Only a folder takes a drop; on a file (or on itself) nothing
+        // happens, as the not-allowed cursor said.
+        if e.is_dir && !payload.0.contains(&e.path) {
+            cx.acts.push(Act::Drop(payload.0.clone(), e.path.clone(), cx.mods));
+        }
     }
     let _ = ui;
 }
@@ -826,10 +840,102 @@ fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Respon
         tab.clear_selection();
         cx.acts.push(Act::ContextMenu(cx.panel, true));
     }
-    if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
-        cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
-    }
+    // Drops on the empty part are taken after the items were drawn (see
+    // `rubber_band`): the background contains the pointer under every item.
+    tab.drag_over_item = false;
     let _ = ui;
+}
+
+/// Rubber-band selection from the empty part of a listing: a dashed
+/// accent rectangle with a translucent fill; every item it touches is
+/// selected (added to the selection with Ctrl). Dragging past an edge
+/// scrolls. `item(i)` is the rect of item `i` in content coordinates,
+/// `view` the visible area, `scroll_id` the listing's scroll area, `content` the
+/// scrollable extent (0 on the axis that does not scroll).
+#[allow(clippy::too_many_arguments)]
+fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: Rect, scroll_id: egui::Id, content: Vec2, item: &dyn Fn(usize) -> Rect) {
+    let scroll = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(Vec2::ZERO, |s| s.offset);
+    let to_content = |p: Pos2| (p - view.min + scroll).to_pos2();
+    if !tab.drag_over_item {
+        if bg.dnd_hover_payload::<DragPaths>().is_some() {
+            // Over the empty part of a listing: drop into its folder (File
+            // Pilot tints the whole listing).
+            crate::tab::set_drop_hint(ui.ctx(), Some(tab.path.clone()));
+            ui.painter().with_clip_rect(view).rect_filled(view, 0.0, cx.pal.accent.gamma_multiply(0.22));
+        }
+        if let Some(payload) = crate::tab::take_dropped_paths(bg) {
+            cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
+        }
+    }
+    if bg.drag_started() && tab.renaming.is_none() {
+        if let Some(p) = bg.interact_pointer_pos() {
+            if !cx.active {
+                cx.acts.push(Act::ActivatePanel(cx.panel));
+            }
+            let base = if cx.mods.ctrl || cx.mods.command { tab.selected.clone() } else { HashSet::new() };
+            tab.band = Some(crate::tab::Band { origin: to_content(p), base });
+        }
+    }
+    let Some(band) = &tab.band else { return };
+    if !ui.input(|i| i.pointer.primary_down()) {
+        tab.band = None;
+        return;
+    }
+    let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) else { return };
+    let rect = Rect::from_two_pos(band.origin, to_content(pointer));
+    let mut selected = band.base.clone();
+    let mut last = None;
+    for i in 0..tab.rows.len() {
+        if item(i).intersects(rect) {
+            let path = tab.rows[i].e.path.clone();
+            if !selected.insert(path.clone()) && !band.base.is_empty() {
+                // Ctrl: items already selected toggle off.
+                selected.remove(&path);
+            }
+            last = Some(i);
+        }
+    }
+    tab.selected = selected;
+    if last.is_some() {
+        tab.cursor = last;
+    }
+    // Drawn over the listing, clipped to it.
+    let screen = rect.translate(view.min.to_vec2() - scroll);
+    let painter = ui.painter().with_clip_rect(view);
+    painter.rect_filled(screen, 0.0, cx.pal.accent.gamma_multiply(0.18));
+    let stroke = Stroke::new(1.0_f32, cx.pal.accent);
+    let c = [screen.left_top(), screen.right_top(), screen.right_bottom(), screen.left_bottom(), screen.left_top()];
+    for w in c.windows(2) {
+        painter.extend(egui::Shape::dashed_line(&[w[0], w[1]], stroke, 4.0, 3.0));
+    }
+    // Past an edge: scroll toward the pointer.
+    let mut delta = Vec2::ZERO;
+    if content.y > 0.0 {
+        if pointer.y < view.top() {
+            delta.y = pointer.y - view.top();
+        } else if pointer.y > view.bottom() {
+            delta.y = pointer.y - view.bottom();
+        }
+    }
+    if content.x > 0.0 {
+        if pointer.x < view.left() {
+            delta.x = pointer.x - view.left();
+        } else if pointer.x > view.right() {
+            delta.x = pointer.x - view.right();
+        }
+    }
+    if delta != Vec2::ZERO {
+        ui.ctx().request_repaint();
+        let step = delta * 0.25;
+        let max = (content - view.size()).max(Vec2::ZERO);
+        let target = (scroll + step).clamp(Vec2::ZERO, max);
+        if let Some(mut st) = egui::scroll_area::State::load(ui.ctx(), scroll_id) {
+            if target != st.offset {
+                st.offset = target;
+                st.store(ui.ctx(), scroll_id);
+            }
+        }
+    }
 }
 
 fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId) {
@@ -867,7 +973,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     let row_h = cx.row_h;
     let font = FontId::proportional(cx.font_px);
     let n = tab.rows.len();
-    let bg = ui.interact(body, ui.id().with(("listbg", tab.id)), Sense::click());
+    let bg = ui.interact(body, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("rows", tab.id));
@@ -975,6 +1081,10 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             item_interact(ui, cx, tab, i, &resp);
         }
     });
+    let width = body.width();
+    rubber_band(ui, cx, tab, &bg, body, ui.id().with(scroll_id), Vec2::new(0.0, n as f32 * row_h), &|i| {
+        Rect::from_min_size(Pos2::new(0.0, i as f32 * row_h), Vec2::new(width, row_h))
+    });
     if let Some(rr) = rename_rect {
         // Dim everything else while renaming.
         let c = p.bg;
@@ -992,7 +1102,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
     let col_w = (220.0 + icon * 2.0).min(360.0);
     let n = tab.rows.len();
     let ncols = n.div_ceil(rows_per_col);
-    let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click());
+    let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("listcols", tab.id));
@@ -1056,6 +1166,10 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
             }
         }
     });
+    rubber_band(ui, cx, tab, &bg, body, ui.id().with(scroll_id), Vec2::new(ncols as f32 * col_w, 0.0), &|i| {
+        let (c, rr) = (i / rows_per_col, i % rows_per_col);
+        Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h))
+    });
     if let Some(rr) = rename_rect {
         rename_field(ui, cx, tab, rr, &font);
     }
@@ -1072,7 +1186,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
     let per_row = ((body.width() - 12.0) / tile_w).floor().max(1.0) as usize;
     let n = tab.rows.len();
     let nrows = n.div_ceil(per_row);
-    let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click());
+    let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("tiles", tab.id));
@@ -1141,6 +1255,10 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                 item_interact(ui, cx, tab, i, &resp);
             }
         }
+    });
+    rubber_band(ui, cx, tab, &bg, body, ui.id().with(scroll_id), Vec2::new(0.0, nrows as f32 * tile_h), &|i| {
+        let (row, c) = (i / per_row, i % per_row);
+        Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * tile_h), Vec2::new(tile_w - 6.0, tile_h - 6.0))
     });
     if let Some(rr) = rename_rect {
         rename_field(ui, cx, tab, rr, &font);

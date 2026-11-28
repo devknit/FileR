@@ -16,8 +16,58 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+/// How a folder is sorted; remembered per folder for every tab.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+pub struct FolderView {
+    pub sort: SortKey,
+    pub ascending: bool,
+    pub order: FolderOrder,
+}
+
+impl Default for FolderView {
+    fn default() -> Self {
+        Self { sort: SortKey::Name, ascending: true, order: FolderOrder::FoldersFirst }
+    }
+}
+
+static FOLDER_VIEWS: std::sync::OnceLock<Mutex<HashMap<String, FolderView>>> = std::sync::OnceLock::new();
+
+fn folder_views() -> &'static Mutex<HashMap<String, FolderView>> {
+    FOLDER_VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn view_key(path: &Path) -> String {
+    path.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
+}
+
+/// The remembered view of a folder, or the default one.
+pub fn folder_view(path: &Path) -> FolderView {
+    folder_views().lock().unwrap().get(&view_key(path)).copied().unwrap_or_default()
+}
+
+/// Remembers how a folder is sorted (the default view is not stored).
+pub fn remember_folder_view(path: &Path, v: FolderView) {
+    let mut map = folder_views().lock().unwrap();
+    if v == FolderView::default() {
+        map.remove(&view_key(path));
+    } else {
+        map.insert(view_key(path), v);
+    }
+}
+
+/// Loads the remembered views (from `state.json`).
+pub fn load_folder_views(views: &std::collections::BTreeMap<String, FolderView>) {
+    let mut map = folder_views().lock().unwrap();
+    map.extend(views.iter().map(|(k, v)| (k.clone(), *v)));
+}
+
+/// The remembered views, for saving.
+pub fn saved_folder_views() -> std::collections::BTreeMap<String, FolderView> {
+    folder_views().lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect()
+}
+
 /// Where folders go relative to files.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum FolderOrder {
     FoldersFirst,
     FilesFirst,
@@ -43,7 +93,7 @@ impl FolderOrder {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub enum SortKey {
     Name,
     Type,
@@ -75,6 +125,31 @@ pub enum TabZone {
 /// Drag-and-drop payload: the dragged paths.
 #[derive(Clone, Debug)]
 pub struct DragPaths(pub Vec<PathBuf>);
+
+/// What dropping the dragged items here would do, set by the widget under
+/// the pointer each frame: `Some(folder)` drops into it, `None` cannot drop.
+#[derive(Clone, Default)]
+pub struct DropHint(pub Option<PathBuf>);
+
+pub fn set_drop_hint(ctx: &egui::Context, dest: Option<PathBuf>) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("drop_hint"), DropHint(dest)));
+}
+
+pub fn take_drop_hint(ctx: &egui::Context) -> Option<DropHint> {
+    ctx.data_mut(|d| d.remove_temp::<DropHint>(egui::Id::new("drop_hint")))
+}
+
+/// Whether dropping `paths` into `dest` copies (else moves): Ctrl copies,
+/// Shift moves; otherwise another volume or the same folder copies.
+pub fn drop_copies(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> bool {
+    if mods.ctrl || mods.command {
+        true
+    } else if mods.shift {
+        false
+    } else {
+        paths.first().is_some_and(|p| !fsutil::same_volume(p, dest) || p.parent() == Some(dest))
+    }
+}
 
 /// Takes dropped paths if (and only if) the payload being released is a
 /// `DragPaths`. egui's `dnd_release_payload::<T>()` removes *any* payload
@@ -175,6 +250,18 @@ pub struct Tab {
     select_after_load: Option<PathBuf>,
     rename_after_load: Option<PathBuf>,
     pub renaming: Option<Rename>,
+    /// Rubber-band selection in progress (see `ui_panel::rubber_band`).
+    pub band: Option<Band>,
+    /// This frame, dragged files are over one of the items (so the empty
+    /// part of the listing must not take the drop).
+    pub drag_over_item: bool,
+}
+
+/// A rubber-band selection: where it started (in the listing's content
+/// coordinates) and the selection to add to (Ctrl).
+pub struct Band {
+    pub origin: egui::Pos2,
+    pub base: HashSet<PathBuf>,
 }
 
 impl Tab {
@@ -217,6 +304,8 @@ impl Tab {
             select_after_load: None,
             rename_after_load: None,
             renaming: None,
+            band: None,
+            drag_over_item: false,
         };
         t.reload();
         t
@@ -280,6 +369,14 @@ impl Tab {
 
     fn change_path(&mut self, path: PathBuf, select: Option<PathBuf>) {
         self.path = path;
+        // The sort order and the folder order are remembered per folder; the
+        // folders-only / files-only toggles reset, as in File Pilot.
+        let v = folder_view(&self.path);
+        self.sort = v.sort;
+        self.ascending = v.ascending;
+        self.folder_order = v.order;
+        self.hide_dirs = false;
+        self.hide_files = false;
         self.filter.clear();
         self.selected.clear();
         self.cursor = None;
@@ -405,12 +502,18 @@ impl Tab {
     pub fn set_folder_order(&mut self, order: FolderOrder) {
         self.folder_order = order;
         self.dirty = true;
+        self.remember_view();
     }
 
     pub fn set_sort(&mut self, key: SortKey, ascending: bool) {
         self.sort = key;
         self.ascending = ascending;
         self.dirty = true;
+        self.remember_view();
+    }
+
+    fn remember_view(&self) {
+        remember_folder_view(&self.path, FolderView { sort: self.sort, ascending: self.ascending, order: self.folder_order });
     }
 
     pub fn set_filter(&mut self, text: String) {
@@ -881,6 +984,34 @@ pub fn match_name(query: &str, name: &str) -> Option<Vec<(usize, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sort_and_folder_order_are_remembered_per_folder() {
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_views_{}", std::process::id()));
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut t = Tab::new(&ctx, a.clone(), ViewMode::Details);
+        t.set_sort(SortKey::Modified, false);
+        t.set_folder_order(FolderOrder::FilesFirst);
+        t.toggle_hide_dirs();
+        t.navigate(b.clone());
+        // An unseen folder gets the default view; the toggles reset.
+        assert_eq!((t.sort, t.ascending, t.folder_order), (SortKey::Name, true, FolderOrder::FoldersFirst));
+        assert!(!t.hide_dirs);
+        t.go_back();
+        assert_eq!((t.sort, t.ascending, t.folder_order), (SortKey::Modified, false, FolderOrder::FilesFirst));
+        assert!(!t.hide_dirs);
+        // Another tab sees it too.
+        let t2 = {
+            let mut t2 = Tab::new(&ctx, b.clone(), ViewMode::Details);
+            t2.navigate(a.clone());
+            t2
+        };
+        assert_eq!(t2.sort, SortKey::Modified);
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn filter_matching() {
