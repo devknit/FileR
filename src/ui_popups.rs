@@ -303,6 +303,8 @@ fn opt_key(o: Opt) -> &'static str {
 enum GoTarget {
     Header(&'static str),
     Path(PathBuf),
+    /// A row that does nothing ("loading...").
+    Nothing,
 }
 
 impl App {
@@ -476,7 +478,9 @@ impl App {
         let mut targets: Vec<GoTarget> = Vec::new();
         let looks_like_path = q.contains('\\') || q.contains('/') || q.contains(':') || q.starts_with('~') || q.starts_with('%');
         if q.is_empty() {
-            let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| p.is_dir()).take(12).cloned().collect();
+            // Network places are not asked every frame (a share that is gone
+            // would stall the window).
+            let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || p.is_dir()).take(12).cloned().collect();
             let drives = self.drives.lock().unwrap().clone();
             let sections: [(&'static str, char, Vec<(PathBuf, String, Option<f32>)>); 3] = [
                 ("sidebar.recents", glyph::RECENT, recents.into_iter().map(|p| (p.clone(), fsutil::display_name(&p), None)).collect()),
@@ -513,28 +517,38 @@ impl App {
             }
         } else if looks_like_path {
             let expanded = fsutil::expand_path(&q);
-            let (dir, partial) = if q.ends_with('\\') || q.ends_with('/') || expanded.is_dir() && q.ends_with(':') {
+            let slash = q.ends_with('\\') || q.ends_with('/');
+            // A server alone ("\\NAS") is browsed like a folder: its shares.
+            let server_only = fsutil::unc_server(&expanded).is_some();
+            let (dir, partial) = if slash || server_only || expanded.is_dir() && q.ends_with(':') {
                 (expanded.clone(), String::new())
             } else {
                 (
-                    expanded.parent().map(Path::to_path_buf).unwrap_or_default(),
-                    expanded.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(),
+                    fsutil::parent_dir(&expanded),
+                    fsutil::display_name(&expanded).to_lowercase(),
                 )
             };
             // "E:\\dir\\" lists the folder's contents like File Pilot's address
-            // bar; a partial name narrows them down.
+            // bar; a partial name narrows them down. Read off the UI thread
+            // (a network folder can take a while).
             let listing = partial.is_empty();
-            if expanded.exists() && !listing {
+            let entries = self.goto_listing(&dir);
+            let typed_exists = server_only && !slash
+                || !listing && entries.as_ref().is_some_and(|v| v.iter().any(|(p, _)| p.to_string_lossy().eq_ignore_ascii_case(&expanded.to_string_lossy())));
+            if typed_exists {
                 let tex = self.icons.item_icon(&icon_source(&expanded), 32);
                 rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() });
                 targets.push(GoTarget::Path(expanded.clone()));
             }
-            let mut entries: Vec<PathBuf> = fsutil::list_subdirs(&dir, self.opts.show_hidden);
-            entries.extend(list_files(&dir, self.opts.show_hidden));
+            if entries.is_none() {
+                rows.push(PRow { title: tr("palette.loading"), ..Default::default() });
+                targets.push(GoTarget::Nothing);
+            }
+            let entries: Vec<PathBuf> = entries.map(|v| v.iter().map(|(p, _)| p.clone()).collect()).unwrap_or_default();
             for sub in entries.into_iter().take(400) {
                 let name = fsutil::display_name(&sub);
                 if let Some(hl) = match_name(&partial, &name) {
-                    if sub == expanded {
+                    if typed_exists && sub.to_string_lossy().eq_ignore_ascii_case(&expanded.to_string_lossy()) {
                         continue;
                     }
                     let tex = self.icons.item_icon(&icon_source(&sub), 32);
@@ -550,7 +564,7 @@ impl App {
             let mut seen = std::collections::HashSet::new();
             let ql = q.to_lowercase();
             for p in pool {
-                if !seen.insert(p.clone()) || !p.exists() {
+                if !seen.insert(p.clone()) || !fsutil::is_unc(&p) && !p.exists() {
                     continue;
                 }
                 let name = fsutil::display_name(&p);
@@ -577,9 +591,9 @@ impl App {
         // The folder the query browses (for "up").
         let browsing = looks_like_path.then(|| {
             let e = fsutil::expand_path(&q);
-            if q.ends_with('\\') || q.ends_with('/') { e } else { e.parent().map(Path::to_path_buf).unwrap_or_default() }
+            if q.ends_with('\\') || q.ends_with('/') || fsutil::unc_server(&e).is_some() { e } else { fsutil::parent_dir(&e) }
         });
-        let up_to = browsing.as_ref().and_then(|d| d.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| (p.to_path_buf(), d.clone())));
+        let up_to = browsing.as_ref().and_then(|d| Some(fsutil::parent_dir(d)).filter(|p| !p.as_os_str().is_empty()).map(|p| (p, d.clone())));
         let mut spec = self.spec("goto", tr("palette.goto"), footer, false);
         spec.nav = Some([!nav.back.is_empty(), !nav.forward.is_empty(), up_to.is_some()]);
         spec.folder = browsing.is_some();
@@ -593,14 +607,14 @@ impl App {
                 }
                 Some(GoTarget::Path(p)) => {
                     let p = p.clone();
-                    if p.is_dir() || fsutil::is_this_pc(&p) {
+                    if fsutil::is_folder(&p) {
                         self.tab_mut().navigate(p);
                     } else {
                         self.open_file(&p);
                     }
                     return None;
                 }
-                None => {}
+                Some(GoTarget::Nothing) | None => {}
             },
             PEvent::Tab(i) => {
                 if let Some(GoTarget::Path(p)) = targets.get(i) {
@@ -633,6 +647,30 @@ impl App {
             _ => {}
         }
         Some(Popup::GoTo { st, collapsed, nav })
+    }
+
+    /// What the GoTo palette lists for `dir` (folders first), read on a
+    /// thread; `None` until it is read. Kept while the palette browses the
+    /// same folder.
+    fn goto_listing(&mut self, dir: &Path) -> Option<std::sync::Arc<Vec<(PathBuf, bool)>>> {
+        let hidden = self.opts.show_hidden;
+        let fresh = self.goto_list.as_ref().is_some_and(|g| g.dir == dir && g.hidden == hidden);
+        if !fresh {
+            let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+            let (d, s, ctx) = (dir.to_path_buf(), slot.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let mut v: Vec<(PathBuf, bool)> = fsutil::read_dir(&d)
+                    .map(|es| es.into_iter().filter(|e| hidden || !e.hidden).map(|e| (e.path, e.is_dir)).collect())
+                    .unwrap_or_default();
+                v.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| fsutil::natural_cmp(&fsutil::display_name(&a.0), &fsutil::display_name(&b.0))));
+                if let Ok(mut s) = s.lock() {
+                    *s = Some(std::sync::Arc::new(v));
+                }
+                ctx.request_repaint();
+            });
+            self.goto_list = Some(crate::app::GoList { dir: dir.to_path_buf(), hidden, slot });
+        }
+        self.goto_list.as_ref().and_then(|g| g.slot.lock().ok().and_then(|v| v.clone()))
     }
 
     // ------------------------------------------------------------ options
@@ -1937,7 +1975,7 @@ impl App {
                 }
             }
             Popup::Recents { pos, mut sel } => {
-                let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| p.exists()).take(25).cloned().collect();
+                let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || p.exists()).take(25).cloned().collect();
                 let items: Vec<DItem> = if recents.is_empty() {
                     vec![DItem::new(tr("dropdown.no_recents")).on(false)]
                 } else {
@@ -2301,19 +2339,3 @@ fn verb_keys(verb: &str) -> RowRight {
     }
 }
 
-/// Files of a folder, sorted by name (hidden and dot files only when shown).
-fn list_files(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
-    use std::os::windows::fs::MetadataExt;
-    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
-    let mut v: Vec<PathBuf> = rd
-        .flatten()
-        .filter(|e| {
-            let Ok(md) = e.metadata() else { return false };
-            let hidden = md.file_attributes() & 2 != 0 || e.file_name().to_string_lossy().starts_with('.');
-            md.is_file() && (show_hidden || !hidden)
-        })
-        .map(|e| e.path())
-        .collect();
-    v.sort_by(|a, b| fsutil::natural_cmp(&fsutil::display_name(a), &fsutil::display_name(b)));
-    v
-}

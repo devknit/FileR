@@ -68,6 +68,10 @@ pub fn init_process() {
 /// target's context menu with every extension, and an ignored one can then
 /// be loaded on a thread of the shell's own and hang (OrbisNeighborhoodx64.dll).
 pub fn shell_open(path: &Path) -> Result<(), String> {
+    // A shell item that is not a file (a device in Network).
+    if path.to_string_lossy().starts_with("::") {
+        return crate::shell::open_item(path);
+    }
     let link = path
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
@@ -165,6 +169,75 @@ fn kind_of(t: u32) -> DriveKind {
 pub fn drive_kind(root: &str) -> DriveKind {
     let w = wide(OsStr::new(root));
     kind_of(unsafe { GetDriveTypeW(w.as_ptr()) })
+}
+
+/// The shared folders of a server (`\\NAS`, `\\wsl.localhost`), as
+/// `\\server\share`. Through the network providers (SMB, WSL's Plan 9...),
+/// as Explorer lists them; may take a while on a slow network.
+pub fn network_shares(server: &str) -> std::io::Result<Vec<PathBuf>> {
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::NetworkManagement::WNet::{
+        WNetCloseEnum, WNetEnumResourceW, WNetOpenEnumW, NETRESOURCEW, RESOURCETYPE_DISK, RESOURCEUSAGE_CONTAINER, RESOURCE_GLOBALNET,
+    };
+    const ERROR_NO_MORE_ITEMS: u32 = 259;
+    let mut name = wide(OsStr::new(server));
+    let mut nr: NETRESOURCEW = unsafe { std::mem::zeroed() };
+    nr.dwScope = RESOURCE_GLOBALNET;
+    nr.dwUsage = RESOURCEUSAGE_CONTAINER;
+    nr.lpRemoteName = name.as_mut_ptr();
+    let mut h: HANDLE = null_mut();
+    let e = unsafe { WNetOpenEnumW(RESOURCE_GLOBALNET, RESOURCETYPE_DISK, 0, &nr, &mut h) };
+    if e != 0 {
+        return Err(std::io::Error::from_raw_os_error(e as i32));
+    }
+    let mut out = Vec::new();
+    // Aligned for NETRESOURCEW (pointers).
+    let mut buf = vec![0u64; 2048];
+    loop {
+        let mut count = u32::MAX;
+        let mut size = (buf.len() * 8) as u32;
+        let e = unsafe { WNetEnumResourceW(h, &mut count, buf.as_mut_ptr().cast(), &mut size) };
+        if e != 0 {
+            if e != ERROR_NO_MORE_ITEMS && out.is_empty() {
+                unsafe { WNetCloseEnum(h) };
+                return Err(std::io::Error::from_raw_os_error(e as i32));
+            }
+            break;
+        }
+        let items = buf.as_ptr() as *const NETRESOURCEW;
+        for i in 0..count as usize {
+            let r = unsafe { &*items.add(i) };
+            if r.lpRemoteName.is_null() {
+                continue;
+            }
+            let len = (0..).take_while(|&k| unsafe { *r.lpRemoteName.add(k) } != 0).count();
+            let s = unsafe { std::slice::from_raw_parts(r.lpRemoteName, len) };
+            out.push(PathBuf::from(OsString::from_wide(s)));
+        }
+    }
+    unsafe { WNetCloseEnum(h) };
+    Ok(out)
+}
+
+/// WSL has a distribution installed (Explorer's "Linux"). From the
+/// registry, so no network is touched; looked up once.
+pub fn wsl_installed() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let key = wide(OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Lxss"));
+        let mut h: HKEY = null_mut();
+        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut h) } != 0 {
+            return false;
+        }
+        let mut subkeys = 0u32;
+        let ok = unsafe {
+            RegQueryInfoKeyW(h, null_mut(), null_mut(), null_mut(), &mut subkeys, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
+        } == 0;
+        unsafe { RegCloseKey(h) };
+        ok && subkeys > 0
+    })
 }
 
 /// The drive a path is on is a disk of this PC (not a network share).

@@ -875,3 +875,88 @@ mod tests {
         assert!(item_image("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 16, false, false).is_some());
     }
 }
+
+// ---------------------------------------------------------------- network
+
+/// Explorer's "Network" folder: computers and devices found on the network.
+pub const NETWORK: &str = "::{F02C1A0D-BE21-4350-88B0-7367FC96EF3C}";
+
+/// An item of the Network folder.
+#[derive(Clone)]
+pub struct NetItem {
+    pub name: String,
+    /// `\\NAS` for a computer, a shell parsing name for other devices.
+    pub parsing: String,
+    /// "コンピューター", "記憶域"... (the shell's category).
+    pub category: Option<String>,
+}
+
+/// What Explorer's Network folder holds now. Discovery runs in the
+/// background of Windows; the first call can take half a minute.
+pub fn network_items() -> std::io::Result<Vec<NetItem>> {
+    network_items_with(|_| {})
+}
+
+/// As `network_items`, calling `found` with everything found so far each
+/// time an item turns up: the enumeration hands computers over within
+/// seconds but only ends when discovery times out (about 30 s).
+pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
+    use windows::Win32::UI::Shell::{IEnumShellItems, IShellItem, IShellItem2, BHID_EnumItems, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY};
+    let io = |e: windows::core::Error| std::io::Error::other(e.message());
+    com_init();
+    unsafe {
+        let take = |p: PWSTR| {
+            let s = p.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(p.0 as *const _));
+            s
+        };
+        let w = wide(OsStr::new(NETWORK));
+        let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(io)?;
+        let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).map_err(io)?;
+        let mut key = PROPERTYKEY::default();
+        let name = wide(OsStr::new("System.Category"));
+        let with_category = PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key).is_ok();
+        let mut out = Vec::new();
+        loop {
+            let mut one: [Option<IShellItem>; 1] = [None];
+            let mut fetched = 0u32;
+            if items.Next(&mut one, Some(&mut fetched)).is_err() || fetched == 0 {
+                break;
+            }
+            let Some(item) = one[0].take() else { break };
+            let display = item.GetDisplayName(SIGDN_NORMALDISPLAY).map(|p| take(p)).unwrap_or_default();
+            let parsing = item.GetDisplayName(SIGDN_DESKTOPABSOLUTEPARSING).map(|p| take(p)).unwrap_or_default();
+            let category = if with_category {
+                item.cast::<IShellItem2>().ok().and_then(|i| i.GetString(&key).ok()).map(|p| take(p)).filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if !parsing.is_empty() {
+                out.push(NetItem { name: display, parsing, category });
+                found(&out);
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Opens a shell item that is not a file (a device in Network...) with its
+/// default action, as a double click in Explorer would.
+pub fn open_item(parsing: &Path) -> Result<(), String> {
+    use windows::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_INVOKEIDLIST, SHELLEXECUTEINFOW};
+    let pidl = parse(parsing).map_err(|e| e.message())?;
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_INVOKEIDLIST,
+        lpIDList: pidl as *mut _,
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    let r = unsafe { ShellExecuteExW(&mut info) };
+    unsafe { ILFree(Some(pidl as *const _)) };
+    r.map_err(|e| e.message())
+}
+
+

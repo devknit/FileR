@@ -167,6 +167,8 @@ struct LoadResult {
     gen: u64,
     result: Result<Vec<Entry>, String>,
     mtime: Option<SystemTime>,
+    /// What was found so far; more follows (the network).
+    partial: bool,
 }
 
 /// Background recursive listing used by "include subfolders".
@@ -331,6 +333,9 @@ impl Tab {
         let ctx = self.ctx.clone();
         let (tx, rx) = channel();
         self.loading = Some(rx);
+        // Reading the network again (F5) keeps what was found before:
+        // devices do not turn up on every search.
+        let found_before: Vec<Entry> = if fsutil::is_network(&path) { self.entries.iter().filter(|e| e.kind.is_some()).cloned().collect() } else { Vec::new() };
         self.load_started = Instant::now();
         std::thread::spawn(move || {
             let mtime = if fsutil::is_this_pc(&path) {
@@ -338,8 +343,31 @@ impl Tab {
             } else {
                 std::fs::metadata(&path).and_then(|m| m.modified()).ok()
             };
-            let result = fsutil::read_dir(&path).map_err(|e| e.to_string());
-            let _ = tx.send(LoadResult { gen, result, mtime });
+            // The network: shown as computers and devices turn up.
+            let result = if fsutil::is_network(&path) {
+                let merged = |so_far: &[crate::shell::NetItem]| {
+                    let mut v: Vec<Entry> = so_far.iter().cloned().map(Entry::network).collect();
+                    for e in &found_before {
+                        if !v.iter().any(|n| n.path == e.path) {
+                            v.push(e.clone());
+                        }
+                    }
+                    v
+                };
+                let (tx2, ctx2) = (tx.clone(), ctx.clone());
+                let r = crate::shell::network_items_with(|so_far| {
+                    let _ = tx2.send(LoadResult { gen, result: Ok(merged(so_far)), mtime: None, partial: true });
+                    ctx2.request_repaint();
+                });
+                match r {
+                    Ok(v) => Ok(merged(&v)),
+                    Err(_) if !found_before.is_empty() => Ok(found_before.clone()),
+                    Err(e) => Err(e.to_string()),
+                }
+            } else {
+                fsutil::read_dir(&path).map_err(|e| e.to_string())
+            };
+            let _ = tx.send(LoadResult { gen, result, mtime, partial: false });
             ctx.request_repaint();
         });
         if self.subfolders {
@@ -442,7 +470,7 @@ impl Tab {
         let parent = if fsutil::is_this_pc(&self.path) {
             return;
         } else {
-            self.path.parent().map(Path::to_path_buf).unwrap_or_default()
+            fsutil::parent_dir(&self.path)
         };
         let old = std::mem::replace(&mut self.path, parent.clone());
         self.back.push(old.clone());
@@ -595,16 +623,18 @@ impl Tab {
 
     /// Integrates background results; `watch` enables change detection.
     pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
-        if let Some(rx) = &self.loading {
+        while let Some(rx) = &self.loading {
             match rx.try_recv() {
                 Ok(res) => {
-                    self.loading = None;
+                    if !res.partial {
+                        self.loading = None;
+                    }
                     if res.gen == self.load_gen {
                         self.apply_load(res, opts);
                     }
                 }
                 Err(TryRecvError::Disconnected) => self.loading = None,
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => break,
             }
         }
         if let Some(w) = &mut self.walk {

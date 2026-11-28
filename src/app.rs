@@ -94,6 +94,13 @@ pub enum Popup {
     TabList { panel: u64, pos: Pos2, sel: usize },
 }
 
+/// A folder listed for the GoTo palette (read on a thread).
+pub struct GoList {
+    pub dir: PathBuf,
+    pub hidden: bool,
+    pub slot: std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Vec<(PathBuf, bool)>>>>>,
+}
+
 /// Where the GoTo palette has been (File Pilot's back / forward / up in the
 /// palette): earlier queries.
 #[derive(Default)]
@@ -266,6 +273,8 @@ pub struct App {
     /// The sidebar was clicked last (not a panel): F2 renames the chosen
     /// bookmark folder.
     pub side_focus: bool,
+    /// The folder the GoTo palette lists (read again each time it opens).
+    pub goto_list: Option<GoList>,
     /// Where the main window is and how large, last seen not maximized or
     /// minimized (saved at exit).
     pub geometry: Option<crate::settings::WindowGeometry>,
@@ -433,6 +442,7 @@ impl App {
             bm_selected: None,
             bm_last_click: None,
             side_focus: false,
+            goto_list: None,
             geometry: None,
             floating_hidden: false,
             popup_vid: None,
@@ -658,6 +668,7 @@ impl App {
             st.query = format!("{}\\", path.display().to_string().trim_end_matches('\\'));
             st.select_all = true;
         }
+        self.goto_list = None;
         self.popup = Some(Popup::GoTo { st, collapsed: HashSet::new(), nav: GoNav::default() });
     }
 
@@ -1314,6 +1325,7 @@ impl App {
                 }
             }
             Cmd::GoTo => {
+                self.goto_list = None;
                 self.popup = Some(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new(), nav: GoNav::default() })
             }
             Cmd::Commands => {

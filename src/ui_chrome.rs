@@ -581,6 +581,12 @@ impl App {
                 used: None,
                 tip: None,
             });
+            let net = PathBuf::from(crate::shell::NETWORK);
+            all.push(SideEntry { key: "place:network".into(), label: tr("place.network"), icon: crate::shell::NETWORK.into(), path: net, used: None, tip: None });
+            if crate::platform::wsl_installed() {
+                let path = PathBuf::from(r"\\wsl.localhost");
+                all.push(SideEntry { key: "place:linux".into(), label: tr("place.linux"), icon: path.to_string_lossy().into_owned(), path, used: None, tip: None });
+            }
             for (key, path) in fsutil::known_folders() {
                 let label = key.map(tr).unwrap_or_else(|| fsutil::display_name(&path));
                 let icon = if key == Some("place.recycle_bin") { icons::recycle_bin_parsing_name().to_string() } else { path.to_string_lossy().into_owned() };

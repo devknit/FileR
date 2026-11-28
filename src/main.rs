@@ -131,7 +131,7 @@ fn main() -> eframe::Result {
     i18n::set_language(&opts.language);
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let start = args.get(1).map(PathBuf::from).filter(|p| p.is_dir());
+    let start = args.get(1).map(PathBuf::from).filter(|p| fsutil::is_folder(p));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

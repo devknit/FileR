@@ -27,9 +27,51 @@ pub struct Entry {
     pub ext: String,
     /// `(total, free)` bytes when the entry is a drive in "This PC".
     pub drive: Option<(u64, u64)>,
+    /// The kind as the shell names it, for items that are not files
+    /// (computers and devices in Network).
+    pub kind: Option<String>,
 }
 
 impl Entry {
+    /// A shared folder of a server (listed without asking each one).
+    pub fn share(path: PathBuf) -> Self {
+        Entry {
+            name: display_name(&path),
+            path,
+            is_dir: true,
+            size: 0,
+            modified: None,
+            created: None,
+            accessed: None,
+            hidden: false,
+            system: false,
+            custom_icon: false,
+            ext: String::new(),
+            drive: None,
+            kind: None,
+        }
+    }
+
+    /// A computer or device of the Network folder.
+    pub fn network(item: crate::shell::NetItem) -> Self {
+        let path = PathBuf::from(&item.parsing);
+        Entry {
+            name: item.name,
+            is_dir: unc_server(&path).is_some(),
+            path,
+            size: 0,
+            modified: None,
+            created: None,
+            accessed: None,
+            hidden: false,
+            system: false,
+            custom_icon: true,
+            ext: String::new(),
+            drive: None,
+            kind: item.category,
+        }
+    }
+
     pub fn from_metadata(path: PathBuf, md: &std::fs::Metadata) -> Self {
         let name = path
             .file_name()
@@ -57,6 +99,7 @@ impl Entry {
             custom_icon: is_dir && attrs & (ATTR_READONLY | ATTR_SYSTEM | ATTR_REPARSE) != 0,
             ext,
             drive: None,
+            kind: None,
             path,
         }
     }
@@ -85,6 +128,7 @@ impl Entry {
             custom_icon: true,
             ext: String::new(),
             drive: Some((d.total, d.free)),
+            kind: None,
         }
     }
 }
@@ -94,9 +138,74 @@ pub fn is_this_pc(path: &Path) -> bool {
     path.as_os_str().is_empty()
 }
 
+/// `\\server` (no share): a computer on the network, whose "contents" are
+/// its shared folders. Returns `\\server`.
+pub fn unc_server(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let rest = s.strip_prefix(r"\\")?.trim_end_matches(['\\', '/']);
+    (!rest.is_empty() && !rest.contains(['\\', '/']) && !rest.starts_with(['?', '.'])).then(|| format!(r"\\{rest}"))
+}
+
+/// `\\server\share` (the top of a shared folder): returns `\\server`.
+pub fn unc_share_server(path: &Path) -> Option<String> {
+    let s = path.to_string_lossy();
+    let rest = s.strip_prefix(r"\\")?.trim_end_matches(['\\', '/']);
+    if rest.starts_with(['?', '.']) {
+        return None;
+    }
+    let mut parts = rest.split(['\\', '/']);
+    let (server, share) = (parts.next()?, parts.next()?);
+    (!server.is_empty() && !share.is_empty() && parts.next().is_none()).then(|| format!(r"\\{server}"))
+}
+
+/// Explorer's Network folder.
+pub fn is_network(path: &Path) -> bool {
+    path.as_os_str().eq_ignore_ascii_case(crate::shell::NETWORK)
+}
+
+/// WSL's `\\wsl.localhost` (or `\\wsl$`): Explorer's "Linux".
+pub fn is_wsl_root(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let t = s.trim_end_matches(['\\', '/']);
+    t.eq_ignore_ascii_case(r"\\wsl.localhost") || t.eq_ignore_ascii_case(r"\\wsl$")
+}
+
+/// A UNC path (`\\server\...`).
+pub fn is_unc(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\") && !s.starts_with(r"\\?\") && !s.starts_with(r"\\.\")
+}
+
+/// The folder above: a shared folder's top goes up to its server, a server
+/// to This PC.
+pub fn parent_dir(path: &Path) -> PathBuf {
+    // A computer is in Network; Linux (WSL) is at the top, as in Explorer.
+    if unc_server(path).is_some() {
+        return if is_wsl_root(path) { PathBuf::new() } else { PathBuf::from(crate::shell::NETWORK) };
+    }
+    if is_network(path) {
+        return PathBuf::new();
+    }
+    if let Some(server) = unc_share_server(path) {
+        return PathBuf::from(server);
+    }
+    path.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// Something to open as a folder (a folder, This PC or a server).
+pub fn is_folder(path: &Path) -> bool {
+    is_this_pc(path) || is_network(path) || unc_server(path).is_some() || path.is_dir()
+}
+
 pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
     if is_this_pc(path) {
         return Ok(crate::platform::list_drives().iter().map(Entry::drive).collect());
+    }
+    if let Some(server) = unc_server(path) {
+        return Ok(crate::platform::network_shares(&server)?.into_iter().map(Entry::share).collect());
+    }
+    if is_network(path) {
+        return Ok(crate::shell::network_items()?.into_iter().map(Entry::network).collect());
     }
     let mut out = Vec::new();
     for entry in std::fs::read_dir(path)? {
@@ -278,7 +387,9 @@ pub fn format_time(t: SystemTime) -> String {
 /// The type column: the shell's name for the kind of item, as Explorer and
 /// File Pilot show it.
 pub fn type_label(e: &Entry) -> String {
-    if e.drive.is_some() {
+    if let Some(k) = &e.kind {
+        k.clone()
+    } else if e.drive.is_some() {
         tr("type.drive")
     } else {
         ext_type_label(&e.ext, e.is_dir)
@@ -307,6 +418,18 @@ pub fn is_image(e: &Entry) -> bool {
 pub fn display_name(path: &Path) -> String {
     if is_this_pc(path) {
         return tr("place.this_pc");
+    }
+    if is_network(path) {
+        return tr("place.network");
+    }
+    // `\\server` and `\\server\share`: the last part ("Linux" for WSL).
+    if unc_server(path).is_some() || unc_share_server(path).is_some() {
+        let s = path.to_string_lossy();
+        let t = s.trim_end_matches(['\\', '/']);
+        if t.eq_ignore_ascii_case(r"\\wsl.localhost") || t.eq_ignore_ascii_case(r"\\wsl$") {
+            return tr("place.linux");
+        }
+        return t.rsplit(['\\', '/']).next().unwrap_or(t).to_string();
     }
     match path.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
@@ -430,6 +553,25 @@ pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_paths_go_up_through_the_server() {
+        assert_eq!(unc_server(Path::new(r"\\NAS")), Some(r"\\NAS".into()));
+        assert_eq!(unc_server(Path::new(r"\\NAS\")), Some(r"\\NAS".into()));
+        assert_eq!(unc_server(Path::new(r"\\NAS\Books")), None);
+        assert_eq!(unc_server(Path::new(r"\\?\C:\x")), None);
+        assert_eq!(unc_share_server(Path::new(r"\\NAS\Books")), Some(r"\\NAS".into()));
+        assert_eq!(unc_share_server(Path::new(r"\\NAS\Books\")), Some(r"\\NAS".into()));
+        assert_eq!(unc_share_server(Path::new(r"\\NAS\Books\a")), None);
+        assert_eq!(parent_dir(Path::new(r"\\NAS\Books\a")), PathBuf::from(r"\\NAS\Books\"));
+        assert_eq!(parent_dir(Path::new(r"\\NAS\Books")), PathBuf::from(r"\\NAS"));
+        assert_eq!(parent_dir(Path::new(r"\\NAS")), PathBuf::from(crate::shell::NETWORK));
+        assert_eq!(parent_dir(Path::new(r"\\wsl.localhost")), PathBuf::new());
+        assert_eq!(parent_dir(Path::new(crate::shell::NETWORK)), PathBuf::new());
+        assert_eq!(display_name(Path::new(r"\\NAS\Books")), "Books");
+        assert_eq!(display_name(Path::new(r"\\NAS")), "NAS");
+        assert_eq!(parent_dir(Path::new(r"C:\a\b")), PathBuf::from(r"C:\a"));
+    }
 
     #[test]
     fn types_come_from_the_shell() {

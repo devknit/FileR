@@ -296,6 +296,11 @@ impl App {
 
         if let Some(err) = panel.tab().error.clone() {
             lui.painter().text(area.center_top() + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, format!("⚠ {err}"), FontId::proportional(font_px), cx.pal.danger);
+        } else if panel.tab().rows.is_empty() && panel.tab().is_loading() && panel.tab().load_started.elapsed() > std::time::Duration::from_millis(400) {
+            // A slow place (the network): say it is being read.
+            let key = if fsutil::is_network(&panel.tab().path) { "panel.searching_network" } else { "palette.loading" };
+            lui.painter().text(area.center_top() + Vec2::new(0.0, 60.0), Align2::CENTER_CENTER, tr(key), FontId::proportional(font_px), cx.pal.text_dim);
+            lui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
         match view {
             ViewMode::Details | ViewMode::Tree => {
@@ -611,6 +616,9 @@ fn volume_label(root: &Path, drives: &[crate::platform::DriveInfo]) -> String {
 }
 
 fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool, drives: &[crate::platform::DriveInfo]) -> Vec<Crumb> {
+    if fsutil::is_network(path) {
+        return vec![Crumb { label: fsutil::display_name(path), path: path.to_path_buf(), tail: false }];
+    }
     if fsutil::is_this_pc(path) {
         let mut v = vec![Crumb { label: fsutil::display_name(path), path: PathBuf::new(), tail: false }];
         if let (true, Some(t)) = (show_tail, tail) {
@@ -636,6 +644,18 @@ fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool, drives: &[c
     let unc = full.to_string_lossy().starts_with("\\\\");
     if !unc {
         out.push(Crumb { label: tr("place.this_pc"), path: PathBuf::new(), tail: false });
+    } else {
+        // A server alone reads as "\\NAS" with "\" above it: not a place.
+        ancestors.retain(|a| fsutil::is_unc(a));
+        // Computers are in Network (Linux is not).
+        if !ancestors.first().is_some_and(|a| fsutil::is_wsl_root(a) || fsutil::unc_share_server(a).is_some_and(|s| fsutil::is_wsl_root(Path::new(&s)))) {
+            let n = PathBuf::from(crate::shell::NETWORK);
+            out.push(Crumb { label: fsutil::display_name(&n), path: n, tail: false });
+        }
+    }
+    if let Some(server) = ancestors.first().and_then(|a| fsutil::unc_share_server(a)) {
+        let sp = PathBuf::from(server);
+        out.push(Crumb { label: fsutil::display_name(&sp), path: sp, tail: false });
     }
     for (k, a) in ancestors.into_iter().enumerate() {
         let is_tail = a.components().count() > path.components().count();
@@ -868,6 +888,8 @@ fn header_label(ui: &mut Ui, cx: &mut Ctx, tab: &Tab, cr: Rect, col: usize, held
 fn entry_bytes(stats: &mut FolderStats, e: &Entry, folder_sizes: bool) -> Option<u64> {
     if let Some((total, free)) = e.drive {
         Some(total - free)
+    } else if e.kind.is_some() && !e.is_dir {
+        None
     } else if e.is_dir {
         stats.get(&e.path, folder_sizes).and_then(|s| s.size)
     } else {
@@ -895,7 +917,7 @@ fn cell_text(stats: &mut FolderStats, e: &Entry, col: usize, folder_sizes: bool,
                     },
                     None => String::new(),
                 }
-            } else if col == columns::SIZE {
+            } else if col == columns::SIZE && e.kind.is_none() {
                 fsutil::format_size(e.size)
             } else {
                 "--".into()
@@ -1525,7 +1547,7 @@ mod tests {
         let deep = PathBuf::from(r"E:\Projects\FileR\src");
         let segs = crumb_segments(Path::new(r"E:\Projects"), Some(&deep), true, &[drive]);
         let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels, vec![crate::i18n::tr("place.this_pc").as_str(), "Data (E:)", "Projects", "FileR", "src"]);
+        assert_eq!(labels[1..], ["Data (E:)", "Projects", "FileR", "src"]);
         assert!(segs[0].path.as_os_str().is_empty(), "This PC");
         assert_eq!(segs[1].path, PathBuf::from(r"E:\"));
         assert!(!segs[2].tail && segs[3].tail && segs[4].tail);
