@@ -268,6 +268,24 @@ pub fn top_window_at(x: i32, y: i32, skip: isize) -> isize {
     0
 }
 
+/// Sets how opaque a window is (0 = see-through, 255 = normal).
+pub fn set_window_alpha(hwnd: isize, alpha: u8) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED};
+    unsafe {
+        let ex = GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32;
+        if alpha == 255 {
+            if ex & WS_EX_LAYERED != 0 {
+                SetWindowLongW(hwnd as _, GWL_EXSTYLE, (ex & !WS_EX_LAYERED) as i32);
+            }
+        } else {
+            if ex & WS_EX_LAYERED == 0 {
+                SetWindowLongW(hwnd as _, GWL_EXSTYLE, (ex | WS_EX_LAYERED) as i32);
+            }
+            SetLayeredWindowAttributes(hwnd as _, 0, alpha, LWA_ALPHA);
+        }
+    }
+}
+
 /// A window's rectangle on the screen (physical pixels): left, top, right, bottom.
 pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };

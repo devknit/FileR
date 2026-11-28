@@ -205,6 +205,8 @@ pub struct App {
     pub tab_target: Option<usize>,
     /// The main window lost its last panel to another window.
     pub main_empty: bool,
+    /// The window following a dragged tab is see-through (over another window).
+    pub floating_hidden: bool,
     /// The window a popup, confirmation or toast belongs to.
     popup_vid: Option<egui::ViewportId>,
     confirm_vid: Option<egui::ViewportId>,
@@ -366,6 +368,7 @@ impl App {
             tab_drop: None,
             tab_target: None,
             main_empty: false,
+            floating_hidden: false,
             popup_vid: None,
             confirm_vid: None,
             toast_vid: None,

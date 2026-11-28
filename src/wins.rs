@@ -316,6 +316,10 @@ impl App {
             }
             if let Some(v) = td.floating {
                 ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
+                // Over another window the tab is shown there as a tab, as
+                // in a browser; the window following the pointer turns
+                // invisible so that window stays in sight.
+                self.set_floating_hidden(v, self.tab_target.is_some());
             }
             if self.tab_target.is_none() {
                 self.tab_drop = None;
@@ -328,6 +332,13 @@ impl App {
         self.tab_drag = None;
         self.tab_target = None;
         if let Some(v) = td.floating {
+            // A window merged into another closes see-through (no flash); one
+            // that stays, and the main window (it takes over the other), shows.
+            if self.tab_drop.is_none() || v == ViewportId::ROOT {
+                self.set_floating_hidden(v, false);
+            } else {
+                self.floating_hidden = false;
+            }
             // In front while it followed the pointer; an ordinary window again.
             ctx.send_viewport_cmd_to(v, ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             ctx.send_viewport_cmd_to(v, ViewportCommand::Focus);
@@ -339,6 +350,24 @@ impl App {
             }
             None if td.floating.is_none() => self.acts.push(Act::TearOffTab { from: td.drag.panel, index: td.drag.index, copy }),
             None => {}
+        }
+    }
+
+    /// Makes the window following the pointer see-through (or not). It stays
+    /// shown: hiding the main window would stop its frames, which drive
+    /// every window.
+    fn set_floating_hidden(&mut self, vid: ViewportId, hidden: bool) {
+        if self.floating_hidden == hidden {
+            return;
+        }
+        let Some(i) = self.wins.iter().position(|w| w.vid == vid) else {
+            self.floating_hidden = false;
+            return;
+        };
+        let hwnd = self.hwnd_of(i);
+        if hwnd != 0 {
+            crate::platform::set_window_alpha(hwnd, if hidden { 0 } else { 255 });
+            self.floating_hidden = hidden;
         }
     }
 

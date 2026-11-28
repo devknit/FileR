@@ -98,10 +98,9 @@ impl App {
             painter.rect_stroke(zr, widgets::radius(self.opts.round_corners, 6), Stroke::new(1.5_f32, p.accent), egui::StrokeKind::Inside);
         }
         self.draw_tab_guides(&ctx, &shown, hit);
-        // A window following the pointer is the dragged tab's picture itself.
-        if self.tab_drag.is_some_and(|d| d.floating.is_none()) {
-            self.draw_dragged_tab(&ctx, drag, pos);
-        }
+        // Over this window the dragged tab is drawn as a tab (a window that
+        // followed the pointer turns see-through meanwhile).
+        self.draw_dragged_tab(&ctx, drag, pos);
         // Applied on release (see `tab_drag_tick`).
         self.tab_drop = drop;
     }
