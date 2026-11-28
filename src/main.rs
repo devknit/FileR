@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod bookmarks;
 mod columns;
 mod commands;
 mod folder_stats;
@@ -106,12 +107,25 @@ fn load_views(state: &settings::State) {
     views::load(&saved, Some(default));
 }
 
+/// The window icon (the same picture as the executable's).
+pub fn app_icon() -> std::sync::Arc<egui::IconData> {
+    let img = image::load_from_memory(include_bytes!("../assets/filer.png")).map(|i| i.to_rgba8());
+    std::sync::Arc::new(match img {
+        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
+        Err(_) => egui::IconData::default(),
+    })
+}
+
 fn main() -> eframe::Result {
     platform::init_process();
 
     let opts = settings::Options::load();
     shell_block::configure(&opts.ignored_shell_extensions);
-    let state = settings::State::load();
+    let mut state = settings::State::load();
+    // Bookmarks from before folders existed become the top level of the tree.
+    if state.bookmark_tree.is_none() {
+        state.bookmark_tree = Some(state.bookmarks.iter().cloned().map(bookmarks::Bm::Path).collect());
+    }
     load_views(&state);
     i18n::init(settings::config_dir().map(|d| d.join("locales")));
     i18n::set_language(&opts.language);
@@ -126,9 +140,15 @@ fn main() -> eframe::Result {
             .with_min_inner_size([520.0, 320.0])
             .with_decorations(false)
             .with_resizable(true)
-            .with_drag_and_drop(true),
+            .with_drag_and_drop(true)
+            .with_icon(app_icon()),
         ..Default::default()
     };
+    // Back where it was when last closed, if that is still on a screen.
+    let mut options = options;
+    if let Some(g) = state.window.filter(|g| platform::on_a_monitor(g.pos, g.size) && g.size[0] >= 200.0 && g.size[1] >= 150.0) {
+        options.viewport = options.viewport.with_position(g.pos).with_inner_size(g.size).with_maximized(g.maximized);
+    }
 
 
     eframe::run_native(

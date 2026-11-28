@@ -142,13 +142,8 @@ impl App {
             self.acts.push(Act::Popup(Popup::History { panel: id, pos: tui.min_rect().right_bottom(), sel: 0 }));
         }
         separator(&tui, &p);
-        if widgets::icon_button(&mut tui, &p, glyph::SUBFOLDERS, s, can_up, subfolders, round)
-            .on_hover_text(tr("cmd.toggle_subfolders"))
-            .clicked()
-        {
-            self.acts.push(Act::ActivatePanel(id));
-            self.acts.push(Act::Cmd(Cmd::ToggleSubfolders));
-        }
+        // "Include subfolders" is in the panel menu (⋮), as in File Pilot's.
+        let _ = subfolders;
         let marked = self.is_bookmarked(&path);
         if widgets::icon_button(&mut tui, &p, if marked { glyph::STAR_FILLED } else { glyph::STAR }, s, can_up, false, round)
             .on_hover_text(tr("cmd.toggle_bookmark"))

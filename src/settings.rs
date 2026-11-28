@@ -173,6 +173,63 @@ pub enum SavedNode {
     Split { vertical: bool, ratio: f32, a: Box<SavedNode>, b: Box<SavedNode> },
 }
 
+/// The sidebar's sections ("recents", "bookmarks", "storage", "places")
+/// and items: their order and which are hidden. Items are keyed
+/// ("drive:c:\\", "place:this_pc", "place:place.desktop", ...).
+#[derive(Clone, Serialize, Deserialize, Debug, Default)]
+#[serde(default)]
+pub struct SidebarLayout {
+    pub order: Vec<String>,
+    pub hidden_sections: Vec<String>,
+    pub hidden_items: Vec<String>,
+    pub item_order: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+pub const SIDEBAR_SECTIONS: [&str; 4] = ["recents", "bookmarks", "storage", "places"];
+
+impl SidebarLayout {
+    /// The sections in their order (any missing ones at their usual place).
+    pub fn sections(&self) -> Vec<&'static str> {
+        let mut out: Vec<&'static str> = self.order.iter().filter_map(|k| SIDEBAR_SECTIONS.iter().find(|s| **s == k.as_str()).copied()).collect();
+        for s in SIDEBAR_SECTIONS {
+            if !out.contains(&s) {
+                out.push(s);
+            }
+        }
+        out
+    }
+
+    /// Items of a section in their order: `keys` in their usual order,
+    /// rearranged as saved.
+    pub fn arrange(&self, section: &str, keys: Vec<String>) -> Vec<String> {
+        let saved = self.item_order.get(section).cloned().unwrap_or_default();
+        let mut out: Vec<String> = saved.into_iter().filter(|k| keys.contains(k)).collect();
+        for k in keys {
+            if !out.contains(&k) {
+                out.push(k);
+            }
+        }
+        out
+    }
+
+    pub fn toggle(list: &mut Vec<String>, key: &str) {
+        if let Some(i) = list.iter().position(|k| k == key) {
+            list.remove(i);
+        } else {
+            list.push(key.to_string());
+        }
+    }
+}
+
+/// The place and size of a window (points), and whether it was maximized
+/// (then `pos` / `size` are those it goes back to when restored).
+#[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
+pub struct WindowGeometry {
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub maximized: bool,
+}
+
 /// A window other than the main one: its panels, place and size (points).
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct SavedWindow {
@@ -184,12 +241,21 @@ pub struct SavedWindow {
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct State {
+    /// Every bookmarked path (kept for older versions; the sidebar uses
+    /// `bookmark_tree`).
     pub bookmarks: Vec<PathBuf>,
+    /// Bookmarks with their folders (None: not made yet, built from
+    /// `bookmarks`).
+    pub bookmark_tree: Option<Vec<crate::bookmarks::Bm>>,
+    /// Which sidebar sections and items show, and in what order.
+    pub sidebar: SidebarLayout,
     pub recents: Vec<PathBuf>,
     pub pinned_commands: Vec<String>,
     pub session: Option<SavedNode>,
     /// Windows other than the main one, open at exit.
     pub windows: Vec<SavedWindow>,
+    /// Where the main window was and how large (points), when last closed.
+    pub window: Option<WindowGeometry>,
     pub sidebar_visible: Option<bool>,
     pub sidebar_width: Option<f32>,
     pub collapsed_sections: Vec<String>,

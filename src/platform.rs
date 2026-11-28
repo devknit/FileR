@@ -315,6 +315,16 @@ pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
     (p.x, p.y)
 }
 
+/// Whether a window at `pos` with `size` (points) would show on a monitor:
+/// the middle of its title bar must be on one.
+pub fn on_a_monitor(pos: [f32; 2], size: [f32; 2]) -> bool {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
+    let scale = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
+    let x = (pos[0] + size[0] / 2.0) * scale;
+    let y = (pos[1] + 10.0) * scale;
+    unsafe { !MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONULL).is_null() }
+}
+
 /// The cursor position on the screen, in physical pixels.
 pub fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };

@@ -59,7 +59,8 @@ pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
         .with_min_inner_size([520.0, 320.0])
         .with_decorations(false)
         .with_resizable(true)
-        .with_drag_and_drop(true);
+        .with_drag_and_drop(true)
+        .with_icon(crate::app_icon());
     match at {
         Some(p) => b.with_position(p),
         None => b,

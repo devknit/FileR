@@ -81,6 +81,8 @@ pub enum Popup {
     },
     Hamburger { pos: Pos2, sel: usize },
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
+    /// The sidebar's menu: what a section shows, and which sections show.
+    SidebarMenu { section: Option<&'static str>, pos: Pos2, sel: usize },
     /// The menu of a details column header.
     ColumnMenu { panel: u64, col: usize, pos: Pos2, sel: usize },
     Folder { panel: u64, dir: PathBuf, pos: Pos2, sel: usize, items: Vec<PathBuf> },
@@ -90,6 +92,22 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
+}
+
+/// Changes to the bookmarks (positions are `bookmarks::BmPath`).
+pub enum BmOp {
+    /// A folder at the top level, or in the folder at the given place.
+    NewFolder(Option<crate::bookmarks::BmPath>),
+    StartRename(crate::bookmarks::BmPath),
+    Rename(crate::bookmarks::BmPath, String),
+    Toggle(crate::bookmarks::BmPath),
+    /// Removes a bookmark, or a folder with everything in it.
+    Remove(crate::bookmarks::BmPath),
+    /// Removes a folder, keeping what it holds.
+    Unwrap(crate::bookmarks::BmPath),
+    Move(crate::bookmarks::BmPath, crate::bookmarks::BmPath, crate::bookmarks::Place),
+    /// Folders dropped from a listing, at the end or next to a node.
+    AddPaths(Vec<PathBuf>, Option<crate::bookmarks::BmPath>, crate::bookmarks::Place),
 }
 
 /// Deferred UI requests, applied after drawing.
@@ -112,6 +130,11 @@ pub enum Act {
     SortBy(u64, SortKey),
     ToggleBookmarkPath(PathBuf),
     RemoveBookmark(PathBuf),
+    Bookmarks(BmOp),
+    /// A sidebar item dragged next to another of its section.
+    SidebarMove { section: String, from: String, to: String, after: bool },
+    /// A sidebar section dragged next to another.
+    SidebarSectionMove { from: String, to: String, after: bool },
     ToggleExpand(u64, PathBuf),
     Address(u64),
     DropTab { from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool },
@@ -209,6 +232,12 @@ pub struct App {
     pub tab_target: Option<usize>,
     /// The main window lost its last panel to another window.
     pub main_empty: bool,
+    /// A bookmark folder being renamed in the sidebar: (where, text, focus
+    /// on the next frame).
+    pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
+    /// Where the main window is and how large, last seen not maximized or
+    /// minimized (saved at exit).
+    pub geometry: Option<crate::settings::WindowGeometry>,
     /// The window following a dragged tab is see-through (over another window).
     pub floating_hidden: bool,
     /// The window a popup, confirmation or toast belongs to.
@@ -369,6 +398,8 @@ impl App {
             tab_drop: None,
             tab_target: None,
             main_empty: false,
+            bm_renaming: None,
+            geometry: None,
             floating_hidden: false,
             popup_vid: None,
             confirm_vid: None,
@@ -425,7 +456,23 @@ impl App {
     }
 
     pub fn is_bookmarked(&self, p: &Path) -> bool {
-        self.state.bookmarks.iter().any(|b| b == p)
+        crate::bookmarks::contains(self.bm_tree(), p)
+    }
+
+    /// The bookmarks with their folders.
+    pub fn bm_tree(&self) -> &[crate::bookmarks::Bm] {
+        self.state.bookmark_tree.as_deref().unwrap_or(&[])
+    }
+
+    pub fn bm_tree_mut(&mut self) -> &mut Vec<crate::bookmarks::Bm> {
+        let flat = self.state.bookmarks.clone();
+        self.state.bookmark_tree.get_or_insert_with(|| flat.into_iter().map(crate::bookmarks::Bm::Path).collect())
+    }
+
+    /// After the bookmarks changed: keeps the flat list in step and saves.
+    pub fn bookmarks_changed(&mut self) {
+        self.state.bookmarks = crate::bookmarks::flatten(self.bm_tree());
+        self.state.save();
     }
 
     fn new_tab_path(&self) -> PathBuf {
@@ -659,6 +706,9 @@ impl App {
 
     pub fn save_all(&mut self) {
         self.store_views();
+        if self.geometry.is_some() {
+            self.state.window = self.geometry;
+        }
         {
             let prev = self.cur;
             self.activate(0);
@@ -1435,16 +1485,79 @@ impl App {
         }
     }
 
+    pub fn bookmark_op(&mut self, op: BmOp) {
+        use crate::bookmarks::{self, Bm};
+        match op {
+            BmOp::NewFolder(parent) => {
+                let name = tr("bookmarks.new_folder");
+                let node = Bm::Folder { name, items: Vec::new(), open: true };
+                let tree = self.bm_tree_mut();
+                let at = match parent.as_deref().and_then(|p| bookmarks::get_mut(tree, p)) {
+                    Some(Bm::Folder { items, open, .. }) => {
+                        *open = true;
+                        items.push(node);
+                        let mut at = parent.clone().unwrap_or_default();
+                        at.push(items.len() - 1);
+                        at
+                    }
+                    _ => {
+                        tree.push(node);
+                        vec![tree.len() - 1]
+                    }
+                };
+                self.bm_renaming = Some((at, tr("bookmarks.new_folder"), true));
+            }
+            BmOp::Rename(at, name) => {
+                if let Some(Bm::Folder { name: n, .. }) = bookmarks::get_mut(self.bm_tree_mut(), &at) {
+                    let name = name.trim();
+                    if !name.is_empty() {
+                        *n = name.to_string();
+                    }
+                }
+            }
+            BmOp::StartRename(at) => {
+                if let Some(Bm::Folder { name, .. }) = bookmarks::get(self.bm_tree(), &at) {
+                    self.bm_renaming = Some((at, name.clone(), true));
+                }
+            }
+            BmOp::Toggle(at) => {
+                if let Some(Bm::Folder { open, .. }) = bookmarks::get_mut(self.bm_tree_mut(), &at) {
+                    *open = !*open;
+                }
+            }
+            BmOp::Remove(at) => {
+                bookmarks::take(self.bm_tree_mut(), &at);
+            }
+            BmOp::Unwrap(at) => bookmarks::unwrap_folder(self.bm_tree_mut(), &at),
+            BmOp::Move(from, to, place) => {
+                bookmarks::move_node(self.bm_tree_mut(), &from, &to, place);
+            }
+            BmOp::AddPaths(paths, to, place) => {
+                for p in paths.into_iter().rev() {
+                    if p.is_dir() && !bookmarks::contains(self.bm_tree(), &p) {
+                        let tree = self.bm_tree_mut();
+                        tree.push(Bm::Path(p));
+                        let from = vec![tree.len() - 1];
+                        if let Some(to) = &to {
+                            bookmarks::move_node(tree, &from, to, place);
+                        }
+                    }
+                }
+            }
+        }
+        self.bookmarks_changed();
+    }
+
     pub fn toggle_bookmark(&mut self, p: PathBuf) {
         if p.as_os_str().is_empty() {
             return;
         }
         if self.is_bookmarked(&p) {
-            self.state.bookmarks.retain(|b| *b != p);
+            crate::bookmarks::remove_path(self.bm_tree_mut(), &p);
         } else {
-            self.state.bookmarks.push(p);
+            self.bm_tree_mut().push(crate::bookmarks::Bm::Path(p));
         }
-        self.state.save();
+        self.bookmarks_changed();
     }
 
     pub fn open_folder_dropdown(&mut self, panel: u64, dir: PathBuf, pos: Pos2) {
@@ -1752,7 +1865,30 @@ impl App {
                 }
                 Act::ToggleBookmarkPath(p) => self.toggle_bookmark(p),
                 Act::RemoveBookmark(p) => {
-                    self.state.bookmarks.retain(|b| *b != p);
+                    crate::bookmarks::remove_path(self.bm_tree_mut(), &p);
+                    self.bookmarks_changed();
+                }
+                Act::Bookmarks(op) => self.bookmark_op(op),
+                Act::SidebarMove { section, from, to, after } => {
+                    // Starts from the order shown now (every item, hidden ones too).
+                    let now: Vec<String> = self.sidebar_items(&section).into_iter().map(|e| e.key).collect();
+                    let order = self.state.sidebar.item_order.entry(section).or_default();
+                    *order = now;
+                    if let Some(i) = order.iter().position(|k| *k == from) {
+                        let k = order.remove(i);
+                        let j = order.iter().position(|x| *x == to).map_or(order.len(), |j| j + usize::from(after));
+                        order.insert(j.min(order.len()), k);
+                    }
+                    self.state.save();
+                }
+                Act::SidebarSectionMove { from, to, after } => {
+                    let mut order: Vec<String> = self.state.sidebar.sections().iter().map(|s| s.to_string()).collect();
+                    if let Some(i) = order.iter().position(|k| *k == from) {
+                        let k = order.remove(i);
+                        let j = order.iter().position(|x| *x == to).map_or(order.len(), |j| j + usize::from(after));
+                        order.insert(j.min(order.len()), k);
+                    }
+                    self.state.sidebar.order = order;
                     self.state.save();
                 }
                 Act::ToggleExpand(id, path) => {
@@ -1826,10 +1962,31 @@ impl App {
                 p.active = 0;
             }
         }
+        self.track_geometry(ctx);
         self.window_ui(ctx);
     }
 
-    /// One frame of the current window.
+    /// Follows the main window's place and size (its normal one while it is
+    /// maximized or minimized).
+    fn track_geometry(&mut self, ctx: &Context) {
+        let (outer, inner, maximized, minimized) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
+        });
+        if minimized {
+            return;
+        }
+        match (outer, inner) {
+            (Some(o), Some(r)) if !maximized && !self.fullscreen => {
+                self.geometry = Some(crate::settings::WindowGeometry { pos: [o.min.x, o.min.y], size: [r.width(), r.height()], maximized: false });
+            }
+            _ => {
+                if let Some(g) = &mut self.geometry {
+                    g.maximized = maximized;
+                }
+            }
+        }
+    }
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
         if self.hwnd != 0 && self.applied_corners != Some(self.opts.round_corners) {

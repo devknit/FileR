@@ -440,7 +440,7 @@ impl App {
                 (
                     "sidebar.bookmarks",
                     glyph::STAR,
-                    self.state.bookmarks.iter().map(|p| (p.clone(), fsutil::display_name(p), None)).collect(),
+                    crate::bookmarks::flatten(self.bm_tree()).iter().map(|p| (p.clone(), fsutil::display_name(p), None)).collect(),
                 ),
                 (
                     "sidebar.storage",
@@ -502,7 +502,7 @@ impl App {
             }
         } else {
             let mut pool: Vec<PathBuf> = self.state.recents.clone();
-            pool.extend(self.state.bookmarks.iter().cloned());
+            pool.extend(crate::bookmarks::flatten(self.bm_tree()));
             pool.extend(fsutil::known_folders().into_iter().map(|(_, p)| p));
             let mut seen = std::collections::HashSet::new();
             let ql = q.to_lowercase();
@@ -1491,7 +1491,9 @@ impl App {
                 for &k in &list {
                     let (key, cols) = columns::CHOICES[k];
                     let on = cols.iter().all(|c| self.col_order.contains(c));
-                    items.push(DItem::new(tr(key)).checkbox(on).on(!cols.contains(&columns::NAME) || on).movable(on));
+                    // The name column is always shown: it only moves.
+                    let item = DItem::new(tr(key)).on(!cols.contains(&columns::NAME) || on).movable(on);
+                    items.push(if cols.contains(&columns::NAME) { item } else { item.checkbox(on) });
                 }
                 match self.dropdown_ex(ctx, "colmenu", pos, &mut sel, &items, 260.0) {
                     DResult::Close => None,
@@ -1577,6 +1579,59 @@ impl App {
                 let next = self.column_menu(ctx, panel, col, pos, sel);
                 self.swap_columns(panel);
                 next
+            }
+            Popup::SidebarMenu { section, pos, mut sel } => {
+                use crate::settings::{SidebarLayout, SIDEBAR_SECTIONS};
+                let title = |s: &str| tr(&format!("sidebar.{s}"));
+                let mut items: Vec<DItem> = Vec::new();
+                // What each row does: 0 = new bookmark folder, 1 = item, 2 = section.
+                let mut what: Vec<(u8, String)> = Vec::new();
+                if section == Some("bookmarks") {
+                    items.push(DItem::new(tr("bookmarks.new_folder")).g(glyph::FOLDER));
+                    what.push((0, String::new()));
+                    items.push(DItem::sep());
+                    what.push((9, String::new()));
+                }
+                if let Some(sec @ ("storage" | "places")) = section {
+                    items.push(DItem::new(trf("sidebar.menu_items", &[("name", &title(sec))])).on(false));
+                    what.push((9, String::new()));
+                    for e in self.sidebar_items(sec) {
+                        let on = !self.state.sidebar.hidden_items.contains(&e.key);
+                        items.push(DItem::new(e.label.clone()).checkbox(on));
+                        what.push((1, e.key.clone()));
+                    }
+                    items.push(DItem::sep());
+                    what.push((9, String::new()));
+                }
+                items.push(DItem::new(tr("sidebar.menu_sections")).on(false));
+                what.push((9, String::new()));
+                for s in self.state.sidebar.sections() {
+                    let on = !self.state.sidebar.hidden_sections.iter().any(|h| h == s);
+                    items.push(DItem::new(title(s)).checkbox(on));
+                    what.push((2, s.to_string()));
+                }
+                let _ = SIDEBAR_SECTIONS;
+                match self.dropdown_ex(ctx, "sidebarmenu", pos, &mut sel, &items, 240.0) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => match what.get(i) {
+                        Some((0, _)) => {
+                            self.bookmark_op(crate::app::BmOp::NewFolder(None));
+                            None
+                        }
+                        Some((1, key)) => {
+                            SidebarLayout::toggle(&mut self.state.sidebar.hidden_items, key);
+                            self.state.save();
+                            Some(Popup::SidebarMenu { section, pos, sel })
+                        }
+                        Some((2, key)) => {
+                            SidebarLayout::toggle(&mut self.state.sidebar.hidden_sections, key);
+                            self.state.save();
+                            Some(Popup::SidebarMenu { section, pos, sel })
+                        }
+                        _ => Some(Popup::SidebarMenu { section, pos, sel }),
+                    },
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::SidebarMenu { section, pos, sel }),
+                }
             }
             Popup::TabMenu { panel, tab, pos, mut sel } => {
                 let cmds = [

@@ -439,90 +439,327 @@ impl App {
 
         egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink([false, false]).show(&mut bui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
-            let w = ui.available_width();
-
-            // Recents (opens a flyout)
-            let (hr, hresp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click());
-            self.section_header(ui, hr, &hresp, glyph::RECENT, &tr("sidebar.recents"), None);
-            if hresp.clicked() {
-                self.acts.push(Act::Popup(Popup::Recents { pos: Pos2::new(hr.right() - 4.0, hr.top()), sel: 0 }));
-            }
-            ui.add_space(6.0);
-
-            // Bookmarks
-            let open = self.section(ui, "bookmarks", glyph::STAR, &tr("sidebar.bookmarks"), row_h, self.state.bookmarks.is_empty());
-            if open {
-                let list = self.state.bookmarks.clone();
-                for b in list {
-                    let name = fsutil::display_name(&b);
-                    if !q.is_empty() && !name.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let tex = self.icons.item_icon(&icon_source(&b), 32);
-                    let resp = self.place_row(ui, row_h, tex, &name, current == b, None);
-                    self.place_actions(&resp, &b, mods);
-                    let bb = b.clone();
-                    let acts = &mut self.acts;
-                    resp.context_menu(|ui| {
-                        if ui.button(tr("sidebar.remove_bookmark")).clicked() {
-                            acts.push(Act::RemoveBookmark(bb.clone()));
-                            ui.close_menu();
-                        }
-                    });
+            for sec in self.state.sidebar.sections() {
+                if self.state.sidebar.hidden_sections.iter().any(|h| h == sec) {
+                    continue;
                 }
-            }
-            ui.add_space(6.0);
-
-            // Storage
-            let open = self.section(ui, "storage", glyph::DRIVE, &tr("sidebar.storage"), row_h, false);
-            if open {
-                let drives = self.drives.lock().unwrap().clone();
-                for d in drives {
-                    let e = Entry::drive(&d);
-                    if !q.is_empty() && !e.name.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let tex = self.icons.item_icon(&d.root.to_string_lossy(), 32);
-                    let used = if d.total > 0 { Some(1.0 - d.free as f32 / d.total as f32) } else { None };
-                    let resp = self.place_row(ui, row_h + 8.0, tex, &e.name, current == d.root, used);
-                    let resp = resp.on_hover_text(crate::i18n::trf(
-                        "drive.space",
-                        &[("free", &fsutil::format_size(d.free)), ("total", &fsutil::format_size(d.total))],
-                    ));
-                    self.place_actions(&resp, &d.root, mods);
+                match sec {
+                    "recents" => self.side_recents(ui, row_h),
+                    "bookmarks" => self.side_bookmarks(ui, row_h, &q, &current, mods),
+                    _ => self.side_items(ui, sec, row_h, &q, &current, mods),
                 }
+                ui.add_space(6.0);
             }
-            ui.add_space(6.0);
-
-            // Places
-            let open = self.section(ui, "places", glyph::FOLDER, &tr("sidebar.places"), row_h, false);
-            if open {
-                let mut places: Vec<(String, PathBuf, String)> = vec![(
-                    tr("place.this_pc"),
-                    PathBuf::new(),
-                    icons::this_pc_parsing_name().to_string(),
-                )];
-                for (key, path) in fsutil::known_folders() {
-                    let label = key.map(tr).unwrap_or_else(|| fsutil::display_name(&path));
-                    let src = if key == Some("place.recycle_bin") {
-                        icons::recycle_bin_parsing_name().to_string()
-                    } else {
-                        path.to_string_lossy().into_owned()
-                    };
-                    places.push((label, path, src));
-                }
-                for (label, path, src) in places {
-                    if !q.is_empty() && !label.to_lowercase().contains(&q) {
-                        continue;
-                    }
-                    let tex = self.icons.item_icon(&src, 32);
-                    let resp = self.place_row(ui, row_h, tex, &label, current == path, None);
-                    self.place_actions(&resp, &path, mods);
-                }
+            // Below the sections: right click for the sidebar's menu (also
+            // when every section is hidden).
+            let rest = ui.available_rect_before_wrap();
+            let rest = Rect::from_min_size(rest.min, Vec2::new(rest.width(), rest.height().max(40.0)));
+            let resp = ui.interact(rest, ui.id().with("side_rest"), Sense::click());
+            if resp.secondary_clicked() {
+                let pos = resp.interact_pointer_pos().unwrap_or(rest.min);
+                self.acts.push(Act::Popup(Popup::SidebarMenu { section: None, pos, sel: 0 }));
             }
-            ui.add_space(12.0);
         });
         let _ = round;
+    }
+
+    /// The header of a sidebar section: click to fold (or open the recent
+    /// items), drag to move the section, right click for its menu.
+    fn side_header(&mut self, ui: &mut Ui, sec: &'static str, g: char, title: &str, row_h: f32, expanded: Option<bool>) -> egui::Response {
+        let w = ui.available_width();
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click_and_drag());
+        self.section_header(ui, r, &resp, g, title, expanded);
+        if resp.drag_started() {
+            resp.dnd_set_drag_payload(SideSection(sec));
+        }
+        if egui::DragAndDrop::has_payload_of_type::<SideSection>(ui.ctx()) {
+            if let Some(from) = resp.dnd_hover_payload::<SideSection>() {
+                let after = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.y > r.center().y);
+                if from.0 != sec {
+                    insertion_line(ui, r, after, self.pal.accent);
+                }
+                if let Some(from) = resp.dnd_release_payload::<SideSection>() {
+                    if from.0 != sec {
+                        self.acts.push(Act::SidebarSectionMove { from: from.0.to_string(), to: sec.to_string(), after });
+                    }
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            let pos = resp.interact_pointer_pos().unwrap_or(r.left_bottom());
+            self.acts.push(Act::Popup(Popup::SidebarMenu { section: Some(sec), pos, sel: 0 }));
+        }
+        resp
+    }
+
+    fn side_recents(&mut self, ui: &mut Ui, row_h: f32) {
+        let resp = self.side_header(ui, "recents", glyph::RECENT, &tr("sidebar.recents"), row_h, None);
+        if resp.clicked() {
+            let r = resp.rect;
+            self.acts.push(Act::Popup(Popup::Recents { pos: Pos2::new(r.right() - 4.0, r.top()), sel: 0 }));
+        }
+    }
+
+    /// Whether a folded section is open (and folds it on a click).
+    fn side_fold(&mut self, resp: &egui::Response, sec: &str, empty: bool) -> bool {
+        if resp.clicked() && !empty && !self.collapsed.remove(sec) {
+            self.collapsed.insert(sec.to_string());
+        }
+        !self.collapsed.contains(sec) && !empty
+    }
+
+    /// The storage and places sections: their items in the saved order,
+    /// without the hidden ones; an item is dragged to move it.
+    fn side_items(&mut self, ui: &mut Ui, sec: &'static str, row_h: f32, q: &str, current: &Path, mods: egui::Modifiers) {
+        let (g, title) = if sec == "storage" { (glyph::DRIVE, tr("sidebar.storage")) } else { (glyph::FOLDER, tr("sidebar.places")) };
+        let open_now = !self.collapsed.contains(sec);
+        let resp = self.side_header(ui, sec, g, &title, row_h, Some(open_now));
+        if !self.side_fold(&resp, sec, false) {
+            return;
+        }
+        for item in self.sidebar_items(sec) {
+            if self.state.sidebar.hidden_items.contains(&item.key) {
+                continue;
+            }
+            if !q.is_empty() && !item.label.to_lowercase().contains(q) {
+                continue;
+            }
+            let tex = self.icons.item_icon(&item.icon, 32);
+            let h = if item.used.is_some() { row_h + 8.0 } else { row_h };
+            let resp = self.place_row(ui, h, tex, &item.label, current == item.path, item.used, 0.0, true);
+            let resp = match &item.tip {
+                Some(t) => resp.on_hover_text(t),
+                None => resp,
+            };
+            if resp.drag_started() {
+                resp.dnd_set_drag_payload(SideItem(sec, item.key.clone()));
+            }
+            if egui::DragAndDrop::has_payload_of_type::<SideItem>(ui.ctx()) {
+                if let Some(from) = resp.dnd_hover_payload::<SideItem>() {
+                    let after = ui.input(|i| i.pointer.latest_pos()).is_some_and(|p| p.y > resp.rect.center().y);
+                    if from.0 == sec && from.1 != item.key {
+                        insertion_line(ui, resp.rect, after, self.pal.accent);
+                    }
+                    if let Some(from) = resp.dnd_release_payload::<SideItem>() {
+                        if from.0 == sec && from.1 != item.key {
+                            self.acts.push(Act::SidebarMove { section: sec.to_string(), from: from.1.clone(), to: item.key.clone(), after });
+                        }
+                    }
+                }
+            }
+            if resp.secondary_clicked() {
+                let pos = resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
+                self.acts.push(Act::Popup(Popup::SidebarMenu { section: Some(sec), pos, sel: 0 }));
+            }
+            self.place_actions(&resp, &item.path, mods);
+        }
+    }
+
+    /// The items a section can show, in their saved order (hidden ones too).
+    pub fn sidebar_items(&self, sec: &str) -> Vec<SideEntry> {
+        let mut all: Vec<SideEntry> = Vec::new();
+        if sec == "storage" {
+            for d in self.drives.lock().unwrap().iter() {
+                let e = Entry::drive(d);
+                all.push(SideEntry {
+                    key: format!("drive:{}", d.root.to_string_lossy().to_lowercase()),
+                    label: e.name.clone(),
+                    path: d.root.clone(),
+                    icon: d.root.to_string_lossy().into_owned(),
+                    used: (d.total > 0).then(|| 1.0 - d.free as f32 / d.total as f32),
+                    tip: Some(crate::i18n::trf("drive.space", &[("free", &fsutil::format_size(d.free)), ("total", &fsutil::format_size(d.total))])),
+                });
+            }
+        } else {
+            all.push(SideEntry {
+                key: "place:this_pc".into(),
+                label: tr("place.this_pc"),
+                path: PathBuf::new(),
+                icon: icons::this_pc_parsing_name().to_string(),
+                used: None,
+                tip: None,
+            });
+            for (key, path) in fsutil::known_folders() {
+                let label = key.map(tr).unwrap_or_else(|| fsutil::display_name(&path));
+                let icon = if key == Some("place.recycle_bin") { icons::recycle_bin_parsing_name().to_string() } else { path.to_string_lossy().into_owned() };
+                let k = format!("place:{}", key.map(str::to_string).unwrap_or_else(|| "home".into()));
+                all.push(SideEntry { key: k, label, path, icon, used: None, tip: None });
+            }
+        }
+        let keys: Vec<String> = all.iter().map(|e| e.key.clone()).collect();
+        self.state
+            .sidebar
+            .arrange(sec, keys)
+            .into_iter()
+            .filter_map(|k| all.iter().position(|e| e.key == k).map(|i| all[i].clone()))
+            .collect()
+    }
+
+    fn side_bookmarks(&mut self, ui: &mut Ui, row_h: f32, q: &str, current: &Path, mods: egui::Modifiers) {
+        let tree = self.bm_tree().to_vec();
+        let open_now = !self.collapsed.contains("bookmarks") && !tree.is_empty();
+        let resp = self.side_header(ui, "bookmarks", glyph::STAR, &tr("sidebar.bookmarks"), row_h, Some(open_now));
+        if tree.is_empty() {
+            ui.painter().rect_filled(resp.rect, 0.0, self.pal.chrome.gamma_multiply(0.5));
+        }
+        if !self.side_fold(&resp, "bookmarks", tree.is_empty()) {
+            return;
+        }
+        if !q.is_empty() {
+            // While filtering: the matching bookmarks, without folders.
+            for (at, b) in flat_with_paths(&tree, &mut Vec::new()) {
+                let name = fsutil::display_name(&b);
+                if name.to_lowercase().contains(q) {
+                    self.bm_path_row(ui, row_h, &at, &b, 0.0, current, mods, false);
+                }
+            }
+            return;
+        }
+        self.bm_nodes(ui, &tree, &mut Vec::new(), 0.0, row_h, current, mods);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bm_nodes(&mut self, ui: &mut Ui, nodes: &[crate::bookmarks::Bm], base: &mut Vec<usize>, indent: f32, row_h: f32, current: &Path, mods: egui::Modifiers) {
+        use crate::bookmarks::Bm;
+        for (i, node) in nodes.iter().enumerate() {
+            base.push(i);
+            match node {
+                Bm::Path(p) => self.bm_path_row(ui, row_h, base, p, indent, current, mods, true),
+                Bm::Folder { name, items, open } => {
+                    self.bm_folder_row(ui, row_h, base, name, *open, indent);
+                    if *open {
+                        self.bm_nodes(ui, items, base, indent + 14.0, row_h, current, mods);
+                    }
+                }
+            }
+            base.pop();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bm_path_row(&mut self, ui: &mut Ui, row_h: f32, at: &[usize], p: &Path, indent: f32, current: &Path, mods: egui::Modifiers, movable: bool) {
+        let tex = self.icons.item_icon(&icon_source(p), 32);
+        let resp = self.place_row(ui, row_h, tex, &fsutil::display_name(p), current == p, None, indent, movable);
+        if movable {
+            self.bm_drag_and_drop(ui, &resp, at, false);
+        }
+        self.place_actions(&resp, p, mods);
+        let (acts, at, pb) = (&mut self.acts, at.to_vec(), p.to_path_buf());
+        resp.context_menu(|ui| {
+            if ui.button(tr("sidebar.remove_bookmark")).clicked() {
+                acts.push(Act::RemoveBookmark(pb.clone()));
+                ui.close_menu();
+            }
+            if ui.button(tr("bookmarks.new_folder")).clicked() {
+                let parent = (at.len() > 1).then(|| at[..at.len() - 1].to_vec());
+                acts.push(Act::Bookmarks(crate::app::BmOp::NewFolder(parent)));
+                ui.close_menu();
+            }
+        });
+    }
+
+    fn bm_folder_row(&mut self, ui: &mut Ui, row_h: f32, at: &[usize], name: &str, open: bool, indent: f32) {
+        use crate::app::BmOp;
+        let p = self.pal;
+        let w = ui.available_width();
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
+        let inner = r.shrink2(Vec2::new(6.0, 1.0));
+        if resp.hovered() {
+            ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover.gamma_multiply(0.7));
+        }
+        let x = r.left() + 22.0 + indent;
+        paint_glyph(ui, Pos2::new(x - 10.0, r.center().y), if open { glyph::CHEVRON_DOWN_SMALL } else { glyph::CHEVRON_RIGHT_SMALL }, 9.0, p.text_dim);
+        paint_glyph(ui, Pos2::new(x + 8.0, r.center().y), glyph::FOLDER, 13.0, p.section);
+        let text_r = Rect::from_min_max(Pos2::new(x + 24.0, r.top() + 2.0), Pos2::new(r.right() - 8.0, r.bottom() - 2.0));
+        let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
+        if renaming {
+            let (mut text, focus) = self.bm_renaming.as_ref().map(|(_, t, f)| (t.clone(), *f)).unwrap();
+            let id = ui.id().with(("bm_rename", at));
+            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
+            let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
+            if focus {
+                te.request_focus();
+            }
+            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if esc {
+                self.bm_renaming = None;
+            } else if enter || te.lost_focus() {
+                self.bm_renaming = None;
+                self.acts.push(Act::Bookmarks(BmOp::Rename(at.to_vec(), text)));
+            } else {
+                self.bm_renaming = Some((at.to_vec(), text, false));
+            }
+        } else {
+            widgets::paint_truncated(ui, text_r, widgets::simple_job(name, FontId::proportional(self.font_px()), p.text), false);
+            if resp.clicked() {
+                self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
+            }
+            if resp.double_clicked() {
+                self.acts.push(Act::Bookmarks(BmOp::StartRename(at.to_vec())));
+            }
+        }
+        self.bm_drag_and_drop(ui, &resp, at, true);
+        // Folders dragged in from a listing become bookmarks in this folder.
+        if let Some(paths) = crate::tab::take_dropped_paths(&resp) {
+            let dirs: Vec<PathBuf> = paths.0.iter().filter(|p| p.is_dir()).cloned().collect();
+            self.acts.push(Act::Bookmarks(BmOp::AddPaths(dirs, Some(at.to_vec()), crate::bookmarks::Place::Into)));
+        } else if resp.dnd_hover_payload::<DragPaths>().is_some() {
+            ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+        }
+        let (acts, at) = (&mut self.acts, at.to_vec());
+        resp.context_menu(|ui| {
+            if ui.button(tr("bookmarks.new_folder")).clicked() {
+                acts.push(Act::Bookmarks(BmOp::NewFolder(Some(at.clone()))));
+                ui.close_menu();
+            }
+            if ui.button(tr("bookmarks.rename_folder")).clicked() {
+                acts.push(Act::Bookmarks(BmOp::StartRename(at.clone())));
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button(tr("bookmarks.unwrap_folder")).clicked() {
+                acts.push(Act::Bookmarks(BmOp::Unwrap(at.clone())));
+                ui.close_menu();
+            }
+            if ui.button(tr("bookmarks.remove_folder")).clicked() {
+                acts.push(Act::Bookmarks(BmOp::Remove(at.clone())));
+                ui.close_menu();
+            }
+        });
+    }
+
+    /// Dragging bookmarks and folders: before or after a row, or into a
+    /// folder (its middle).
+    fn bm_drag_and_drop(&mut self, ui: &Ui, resp: &egui::Response, at: &[usize], folder: bool) {
+        use crate::bookmarks::Place;
+        if resp.drag_started() {
+            resp.dnd_set_drag_payload(BmDrag(at.to_vec()));
+        }
+        if !egui::DragAndDrop::has_payload_of_type::<BmDrag>(ui.ctx()) {
+            return;
+        }
+        let Some(from) = resp.dnd_hover_payload::<BmDrag>() else { return };
+        if from.0 == at || at.starts_with(&from.0) {
+            return;
+        }
+        let r = resp.rect;
+        let y = ui.input(|i| i.pointer.latest_pos()).map_or(r.center().y, |p| p.y);
+        let place = if folder && (y - r.center().y).abs() < r.height() / 4.0 {
+            Place::Into
+        } else if y > r.center().y {
+            Place::After
+        } else {
+            Place::Before
+        };
+        if place == Place::Into {
+            ui.painter().rect_stroke(r.shrink2(Vec2::new(6.0, 1.0)), widgets::radius(self.opts.round_corners, 5), Stroke::new(1.5_f32, self.pal.accent), egui::StrokeKind::Inside);
+        } else {
+            insertion_line(ui, r, place == Place::After, self.pal.accent);
+        }
+        if let Some(from) = resp.dnd_release_payload::<BmDrag>() {
+            self.acts.push(Act::Bookmarks(crate::app::BmOp::Move(from.0.clone(), at.to_vec(), place)));
+        }
     }
 
     fn section_header(&self, ui: &Ui, r: Rect, resp: &egui::Response, g: char, title: &str, expanded: Option<bool>) {
@@ -540,27 +777,11 @@ impl App {
         paint_glyph(ui, Pos2::new(r.right() - 22.0, r.center().y), chevron, 11.0, p.section);
     }
 
-    /// Collapsible section header; returns whether it is expanded.
-    fn section(&mut self, ui: &mut Ui, key: &str, g: char, title: &str, row_h: f32, empty: bool) -> bool {
-        let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click());
-        let open = !self.collapsed.contains(key) && !empty;
-        self.section_header(ui, r, &resp, g, title, Some(open));
-        if empty {
-            ui.painter().rect_filled(r, 0.0, self.pal.chrome.gamma_multiply(0.5));
-        }
-        if resp.clicked() && !empty {
-            if !self.collapsed.remove(key) {
-                self.collapsed.insert(key.to_string());
-            }
-        }
-        open
-    }
-
-    fn place_row(&self, ui: &mut Ui, h: f32, tex: Option<TextureId>, label: &str, current: bool, bar: Option<f32>) -> egui::Response {
+    #[allow(clippy::too_many_arguments)]
+    fn place_row(&self, ui: &mut Ui, h: f32, tex: Option<TextureId>, label: &str, current: bool, bar: Option<f32>, indent: f32, movable: bool) -> egui::Response {
         let p = &self.pal;
         let w = ui.available_width();
-        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
+        let (r, resp) = ui.allocate_exact_size(Vec2::new(w, h), if movable { Sense::click_and_drag() } else { Sense::click() });
         let inner = r.shrink2(Vec2::new(6.0, 1.0));
         if current {
             ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover);
@@ -571,11 +792,11 @@ impl App {
             ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
         }
         let cy = if bar.is_some() { r.top() + h * 0.4 } else { r.center().y };
-        image(ui, tex, Pos2::new(r.left() + 30.0, cy), 16.0);
-        let tr_ = Rect::from_min_max(Pos2::new(r.left() + 46.0, cy - 9.0), Pos2::new(r.right() - 8.0, cy + 9.0));
+        image(ui, tex, Pos2::new(r.left() + 30.0 + indent, cy), 16.0);
+        let tr_ = Rect::from_min_max(Pos2::new(r.left() + 46.0 + indent, cy - 9.0), Pos2::new(r.right() - 8.0, cy + 9.0));
         widgets::paint_truncated(ui, tr_, widgets::simple_job(label, FontId::proportional(self.font_px()), p.text), false);
         if let Some(frac) = bar {
-            let br = Rect::from_min_size(Pos2::new(r.left() + 46.0, r.bottom() - 9.0), Vec2::new((r.width() - 80.0).clamp(40.0, 110.0), 4.0));
+            let br = Rect::from_min_size(Pos2::new(r.left() + 46.0 + indent, r.bottom() - 9.0), Vec2::new((r.width() - 80.0).clamp(40.0, 110.0), 4.0));
             ui.painter().rect_filled(br, CornerRadius::same(1), p.control);
             let fill = if frac > 0.9 { p.danger } else { p.accent };
             ui.painter().rect_filled(Rect::from_min_size(br.min, Vec2::new(br.width() * frac.clamp(0.0, 1.0), br.height())), CornerRadius::same(1), fill);
@@ -710,4 +931,47 @@ fn rounded_outline(r: Rect, radius: f32) -> Vec<Pos2> {
         pts.push(first);
     }
     pts
+}
+
+/// Drag payload: a sidebar section being moved.
+#[derive(Clone, Copy, Debug)]
+pub struct SideSection(pub &'static str);
+
+/// Drag payload: an item of a sidebar section (section, key) being moved.
+#[derive(Clone, Debug)]
+pub struct SideItem(pub &'static str, pub String);
+
+/// Drag payload: a bookmark or bookmark folder being moved.
+#[derive(Clone, Debug)]
+pub struct BmDrag(pub crate::bookmarks::BmPath);
+
+/// An item of the storage or places section.
+#[derive(Clone, Debug)]
+pub struct SideEntry {
+    pub key: String,
+    pub label: String,
+    pub path: PathBuf,
+    pub icon: String,
+    pub used: Option<f32>,
+    pub tip: Option<String>,
+}
+
+/// Where a dragged row would go: a line above or below `r`.
+fn insertion_line(ui: &Ui, r: Rect, after: bool, color: Color32) {
+    let y = if after { r.bottom() } else { r.top() };
+    ui.painter().hline((r.left() + 8.0)..=(r.right() - 8.0), y, Stroke::new(2.0_f32, color));
+}
+
+/// Every bookmarked path with where it is.
+fn flat_with_paths(nodes: &[crate::bookmarks::Bm], base: &mut Vec<usize>) -> Vec<(Vec<usize>, PathBuf)> {
+    let mut out = Vec::new();
+    for (i, n) in nodes.iter().enumerate() {
+        base.push(i);
+        match n {
+            crate::bookmarks::Bm::Path(p) => out.push((base.clone(), p.clone())),
+            crate::bookmarks::Bm::Folder { items, .. } => out.extend(flat_with_paths(items, base)),
+        }
+        base.pop();
+    }
+    out
 }
