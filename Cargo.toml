@@ -33,7 +33,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_Registry",
 ] }
+windows-core = "0.58"
 windows = { version = "0.58", features = [
+    "implement",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls",

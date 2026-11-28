@@ -13,6 +13,7 @@ mod palette;
 mod platform;
 mod settings;
 mod shell;
+mod shell_block;
 mod shell_menu;
 mod tab;
 #[cfg(test)]
@@ -74,6 +75,7 @@ fn main() -> eframe::Result {
     platform::init_process();
 
     let opts = settings::Options::load();
+    shell_block::configure(&opts.ignored_shell_extensions);
     let state = settings::State::load();
     i18n::init(settings::config_dir().map(|d| d.join("locales")));
     i18n::set_language(&opts.language);

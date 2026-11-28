@@ -69,6 +69,8 @@ pub fn com_init() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
+    // Ignored shell extensions are kept out of every thread that talks to the shell.
+    crate::shell_block::register_on_this_thread();
 }
 
 /// RGBA pixels with premultiplied alpha.

@@ -66,6 +66,7 @@ pub enum Popup {
     Commands { st: PaletteState, open_cat: Option<commands::Cat> },
     GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
     Options { st: PaletteState, choice: Option<(u8, egui::Rect, usize)> },
+    IgnoredExtensions { st: PaletteState },
     Context {
         st: PaletteState,
         token: u64,

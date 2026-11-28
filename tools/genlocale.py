@@ -169,6 +169,7 @@ opts = {
     "new_tab": ("New Tab Show", "新しいタブの場所", "Location to open in a new tab.", "新しいタブで開く場所。"),
     "startup": ("Load On Startup", "起動時に開く場所", "Previous session or a location to load on startup.", "起動時に前回のセッションを復元するか、指定の場所を開きます。"),
     "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
+    "ignored_extensions": ("Ignored Shell Extensions", "無視するシェル拡張", "Shell extensions (DLL names) never loaded into FileR, for ones that hang or crash. Takes effect after a restart.", "FileR に読み込ませないシェル拡張 (DLL 名)。止まる・落ちる拡張を外すときに使います。再起動後に反映されます。"),
     "locale_folder": ("Language Files Folder", "言語ファイルのフォルダー", "Open the folder where additional <language-code>.json files can be placed.", "追加の言語ファイル (<言語コード>.json) を置くフォルダーを開きます。"),
 }
 for k, (en, ja, den, dja) in opts.items():
@@ -183,6 +184,16 @@ t("opt.location.home", "Home", "ホーム")
 t("opt.location.last_session", "Last Session", "前回のセッション")
 t("opt.open", "Open", "開く")
 t("opt.reset", "Reset to default", "既定値に戻す")
+t("ignored.placeholder", "Type a DLL name to add (e.g. Example64.dll)...", "追加する DLL 名を入力 (例: Example64.dll)...")
+t("ignored.add", "Add \"{name}\"", "「{name}」を追加")
+t("ignored.listed", "Ignored", "無視している拡張")
+t("ignored.loaded", "Loaded in FileR now (not part of Windows)", "いま FileR に読み込まれている DLL (Windows 以外)")
+t("ignored.remove_hint", "Select to stop ignoring it.", "選ぶと一覧から外します。")
+t("ignored.add_hint", "Select to ignore it.", "選ぶと一覧に加えます。")
+t("ignored.count", "{count}", "{count} 件")
+t("ignored.none", "None", "なし")
+t("ignored.status", "{count} COM classes kept out now. Changes apply after a restart.", "現在 {count} 個の COM クラスを読み込ませていません。変更は再起動後に反映されます。")
+t("ignored.restart", "Restart FileR to apply the ignored shell extensions.", "無視するシェル拡張は、FileR の再起動後に反映されます。")
 t("key.mouse_middle", "MouseMiddle", "中ボタン")
 t("toast.menu_waiting", "Waiting for a shell extension to build the menu...", "シェル拡張がメニューを返すのを待っています…")
 

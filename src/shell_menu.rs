@@ -14,10 +14,10 @@ pub enum Target {
     Background(PathBuf),
 }
 
-/// What the UI asks of a menu's thread after it was built.
-enum Request {
-    Invoke { hwnd: isize, id: u32 },
-    Close,
+enum Job {
+    Build { id: u64, hwnd: isize, target: Target },
+    Invoke { id: u64, hwnd: isize, cmd: u32 },
+    Close { id: u64 },
 }
 
 pub enum Reply {
@@ -25,73 +25,94 @@ pub enum Reply {
     Failed { token: u64, error: String },
 }
 
-/// Each menu gets its own STA thread, which ends once the menu is used or
-/// dismissed. Measured on a PC with the PS4 / PS5 SDK shell extensions
-/// (OrbisNeighborhoodx64.dll, ProsperoTargetManagerx64.dll):
-/// - after a menu is released, the next menu built in the process blocks
-///   inside the extension for good (so every right click waited for a
-///   retry: ~1.3 s);
-/// - two menus built at the same moment crash the process in the PS5 one.
-/// Menus are therefore never released: over 24 right clicks that showed
-/// every menu in 167 ms on average and grew the process by 42 threads and
-/// 66 MB -- less than releasing them (79 threads, 74 MB), since each blocked
-/// build keeps its thread and memory too. A build that still does not
-/// answer is started again on a fresh thread, one at a time.
-fn spawn_menu_thread(token: u64, hwnd: isize, target: Target, replies: Sender<Reply>, ctx: egui::Context) -> Sender<Request> {
-    let (tx, rx) = channel::<Request>();
-    let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || {
-        shell::com_init();
-        let menu = match &target {
-            Target::Items(paths) => ShellMenu::for_items(hwnd, paths),
-            Target::Background(dir) => ShellMenu::for_background(hwnd, dir),
-        };
-        let menu = match menu {
-            Ok(m) => {
-                let _ = replies.send(Reply::Ready { token, items: m.items.clone() });
-                ctx.request_repaint();
-                m
-            }
-            Err(e) => {
-                let _ = replies.send(Reply::Failed { token, error: e.message().to_string() });
-                ctx.request_repaint();
-                return;
-            }
-        };
-        let invoked = loop {
-            match rx.recv_timeout(Duration::from_millis(30)) {
-                Ok(Request::Invoke { hwnd, id }) => {
-                    if let Err(e) = menu.invoke(hwnd, id) {
-                        let _ = replies.send(Reply::Failed { token, error: e.message().to_string() });
+/// Menus are built by one resident STA thread, as Explorer does: the shell
+/// extensions stay loaded between menus. Measured: building every menu on a
+/// fresh thread unloaded and reloaded all extensions each time, and
+/// WorkfoldersShell.dll left one orphaned thread behind per menu.
+///
+/// A build that does not answer within a second (some extensions block for
+/// good -- the PS4 SDK's OrbisNeighborhoodx64.dll does on the build right
+/// after a menu is released) is started again on a new resident thread; the
+/// blocked one is abandoned. From then on menus are no longer released,
+/// which avoids that block (see `ShellMenu::keep_extensions`). Builds never
+/// run side by side on purpose: two at the same moment crashed the process
+/// in the PS5 SDK's ProsperoTargetManagerx64.dll.
+struct Worker {
+    tx: Sender<Job>,
+}
+
+impl Worker {
+    fn spawn(replies: Sender<Reply>, ctx: egui::Context, keep: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Self {
+        let (tx, rx) = channel::<Job>();
+        let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || {
+            shell::com_init();
+            let mut menus: HashMap<u64, ShellMenu> = HashMap::new();
+            // Menus whose command ran: released once the shell had time to
+            // finish (dialogs, clipboard), then the clipboard is flushed.
+            let mut finishing: Vec<(std::time::Instant, ShellMenu)> = Vec::new();
+            let release = |m: ShellMenu| {
+                if keep.load(std::sync::atomic::Ordering::SeqCst) {
+                    m.keep_extensions();
+                } else {
+                    drop(m);
+                }
+            };
+            loop {
+                match rx.recv_timeout(Duration::from_millis(30)) {
+                    Ok(Job::Build { id, hwnd, target }) => {
+                        let menu = match &target {
+                            Target::Items(paths) => ShellMenu::for_items(hwnd, paths),
+                            Target::Background(dir) => ShellMenu::for_background(hwnd, dir),
+                        };
+                        let reply = match menu {
+                            Ok(m) => {
+                                let items = m.items.clone();
+                                menus.insert(id, m);
+                                Reply::Ready { token: id, items }
+                            }
+                            Err(e) => Reply::Failed { token: id, error: e.message().to_string() },
+                        };
+                        let _ = replies.send(reply);
                         ctx.request_repaint();
                     }
-                    break true;
+                    Ok(Job::Invoke { id, hwnd, cmd }) => {
+                        if let Some(m) = menus.remove(&id) {
+                            if let Err(e) = m.invoke(hwnd, cmd) {
+                                let _ = replies.send(Reply::Failed { token: id, error: e.message().to_string() });
+                                ctx.request_repaint();
+                            }
+                            finishing.push((std::time::Instant::now(), m));
+                        }
+                    }
+                    Ok(Job::Close { id }) => {
+                        if let Some(m) = menus.remove(&id) {
+                            release(m);
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
-                Ok(Request::Close) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => shell::pump_messages(),
-            }
-        };
-        // Let the shell finish what a command started (dialogs it opened
-        // run on threads of their own) before the thread ends. A dismissed
-        // menu ends it at once.
-        if invoked {
-            let until = std::time::Instant::now() + Duration::from_millis(1000);
-            while std::time::Instant::now() < until {
                 shell::pump_messages();
-                std::thread::sleep(Duration::from_millis(20));
+                if finishing.iter().any(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+                    // Clipboard data put by a command belongs to this thread.
+                    shell::flush_own_clipboard();
+                    let (done, rest): (Vec<_>, Vec<_>) = finishing.into_iter().partition(|(at, _)| at.elapsed() > Duration::from_secs(1));
+                    finishing = rest;
+                    for (_, m) in done {
+                        release(m);
+                    }
+                }
             }
-            // Clipboard data put by the command belongs to this thread.
-            shell::flush_own_clipboard();
-        }
-        menu.keep_extensions();
-    });
-    tx
+        });
+        Self { tx }
+    }
 }
 
 /// A menu still being built, possibly by several attempts.
 struct Pending {
     hwnd: isize,
     target: Target,
-    attempts: Vec<(u64, Sender<Request>)>,
+    attempts: usize,
     last: std::time::Instant,
 }
 
@@ -100,11 +121,13 @@ const RETRY_AFTER: Duration = Duration::from_millis(1000);
 const MAX_ATTEMPTS: usize = 3;
 
 pub struct MenuService {
-    /// The thread of each live menu (menus cannot move between threads).
-    owners: HashMap<u64, Sender<Request>>,
+    worker: std::rc::Rc<Worker>,
+    /// Attempt id -> (menu token, the worker that holds it).
+    attempts: HashMap<u64, (u64, std::rc::Rc<Worker>)>,
+    /// Menu token -> the attempt that answered.
+    shown: HashMap<u64, u64>,
     pending: HashMap<u64, Pending>,
-    /// Attempt token -> menu token.
-    attempt_of: HashMap<u64, u64>,
+    keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
     replies_tx: Sender<Reply>,
     replies: Receiver<Reply>,
     ctx: egui::Context,
@@ -114,10 +137,13 @@ pub struct MenuService {
 impl MenuService {
     pub fn new(ctx: &egui::Context) -> Self {
         let (replies_tx, replies) = channel();
+        let keep = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         Self {
-            owners: HashMap::new(),
+            worker: std::rc::Rc::new(Worker::spawn(replies_tx.clone(), ctx.clone(), keep.clone())),
+            attempts: HashMap::new(),
+            shown: HashMap::new(),
             pending: HashMap::new(),
-            attempt_of: HashMap::new(),
+            keep,
             replies_tx,
             replies,
             ctx: ctx.clone(),
@@ -129,7 +155,7 @@ impl MenuService {
     pub fn request(&mut self, hwnd: isize, target: Target) -> u64 {
         let token = self.next;
         self.next += 1;
-        self.pending.insert(token, Pending { hwnd, target, attempts: Vec::new(), last: std::time::Instant::now() });
+        self.pending.insert(token, Pending { hwnd, target, attempts: 0, last: std::time::Instant::now() });
         self.attempt(token);
         token
     }
@@ -138,28 +164,28 @@ impl MenuService {
         let id = self.next;
         self.next += 1;
         let Some(p) = self.pending.get_mut(&token) else { return };
-        let tx = spawn_menu_thread(id, p.hwnd, p.target.clone(), self.replies_tx.clone(), self.ctx.clone());
-        p.attempts.push((id, tx));
+        p.attempts += 1;
         p.last = std::time::Instant::now();
-        self.attempt_of.insert(id, token);
+        let _ = self.worker.tx.send(Job::Build { id, hwnd: p.hwnd, target: p.target.clone() });
+        self.attempts.insert(id, (token, self.worker.clone()));
     }
 
-    pub fn invoke(&mut self, token: u64, hwnd: isize, id: u32) {
-        if let Some(tx) = self.owners.remove(&token) {
-            let _ = tx.send(Request::Invoke { hwnd, id });
+    pub fn invoke(&mut self, token: u64, hwnd: isize, cmd: u32) {
+        if let Some(id) = self.shown.remove(&token) {
+            if let Some((_, w)) = self.attempts.remove(&id) {
+                let _ = w.tx.send(Job::Invoke { id, hwnd, cmd });
+            }
         }
     }
 
     pub fn close(&mut self, token: u64) {
-        if let Some(tx) = self.owners.remove(&token) {
-            let _ = tx.send(Request::Close);
-        }
-        if let Some(p) = self.pending.remove(&token) {
-            // Attempts still running end as soon as they answer.
-            for (_, tx) in p.attempts {
-                let _ = tx.send(Request::Close);
+        if let Some(id) = self.shown.remove(&token) {
+            if let Some((_, w)) = self.attempts.remove(&id) {
+                let _ = w.tx.send(Job::Close { id });
             }
         }
+        // Attempts still running are closed when they answer.
+        self.pending.remove(&token);
     }
 
     /// The Properties dialog, from a thread of its own.
@@ -182,45 +208,43 @@ impl MenuService {
             let id = match &r {
                 Reply::Ready { token, .. } | Reply::Failed { token, .. } => *token,
             };
-            let Some(token) = self.attempt_of.remove(&id) else { continue };
-            let Some(p) = self.pending.get_mut(&token) else {
-                // The shown menu's command failed; other late answers are dropped.
-                if let Reply::Failed { error, .. } = r {
-                    out.push(Reply::Failed { token, error });
-                }
-                continue;
-            };
+            let Some((token, worker)) = self.attempts.get(&id).cloned() else { continue };
+            let wanted = self.pending.contains_key(&token);
             match r {
-                Reply::Ready { items, .. } => {
-                    let p = self.pending.remove(&token).unwrap();
-                    for (aid, tx) in p.attempts {
-                        if aid == id {
-                            self.owners.insert(token, tx);
-                            self.attempt_of.insert(aid, token);
-                        } else {
-                            let _ = tx.send(Request::Close);
-                        }
-                    }
+                Reply::Ready { items, .. } if wanted => {
+                    self.pending.remove(&token);
+                    self.shown.insert(token, id);
                     out.push(Reply::Ready { token, items });
                 }
+                Reply::Ready { .. } => {
+                    // A late answer for a menu shown or dismissed already.
+                    self.attempts.remove(&id);
+                    let _ = worker.tx.send(Job::Close { id });
+                }
                 Reply::Failed { error, .. } => {
-                    p.attempts.retain(|(aid, _)| *aid != id);
-                    if p.attempts.is_empty() {
+                    self.attempts.remove(&id);
+                    if wanted || self.shown.get(&token) == Some(&id) {
                         self.pending.remove(&token);
+                        self.shown.remove(&token);
                         out.push(Reply::Failed { token, error });
                     }
                 }
             }
         }
-        // Builds that do not answer are tried again on fresh threads.
+        // A build that does not answer: the resident thread is blocked.
+        // Replace it, keep menus from now on, and build again.
         let slow: Vec<u64> = self
             .pending
             .iter()
-            .filter(|(_, p)| p.last.elapsed() > RETRY_AFTER && p.attempts.len() < MAX_ATTEMPTS)
+            .filter(|(_, p)| p.last.elapsed() > RETRY_AFTER && p.attempts < MAX_ATTEMPTS)
             .map(|(t, _)| *t)
             .collect();
-        for t in slow {
-            self.attempt(t);
+        if !slow.is_empty() {
+            self.keep.store(true, std::sync::atomic::Ordering::SeqCst);
+            self.worker = std::rc::Rc::new(Worker::spawn(self.replies_tx.clone(), self.ctx.clone(), self.keep.clone()));
+            for t in slow {
+                self.attempt(t);
+            }
         }
         out
     }
@@ -269,4 +293,5 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
 

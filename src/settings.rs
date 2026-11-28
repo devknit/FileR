@@ -123,6 +123,8 @@ pub struct Options {
     pub startup: Startup,
     pub confirm_delete: bool,
     pub reverse_scroll: bool,
+    /// Shell extension DLLs (file names) never loaded into FileR.
+    pub ignored_shell_extensions: Vec<String>,
 }
 
 impl Default for Options {
@@ -153,6 +155,7 @@ impl Default for Options {
             startup: Startup::LastSession,
             confirm_delete: true,
             reverse_scroll: false,
+            ignored_shell_extensions: Vec::new(),
         }
     }
 }

@@ -115,11 +115,12 @@ enum Opt {
     NewTab,
     Startup,
     ConfirmDelete,
+    IgnoredExtensions,
     LocaleFolder,
 }
 
 /// In File Pilot's order; Language and the last two are FileR's own.
-const OPTS: [Opt; 25] = [
+const OPTS: [Opt; 26] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -144,6 +145,7 @@ const OPTS: [Opt; 25] = [
     Opt::Startup,
     Opt::NewTab,
     Opt::ConfirmDelete,
+    Opt::IgnoredExtensions,
     Opt::LocaleFolder,
 ];
 
@@ -173,6 +175,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::NewTab => "opt.new_tab",
         Opt::Startup => "opt.startup",
         Opt::ConfirmDelete => "opt.confirm_delete",
+        Opt::IgnoredExtensions => "opt.ignored_extensions",
         Opt::LocaleFolder => "opt.locale_folder",
     }
 }
@@ -227,6 +230,7 @@ impl App {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
             Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
             Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
+            Popup::IgnoredExtensions { st } => self.ignored_extensions_palette(ctx, st),
             Popup::Context { st, token, items, stack, paths, anchor, icons } => {
                 let next = self.context_palette(ctx, st, token, items, stack, paths, anchor, icons);
                 if next.is_none() {
@@ -526,6 +530,10 @@ impl App {
                 Startup::ThisPc => "place.this_pc",
             })),
             Opt::ConfirmDelete => onoff(o_.confirm_delete),
+            Opt::IgnoredExtensions => RowRight::Choice(match o_.ignored_shell_extensions.len() {
+                0 => tr("ignored.none"),
+                n => trf("ignored.count", &[("count", &n)]),
+            }),
             Opt::LocaleFolder => RowRight::Choice(tr("opt.open")),
         };
         PRow {
@@ -588,6 +596,7 @@ impl App {
                 o_.startup = all[((i + d).rem_euclid(3)) as usize];
             }
             Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
+            Opt::IgnoredExtensions => {}
             Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
         }
     }
@@ -683,6 +692,7 @@ impl App {
             Opt::NewTab => o_.new_tab_show == d.new_tab_show,
             Opt::Startup => o_.startup == d.startup,
             Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
+            Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty(),
             Opt::LocaleFolder => true,
         }
     }
@@ -721,6 +731,12 @@ impl App {
             Opt::NewTab => o_.new_tab_show = d.new_tab_show,
             Opt::Startup => o_.startup = d.startup,
             Opt::ConfirmDelete => o_.confirm_delete = d.confirm_delete,
+            Opt::IgnoredExtensions => {
+                if !o_.ignored_shell_extensions.is_empty() {
+                    o_.ignored_shell_extensions.clear();
+                    self.toast(tr("ignored.restart"), false);
+                }
+            }
             Opt::LocaleFolder => {}
         }
     }
@@ -779,6 +795,9 @@ impl App {
         let mut choice = None;
         match ev {
             PEvent::Close => return None,
+            PEvent::Activate(i) if ids[i] == Opt::IgnoredExtensions => {
+                return Some(Popup::IgnoredExtensions { st: palette::PaletteState::default() });
+            }
             PEvent::Activate(i) => {
                 let o = ids[i];
                 let anchor = st.anchors.iter().find(|(r, _)| *r == i).map(|(_, rect)| *rect);
@@ -798,6 +817,68 @@ impl App {
             _ => {}
         }
         Some(Popup::Options { st, choice })
+    }
+
+    /// Edits the shell extensions kept out of FileR (`shell_block`).
+    fn ignored_extensions_palette(&mut self, ctx: &Context, mut st: palette::PaletteState) -> Option<Popup> {
+        enum Target {
+            None,
+            Add(String),
+            Remove(String),
+        }
+        let q = st.query.trim().to_string();
+        let ql = q.to_lowercase();
+        let listed = self.opts.ignored_shell_extensions.clone();
+        let is_listed = |name: &str| listed.iter().any(|l| l.eq_ignore_ascii_case(name));
+        let mut rows = Vec::new();
+        let mut targets = Vec::new();
+        // A full DLL file name ("Example64.dll") can be added as typed.
+        if ql.ends_with(".dll") && !is_listed(&q) && !q.contains(['\\', '/']) {
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: trf("ignored.add", &[("name", &q)]), ..Default::default() });
+            targets.push(Target::Add(q.clone()));
+        }
+        rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::CLOSE), title: tr("ignored.listed"), ..Default::default() });
+        targets.push(Target::None);
+        for name in &listed {
+            if let Some(hl) = match_name(&ql, name) {
+                rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title: name.clone(), hl, desc: Some(tr("ignored.remove_hint")), indent: 14.0, ..Default::default() });
+                targets.push(Target::Remove(name.clone()));
+            }
+        }
+        rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::EXTENSION), title: tr("ignored.loaded"), ..Default::default() });
+        targets.push(Target::None);
+        for path in crate::shell_block::loaded_third_party() {
+            let name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if is_listed(&name) {
+                continue;
+            }
+            if let Some(hl) = match_name(&ql, &name) {
+                let folder = Path::new(&path).parent().map(|p| p.display().to_string()).unwrap_or_default();
+                rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: name.clone(), hl, desc: Some(folder), indent: 14.0, ..Default::default() });
+                targets.push(Target::Add(name));
+            }
+        }
+        let mut spec = self.spec("ignored", tr("ignored.placeholder"), self.basic_footer(), false);
+        spec.title = Some(trf("ignored.status", &[("count", &crate::shell_block::blocked_classes())]));
+        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+            PEvent::Close => return Some(Popup::Options { st: palette::PaletteState::default(), choice: None }),
+            PEvent::Activate(i) => match targets.get(i) {
+                Some(Target::Add(name)) => {
+                    self.opts.ignored_shell_extensions.push(name.clone());
+                    self.opts.save();
+                    st.query.clear();
+                    self.toast(tr("ignored.restart"), false);
+                }
+                Some(Target::Remove(name)) => {
+                    self.opts.ignored_shell_extensions.retain(|l| l != name);
+                    self.opts.save();
+                    self.toast(tr("ignored.restart"), false);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Some(Popup::IgnoredExtensions { st })
     }
 
     // ------------------------------------------------------------ context menu
