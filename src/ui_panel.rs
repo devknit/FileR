@@ -1200,10 +1200,15 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("rows", tab.id));
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, row_h, body.height());
+    // show_rows puts the item spacing between rows: that is the pitch.
+    let pitch = row_h + ui.spacing().item_spacing.y;
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, pitch, body.height());
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
-    let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
+    let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false])
+        // A drag in the listing selects with a rubber band (or moves items),
+        // it does not scroll.
+        .drag_to_scroll(false);
     if let Some(o) = offset {
         area = area.vertical_scroll_offset(o);
     }
@@ -1309,8 +1314,8 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     });
     let width = body.width();
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
-    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, n as f32 * row_h), &|i| {
-        Rect::from_min_size(Pos2::new(0.0, i as f32 * row_h), Vec2::new(width, row_h))
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, n as f32 * pitch), &|i| {
+        Rect::from_min_size(Pos2::new(0.0, i as f32 * pitch), Vec2::new(width, row_h))
     });
     if let Some(rr) = rename_rect {
         // Dim everything else while renaming.
@@ -1333,7 +1338,10 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("listcols", tab.id));
-    let mut area_sc = egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, false]);
+    let mut area_sc = egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, false])
+        // A drag in the listing selects with a rubber band (or moves items),
+        // it does not scroll.
+        .drag_to_scroll(false);
     if tab.scroll_to_cursor {
         if let (Some(c), Some(state)) = (tab.cursor, egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
             let x = (c / rows_per_col) as f32 * col_w;
@@ -1419,10 +1427,14 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
 
     let scroll_id = egui::Id::new(("tiles", tab.id));
     let cursor_row = tab.cursor.map(|c| c / per_row);
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, tile_h, body.height());
+    let pitch = tile_h + ui.spacing().item_spacing.y;
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height());
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
-    let mut sa = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
+    let mut sa = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false])
+        // A drag in the listing selects with a rubber band (or moves items),
+        // it does not scroll.
+        .drag_to_scroll(false);
     if let Some(o) = offset {
         sa = sa.vertical_scroll_offset(o);
     }
@@ -1485,9 +1497,9 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
         }
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
-    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * tile_h), &|i| {
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * pitch), &|i| {
         let (row, c) = (i / per_row, i % per_row);
-        Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * tile_h), Vec2::new(tile_w - 6.0, tile_h - 6.0))
+        Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0))
     });
     if let Some(rr) = rename_rect {
         rename_field(ui, cx, tab, rr, &font);

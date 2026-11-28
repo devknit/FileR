@@ -1339,8 +1339,12 @@ impl App {
         let screen = ctx.screen_rect();
         let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + 12.0;
         let max_h = (screen.height() - 40.0).min(520.0);
-        // A list that scrolls keeps its items clear of the scroll bar.
-        let row_w = if total_h > max_h { width - 14.0 } else { width };
+        // A list that scrolls keeps its items clear of the scroll bar (taken
+        // from how it was last shown: the estimate above can be off).
+        let scrolls_id = egui::Id::new(("dropdown_scrolls", key));
+        let scrolls: bool = ctx.data(|m| m.get_temp(scrolls_id)).unwrap_or(total_h > max_h);
+        let mut scrolls_now = scrolls;
+        let row_w = if scrolls { width - 18.0 } else { width };
         let x = pos.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
         let y = if pos.y + total_h.min(max_h) > screen.bottom() - 8.0 { (pos.y - total_h.min(max_h)).max(screen.top() + 4.0) } else { pos.y };
 
@@ -1367,7 +1371,7 @@ impl App {
                         ui.set_width(width);
                         // Kept at full width so the scroll bar stays at the
                         // right edge, beside the (narrower) items.
-                        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                        let sa = egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let mut first_top: Option<f32> = None;
                             for (i, d) in items.iter().enumerate() {
@@ -1426,8 +1430,13 @@ impl App {
                                 }
                             }
                         });
+                        scrolls_now = sa.content_size.y > sa.inner_rect.height() + 0.5;
                     });
             });
+        if scrolls_now != scrolls {
+            ctx.data_mut(|m| m.insert_temp(scrolls_id, scrolls_now));
+            ctx.request_repaint();
+        }
         if let Some((di, _)) = dragging {
             // The dragged row follows the pointer, on top of the others.
             if let Some(fr) = floating {

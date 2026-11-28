@@ -65,6 +65,15 @@ impl Harness {
         self.step(Vec::new());
     }
 
+    fn click(&mut self, p: Pos2) {
+        self.move_to(p);
+        self.button(true);
+        self.button(false);
+        for _ in 0..3 {
+            self.step(Vec::new());
+        }
+    }
+
     fn tab_center(&self, panel: u64, index: usize) -> Pos2 {
         let (x, w, _) = self.app.strips[&panel];
         let r = self.app.panel_rect(panel);
@@ -219,14 +228,67 @@ fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
     for _ in 0..90 {
         h.step(Vec::new());
     }
-    // A band from the size column (outside the names) over a few rows.
+    // What is under the pointer: click a row's name there.
+    let y = top + 140.0;
+    h.click(Pos2::new(r.left() + 120.0, y));
+    let under: Vec<String> = h.app.panel(id).unwrap().tab().selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    assert_eq!(under.len(), 1, "one row clicked");
+    // A band from the size column (outside the names) starting there.
     let x = r.right() - 40.0;
-    h.drag(Pos2::new(x, top + 40.0), Pos2::new(x - 300.0, top + 90.0));
+    h.drag(Pos2::new(x, y), Pos2::new(x - 300.0, y + 3.0));
     let tab = h.app.panel(id).unwrap().tab();
     let mut names: Vec<String> = tab.selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     names.sort();
-    assert!(!names.is_empty(), "something selected");
-    // The top of the list is scrolled away: it must not be what gets selected.
-    assert!(names.iter().all(|n| n.as_str() >= "f10"), "selected {names:?}");
+    assert_eq!(names, under, "the band picks the row under it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_band_icons_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..120 {
+        std::fs::write(dir.join(format!("f{i:03}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    {
+        let t = h.app.panel_mut(id).unwrap().tab_mut();
+        t.navigate(dir.clone());
+        t.view = crate::settings::ViewMode::MediumIcons;
+        t.zoom = 30;
+    }
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 120 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H;
+    h.move_to(Pos2::new(r.center().x, top + 150.0));
+    for _ in 0..4 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -120.0), modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..90 {
+        h.step(Vec::new());
+    }
+    // The second icon of a row: what a click there selects.
+    let tile_w = 84.0;
+    let left = r.left() + 8.0;
+    let y = top + 6.0 + 150.0;
+    h.click(Pos2::new(left + tile_w * 1.5, y));
+    let under: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().selected.iter().cloned().collect();
+    assert_eq!(under.len(), 1, "one icon clicked");
+    // From the gap left of it, over it and the next one.
+    h.drag(Pos2::new(left + tile_w - 3.0, y), Pos2::new(left + tile_w * 2.5, y + 3.0));
+    let tab = h.app.panel(id).unwrap().tab();
+    assert!(tab.selected.contains(&under[0]), "the icon under the band is selected: {:?} vs {:?}", tab.selected, under);
+    assert_eq!(tab.selected.len(), 2, "the two icons under the band: {:?}", tab.selected);
+    // And clicking the same place again still hits the same icon (no scroll).
+    h.click(Pos2::new(left + tile_w * 1.5, y));
+    let again: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().selected.iter().cloned().collect();
+    assert_eq!(again, under, "the list did not scroll");
     let _ = std::fs::remove_dir_all(&dir);
 }
