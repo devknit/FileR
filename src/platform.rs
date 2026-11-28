@@ -63,19 +63,36 @@ pub fn init_process() {
     }
 }
 
-/// Opens a file with its associated application.
+/// Opens a file with its associated application. A shortcut starts its
+/// target directly: opening the .lnk itself makes the shell build the
+/// target's context menu with every extension, and an ignored one can then
+/// be loaded on a thread of the shell's own and hang (OrbisNeighborhoodx64.dll).
 pub fn shell_open(path: &Path) -> Result<(), String> {
-    let file = wide(path.as_os_str());
-    let verb = wide(OsStr::new("open"));
-    let dir = path.parent().map(|p| wide(p.as_os_str()));
+    let link = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+        .then(|| crate::shell::read_shortcut(path))
+        .flatten()
+        .filter(|l| l.target.exists());
+    let (target, args, dir, show, verb) = match link {
+        Some(l) => {
+            let dir = l.directory.or_else(|| l.target.parent().map(Path::to_path_buf));
+            (l.target, l.arguments, dir, l.show, if l.run_as_admin { "runas" } else { "open" })
+        }
+        None => (path.to_path_buf(), String::new(), path.parent().map(Path::to_path_buf), SW_SHOWNORMAL, "open"),
+    };
+    let file = wide(target.as_os_str());
+    let verb = wide(OsStr::new(verb));
+    let args = (!args.is_empty()).then(|| wide(OsStr::new(&args)));
+    let dir = dir.map(|p| wide(p.as_os_str()));
     let r = unsafe {
         ShellExecuteW(
             null_mut(),
             verb.as_ptr(),
             file.as_ptr(),
-            null(),
+            args.as_ref().map_or(null(), |a| a.as_ptr()),
             dir.as_ref().map_or(null(), |d| d.as_ptr()),
-            SW_SHOWNORMAL,
+            show,
         )
     };
     if (r as isize) <= 32 {

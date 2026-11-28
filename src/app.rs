@@ -137,6 +137,8 @@ pub struct App {
     /// Registered shell extensions (looked up when the ignore list is edited).
     pub ext_scan: Option<std::sync::Arc<Vec<crate::shell_block::ExtDll>>>,
     ext_scan_rx: Option<std::sync::mpsc::Receiver<Vec<crate::shell_block::ExtDll>>>,
+    /// Results of files opened with their associated application.
+    opened: (std::sync::mpsc::Sender<(PathBuf, Result<(), String>)>, std::sync::mpsc::Receiver<(PathBuf, Result<(), String>)>),
     /// Context menu items of the handlers are being looked up.
     pub ext_probing: bool,
     /// Name of the item whose context menu the items were taken from.
@@ -177,6 +179,10 @@ pub struct App {
     applied_corners: Option<bool>,
     /// A drag handed to Windows ate the button release; send egui one.
     inject_release: bool,
+    /// The pointer left the window during a drag: one frame without the
+    /// drag card is shown first, since the window is not repainted while
+    /// Windows runs the drag.
+    handoff_pending: bool,
     last_paths: HashMap<u64, PathBuf>,
 }
 
@@ -263,6 +269,7 @@ impl App {
             menus: MenuService::new(&ctx),
             ext_scan: None,
             ext_scan_rx: None,
+            opened: std::sync::mpsc::channel(),
             ext_probing: false,
             ext_sample: None,
             pending_menu: None,
@@ -304,6 +311,7 @@ impl App {
             applied_misc: None,
             applied_corners: None,
             inject_release: false,
+            handoff_pending: false,
             last_paths: HashMap::new(),
         }
     }
@@ -499,6 +507,7 @@ impl App {
     /// over so other programs can take the files.
     fn draw_drag(&mut self, ctx: &Context) {
         let hint = crate::tab::take_drop_hint(ctx);
+        let outside = std::mem::take(&mut self.handoff_pending);
         let Some(payload) = egui::DragAndDrop::payload::<crate::tab::DragPaths>(ctx) else { return };
         let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else { return };
         if !ctx.input(|i| i.pointer.primary_down()) {
@@ -515,6 +524,11 @@ impl App {
             return;
         }
         if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
+            if !outside {
+                self.handoff_pending = true;
+                ctx.request_repaint();
+                return;
+            }
             let image = crate::shell::item_image(&paths[0].to_string_lossy(), 96, true, true);
             let effect = crate::shell::drag_out(self.hwnd, &paths, image.as_ref());
             egui::DragAndDrop::clear_payload(ctx);
@@ -1140,11 +1154,24 @@ impl App {
         }
     }
 
+    /// Opens a file with its associated application, from a thread of its
+    /// own: ShellExecute can wait for a long time (or for good) and would
+    /// freeze the window.
     pub fn open_file(&mut self, path: &Path) {
-        match platform::shell_open(path) {
-            Ok(()) => self.state.touch_recent(path),
-            Err(e) => self.toast(trf("error.open", &[("error", &e)]), true),
-        }
+        let tx = self.opened.0.clone();
+        let ctx = self.ctx.clone();
+        let path = path.to_path_buf();
+        let _ = std::thread::Builder::new().name("shell-open".into()).spawn(move || {
+            crate::shell::com_init();
+            let r = platform::shell_open(&path);
+            let _ = tx.send((path, r));
+            ctx.request_repaint();
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                crate::shell::pump_messages();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
     }
 
     pub fn open_tab_in(&mut self, panel: u64, path: PathBuf) {
@@ -1404,6 +1431,12 @@ impl App {
 
     /// Opens menus the shell worker has finished building.
     fn poll_menus(&mut self) {
+        while let Ok((path, r)) = self.opened.1.try_recv() {
+            match r {
+                Ok(()) => self.state.touch_recent(&path),
+                Err(e) => self.toast(trf("error.open", &[("error", &e)]), true),
+            }
+        }
         // A shell extension that never answers would otherwise look like a
         // right click that did nothing.
         if let Some((token, _, _, at)) = &self.pending_menu {

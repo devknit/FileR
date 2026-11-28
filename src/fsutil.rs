@@ -1,7 +1,7 @@
 use crate::i18n::{tr, trf};
 use std::cmp::Ordering;
 use std::os::windows::fs::MetadataExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const ATTR_READONLY: u32 = 0x1;
@@ -386,18 +386,6 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn volume_key(p: &Path) -> String {
-    match p.components().next() {
-        Some(Component::Prefix(prefix)) => prefix.as_os_str().to_string_lossy().to_lowercase(),
-        Some(c) => c.as_os_str().to_string_lossy().to_lowercase(),
-        None => String::new(),
-    }
-}
-
-pub fn same_volume(a: &Path, b: &Path) -> bool {
-    volume_key(a) == volume_key(b)
-}
-
 /// `(label key or None for the folder name, path)` of the standard places.
 pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
     let home = dirs::home_dir();
@@ -465,9 +453,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    #[test]
-    fn volumes() {
-        assert!(same_volume(Path::new(r"C:\a"), Path::new(r"c:\b\c")));
-        assert!(!same_volume(Path::new(r"C:\a"), Path::new(r"D:\a")));
-    }
 }

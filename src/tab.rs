@@ -146,9 +146,9 @@ pub enum DropOp {
     Link,
 }
 
-/// What dropping `paths` into `dest` does, as in Explorer: Ctrl copies,
-/// Shift moves, Alt creates shortcuts; otherwise another volume copies and
-/// the same volume moves (the same folder copies, as File Pilot does).
+/// What dropping `paths` into `dest` does: Ctrl copies, Shift moves, Alt
+/// creates shortcuts; otherwise it moves, also to another drive (unlike
+/// Explorer), and copies only into the same folder, as File Pilot does.
 pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
     if mods.alt {
         DropOp::Link
@@ -156,7 +156,7 @@ pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp 
         DropOp::Copy
     } else if mods.shift {
         DropOp::Move
-    } else if paths.first().is_some_and(|p| !fsutil::same_volume(p, dest) || p.parent() == Some(dest)) {
+    } else if paths.first().is_some_and(|p| p.parent() == Some(dest)) {
         DropOp::Copy
     } else {
         DropOp::Move
@@ -1005,6 +1005,18 @@ pub fn match_name(query: &str, name: &str) -> Option<Vec<(usize, usize)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drops_move_unless_a_key_says_otherwise() {
+        let none = egui::Modifiers::NONE;
+        let file = [PathBuf::from(r"C:\Users\a\Downloads\x.json")];
+        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), none), DropOp::Move);
+        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a"), none), DropOp::Move);
+        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), none), DropOp::Copy);
+        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL), DropOp::Copy);
+        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::ALT), DropOp::Link);
+        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::SHIFT), DropOp::Move);
+    }
 
     #[test]
     fn sort_and_folder_order_are_remembered_per_folder() {

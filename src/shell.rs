@@ -523,6 +523,51 @@ impl ShellMenu {
     }
 }
 
+/// What a shortcut (.lnk) starts.
+#[derive(Debug, Default)]
+pub struct Shortcut {
+    pub target: PathBuf,
+    pub arguments: String,
+    pub directory: Option<PathBuf>,
+    pub show: i32,
+    pub run_as_admin: bool,
+}
+
+/// Reads a shortcut to a file or program. None for shortcuts that only the
+/// shell can start (installer-advertised ones, or without a file target).
+pub fn read_shortcut(lnk: &Path) -> Option<Shortcut> {
+    use windows::Win32::System::Com::{IPersistFile, STGM_READ};
+    use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, ShellLink, SLDF_HAS_DARWINID, SLDF_RUNAS_USER};
+    let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())]);
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
+        let file: IPersistFile = link.cast().ok()?;
+        let l = wide(lnk.as_os_str());
+        file.Load(PCWSTR(l.as_ptr()), STGM_READ).ok()?;
+        let flags = link.cast::<IShellLinkDataList>().ok().and_then(|d| d.GetFlags().ok()).unwrap_or(0);
+        if flags & SLDF_HAS_DARWINID.0 as u32 != 0 {
+            return None;
+        }
+        let mut buf = vec![0u16; 32768];
+        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
+        let target = PathBuf::from(text(&buf));
+        if target.as_os_str().is_empty() {
+            return None;
+        }
+        buf.fill(0);
+        let arguments = link.GetArguments(&mut buf).ok().map(|_| text(&buf)).unwrap_or_default();
+        buf.fill(0);
+        let directory = link.GetWorkingDirectory(&mut buf).ok().map(|_| text(&buf)).filter(|d| !d.is_empty()).map(PathBuf::from);
+        Some(Shortcut {
+            target,
+            arguments,
+            directory,
+            show: link.GetShowCmd().map(|c| c.0).unwrap_or(1),
+            run_as_admin: flags & SLDF_RUNAS_USER.0 as u32 != 0,
+        })
+    }
+}
+
 /// Creates a shortcut (.lnk) at `lnk` pointing to `target`.
 pub fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     use windows::Win32::System::Com::IPersistFile;
@@ -576,7 +621,7 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>) -> window
     use windows::Win32::Foundation::{COLORREF, POINT};
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-    use windows::Win32::UI::Shell::{IDragSourceHelper, SHDoDragDrop, CLSID_DragDropHelper, SHDRAGIMAGE};
+    use windows::Win32::UI::Shell::{IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
     unsafe {
         let parent_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
         let same: Vec<&PathBuf> = paths.iter().filter(|p| p.parent().map(Path::to_path_buf) == parent_dir).collect();
@@ -596,6 +641,10 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>) -> window
                     hbmpDragImage: hbmp,
                     crColorKey: COLORREF(0xFFFF_FFFF),
                 };
+                // Lets the drop target show what the drop does ("Move to ...").
+                if let Ok(h2) = helper.cast::<IDragSourceHelper2>() {
+                    let _ = h2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
+                }
                 // On success the helper owns the bitmap.
                 if helper.InitializeFromBitmap(&shdi, &data).is_err() {
                     let _ = DeleteObject(hbmp);
