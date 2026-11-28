@@ -54,6 +54,7 @@
   "bookmarks.unwrap_folder": "フォルダーだけ削除（中身は残す）",
   "sidebar.menu_items": "{name}に表示する項目",
   "sidebar.menu_sections": "サイドバーのセクション",
+  "sidebar.menu_tree": "サイドバーに表示する項目",
   "view.default_set": "現在の表示を既定に設定しました",
   "fv.cleared": "すべてのフォルダーの保存された表示設定を削除しました",
   "view.details": "詳細",

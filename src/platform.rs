@@ -325,6 +325,11 @@ pub fn on_a_monitor(pos: [f32; 2], size: [f32; 2]) -> bool {
     unsafe { !MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONULL).is_null() }
 }
 
+/// The longest time between the clicks of a double click (system setting).
+pub fn double_click_secs() -> f64 {
+    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() as f64 / 1000.0 }
+}
+
 /// The cursor position on the screen, in physical pixels.
 pub fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };

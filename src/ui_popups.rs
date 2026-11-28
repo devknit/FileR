@@ -32,11 +32,13 @@ struct DItem {
     swatch: Option<Color32>,
     /// Can be dragged up and down among the other movable items.
     movable: bool,
+    /// Shifted right (an item under another in a tree).
+    indent: f32,
 }
 
 impl DItem {
     fn new(label: impl Into<String>) -> Self {
-        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false }
+        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false, indent: 0.0 }
     }
     fn sep() -> Self {
         Self { sep: true, enabled: false, ..Self::new("") }
@@ -73,6 +75,10 @@ impl DItem {
     }
     fn radio(mut self, on: bool) -> Self {
         self.radio = Some(on);
+        self
+    }
+    fn indent(mut self, by: f32) -> Self {
+        self.indent = by;
         self
     }
     fn movable(mut self, on: bool) -> Self {
@@ -117,7 +123,7 @@ fn paint_row(ui: &egui::Ui, look: &RowLook, d: &DItem, r: Rect, highlighted: boo
         ui.painter().rect_filled(r, widgets::radius(look.round, 5), p.accent);
     }
     let color = if !d.enabled { p.text_dim } else { p.text };
-    let mut x = r.left() + 10.0;
+    let mut x = r.left() + 10.0 + d.indent;
     if let Some(c) = d.check {
         if c {
             paint_glyph(ui, Pos2::new(x + 6.0, r.center().y), glyph::ACCEPT, 11.0, color);
@@ -1346,7 +1352,19 @@ impl App {
         let mut scrolls_now = scrolls;
         let row_w = if scrolls { width - 18.0 } else { width };
         let x = pos.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
-        let y = if pos.y + total_h.min(max_h) > screen.bottom() - 8.0 { (pos.y - total_h.min(max_h)).max(screen.top() + 4.0) } else { pos.y };
+        // Below the point; else above it when it fits there; else moved up
+        // only as far as needed to fit (not pinned to the top of the window).
+        // The height it had when last shown (the estimate from the rows can
+        // be off), so a menu above the point ends right at it.
+        let shown_h_id = egui::Id::new(("dropdown_h", key));
+        let h = ctx.data(|m| m.get_temp::<f32>(shown_h_id)).unwrap_or(total_h.min(max_h));
+        let y = if pos.y + h <= screen.bottom() - 8.0 {
+            pos.y
+        } else if pos.y - h >= screen.top() + 4.0 {
+            pos.y - h
+        } else {
+            (screen.bottom() - 8.0 - h).max(screen.top() + 4.0)
+        };
 
         // Dragging an item that can move: (item, pointer offset from its top).
         let drag_id = egui::Id::new(("dropdown_drag", key));
@@ -1435,6 +1453,11 @@ impl App {
             });
         if scrolls_now != scrolls {
             ctx.data_mut(|m| m.insert_temp(scrolls_id, scrolls_now));
+            ctx.request_repaint();
+        }
+        let actual_h = area.response.rect.height();
+        if (actual_h - h).abs() > 0.5 {
+            ctx.data_mut(|m| m.insert_temp(shown_h_id, actual_h));
             ctx.request_repaint();
         }
         if let Some((di, _)) = dragging {
@@ -1581,50 +1604,82 @@ impl App {
                 next
             }
             Popup::SidebarMenu { section, pos, mut sel } => {
-                use crate::settings::{SidebarLayout, SIDEBAR_SECTIONS};
+                use crate::settings::SidebarLayout;
                 let title = |s: &str| tr(&format!("sidebar.{s}"));
                 let mut items: Vec<DItem> = Vec::new();
-                // What each row does: 0 = new bookmark folder, 1 = item, 2 = section.
-                let mut what: Vec<(u8, String)> = Vec::new();
+                // What each row does: 0 = new bookmark folder, 1 = item,
+                // 2 = section (with its items), 9 = nothing.
+                let mut what: Vec<(u8, String, &'static str)> = Vec::new();
                 if section == Some("bookmarks") {
                     items.push(DItem::new(tr("bookmarks.new_folder")).g(glyph::FOLDER));
-                    what.push((0, String::new()));
+                    what.push((0, String::new(), ""));
                     items.push(DItem::sep());
-                    what.push((9, String::new()));
+                    what.push((9, String::new(), ""));
                 }
-                if let Some(sec @ ("storage" | "places")) = section {
-                    items.push(DItem::new(trf("sidebar.menu_items", &[("name", &title(sec))])).on(false));
-                    what.push((9, String::new()));
-                    for e in self.sidebar_items(sec) {
-                        let on = !self.state.sidebar.hidden_items.contains(&e.key);
-                        items.push(DItem::new(e.label.clone()).checkbox(on));
-                        what.push((1, e.key.clone()));
+                // On a section or an item: every section with its items, as a
+                // tree. On the empty part of the sidebar: the sections only.
+                let tree = section.is_some();
+                items.push(DItem::new(tr(if tree { "sidebar.menu_tree" } else { "sidebar.menu_sections" })).on(false));
+                what.push((9, String::new(), ""));
+                let layout = self.state.sidebar.clone();
+                for s in layout.sections() {
+                    let shown = !layout.hidden_sections.iter().any(|h| h == s);
+                    let children = if tree && matches!(s, "storage" | "places") { self.sidebar_items(s) } else { Vec::new() };
+                    let any_child = children.is_empty() || children.iter().any(|e| !layout.hidden_items.contains(&e.key));
+                    items.push(DItem::new(title(s)).checkbox(shown && any_child));
+                    what.push((2, s.to_string(), s));
+                    for e in children {
+                        let on = shown && !layout.hidden_items.contains(&e.key);
+                        items.push(DItem::new(e.label.clone()).checkbox(on).indent(18.0));
+                        what.push((1, e.key.clone(), s));
                     }
-                    items.push(DItem::sep());
-                    what.push((9, String::new()));
                 }
-                items.push(DItem::new(tr("sidebar.menu_sections")).on(false));
-                what.push((9, String::new()));
-                for s in self.state.sidebar.sections() {
-                    let on = !self.state.sidebar.hidden_sections.iter().any(|h| h == s);
-                    items.push(DItem::new(title(s)).checkbox(on));
-                    what.push((2, s.to_string()));
-                }
-                let _ = SIDEBAR_SECTIONS;
                 match self.dropdown_ex(ctx, "sidebarmenu", pos, &mut sel, &items, 240.0) {
                     DResult::Close => None,
-                    DResult::Chose(i) => match what.get(i) {
-                        Some((0, _)) => {
+                    DResult::Chose(i) => match what.get(i).cloned() {
+                        Some((0, _, _)) => {
                             self.bookmark_op(crate::app::BmOp::NewFolder(None));
                             None
                         }
-                        Some((1, key)) => {
-                            SidebarLayout::toggle(&mut self.state.sidebar.hidden_items, key);
+                        Some((1, key, sec)) => {
+                            let lay = &mut self.state.sidebar;
+                            let section_shown = !lay.hidden_sections.iter().any(|h| h == sec);
+                            if !section_shown {
+                                // Turning an item on shows its section, with that item only.
+                                lay.hidden_sections.retain(|h| h != sec);
+                                let keys: Vec<String> = self.sidebar_items(sec).into_iter().map(|e| e.key).collect();
+                                let lay = &mut self.state.sidebar;
+                                for k in keys {
+                                    if k != key && !lay.hidden_items.contains(&k) {
+                                        lay.hidden_items.push(k);
+                                    }
+                                }
+                                lay.hidden_items.retain(|k| *k != key);
+                            } else {
+                                SidebarLayout::toggle(&mut lay.hidden_items, &key);
+                                // The last item turned off hides the section too.
+                                let keys: Vec<String> = self.sidebar_items(sec).into_iter().map(|e| e.key).collect();
+                                let lay = &mut self.state.sidebar;
+                                if keys.iter().all(|k| lay.hidden_items.contains(k)) {
+                                    lay.hidden_sections.push(sec.to_string());
+                                    lay.hidden_items.retain(|k| !keys.contains(k));
+                                }
+                            }
                             self.state.save();
                             Some(Popup::SidebarMenu { section, pos, sel })
                         }
-                        Some((2, key)) => {
-                            SidebarLayout::toggle(&mut self.state.sidebar.hidden_sections, key);
+                        Some((2, key, sec)) => {
+                            // A section turns on or off with all its items.
+                            let keys: Vec<String> = if tree { self.sidebar_items(sec).into_iter().map(|e| e.key).collect() } else { Vec::new() };
+                            let lay = &mut self.state.sidebar;
+                            let shown = !lay.hidden_sections.iter().any(|h| *h == key);
+                            let any_child = keys.is_empty() || keys.iter().any(|k| !lay.hidden_items.contains(k));
+                            if shown && any_child {
+                                lay.hidden_sections.push(key);
+                            } else {
+                                lay.hidden_sections.retain(|h| *h != key);
+                            }
+                            lay.hidden_items.retain(|k| !keys.contains(k));
                             self.state.save();
                             Some(Popup::SidebarMenu { section, pos, sel })
                         }

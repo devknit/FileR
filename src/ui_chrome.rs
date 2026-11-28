@@ -664,7 +664,10 @@ impl App {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
         let inner = r.shrink2(Vec2::new(6.0, 1.0));
-        if resp.hovered() {
+        let selected = self.side_focus && self.bm_selected.as_deref() == Some(at);
+        if selected {
+            ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover);
+        } else if resp.hovered() {
             ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover.gamma_multiply(0.7));
         }
         let x = r.left() + 22.0 + indent;
@@ -692,11 +695,27 @@ impl App {
             }
         } else {
             widgets::paint_truncated(ui, text_r, widgets::simple_job(name, FontId::proportional(self.font_px()), p.text), false);
+            // A click chooses the folder (F2 renames it); the arrow or a
+            // double click opens and closes it.
+            // egui counts clicks on (a second double click right after one
+            // is a 3rd and 4th click, not a double click), so double clicks
+            // are told here: two clicks on the row within the system's time.
             if resp.clicked() {
-                self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
+                self.bm_selected = Some(at.to_vec());
+                self.side_focus = true;
+                let now = ui.input(|i| i.time);
+                let on_arrow = resp.interact_pointer_pos().is_some_and(|q| q.x < x + 2.0);
+                let second = self.bm_last_click.as_ref().is_some_and(|(a, t)| a == at && now - t <= crate::platform::double_click_secs());
+                if on_arrow || second {
+                    self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
+                    self.bm_last_click = None;
+                } else {
+                    self.bm_last_click = Some((at.to_vec(), now));
+                }
             }
-            if resp.double_clicked() {
-                self.acts.push(Act::Bookmarks(BmOp::StartRename(at.to_vec())));
+            if resp.secondary_clicked() {
+                self.bm_selected = Some(at.to_vec());
+                self.side_focus = true;
             }
         }
         self.bm_drag_and_drop(ui, &resp, at, true);

@@ -185,7 +185,7 @@ pub struct SidebarLayout {
     pub item_order: std::collections::BTreeMap<String, Vec<String>>,
 }
 
-pub const SIDEBAR_SECTIONS: [&str; 4] = ["recents", "bookmarks", "storage", "places"];
+pub const SIDEBAR_SECTIONS: [&str; 4] = ["recents", "storage", "places", "bookmarks"];
 
 impl SidebarLayout {
     /// The sections in their order (any missing ones at their usual place).

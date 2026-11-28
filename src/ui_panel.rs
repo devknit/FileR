@@ -50,6 +50,9 @@ impl App {
     pub fn draw_panel(&mut self, ui: &mut Ui, id: u64, rect: Rect, left_reserve: bool, controls: bool) {
         let active = id == self.active_panel;
         let pressed_here = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
+        if pressed_here {
+            self.side_focus = false;
+        }
         if pressed_here && !active && self.popup.is_none() {
             self.acts.push(Act::ActivatePanel(id));
         }

@@ -54,6 +54,7 @@
   "bookmarks.unwrap_folder": "Delete Folder, Keep Bookmarks",
   "sidebar.menu_items": "Show in {name}",
   "sidebar.menu_sections": "Sidebar Sections",
+  "sidebar.menu_tree": "Show in Sidebar",
   "view.default_set": "This view is now the default",
   "fv.cleared": "Removed the saved view settings of all folders",
   "view.details": "Details",

@@ -235,6 +235,13 @@ pub struct App {
     /// A bookmark folder being renamed in the sidebar: (where, text, focus
     /// on the next frame).
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
+    /// The bookmark folder last clicked in the sidebar.
+    pub bm_selected: Option<crate::bookmarks::BmPath>,
+    /// The bookmark folder clicked last and when (to tell double clicks).
+    pub bm_last_click: Option<(crate::bookmarks::BmPath, f64)>,
+    /// The sidebar was clicked last (not a panel): F2 renames the chosen
+    /// bookmark folder.
+    pub side_focus: bool,
     /// Where the main window is and how large, last seen not maximized or
     /// minimized (saved at exit).
     pub geometry: Option<crate::settings::WindowGeometry>,
@@ -399,6 +406,9 @@ impl App {
             tab_target: None,
             main_empty: false,
             bm_renaming: None,
+            bm_selected: None,
+            bm_last_click: None,
+            side_focus: false,
             geometry: None,
             floating_hidden: false,
             popup_vid: None,
@@ -1078,6 +1088,10 @@ impl App {
                     self.start_job(OpKind::Trash, paths, None);
                 }
             }
+            Cmd::Rename if self.side_focus && self.bm_selected.is_some() => {
+                let at = self.bm_selected.clone().unwrap();
+                self.bookmark_op(BmOp::StartRename(at));
+            }
             Cmd::Rename => self.tab_mut().start_rename(),
             Cmd::NewFolder => {
                 let dir = self.tab().path.clone();
@@ -1527,10 +1541,15 @@ impl App {
             }
             BmOp::Remove(at) => {
                 bookmarks::take(self.bm_tree_mut(), &at);
+                self.bm_selected = None;
             }
-            BmOp::Unwrap(at) => bookmarks::unwrap_folder(self.bm_tree_mut(), &at),
+            BmOp::Unwrap(at) => {
+                bookmarks::unwrap_folder(self.bm_tree_mut(), &at);
+                self.bm_selected = None;
+            }
             BmOp::Move(from, to, place) => {
                 bookmarks::move_node(self.bm_tree_mut(), &from, &to, place);
+                self.bm_selected = None;
             }
             BmOp::AddPaths(paths, to, place) => {
                 for p in paths.into_iter().rev() {
