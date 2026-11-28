@@ -360,7 +360,11 @@ pub fn parse_binding(s: &str) -> Option<Binding> {
 
 impl Binding {
     pub fn matches(&self, key: Key, m: Modifiers) -> bool {
-        self.key == key && self.ctrl == (m.ctrl || m.command) && self.shift == m.shift && self.alt == m.alt
+        // A symbol may need Shift on the keyboard at hand ("=" and "+" on a
+        // Japanese one): a binding without Shift accepts it either way.
+        let symbol = matches!(key, Key::Equals | Key::Plus | Key::Minus | Key::Comma | Key::Period | Key::Colon | Key::Semicolon | Key::Slash | Key::Backslash | Key::Questionmark);
+        let shift_ok = self.shift == m.shift || (symbol && !self.shift);
+        self.key == key && self.ctrl == (m.ctrl || m.command) && shift_ok && self.alt == m.alt
     }
 }
 
@@ -402,6 +406,18 @@ mod tests {
         assert_eq!(lookup(Key::Num3, ctrl), Some(Cmd::SelectTab(3)));
         assert_eq!(lookup(Key::Space, Modifiers::NONE), Some(Cmd::ToggleInspector));
         assert_eq!(lookup(Key::Space, Modifiers::SHIFT), Some(Cmd::ToggleInspectorLayout));
+    }
+
+    #[test]
+    fn symbols_typed_with_shift_still_match() {
+        // "=" and "+" need Shift on a Japanese keyboard.
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Default::default() };
+        assert_eq!(lookup(Key::Equals, ctrl), Some(Cmd::SizeAllColumnsToFit));
+        assert_eq!(lookup(Key::Equals, ctrl_shift), Some(Cmd::SizeAllColumnsToFit));
+        assert_eq!(lookup(Key::Plus, ctrl_shift), Some(Cmd::FontSizeUp));
+        // Letters keep telling Shift apart.
+        assert_eq!(lookup(Key::S, ctrl_shift), Some(Cmd::SplitRight));
     }
 
     #[test]
