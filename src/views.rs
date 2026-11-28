@@ -1,7 +1,8 @@
-//! Saved view settings of folders, as File Pilot's "folder views": how a
-//! folder is shown (sort, folders first, view and zoom, columns) can be saved
-//! for that folder, or for it and its subfolders; other folders use the
-//! default view. Changes made while browsing are not kept unless saved.
+//! The view settings of folders: how each folder was last shown (sort,
+//! folders first, view and zoom, columns) is remembered for it; folders not
+//! shown differently from the default view use the default one. (Views saved
+//! for a folder and its subfolders are still honoured when found in the
+//! settings.)
 
 use crate::columns;
 use crate::settings::ViewMode;
@@ -103,10 +104,12 @@ pub fn resolve(path: &Path) -> (View, Source) {
     (s.default.clone(), Source::Default)
 }
 
+#[cfg(test)]
 pub fn save(path: &Path, view: View, recursive: bool) {
     store().lock().unwrap().saved.insert(key(path), (path.to_path_buf(), Saved { view, recursive }));
 }
 
+#[cfg(test)]
 pub fn remove(path: &Path) {
     store().lock().unwrap().saved.remove(&key(path));
 }
@@ -124,11 +127,15 @@ pub fn set_default(view: View) {
     store().lock().unwrap().default = view;
 }
 
-/// Where a folder's view comes from, and whether the current one differs
-/// from it.
-pub fn status(path: &Path, current: &View) -> (Source, bool) {
-    let (v, src) = resolve(path);
-    (src, !current.same(&v))
+/// Remembers how a folder is shown now (a view like the default one is not
+/// kept).
+pub fn remember(path: &Path, view: &View) {
+    let mut s = store().lock().unwrap();
+    if view.same(&s.default) {
+        s.saved.remove(&key(path));
+    } else {
+        s.saved.insert(key(path), (path.to_path_buf(), Saved { view: view.clone(), recursive: false }));
+    }
 }
 
 /// Loads the saved views (from `state.json`).

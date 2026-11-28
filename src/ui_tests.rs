@@ -189,3 +189,44 @@ fn drag_tab_to_bottom_edge_splits_vertically() {
     assert_eq!(h.layout(), vec![1, 1]);
     assert!(matches!(h.app.root, crate::layout::Node::Split { vertical: true, .. }));
 }
+
+#[test]
+fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_band_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..60 {
+        std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 60 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().rows.len(), 60, "listed");
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    // Scroll well down the list.
+    h.move_to(Pos2::new(r.center().x, top + 100.0));
+    for _ in 0..6 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -120.0), modifiers: Modifiers::NONE }]);
+    }
+    // Until the wheel scrolling has settled (rows ignore presses meanwhile).
+    for _ in 0..90 {
+        h.step(Vec::new());
+    }
+    // A band from the size column (outside the names) over a few rows.
+    let x = r.right() - 40.0;
+    h.drag(Pos2::new(x, top + 40.0), Pos2::new(x - 300.0, top + 90.0));
+    let tab = h.app.panel(id).unwrap().tab();
+    let mut names: Vec<String> = tab.selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert!(!names.is_empty(), "something selected");
+    // The top of the list is scrolled away: it must not be what gets selected.
+    assert!(names.iter().all(|n| n.as_str() >= "f10"), "selected {names:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}

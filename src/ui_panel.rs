@@ -142,28 +142,13 @@ impl App {
             self.acts.push(Act::Popup(Popup::History { panel: id, pos: tui.min_rect().right_bottom(), sel: 0 }));
         }
         separator(&tui, &p);
-        // The folder's view: saved (padlock shut) or not, as in File Pilot.
-        let (src, modified) = {
-            let t = self.panels[pi].tab();
-            crate::views::status(&t.path, &t.current_view())
-        };
-        let _ = subfolders;
-        let saved = !matches!(src, crate::views::Source::Default);
-        let own = matches!(src, crate::views::Source::Saved { .. });
-        let lock = widgets::icon_button(&mut tui, &p, if saved { glyph::LOCK } else { glyph::UNLOCK }, s, true, own, round);
-        if modified {
-            tui.painter().circle_filled(lock.rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, p.accent);
-        }
-        let tip = folder_view_tip(&src, modified);
-        if lock.clicked() {
+        if widgets::icon_button(&mut tui, &p, glyph::SUBFOLDERS, s, can_up, subfolders, round)
+            .on_hover_text(tr("cmd.toggle_subfolders"))
+            .clicked()
+        {
             self.acts.push(Act::ActivatePanel(id));
-            self.acts.push(Act::Cmd(Cmd::CycleFolderView));
+            self.acts.push(Act::Cmd(Cmd::ToggleSubfolders));
         }
-        if lock.secondary_clicked() {
-            self.acts.push(Act::ActivatePanel(id));
-            self.acts.push(Act::Popup(Popup::FolderViewMenu { panel: id, pos: lock.rect.left_bottom(), sel: 2 }));
-        }
-        lock.on_hover_text(tip);
         let marked = self.is_bookmarked(&path);
         if widgets::icon_button(&mut tui, &p, if marked { glyph::STAR_FILLED } else { glyph::STAR }, s, can_up, false, round)
             .on_hover_text(tr("cmd.toggle_bookmark"))
@@ -979,6 +964,13 @@ impl App {
 
 // ---------------------------------------------------------------- rows
 
+/// The id under which a scroll area keeps its state, when it is shown in a
+/// child `Ui` and both get `id_salt(salt)` (as the listings do): egui hashes
+/// the salt again for the child and for the area.
+fn area_id(ui: &Ui, salt: egui::Id) -> egui::Id {
+    ui.id().with(egui::Id::new(salt)).with(egui::Id::new(salt))
+}
+
 fn scroll_offset(ui: &Ui, id: egui::Id, cursor: Option<usize>, want: bool, item_h: f32, view_h: f32) -> Option<f32> {
     if !want {
         return None;
@@ -1208,7 +1200,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("rows", tab.id));
-    let offset = scroll_offset(ui, ui.id().with(scroll_id), tab.cursor, tab.scroll_to_cursor, row_h, body.height());
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, row_h, body.height());
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
@@ -1218,7 +1210,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
     let mut rename_rect = None;
     let folder_total = if cx.col_order.contains(&columns::FOLDER_USAGE) { folder_total(cx.stats, tab, cx.opts.folder_sizes) } else { 0 };
-    area.show_rows(&mut sui, row_h, n, |ui, range| {
+    let out = area.show_rows(&mut sui, row_h, n, |ui, range| {
         for i in range {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(body.right() - PAD + 4.0, r.bottom()));
@@ -1316,7 +1308,8 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
         }
     });
     let width = body.width();
-    rubber_band(ui, cx, tab, &bg, body, ui.id().with(scroll_id), Vec2::new(0.0, n as f32 * row_h), &|i| {
+    debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, n as f32 * row_h), &|i| {
         Rect::from_min_size(Pos2::new(0.0, i as f32 * row_h), Vec2::new(width, row_h))
     });
     if let Some(rr) = rename_rect {
@@ -1342,7 +1335,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
     let scroll_id = egui::Id::new(("listcols", tab.id));
     let mut area_sc = egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, false]);
     if tab.scroll_to_cursor {
-        if let (Some(c), Some(state)) = (tab.cursor, egui::scroll_area::State::load(ui.ctx(), ui.id().with(scroll_id))) {
+        if let (Some(c), Some(state)) = (tab.cursor, egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
             let x = (c / rows_per_col) as f32 * col_w;
             let off = state.offset.x;
             if x < off {
@@ -1356,7 +1349,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
     let mut rename_rect = None;
-    area_sc.show_viewport(&mut sui, |ui, viewport| {
+    let out = area_sc.show_viewport(&mut sui, |ui, viewport| {
         ui.set_min_size(Vec2::new(ncols as f32 * col_w, body.height() - 14.0));
         let origin = ui.min_rect().min;
         let first = (viewport.left() / col_w).floor().max(0.0) as usize;
@@ -1400,7 +1393,8 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
             }
         }
     });
-    rubber_band(ui, cx, tab, &bg, body, ui.id().with(scroll_id), Vec2::new(ncols as f32 * col_w, 0.0), &|i| {
+    debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(ncols as f32 * col_w, 0.0), &|i| {
         let (c, rr) = (i / rows_per_col, i % rows_per_col);
         Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h))
     });
@@ -1425,7 +1419,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
 
     let scroll_id = egui::Id::new(("tiles", tab.id));
     let cursor_row = tab.cursor.map(|c| c / per_row);
-    let offset = scroll_offset(ui, ui.id().with(scroll_id), cursor_row, tab.scroll_to_cursor, tile_h, body.height());
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, tile_h, body.height());
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let mut sa = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false]);
@@ -1435,7 +1429,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
     let mut rename_rect = None;
     let px = (icon * cx.ppp).round() as u32;
-    sa.show_rows(&mut sui, tile_h, nrows, |ui, range| {
+    let out = sa.show_rows(&mut sui, tile_h, nrows, |ui, range| {
         for row in range {
             let (rr, _) = ui.allocate_exact_size(Vec2::new(body.width(), tile_h), Sense::hover());
             for c in 0..per_row {
@@ -1490,7 +1484,8 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
             }
         }
     });
-    rubber_band(ui, cx, tab, &bg, body, ui.id().with(scroll_id), Vec2::new(0.0, nrows as f32 * tile_h), &|i| {
+    debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * tile_h), &|i| {
         let (row, c) = (i / per_row, i % per_row);
         Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * tile_h), Vec2::new(tile_w - 6.0, tile_h - 6.0))
     });
@@ -1538,25 +1533,4 @@ fn usage_bar(ui: &Ui, p: &Palette, cell: Rect, ratio: f64, font: FontId, selecte
     }
     ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0_f32, if selected { p.on_accent() } else { p.border }), StrokeKind::Inside);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, percent(ratio as f64), font, p.text);
-}
-
-/// What the padlock button tells about a folder's view (File Pilot's texts).
-fn folder_view_tip(src: &crate::views::Source, modified: bool) -> String {
-    use crate::views::Source;
-    let lines: Vec<String> = match (src, modified) {
-        (Source::Default, false) => vec![tr("fv.off1"), tr("fv.off2")],
-        (Source::Default, true) => vec![tr("fv.off_mod1"), tr("fv.off_mod2")],
-        (Source::Saved { recursive: false }, false) => vec![tr("fv.saved")],
-        (Source::Saved { recursive: false }, true) => vec![tr("fv.saved_mod")],
-        (Source::Saved { recursive: true }, false) => vec![tr("fv.recursive")],
-        (Source::Saved { recursive: true }, true) => vec![tr("fv.recursive_mod")],
-        (Source::Inherited(from), false) => vec![tr("fv.inherited"), from.to_string_lossy().into_owned()],
-        (Source::Inherited(from), true) => vec![tr("fv.inherited_mod"), from.to_string_lossy().into_owned()],
-    };
-    let mut out = lines.join("\n");
-    out.push('\n');
-    out.push_str(&tr("fv.details"));
-    out.push_str("\n\n");
-    out.push_str(&trf("fv.cmd_hint", &[("cmd", &tr("cmd.cycle_folder_view"))]));
-    out
 }

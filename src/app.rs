@@ -83,8 +83,6 @@ pub enum Popup {
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
     /// The menu of a details column header.
     ColumnMenu { panel: u64, col: usize, pos: Pos2, sel: usize },
-    /// The options of a folder's saved view (the padlock button).
-    FolderViewMenu { panel: u64, pos: Pos2, sel: usize },
     Folder { panel: u64, dir: PathBuf, pos: Pos2, sel: usize, items: Vec<PathBuf> },
     History { panel: u64, pos: Pos2, sel: usize },
     Types { panel: u64, pos: Pos2, sel: usize },
@@ -1085,7 +1083,18 @@ impl App {
                 self.fit_columns(panel, None);
                 self.swap_columns(panel);
             }
-            Cmd::CycleFolderView => self.cycle_folder_view(),
+            Cmd::ResetView => {
+                let v = crate::views::default_view();
+                self.tab_mut().apply_view(&v);
+                self.tab_mut().remember_view();
+            }
+            Cmd::SetDefaultView => {
+                let v = self.tab().current_view();
+                crate::views::set_default(v);
+                self.store_views();
+                self.state.save();
+                self.toast(tr("view.default_set"), false);
+            }
             Cmd::ClearFolderViews => {
                 crate::views::clear();
                 self.store_views();
@@ -1424,20 +1433,6 @@ impl App {
             std::mem::swap(col_order, &mut t.columns);
             std::mem::swap(col_w, &mut t.col_widths);
         }
-    }
-
-    /// Saves, saves for subfolders too, or stops saving the view of the
-    /// active tab's folder, in turn (File Pilot's "Cycle Folder View").
-    pub fn cycle_folder_view(&mut self) {
-        use crate::views::{self, Source};
-        let (path, cur) = (self.tab().path.clone(), self.tab().current_view());
-        match views::status(&path, &cur).0 {
-            Source::Saved { recursive: false } => views::save(&path, cur, true),
-            Source::Saved { recursive: true } => views::remove(&path),
-            _ => views::save(&path, cur, false),
-        }
-        self.store_views();
-        self.state.save();
     }
 
     pub fn toggle_bookmark(&mut self, p: PathBuf) {
@@ -1816,6 +1811,12 @@ impl App {
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(1000));
         self.tab_drag_tick(ctx);
+        // How each folder was last shown is remembered for it.
+        for p in &mut self.panels {
+            if !p.tabs.is_empty() {
+                p.tab_mut().remember_view();
+            }
+        }
         if std::mem::take(&mut self.main_empty) {
             if self.wins.len() > 1 {
                 self.adopt_window(ctx, self.wins.len() - 1);

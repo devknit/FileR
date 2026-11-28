@@ -1569,52 +1569,6 @@ impl App {
                 self.swap_columns(panel);
                 next
             }
-            Popup::FolderViewMenu { panel, pos, mut sel } => {
-                use crate::views::{self, Source};
-                let Some((path, cur)) = self.panel(panel).map(|p| (p.tab().path.clone(), p.tab().current_view())) else { return None };
-                let (src, modified) = views::status(&path, &cur);
-                let name = |p: &std::path::Path| fsutil::display_name(p);
-                let header = match (&src, modified) {
-                    (Source::Inherited(from), false) => trf("fvmenu.header_inherited", &[("name", &name(from))]),
-                    (Source::Inherited(from), true) => trf("fvmenu.header_modified_from", &[("name", &name(from))]),
-                    (_, true) => tr("fvmenu.header_modified"),
-                    _ => tr("fvmenu.header"),
-                };
-                let own = matches!(src, Source::Saved { recursive: false });
-                let rec = matches!(src, Source::Saved { recursive: true });
-                let items = vec![
-                    DItem::new(header).on(false),
-                    DItem::sep(),
-                    DItem::new(tr("fvmenu.not_saved")).radio(!own && !rec),
-                    DItem::new(tr(if own { "fvmenu.this_update" } else { "fvmenu.this" })).radio(own),
-                    DItem::new(tr(if rec { "fvmenu.recursive_update" } else { "fvmenu.recursive" })).radio(rec),
-                    DItem::sep(),
-                    DItem::new(tr("fvmenu.revert")).g(glyph::RESET).on(modified),
-                    DItem::new(tr("fvmenu.set_default")).g(glyph::PIN),
-                ];
-                match self.dropdown_ex(ctx, "fvmenu", pos, &mut sel, &items, 280.0) {
-                    DResult::Close => None,
-                    DResult::Chose(i) => {
-                        match i {
-                            2 => views::remove(&path),
-                            3 => views::save(&path, cur, false),
-                            4 => views::save(&path, cur, true),
-                            6 => {
-                                let (v, _) = views::resolve(&path);
-                                if let Some(p) = self.panel_mut(panel) {
-                                    p.tab_mut().apply_view(&v);
-                                }
-                            }
-                            7 => views::set_default(cur),
-                            _ => {}
-                        }
-                        self.store_views();
-                        self.state.save();
-                        None
-                    }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::FolderViewMenu { panel, pos, sel }),
-                }
-            }
             Popup::TabMenu { panel, tab, pos, mut sel } => {
                 let cmds = [
                     Some(Cmd::ShiftTabLeft),
@@ -1797,6 +1751,9 @@ impl App {
                 let cmds: Vec<Option<Cmd>> = vec![
                     Some(Cmd::ToggleSubfolders),
                     None,
+                    Some(Cmd::ResetView),
+                    Some(Cmd::SetDefaultView),
+                    None,
                     Some(Cmd::ToggleInspector),
                     None,
                     Some(Cmd::SplitRight),
@@ -1822,6 +1779,8 @@ impl App {
                             match c {
                                 Cmd::ToggleSubfolders => d.g(glyph::SUBFOLDERS).checkbox(subfolders),
                                 Cmd::ToggleInspector => d.g(glyph::EYE).checkbox(inspector),
+                                Cmd::ResetView => d.g(glyph::RESET),
+                                Cmd::SetDefaultView => d.g(glyph::PIN),
                                 Cmd::SplitRight => d.g(glyph::SPLIT_V),
                                 Cmd::SplitBottom => d.g(glyph::SPLIT_H),
                                 Cmd::NewTab => d.g(glyph::NEW_TAB),

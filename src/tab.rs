@@ -217,6 +217,8 @@ pub struct Tab {
     /// Detail columns shown, in order, and the width of each (by id).
     pub columns: Vec<usize>,
     pub col_widths: [f32; crate::columns::COUNT],
+    /// The view last remembered for the folder (to notice changes).
+    pub remembered: Option<crate::views::View>,
     pub subfolders: bool,
     walk: Option<Walk>,
     pub error: Option<String>,
@@ -293,6 +295,7 @@ impl Tab {
             band_pending: None,
             columns: crate::columns::FACTORY.to_vec(),
             col_widths: crate::columns::FACTORY_WIDTHS,
+            remembered: None,
         };
         // A restored or new tab starts with the folder's view (its saved
         // one, one inherited from a parent, or the default).
@@ -521,7 +524,17 @@ impl Tab {
         self.zoom = v.zoom;
         self.columns = if crate::columns::valid_order(&v.columns) { v.columns.clone() } else { crate::columns::FACTORY.to_vec() };
         self.col_widths = crate::columns::widths_from(&v.widths);
+        self.remembered = Some(self.current_view());
         self.dirty = true;
+    }
+
+    /// Remembers the view for the folder when it changed since last time.
+    pub fn remember_view(&mut self) {
+        let cur = self.current_view();
+        if self.remembered.as_ref().is_none_or(|r| !r.same(&cur)) {
+            crate::views::remember(&self.path, &cur);
+            self.remembered = Some(cur);
+        }
     }
 
     pub fn set_filter(&mut self, text: String) {
@@ -1008,7 +1021,7 @@ mod tests {
     }
 
     #[test]
-    fn folders_open_with_their_saved_view_and_leave_changes_behind() {
+    fn each_folder_keeps_how_it_was_last_shown() {
         let _guard = crate::views_test_lock();
         crate::views::clear();
         crate::views::set_default(crate::views::View::default());
@@ -1021,20 +1034,27 @@ mod tests {
         t.set_sort(SortKey::Modified, false);
         t.set_folder_order(FolderOrder::FilesFirst);
         t.toggle_hide_dirs();
-        // Not saved: going away and back brings the default view back.
+        t.remember_view();
         t.navigate(b.clone());
-        t.go_back();
+        // An unseen folder gets the default view; the toggles reset.
         assert_eq!((t.sort, t.ascending, t.folder_order), (SortKey::Name, true, FolderOrder::FoldersFirst));
         assert!(!t.hide_dirs);
-        // Saved for this folder: it comes back, also in another tab.
-        t.set_sort(SortKey::Modified, false);
-        crate::views::save(&a, t.current_view(), false);
-        t.navigate(b.clone());
-        assert_eq!(t.sort, SortKey::Name);
         t.go_back();
-        assert_eq!((t.sort, t.ascending), (SortKey::Modified, false));
+        assert_eq!((t.sort, t.ascending, t.folder_order), (SortKey::Modified, false, FolderOrder::FilesFirst));
+        assert!(!t.hide_dirs);
+        // Another tab, and one opened on the folder (as at startup), too.
+        let mut t2 = Tab::new(&ctx, b.clone(), ViewMode::Details);
+        t2.navigate(a.clone());
+        assert_eq!(t2.sort, SortKey::Modified);
         let t3 = Tab::new(&ctx, a.clone(), ViewMode::Details);
-        assert_eq!(t3.sort, SortKey::Modified);
+        assert_eq!((t3.sort, t3.ascending, t3.folder_order), (SortKey::Modified, false, FolderOrder::FilesFirst));
+        // Back to the default view: nothing is kept for the folder.
+        t.apply_view(&crate::views::default_view());
+        t.set_sort(SortKey::Size, true);
+        t.remember_view();
+        t.set_sort(SortKey::Name, true);
+        t.remember_view();
+        assert!(crate::views::snapshot().0.is_empty());
         crate::views::clear();
         let _ = std::fs::remove_dir_all(&base);
     }
