@@ -249,12 +249,28 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     }
 
     let width = spec.width;
-    let est_h = 44.0 + rows.iter().map(|r| row_height(r, spec.row_h)).sum::<f32>().min(430.0) + if spec.footer.is_empty() { 0.0 } else { 30.0 };
+    let rows_h = rows.iter().map(|r| row_height(r, spec.row_h)).sum::<f32>();
+    let footer_h = if spec.footer.is_empty() { 0.0 } else { 30.0 };
+    // The whole menu's height: from its rows, corrected by how far that was
+    // off when last shown in full (so a menu above the point ends right at
+    // it). Not the height it was cut to, or where it opened last time would
+    // decide where it opens now.
+    let shown_h_id = egui::Id::new(("palette_h", spec.id));
     let pos = match spec.anchor {
         Some(a) => {
             let screen = ctx.screen_rect();
+            let est_h = 44.0 + rows_h + footer_h;
+            let h = (est_h + ctx.data(|m| m.get_temp::<f32>(shown_h_id)).unwrap_or(0.0)).min(screen.height() - 12.0);
             let x = a.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
-            let y = if a.y + est_h > screen.bottom() - 8.0 { (a.y - est_h).max(screen.top() + 4.0) } else { a.y };
+            // Below the point; else above it when it fits there; else moved
+            // up only as far as needed to fit.
+            let y = if a.y + h <= screen.bottom() - 8.0 {
+                a.y
+            } else if a.y - h >= screen.top() + 4.0 {
+                a.y - h
+            } else {
+                (screen.bottom() - 8.0 - h).max(screen.top() + 4.0)
+            };
             Pos2::new(x, y)
         }
         None => Pos2::new(spec.center_x - width / 2.0, spec.top),
@@ -264,7 +280,7 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     let screen = ctx.screen_rect();
     // Context menus may run down to the bottom of the window.
     let max_list_h = if spec.anchor.is_some() {
-        (screen.bottom() - pos.y - 60.0).max(120.0)
+        (screen.bottom() - 8.0 - pos.y - 44.0 - footer_h).max(120.0)
     } else {
         (screen.bottom() - pos.y - 110.0).clamp(120.0, 430.0)
     };
@@ -408,6 +424,13 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                     }
                 });
         });
+    if spec.anchor.is_some() && rows_h <= max_list_h {
+        let off = area.response.rect.height() - (44.0 + rows_h + footer_h);
+        if ctx.data(|m| m.get_temp::<f32>(shown_h_id)).is_none_or(|o| (o - off).abs() > 0.5) {
+            ctx.data_mut(|m| m.insert_temp(shown_h_id, off));
+            ctx.request_repaint();
+        }
+    }
 
     // A press outside closes the palette -- but not one that moves or
     // resizes the window (title bar, window edges), as in File Pilot.

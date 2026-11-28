@@ -1730,15 +1730,15 @@ impl App {
         } else {
             Target::Items(paths.clone())
         };
-        // File Pilot opens the menu at the pointer's x, from just below the
-        // title bar; without a pointer over the panel, near its left side.
+        // At the pointer (File Pilot opens it at the pointer's x, just below
+        // the title bar); without a pointer over the panel (the menu key),
+        // near the panel's top left.
         let rect = self.panel_rect(panel);
-        let x = self
+        let anchor = self
             .ctx
             .input(|i| i.pointer.hover_pos())
             .filter(|p| rect.contains(*p))
-            .map_or(rect.left() + 160.0, |p| p.x);
-        let anchor = Pos2::new(x, TITLE_H);
+            .unwrap_or(Pos2::new(rect.left() + 160.0, TITLE_H));
         if let Some((old, _, _, _)) = self.pending_menu.take() {
             self.menus.close(old);
         }
