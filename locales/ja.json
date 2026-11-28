@@ -209,6 +209,8 @@
   "role.context_menu": "右クリックメニュー",
   "drag.copy_to": "＋ {name} へコピー",
   "drag.move_to": "→ {name} へ移動",
+  "drag.link_to": "↗ {name} にリンクを作成",
+  "drag.link_name": "{name} - ショートカット",
   "ignore_item.button": "この項目を出している拡張を無視",
   "ignore_item.finding": "「{label}」を出している拡張を調べています...",
   "ignore_item.found": "「{label}」は {dll} が出しています。",

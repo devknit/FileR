@@ -188,6 +188,11 @@ pub struct State {
     pub extension_items: std::collections::BTreeMap<String, Vec<String>>,
     /// Sort order and folder order per folder (lower-case path).
     pub folder_views: std::collections::BTreeMap<String, crate::tab::FolderView>,
+    /// Widths of the detail columns after the name (type, modified,
+    /// folders, files, size).
+    pub column_widths: Option<[f32; 5]>,
+    /// Order of the detail columns: 0 = name, 1..=5 = the columns above.
+    pub column_order: Option<[usize; 6]>,
 }
 
 impl State {

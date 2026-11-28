@@ -32,6 +32,7 @@ struct Ctx<'a> {
     acts: &'a mut Vec<Act>,
     cut: &'a HashSet<PathBuf>,
     col_w: &'a mut [f32; 5],
+    col_order: &'a mut [usize; 6],
     font_px: f32,
     row_h: f32,
     panel: u64,
@@ -261,7 +262,7 @@ impl App {
             self.panels[pi].tab_mut().zoom_step(zoom_delta > 1.0);
         }
 
-        let App { panels, icons, stats, acts, opts, cut_set, col_w, pal, .. } = self;
+        let App { panels, icons, stats, acts, opts, cut_set, col_w, col_order, pal, .. } = self;
         let panel: &mut Panel = &mut panels[pi];
         let mut cx = Ctx {
             pal: *pal,
@@ -271,6 +272,7 @@ impl App {
             acts,
             cut: cut_set,
             col_w,
+            col_order,
             font_px,
             row_h,
             panel: panel.id,
@@ -663,17 +665,22 @@ fn column_layout(cx: &mut Ctx, header: Rect) -> Cols {
         }
     }
     let rest_w: f32 = w.iter().sum();
-    let name_l = left + check_w;
-    let name_r = right - rest_w;
-    let mut x = name_r;
+    let name_w = total - rest_w;
+    let mut x = left + check_w;
+    let mut name = (0.0, 0.0);
     let mut rest = [(0.0, 0.0); 5];
-    for (k, v) in w.iter().enumerate() {
-        rest[k] = (x, x + v);
-        x += v;
+    for &c in cx.col_order.iter() {
+        let cw = if c == 0 { name_w } else { w[c - 1] };
+        if c == 0 {
+            name = (x, x + cw);
+        } else {
+            rest[c - 1] = (x, x + cw);
+        }
+        x += cw;
     }
     Cols {
         check: (check_w > 0.0).then(|| Rect::from_center_size(Pos2::new(left + 10.0, header.center().y), Vec2::splat(14.0))),
-        name: (name_l, name_r),
+        name,
         rest,
     }
 }
@@ -701,14 +708,17 @@ fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, cols: &Cols) {
             }
         }
     }
-    let mut items: Vec<(f32, f32, &str, SortKey)> = vec![(cols.name.0, cols.name.1, "col.name", SortKey::Name)];
-    for (k, (key, sk)) in COL_KEYS.iter().enumerate() {
-        items.push((cols.rest[k].0, cols.rest[k].1, key, *sk));
-    }
-    for (k, (l, rgt, key, sk)) in items.iter().enumerate() {
+    // Columns in their on-screen order: (column id, left, right, label, sort key).
+    let all: Vec<(usize, f32, f32, &str, SortKey)> = std::iter::once((0usize, cols.name.0, cols.name.1, "col.name", SortKey::Name))
+        .chain(COL_KEYS.iter().enumerate().map(|(k, (key, sk))| (k + 1, cols.rest[k].0, cols.rest[k].1, *key, *sk)))
+        .collect();
+    let items: Vec<(usize, f32, f32, &str, SortKey)> = cx.col_order.iter().filter_map(|c| all.iter().find(|x| x.0 == *c).copied()).collect();
+    let drag_id = egui::Id::new(("col_drag", tab.id));
+    let dragging: Option<usize> = ui.data(|d| d.get_temp(drag_id));
+    for (v, (col, l, rgt, key, sk)) in items.iter().enumerate() {
         let cr = Rect::from_min_max(Pos2::new(*l, r.top()), Pos2::new(*rgt, r.bottom()));
-        let resp = ui.interact(cr, ui.id().with(("hdr", tab.id, k)), Sense::click());
-        if resp.hovered() {
+        let resp = ui.interact(cr, ui.id().with(("hdr", tab.id, *col)), Sense::click_and_drag());
+        if resp.hovered() || dragging == Some(*col) {
             ui.painter().rect_filled(cr.shrink2(Vec2::new(1.0, 3.0)), widgets::radius(cx.opts.round_corners, 4), p.hover);
         }
         let sorted = tab.sort == *sk;
@@ -734,18 +744,52 @@ fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, cols: &Cols) {
         if resp.clicked() {
             cx.acts.push(Act::SortBy(cx.panel, *sk));
         }
-        if k > 0 {
+        // Drag a column header sideways to move the column.
+        if resp.drag_started() {
+            ui.data_mut(|d| d.insert_temp(drag_id, *col));
+        }
+        if resp.drag_stopped() {
+            ui.data_mut(|d| d.remove_temp::<usize>(drag_id));
+            if let Some(px) = resp.interact_pointer_pos().map(|pp| pp.x) {
+                let mut order: Vec<usize> = cx.col_order.iter().copied().filter(|c| c != col).collect();
+                let at = items.iter().filter(|x| x.0 != *col && (x.1 + x.2) / 2.0 < px).count();
+                order.insert(at, *col);
+                for (i, c) in order.into_iter().enumerate() {
+                    cx.col_order[i] = c;
+                }
+            }
+        }
+        if v > 0 {
             ui.painter().vline(*l, (r.center().y - 7.0)..=(r.center().y + 7.0), Stroke::new(1.0_f32, p.border));
-            // Drag the left edge of a column to resize it.
+            // Drag the left edge of a column to resize it; the name column
+            // takes up the rest, so next to it the other neighbour changes.
             let hr = Rect::from_center_size(Pos2::new(*l, r.center().y), Vec2::new(6.0, r.height()));
-            let hresp = ui.interact(hr, ui.id().with(("colsize", tab.id, k)), Sense::drag());
+            let hresp = ui.interact(hr, ui.id().with(("colsize", tab.id, *col)), Sense::drag());
             if hresp.hovered() || hresp.dragged() {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if hresp.dragged() {
                 let d = hresp.drag_delta().x;
-                cx.col_w[k - 1] = (cx.col_w[k - 1] - d).clamp(36.0, 400.0);
+                if *col != 0 {
+                    cx.col_w[col - 1] = (cx.col_w[col - 1] - d).clamp(36.0, 400.0);
+                } else {
+                    let left_col = items[v - 1].0;
+                    if left_col != 0 {
+                        cx.col_w[left_col - 1] = (cx.col_w[left_col - 1] + d).clamp(36.0, 400.0);
+                    }
+                }
             }
+        }
+    }
+    // While a column is dragged: where it would go.
+    if let (Some(col), Some(px)) = (dragging, ui.input(|i| i.pointer.latest_pos()).map(|pp| pp.x)) {
+        if ui.input(|i| i.pointer.primary_down()) {
+            let at = items.iter().filter(|x| x.0 != col && (x.1 + x.2) / 2.0 < px).count();
+            let others: Vec<&(usize, f32, f32, &str, SortKey)> = items.iter().filter(|x| x.0 != col).collect();
+            let mx = if at == 0 { others.first().map_or(r.left(), |x| x.1) } else { others[at - 1].2 };
+            ui.painter().vline(mx, r.y_range(), Stroke::new(2.0_f32, p.accent));
+        } else {
+            ui.data_mut(|d| d.remove_temp::<usize>(drag_id));
         }
     }
 }
@@ -866,6 +910,10 @@ fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: 
         if let Some(payload) = crate::tab::take_dropped_paths(bg) {
             cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
         }
+    }
+    if let Some(p) = tab.band_pending.take() {
+        let base = if cx.mods.ctrl || cx.mods.command { tab.selected.clone() } else { HashSet::new() };
+        tab.band = Some(crate::tab::Band { origin: to_content(p), base });
     }
     if bg.drag_started() && tab.renaming.is_none() {
         if let Some(p) = bg.interact_pointer_pos() {
@@ -1078,7 +1126,18 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             widgets::paint_truncated(ui, cell(3), widgets::simple_job(&files, font.clone(), dim), false);
             widgets::paint_truncated(ui, cell(4), widgets::simple_job(&size, font.clone(), dim), true);
 
-            item_interact(ui, cx, tab, i, &resp);
+            // As in File Pilot, a drag that starts outside the name column
+            // selects with a rubber band instead of dragging the item.
+            let outside_name = resp.drag_started()
+                && ui.input(|inp| inp.pointer.press_origin()).is_some_and(|o| o.x < cols.name.0 || o.x > cols.name.1);
+            if outside_name {
+                tab.band_pending = ui.input(|inp| inp.pointer.press_origin());
+                if !cx.active {
+                    cx.acts.push(Act::ActivatePanel(cx.panel));
+                }
+            } else {
+                item_interact(ui, cx, tab, i, &resp);
+            }
         }
     });
     let width = body.width();

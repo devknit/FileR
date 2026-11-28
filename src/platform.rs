@@ -202,6 +202,14 @@ pub fn list_drives() -> Vec<DriveInfo> {
     out
 }
 
+/// True while the primary mouse button is physically held down (the right
+/// one when the buttons are swapped).
+pub fn primary_button_down() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
+    let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
+    key_down(if swapped { 0x02 } else { 0x01 })
+}
+
 /// True while the given virtual key is physically held down.
 pub fn key_down(vk: i32) -> bool {
     (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0

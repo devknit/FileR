@@ -523,6 +523,24 @@ impl ShellMenu {
     }
 }
 
+/// Creates a shortcut (.lnk) at `lnk` pointing to `target`.
+pub fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
+    use windows::Win32::System::Com::IPersistFile;
+    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let t = wide(target.as_os_str());
+        link.SetPath(PCWSTR(t.as_ptr()))?;
+        if let Some(dir) = target.parent() {
+            let d = wide(dir.as_os_str());
+            let _ = link.SetWorkingDirectory(PCWSTR(d.as_ptr()));
+        }
+        let file: IPersistFile = link.cast()?;
+        let l = wide(lnk.as_os_str());
+        file.Save(PCWSTR(l.as_ptr()), true)
+    }
+}
+
 /// Premultiplied RGBA → a top-down 32-bit DIB (premultiplied BGRA).
 unsafe fn image_to_hbitmap(img: &Image) -> Option<HBITMAP> {
     use windows::Win32::Graphics::Gdi::CreateDIBSection;

@@ -139,15 +139,27 @@ pub fn take_drop_hint(ctx: &egui::Context) -> Option<DropHint> {
     ctx.data_mut(|d| d.remove_temp::<DropHint>(egui::Id::new("drop_hint")))
 }
 
-/// Whether dropping `paths` into `dest` copies (else moves): Ctrl copies,
-/// Shift moves; otherwise another volume or the same folder copies.
-pub fn drop_copies(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> bool {
-    if mods.ctrl || mods.command {
-        true
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DropOp {
+    Copy,
+    Move,
+    Link,
+}
+
+/// What dropping `paths` into `dest` does, as in Explorer: Ctrl copies,
+/// Shift moves, Alt creates shortcuts; otherwise another volume copies and
+/// the same volume moves (the same folder copies, as File Pilot does).
+pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
+    if mods.alt {
+        DropOp::Link
+    } else if mods.ctrl || mods.command {
+        DropOp::Copy
     } else if mods.shift {
-        false
+        DropOp::Move
+    } else if paths.first().is_some_and(|p| !fsutil::same_volume(p, dest) || p.parent() == Some(dest)) {
+        DropOp::Copy
     } else {
-        paths.first().is_some_and(|p| !fsutil::same_volume(p, dest) || p.parent() == Some(dest))
+        DropOp::Move
     }
 }
 
@@ -255,6 +267,9 @@ pub struct Tab {
     /// This frame, dragged files are over one of the items (so the empty
     /// part of the listing must not take the drop).
     pub drag_over_item: bool,
+    /// A rubber band asked for by a row (a drag outside the name column):
+    /// the screen position where the drag started.
+    pub band_pending: Option<egui::Pos2>,
 }
 
 /// A rubber-band selection: where it started (in the listing's content
@@ -306,7 +321,13 @@ impl Tab {
             renaming: None,
             band: None,
             drag_over_item: false,
+            band_pending: None,
         };
+        // A restored or new tab starts with the folder's remembered view.
+        let v = folder_view(&t.path);
+        t.sort = v.sort;
+        t.ascending = v.ascending;
+        t.folder_order = v.order;
         t.reload();
         t
     }
@@ -1010,6 +1031,9 @@ mod tests {
             t2
         };
         assert_eq!(t2.sort, SortKey::Modified);
+        // A tab opened on the folder (as at startup) starts with its view.
+        let t3 = Tab::new(&ctx, a.clone(), ViewMode::Details);
+        assert_eq!((t3.sort, t3.ascending, t3.folder_order), (SortKey::Modified, false, FolderOrder::FilesFirst));
         let _ = std::fs::remove_dir_all(&base);
     }
 

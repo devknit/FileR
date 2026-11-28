@@ -160,6 +160,8 @@ pub struct App {
     pub fullscreen: bool,
     pub filter_focus: bool,
     pub col_w: [f32; 5],
+    /// Order of the detail columns (0 = name, 1..=5 = `col_w` + 1).
+    pub col_order: [usize; 6],
     paste_key_down: bool,
     insert_key_down: bool,
     apps_key_down: bool,
@@ -229,6 +231,16 @@ impl App {
         root: Node,
         lang: String,
     ) -> Self {
+        let col_w = state.column_widths.unwrap_or([110.0, 150.0, 66.0, 66.0, 80.0]);
+        // A saved order must hold every column exactly once.
+        let col_order = state
+            .column_order
+            .filter(|o| {
+                let mut s = *o;
+                s.sort_unstable();
+                s == [0, 1, 2, 3, 4, 5]
+            })
+            .unwrap_or([0, 1, 2, 3, 4, 5]);
         let drives = Arc::new(Mutex::new(Vec::new()));
         {
             let drives = drives.clone();
@@ -279,7 +291,8 @@ impl App {
             confirm: None,
             fullscreen: false,
             filter_focus: false,
-            col_w: [110.0, 150.0, 66.0, 66.0, 80.0],
+            col_w,
+            col_order,
             paste_key_down: false,
             insert_key_down: false,
             apps_key_down: false,
@@ -492,6 +505,15 @@ impl App {
             return;
         }
         let paths = payload.0.clone();
+        if self.hwnd != 0 && !platform::primary_button_down() {
+            // The button is up although egui thinks it is held (its release
+            // went elsewhere): end the drag instead of carrying it on.
+            egui::DragAndDrop::clear_payload(ctx);
+            ctx.stop_dragging();
+            self.inject_release = true;
+            ctx.request_repaint();
+            return;
+        }
         if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
             let image = crate::shell::item_image(&paths[0].to_string_lossy(), 96, true, true);
             let effect = crate::shell::drag_out(self.hwnd, &paths, image.as_ref());
@@ -513,10 +535,10 @@ impl App {
         let label = match hint.and_then(|h| h.0) {
             Some(dest) => {
                 let name = fsutil::display_name(&dest);
-                Some(if crate::tab::drop_copies(&paths, &dest, mods) {
-                    trf("drag.copy_to", &[("name", &name)])
-                } else {
-                    trf("drag.move_to", &[("name", &name)])
+                Some(match crate::tab::drop_op(&paths, &dest, mods) {
+                    crate::tab::DropOp::Copy => trf("drag.copy_to", &[("name", &name)]),
+                    crate::tab::DropOp::Move => trf("drag.move_to", &[("name", &name)]),
+                    crate::tab::DropOp::Link => trf("drag.link_to", &[("name", &name)]),
                 })
             }
             None => None,
@@ -552,6 +574,8 @@ impl App {
 
     pub fn save_all(&mut self) {
         self.state.folder_views = crate::tab::saved_folder_views();
+        self.state.column_widths = Some(self.col_w);
+        self.state.column_order = Some(self.col_order);
         self.state.session = Some(save_node(&self.root, &self.panels));
         self.state.sidebar_visible = Some(self.sidebar_visible);
         self.state.sidebar_width = Some(self.sidebar_w);
@@ -1300,7 +1324,21 @@ impl App {
         if paths.is_empty() || !dest.is_dir() {
             return;
         }
-        let copy = crate::tab::drop_copies(&paths, &dest, mods);
+        let op = crate::tab::drop_op(&paths, &dest, mods);
+        if op == crate::tab::DropOp::Link {
+            for p in &paths {
+                let name = trf("drag.link_name", &[("name", &fsutil::display_name(p))]);
+                let lnk = fsutil::unique_target(&dest, &format!("{name}.lnk"), false);
+                if let Err(e) = crate::shell::create_shortcut(p, &lnk) {
+                    self.toast(e.message().to_string(), true);
+                }
+            }
+            for pn in &mut self.panels {
+                pn.tab_mut().reload();
+            }
+            return;
+        }
+        let copy = op == crate::tab::DropOp::Copy;
         if paths.iter().any(|p| dest.starts_with(p)) {
             self.toast(tr("error.into_itself"), true);
             return;
@@ -1557,12 +1595,17 @@ impl eframe::App for App {
                 egui::Event::PointerMoved(p) => Some(*p),
                 _ => None,
             });
-            raw_input.events.push(egui::Event::PointerButton {
-                pos: pos.unwrap_or(Pos2::ZERO),
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: raw_input.modifiers,
-            });
+            // First in the frame: moves seen while the button still counted
+            // as held would start a new drag of the item under the press.
+            raw_input.events.insert(
+                0,
+                egui::Event::PointerButton {
+                    pos: pos.unwrap_or(Pos2::ZERO),
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: raw_input.modifiers,
+                },
+            );
         }
     }
 
