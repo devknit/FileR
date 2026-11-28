@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod columns;
 mod commands;
 mod folder_stats;
 mod fsutil;

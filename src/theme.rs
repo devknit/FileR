@@ -126,6 +126,10 @@ pub mod glyph {
     pub const SPLIT_V: char = '\u{F0001}';
     pub const SPLIT_H: char = '\u{F0002}';
     pub const NEW_TAB: char = '\u{F0003}';
+    /// « / » and |↔| of the column menu.
+    pub const SHIFT_LEFT: char = '\u{F0004}';
+    pub const SHIFT_RIGHT: char = '\u{F0005}';
+    pub const FIT_WIDTH: char = '\u{F0006}';
 }
 
 pub fn icon_font(size: f32) -> FontId {

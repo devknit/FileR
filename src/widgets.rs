@@ -30,6 +30,33 @@ pub fn radius(round: bool, r: u8) -> CornerRadius {
 
 pub fn paint_glyph(ui: &Ui, center: egui::Pos2, g: char, size: f32, color: Color32) {
     use crate::theme::glyph;
+    if g == glyph::SHIFT_LEFT || g == glyph::SHIFT_RIGHT || g == glyph::FIT_WIDTH {
+        let s = Stroke::new(1.2_f32, color);
+        let h = size * 0.32;
+        let pr = ui.painter();
+        match g {
+            glyph::FIT_WIDTH => {
+                let w = size * 0.5;
+                pr.vline(center.x - w, (center.y - h)..=(center.y + h), s);
+                pr.vline(center.x + w, (center.y - h)..=(center.y + h), s);
+                pr.hline((center.x - w + 2.0)..=(center.x + w - 2.0), center.y, s);
+                for dir in [-1.0_f32, 1.0] {
+                    let tip = egui::Pos2::new(center.x + dir * (w - 2.0), center.y);
+                    pr.line_segment([tip, tip + Vec2::new(-dir * h * 0.7, -h * 0.7)], s);
+                    pr.line_segment([tip, tip + Vec2::new(-dir * h * 0.7, h * 0.7)], s);
+                }
+            }
+            _ => {
+                let dir = if g == glyph::SHIFT_LEFT { -1.0_f32 } else { 1.0 };
+                for k in [-1.0_f32, 1.0] {
+                    let tip = egui::Pos2::new(center.x + k * size * 0.17 + dir * h * 0.5, center.y);
+                    pr.line_segment([tip, tip + Vec2::new(-dir * h, -h)], s);
+                    pr.line_segment([tip, tip + Vec2::new(-dir * h, h)], s);
+                }
+            }
+        }
+        return;
+    }
     // Drawn glyphs that the icon font lacks.
     if g == glyph::SPLIT_V || g == glyph::SPLIT_H || g == glyph::NEW_TAB {
         let r = Rect::from_center_size(center, Vec2::new(size * 0.95, size * 0.8));

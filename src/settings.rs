@@ -200,9 +200,9 @@ pub struct State {
     pub folder_views: std::collections::BTreeMap<String, crate::tab::FolderView>,
     /// Widths of the detail columns after the name (type, modified,
     /// folders, files, size).
-    pub column_widths: Option<[f32; 5]>,
+    pub column_widths: Option<Vec<f32>>,
     /// Order of the detail columns: 0 = name, 1..=5 = the columns above.
-    pub column_order: Option<[usize; 6]>,
+    pub column_order: Option<Vec<usize>>,
 }
 
 impl State {

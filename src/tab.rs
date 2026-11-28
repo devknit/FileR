@@ -101,6 +101,8 @@ pub enum SortKey {
     Folders,
     Files,
     Size,
+    Created,
+    Accessed,
 }
 
 /// Drag-and-drop payload: a tab being dragged.
@@ -719,6 +721,8 @@ impl Tab {
                     SortKey::Type => x.ext.cmp(&y.ext),
                     SortKey::Modified => x.modified.cmp(&y.modified),
                     SortKey::Size => x.size.cmp(&y.size),
+                    SortKey::Created => x.created.cmp(&y.created),
+                    SortKey::Accessed => x.accessed.cmp(&y.accessed),
                 };
                 let o = if asc { o } else { o.reverse() };
                 o.then_with(|| fsutil::natural_cmp(&x.name, &y.name))

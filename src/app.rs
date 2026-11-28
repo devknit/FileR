@@ -81,6 +81,8 @@ pub enum Popup {
     },
     Hamburger { pos: Pos2, sel: usize },
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
+    /// The menu of a details column header.
+    ColumnMenu { panel: u64, col: usize, pos: Pos2, sel: usize },
     Folder { panel: u64, dir: PathBuf, pos: Pos2, sel: usize, items: Vec<PathBuf> },
     History { panel: u64, pos: Pos2, sel: usize },
     Types { panel: u64, pos: Pos2, sel: usize },
@@ -166,9 +168,11 @@ pub struct App {
     pub confirm: Option<Confirm>,
     pub fullscreen: bool,
     pub filter_focus: bool,
-    pub col_w: [f32; 5],
-    /// Order of the detail columns (0 = name, 1..=5 = `col_w` + 1).
-    pub col_order: [usize; 6],
+    /// Width of each detail column by id (see `columns`; the name column
+    /// takes the rest).
+    pub col_w: [f32; crate::columns::COUNT],
+    /// The detail columns shown, in order.
+    pub col_order: Vec<usize>,
     paste_key_down: bool,
     insert_key_down: bool,
     apps_key_down: bool,
@@ -284,16 +288,13 @@ impl App {
         root: Node,
         lang: String,
     ) -> Self {
-        let col_w = state.column_widths.unwrap_or([110.0, 150.0, 66.0, 66.0, 80.0]);
-        // A saved order must hold every column exactly once.
+        let col_w = crate::columns::widths_from(state.column_widths.as_deref().unwrap_or(&[]));
+        // A saved order must hold the name column once and no column twice.
         let col_order = state
             .column_order
-            .filter(|o| {
-                let mut s = *o;
-                s.sort_unstable();
-                s == [0, 1, 2, 3, 4, 5]
-            })
-            .unwrap_or([0, 1, 2, 3, 4, 5]);
+            .clone()
+            .filter(|o| crate::columns::valid_order(o))
+            .unwrap_or_else(|| crate::columns::FACTORY.to_vec());
         let drives = Arc::new(Mutex::new(Vec::new()));
         {
             let drives = drives.clone();
@@ -658,8 +659,8 @@ impl App {
 
     pub fn save_all(&mut self) {
         self.state.folder_views = crate::tab::saved_folder_views();
-        self.state.column_widths = Some(self.col_w);
-        self.state.column_order = Some(self.col_order);
+        self.state.column_widths = Some(self.col_w.to_vec());
+        self.state.column_order = Some(self.col_order.clone());
         {
             let prev = self.cur;
             self.activate(0);
@@ -1078,6 +1079,10 @@ impl App {
             }
             Cmd::ToggleFolders => self.tab_mut().toggle_hide_dirs(),
             Cmd::ToggleFiles => self.tab_mut().toggle_hide_files(),
+            Cmd::SizeAllColumnsToFit => {
+                let panel = self.active_panel;
+                self.fit_columns(panel, None);
+            }
             Cmd::SortName => self.sort_by(SortKey::Name),
             Cmd::SortType => self.sort_by(SortKey::Type),
             Cmd::SortModified => self.sort_by(SortKey::Modified),

@@ -30,11 +30,13 @@ struct DItem {
     checkbox: Option<bool>,
     /// Color sample before the label (color schemes).
     swatch: Option<Color32>,
+    /// Can be dragged up and down among the other movable items.
+    movable: bool,
 }
 
 impl DItem {
     fn new(label: impl Into<String>) -> Self {
-        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None }
+        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false }
     }
     fn sep() -> Self {
         Self { sep: true, enabled: false, ..Self::new("") }
@@ -73,6 +75,10 @@ impl DItem {
         self.radio = Some(on);
         self
     }
+    fn movable(mut self, on: bool) -> Self {
+        self.movable = on;
+        self
+    }
     fn checkbox(mut self, on: bool) -> Self {
         self.checkbox = Some(on);
         self
@@ -87,6 +93,80 @@ enum DResult {
     None,
     Close,
     Chose(usize),
+    /// A movable item was moved with Ctrl+arrows next to another: (item,
+    /// target, after the target).
+    Moved(usize, usize, bool),
+    /// The movable items were dragged into this order.
+    Reordered(Vec<usize>),
+}
+
+/// How the rows of a dropdown look.
+struct RowLook {
+    p: crate::theme::Palette,
+    round: bool,
+    font: FontId,
+    icon_col: bool,
+    right_col: bool,
+    key_w: f32,
+}
+
+/// Draws one dropdown row in `r` (also the row being dragged).
+fn paint_row(ui: &egui::Ui, look: &RowLook, d: &DItem, r: Rect, highlighted: bool) {
+    let p = look.p;
+    if highlighted {
+        ui.painter().rect_filled(r, widgets::radius(look.round, 5), p.accent);
+    }
+    let color = if !d.enabled { p.text_dim } else { p.text };
+    let mut x = r.left() + 10.0;
+    if let Some(c) = d.check {
+        if c {
+            paint_glyph(ui, Pos2::new(x + 6.0, r.center().y), glyph::ACCEPT, 11.0, color);
+        }
+        x += 20.0;
+    }
+    if let Some(g) = d.glyph {
+        paint_glyph(ui, Pos2::new(x + 7.0, r.center().y), g, 13.0, color);
+        x += 24.0;
+    } else if let Some(t) = d.tex {
+        ui.painter().image(t, Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        x += 24.0;
+    } else if let Some(c) = d.swatch {
+        let sc = Pos2::new(x + 7.0, r.center().y);
+        if widgets::is_round() {
+            ui.painter().circle(sc, 7.0, c, Stroke::new(1.0_f32, p.text_dim));
+        } else {
+            ui.painter().rect(Rect::from_center_size(sc, Vec2::splat(14.0)), egui::CornerRadius::ZERO, c, Stroke::new(1.0_f32, p.text_dim), egui::StrokeKind::Inside);
+        }
+        x += 24.0;
+    } else if d.movable && d.enabled {
+        // A grip: this row can be dragged up and down.
+        let g = Pos2::new(x + 7.0, r.center().y);
+        let dot = if highlighted { Color32::WHITE } else { p.text_dim };
+        for dx in [-2.5_f32, 2.5] {
+            for dy in [-5.0_f32, 0.0, 5.0] {
+                ui.painter().circle_filled(g + Vec2::new(dx, dy), 1.3, dot);
+            }
+        }
+        x += 24.0;
+    } else if look.icon_col {
+        x += 24.0;
+    }
+    let mut kr = r.right() - 10.0;
+    if let Some(on) = d.radio {
+        widgets::paint_radio(ui, &p, Pos2::new(r.right() - 16.0, r.center().y), on, highlighted);
+        kr -= 30.0;
+    } else if let Some(on) = d.checkbox {
+        let cr = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(15.0));
+        widgets::paint_check(ui, &p, cr, on);
+        kr -= 30.0;
+    } else if look.right_col {
+        kr -= 30.0;
+    }
+    let lr = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(kr - look.key_w - 6.0, r.bottom()));
+    widgets::paint_truncated(ui, lr, widgets::simple_job(&d.label, look.font.clone(), color), false);
+    if !d.shortcut.is_empty() {
+        ui.painter().text(Pos2::new(kr, r.center().y), Align2::RIGHT_CENTER, &d.shortcut, look.font.clone(), p.text_dim);
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -789,7 +869,7 @@ impl App {
                     self.set_choice(o, i);
                     None
                 }
-                DResult::None => Some((ci, rect, sel)),
+                DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some((ci, rect, sel)),
             };
             return Some(Popup::Options { st, choice: next });
         }
@@ -1212,17 +1292,31 @@ impl App {
         let font = FontId::proportional(self.font_px());
         let selectable: Vec<usize> = items.iter().enumerate().filter(|(_, d)| !d.sep && d.enabled).map(|(i, _)| i).collect();
         let mut result = DResult::None;
+        // Moved with the arrow keys: the list scrolls to the chosen item.
+        let mut by_key = false;
         let take = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::NONE, k));
         if take(Key::Escape) {
             return DResult::Close;
+        }
+        let movable: Vec<usize> = items.iter().enumerate().filter(|(_, d)| d.movable && d.enabled).map(|(i, _)| i).collect();
+        if let Some(m) = movable.iter().position(|&i| i == *sel) {
+            let ctrl = |k: Key| ctx.input_mut(|i| i.consume_key(Modifiers::CTRL, k));
+            if ctrl(Key::ArrowUp) && m > 0 {
+                return DResult::Moved(*sel, movable[m - 1], false);
+            }
+            if ctrl(Key::ArrowDown) && m + 1 < movable.len() {
+                return DResult::Moved(*sel, movable[m + 1], true);
+            }
         }
         if !selectable.is_empty() {
             let cur = selectable.iter().position(|&i| i == *sel).unwrap_or(0);
             if take(Key::ArrowDown) {
                 *sel = selectable[(cur + 1).min(selectable.len() - 1)];
+                by_key = true;
             }
             if take(Key::ArrowUp) {
                 *sel = selectable[cur.saturating_sub(1)];
+                by_key = true;
             }
             if !selectable.contains(sel) {
                 *sel = selectable[0];
@@ -1234,9 +1328,10 @@ impl App {
         let galley_w = |s: &str| ctx.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x);
         let label_w = items.iter().map(|d| galley_w(&d.label)).fold(0.0, f32::max);
         let key_w = items.iter().map(|d| galley_w(&d.shortcut)).fold(0.0, f32::max);
-        // Every label starts at the same x: when any item has an icon, the
-        // column is kept for all of them (File Pilot's menus).
-        let icon_col = items.iter().any(|d| d.glyph.is_some() || d.tex.is_some() || d.swatch.is_some());
+        // Every label starts at the same x: when any item has an icon (or
+        // can be dragged), the column is kept for all of them (File Pilot's
+        // menus).
+        let icon_col = items.iter().any(|d| d.glyph.is_some() || d.tex.is_some() || d.swatch.is_some() || d.movable);
         let right_col = items.iter().any(|d| d.radio.is_some() || d.checkbox.is_some());
         let extra = if icon_col { 24.0 } else { 0.0 } + if right_col { 30.0 } else { 0.0 };
         let width = (label_w + key_w + 80.0 + extra).clamp(min_w, 560.0);
@@ -1244,8 +1339,20 @@ impl App {
         let screen = ctx.screen_rect();
         let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + 12.0;
         let max_h = (screen.height() - 40.0).min(520.0);
+        // A list that scrolls keeps its items clear of the scroll bar.
+        let row_w = if total_h > max_h { width - 14.0 } else { width };
         let x = pos.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
         let y = if pos.y + total_h.min(max_h) > screen.bottom() - 8.0 { (pos.y - total_h.min(max_h)).max(screen.top() + 4.0) } else { pos.y };
+
+        // Dragging an item that can move: (item, pointer offset from its top).
+        let drag_id = egui::Id::new(("dropdown_drag", key));
+        let mut dragging: Option<(usize, f32)> = ctx.data(|m| m.get_temp(drag_id));
+        let pointer_y = ctx.input(|i| i.pointer.latest_pos()).map(|p| p.y);
+        // The movable items in the order they would have if dropped now.
+        let mut live: Vec<usize> = movable.clone();
+        let mut floating: Option<Rect> = None;
+        let look = RowLook { p, round, font: font.clone(), icon_col, right_col, key_w };
+
         let area = egui::Area::new(egui::Id::new(("dropdown", key)))
             .order(egui::Order::Foreground)
             .fixed_pos(Pos2::new(x, y))
@@ -1258,63 +1365,62 @@ impl App {
                     .inner_margin(6.0)
                     .show(ui, |ui| {
                         ui.set_width(width);
-                        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+                        // Kept at full width so the scroll bar stays at the
+                        // right edge, beside the (narrower) items.
+                        egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
+                            let mut first_top: Option<f32> = None;
                             for (i, d) in items.iter().enumerate() {
                                 if d.sep {
-                                    let (r, _) = ui.allocate_exact_size(Vec2::new(width, 9.0), Sense::hover());
+                                    let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, 9.0), Sense::hover());
                                     ui.painter().hline(r.x_range(), r.center().y, Stroke::new(1.0_f32, p.border));
                                     continue;
                                 }
-                                let (r, resp) = ui.allocate_exact_size(Vec2::new(width, row_h), if d.enabled { Sense::click() } else { Sense::hover() });
-                                if d.enabled && resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                let can_move = d.movable && d.enabled;
+                                let sense = if can_move { Sense::click_and_drag() } else if d.enabled { Sense::click() } else { Sense::hover() };
+                                let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
+                                let mut draw_r = r;
+                                if can_move {
+                                    let k = movable.iter().position(|m| *m == i).unwrap_or(0);
+                                    if resp.drag_started() {
+                                        let grab = resp.interact_pointer_pos().map_or(row_h / 2.0, |pp| pp.y - r.top());
+                                        ctx.data_mut(|m| m.insert_temp(drag_id, (i, grab)));
+                                        dragging = Some((i, grab));
+                                    }
+                                    if resp.hovered() || dragging.is_some() {
+                                        ui.ctx().set_cursor_icon(if dragging.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
+                                    }
+                                    // The first movable row is where the movable block starts.
+                                    let top = *first_top.get_or_insert(r.top() - k as f32 * row_h);
+                                    if let (Some((di, grab)), Some(py), true) = (dragging, pointer_y, k == 0) {
+                                        // As with the columns: the dragged row trades places
+                                        // with a neighbour once its middle passes the
+                                        // neighbour's middle.
+                                        let n = movable.len();
+                                        let float_top = (py - grab).clamp(top, top + (n - 1) as f32 * row_h);
+                                        let at = (((float_top + row_h / 2.0) - top) / row_h).floor().clamp(0.0, (n - 1) as f32) as usize;
+                                        live.retain(|m| *m != di);
+                                        live.insert(at.min(live.len()), di);
+                                        floating = Some(Rect::from_min_size(Pos2::new(r.left(), float_top), Vec2::new(row_w, row_h)));
+                                    }
+                                    let slot = live.iter().position(|m| *m == i).unwrap_or(k);
+                                    let goal = (slot as f32 - k as f32) * row_h;
+                                    let secs = if dragging.is_some() { 0.12 } else { 0.0 };
+                                    let dy = ctx.animate_value_with_time(egui::Id::new(("dropdown_row", key, i)), goal, secs);
+                                    draw_r = r.translate(Vec2::new(0.0, dy));
+                                }
+                                if d.enabled && dragging.is_none() && resp.hovered() && ui.input(|i| i.pointer.delta() != Vec2::ZERO) {
                                     *sel = i;
                                 }
-                                if d.enabled && *sel == i {
-                                    ui.painter().rect_filled(r, widgets::radius(round, 5), p.accent);
+                                if dragging.is_some_and(|(di, _)| di == i) {
+                                    // Drawn following the pointer instead (below).
+                                    continue;
                                 }
-                                let color = if !d.enabled { p.text_dim } else { p.text };
-                                let mut x = r.left() + 10.0;
-                                if let Some(c) = d.check {
-                                    if c {
-                                        paint_glyph(ui, Pos2::new(x + 6.0, r.center().y), glyph::ACCEPT, 11.0, color);
-                                    }
-                                    x += 20.0;
+                                let highlighted = d.enabled && *sel == i && dragging.is_none();
+                                if highlighted && by_key {
+                                    ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
                                 }
-                                if let Some(g) = d.glyph {
-                                    paint_glyph(ui, Pos2::new(x + 7.0, r.center().y), g, 13.0, color);
-                                    x += 24.0;
-                                } else if let Some(t) = d.tex {
-                                    ui.painter().image(t, Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                                    x += 24.0;
-                                } else if let Some(c) = d.swatch {
-                                    let sc = Pos2::new(x + 7.0, r.center().y);
-                                    if widgets::is_round() {
-                                        ui.painter().circle(sc, 7.0, c, Stroke::new(1.0_f32, p.text_dim));
-                                    } else {
-                                        ui.painter().rect(Rect::from_center_size(sc, Vec2::splat(14.0)), egui::CornerRadius::ZERO, c, Stroke::new(1.0_f32, p.text_dim), egui::StrokeKind::Inside);
-                                    }
-                                    x += 24.0;
-                                } else if icon_col {
-                                    x += 24.0;
-                                }
-                                let mut kr = r.right() - 10.0;
-                                let highlighted = d.enabled && *sel == i;
-                                if let Some(on) = d.radio {
-                                    widgets::paint_radio(ui, &p, Pos2::new(r.right() - 16.0, r.center().y), on, highlighted);
-                                    kr -= 30.0;
-                                } else if let Some(on) = d.checkbox {
-                                    let cr = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(15.0));
-                                    widgets::paint_check(ui, &p, cr, on);
-                                    kr -= 30.0;
-                                } else if right_col {
-                                    kr -= 30.0;
-                                }
-                                let lr = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(kr - key_w - 6.0, r.bottom()));
-                                widgets::paint_truncated(ui, lr, widgets::simple_job(&d.label, font.clone(), color), false);
-                                if !d.shortcut.is_empty() {
-                                    ui.painter().text(Pos2::new(kr, r.center().y), Align2::RIGHT_CENTER, &d.shortcut, font.clone(), p.text_dim);
-                                }
+                                paint_row(ui, &look, d, draw_r, highlighted);
                                 if resp.clicked() {
                                     result = DResult::Chose(i);
                                 }
@@ -1322,6 +1428,25 @@ impl App {
                         });
                     });
             });
+        if let Some((di, _)) = dragging {
+            // The dragged row follows the pointer, on top of the others.
+            if let Some(fr) = floating {
+                let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::new(("dropdown_float", key)));
+                let fui = egui::Ui::new(ctx.clone(), egui::Id::new(("dropdown_float_ui", key)), egui::UiBuilder::new().layer_id(layer).max_rect(fr));
+                paint_row(&fui, &look, &items[di], fr, true);
+            }
+            if !ctx.input(|i| i.pointer.primary_down()) {
+                ctx.data_mut(|m| m.remove_temp::<(usize, f32)>(drag_id));
+                if live != movable {
+                    // The caller keeps the dragged item chosen where it went.
+                    *sel = di;
+                    return DResult::Reordered(live);
+                }
+                return DResult::None;
+            }
+            ctx.request_repaint();
+            return DResult::None;
+        }
         let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pos| !area.response.rect.contains(pos));
         if outside && matches!(result, DResult::None) {
             return DResult::Close;
@@ -1354,7 +1479,79 @@ impl App {
                         self.exec(cmd);
                         self.popup.take()
                     }
-                    DResult::None => Some(Popup::Hamburger { pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Hamburger { pos, sel }),
+                }
+            }
+            Popup::ColumnMenu { panel, col, pos, mut sel } => {
+                use crate::columns::{self, FACTORY, FACTORY_WIDTHS};
+                let at = self.col_order.iter().position(|c| *c == col).unwrap_or(0);
+                let n = self.col_order.len();
+                let factory_order = self.col_order == FACTORY;
+                let factory_widths = FACTORY.iter().all(|c| (self.col_w[*c] - FACTORY_WIDTHS[*c]).abs() < 0.5);
+                let mut items = vec![
+                    DItem::new(tr("colmenu.shift_left")).g(glyph::SHIFT_LEFT).on(at > 0),
+                    DItem::new(tr("colmenu.shift_right")).g(glyph::SHIFT_RIGHT).on(at + 1 < n),
+                    DItem::new(tr("colmenu.fit")).g(glyph::FIT_WIDTH),
+                    DItem::new(tr("colmenu.close")).g(glyph::CLOSE).keys(&tr("key.mouse_middle")).on(col != columns::NAME),
+                    DItem::sep(),
+                    DItem::cmd(Cmd::SizeAllColumnsToFit).g(glyph::FIT_WIDTH),
+                    DItem::new(tr("colmenu.restore_default")).g(glyph::RESET).on(!factory_order),
+                    DItem::new(tr("colmenu.restore_factory")).g(glyph::RESET).on(!(factory_order && factory_widths)),
+                    DItem::sep(),
+                ];
+                let first_choice = items.len();
+                let list = columns::menu_order(&self.col_order);
+                for &k in &list {
+                    let (key, cols) = columns::CHOICES[k];
+                    let on = cols.iter().all(|c| self.col_order.contains(c));
+                    items.push(DItem::new(tr(key)).checkbox(on).on(!cols.contains(&columns::NAME) || on).movable(on));
+                }
+                match self.dropdown_ex(ctx, "colmenu", pos, &mut sel, &items, 260.0) {
+                    DResult::Close => None,
+                    DResult::Moved(a, b, after) if a >= first_choice && b >= first_choice => {
+                        let (ca, cb) = (list[a - first_choice], list[b - first_choice]);
+                        columns::move_choice(&mut self.col_order, ca, cb, after);
+                        // The moved entry stays chosen where it went.
+                        let now = columns::menu_order(&self.col_order);
+                        let sel = first_choice + now.iter().position(|k| *k == ca).unwrap_or(0);
+                        Some(Popup::ColumnMenu { panel, col, pos, sel })
+                    }
+                    DResult::Moved(..) => Some(Popup::ColumnMenu { panel, col, pos, sel }),
+                    DResult::Reordered(seq) => {
+                        let shown: Vec<usize> = seq.iter().filter(|i| **i >= first_choice).map(|i| list[*i - first_choice]).collect();
+                        columns::reorder(&mut self.col_order, &shown);
+                        // The dragged entry stays chosen where it went.
+                        let moved = list.get(sel.wrapping_sub(first_choice)).copied();
+                        let now = columns::menu_order(&self.col_order);
+                        let sel = moved.and_then(|k| now.iter().position(|x| *x == k)).map_or(sel, |at| first_choice + at);
+                        Some(Popup::ColumnMenu { panel, col, pos, sel })
+                    }
+                    DResult::Chose(i) => {
+                        match i {
+                            0 => columns::shift(&mut self.col_order, col, -1),
+                            1 => columns::shift(&mut self.col_order, col, 1),
+                            2 => self.fit_columns(panel, Some(col)),
+                            3 => self.col_order.retain(|c| *c != col),
+                            5 => self.fit_columns(panel, None),
+                            // Default: the columns out of the box, keeping
+                            // the widths; factory: their widths too.
+                            6 => self.col_order = FACTORY.to_vec(),
+                            7 => {
+                                self.col_order = FACTORY.to_vec();
+                                self.col_w = FACTORY_WIDTHS;
+                            }
+                            _ if i >= first_choice => {
+                                let k = list[i - first_choice];
+                                if k == columns::CHOICES.iter().position(|c| c.1.contains(&columns::NAME)).unwrap_or(0) {
+                                    return Some(Popup::ColumnMenu { panel, col, pos, sel: i });
+                                }
+                                columns::toggle(&mut self.col_order, columns::CHOICES[k].1);
+                            }
+                            _ => {}
+                        }
+                        None
+                    }
+                    DResult::None => Some(Popup::ColumnMenu { panel, col, pos, sel }),
                 }
             }
             Popup::TabMenu { panel, tab, pos, mut sel } => {
@@ -1399,7 +1596,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None => Some(Popup::TabMenu { panel, tab, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::TabMenu { panel, tab, pos, sel }),
                 }
             }
             Popup::TabList { panel, pos, mut sel } => {
@@ -1419,7 +1616,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None => Some(Popup::TabList { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::TabList { panel, pos, sel }),
                 }
             }
             Popup::Folder { panel, dir, pos, mut sel, items } => {
@@ -1443,7 +1640,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None => Some(Popup::Folder { panel, dir, pos, sel, items }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Folder { panel, dir, pos, sel, items }),
                 }
             }
             Popup::History { panel, pos, mut sel } => {
@@ -1474,7 +1671,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None => Some(Popup::History { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::History { panel, pos, sel }),
                 }
             }
             Popup::Types { panel, pos, mut sel } => {
@@ -1503,7 +1700,7 @@ impl App {
                         }
                         Some(Popup::Types { panel, pos, sel })
                     }
-                    DResult::None => Some(Popup::Types { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Types { panel, pos, sel }),
                 }
             }
             Popup::Recents { pos, mut sel } => {
@@ -1525,7 +1722,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None => Some(Popup::Recents { pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Recents { pos, sel }),
                 }
             }
             Popup::PanelMenu { panel, pos, mut sel } => {
@@ -1591,7 +1788,7 @@ impl App {
                         }
                         self.popup.take()
                     }
-                    DResult::None => Some(Popup::PanelMenu { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::PanelMenu { panel, pos, sel }),
                 }
             }
             Popup::ViewMenu { panel, pos, sel } => {

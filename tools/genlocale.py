@@ -38,6 +38,21 @@ t("col.modified", "Date Modified", "更新日時")
 t("col.folders", "Folders", "フォルダー")
 t("col.files", "Files", "ファイル")
 t("col.size", "Size", "サイズ")
+t("col.created", "Date Created", "作成日時")
+t("col.accessed", "Date Accessed", "アクセス日時")
+t("col.volume_usage", "Volume Usage", "ボリューム使用率")
+t("col.folder_usage", "Folder Usage", "フォルダー使用率")
+t("col.total_items", "Total Items", "合計項目数")
+t("col.empty1", "Empty 1", "空 1")
+t("col.empty2", "Empty 2", "空 2")
+t("col.empty3", "Empty 3", "空 3")
+t("col.empty4", "Empty 4", "空 4")
+t("colmenu.shift_left", "Shift Column Left", "列を左へ移動")
+t("colmenu.shift_right", "Shift Column Right", "列を右へ移動")
+t("colmenu.fit", "Size Column To Fit", "列の幅を合わせる")
+t("colmenu.close", "Close Column", "列を閉じる")
+t("colmenu.restore_default", "Restore Default Columns", "既定の列に戻す")
+t("colmenu.restore_factory", "Restore Factory Columns", "出荷時の列に戻す")
 t("view.details", "Details", "詳細")
 t("view.tree", "Tree", "ツリー")
 t("view.list", "List", "一覧")
@@ -305,6 +320,7 @@ C = {
     "goto": ("GoTo", "移動", "Open or expand a folder by name or path.", "名前やパスでフォルダーを開きます。"),
     "commands": ("Commands", "コマンド", "Search and run commands.", "コマンドを検索して実行します。"),
     "close_window": ("Close Window", "ウィンドウを閉じる", "Close the currently opened window.", "現在のウィンドウを閉じます。"),
+    "size_all_columns_to_fit": ("Size All Columns To Fit", "すべての列の幅を合わせる", "Fit every detail column to its content.", "詳細表示のすべての列の幅を、中身に合わせます。"),
     "minimize_window": ("Minimize Window", "ウィンドウを最小化", "Minimize the currently opened window.", "現在のウィンドウを最小化します。"),
     "toggle_fullscreen": ("Toggle Fullscreen", "全画面表示の切り替え", "Toggle fullscreen mode.", "全画面表示を切り替えます。"),
     "toggle_quick_access": ("Toggle Quick Access", "クイック アクセスの切り替え", "Toggle the Quick Access sidebar.", "クイック アクセスのサイドバーを開閉します。"),

@@ -158,6 +158,7 @@ pub enum Cmd {
     Commands,
     // Misc
     CloseWindow,
+    SizeAllColumnsToFit,
     MinimizeWindow,
     ToggleFullscreen,
     ToggleQuickAccess,
@@ -273,6 +274,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::GoTo, "goto", GoTo, ["Ctrl+P", "F4"]),
     c!(Cmd::Commands, "commands", GoTo, ["Ctrl+Shift+P"]),
     c!(Cmd::CloseWindow, "close_window", Misc, ["Alt+F4"]),
+    c!(Cmd::SizeAllColumnsToFit, "size_all_columns_to_fit", View, ["Ctrl+Equals"]),
     c!(Cmd::MinimizeWindow, "minimize_window", Misc, ["Alt+M"]),
     c!(Cmd::ToggleFullscreen, "toggle_fullscreen", Misc, ["F11"]),
     c!(Cmd::ToggleQuickAccess, "toggle_quick_access", Misc, ["Ctrl+B"]),
@@ -334,6 +336,7 @@ pub fn parse_binding(s: &str) -> Option<Binding> {
             "Comma" => key = Some(Key::Comma),
             "Plus" => key = Some(Key::Plus),
             "Minus" => key = Some(Key::Minus),
+            "Equals" => key = Some(Key::Equals),
             "Space" => key = Some(Key::Space),
             "Enter" => key = Some(Key::Enter),
             "Backspace" => key = Some(Key::Backspace),
@@ -375,7 +378,7 @@ pub fn lookup(key: Key, m: Modifiers) -> Option<Cmd> {
 
 /// Localized key chip text ("Ctrl+Shift+S").
 pub fn chip(k: &str) -> String {
-    k.replace("Comma", ",").replace("Plus", "+").replace("Minus", "-")
+    k.replace("Comma", ",").replace("Plus", "+").replace("Minus", "-").replace("Equals", "=")
 }
 
 #[cfg(test)]
