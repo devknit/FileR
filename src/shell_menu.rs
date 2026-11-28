@@ -6,18 +6,18 @@ use crate::shell::{self, MenuItem, ShellMenu};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+#[derive(Clone)]
 pub enum Target {
     Items(Vec<PathBuf>),
     Background(PathBuf),
 }
 
+/// What the UI asks of a menu's thread after it was built.
 enum Request {
-    Build { token: u64, hwnd: isize, target: Target },
-    Invoke { token: u64, hwnd: isize, id: u32 },
-    Close { token: u64 },
-    Properties { path: PathBuf },
+    Invoke { hwnd: isize, id: u32 },
+    Close,
 }
 
 pub enum Reply {
@@ -25,82 +25,77 @@ pub enum Reply {
     Failed { token: u64, error: String },
 }
 
-/// A worker is replaced when it has been busy this long: a hung shell
-/// extension must not take later menus down with it.
-const STUCK: Duration = Duration::from_secs(3);
-
-struct Worker {
-    tx: Sender<Request>,
-    busy: std::sync::Arc<std::sync::Mutex<Option<Instant>>>,
-}
-
-impl Worker {
-    fn spawn(replies: Sender<Reply>, ctx: egui::Context) -> Self {
-        let (tx, rx) = channel::<Request>();
-        let busy = std::sync::Arc::new(std::sync::Mutex::new(None::<Instant>));
-        let flag = busy.clone();
-        std::thread::Builder::new()
-            .name("shell-menu".into())
-            .spawn(move || {
-                shell::com_init();
-                let mut menus: HashMap<u64, ShellMenu> = HashMap::new();
-                loop {
-                    let req = match rx.recv_timeout(Duration::from_millis(30)) {
-                        Ok(r) => r,
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                            shell::pump_messages();
-                            continue;
-                        }
-                        Err(_) => break,
-                    };
-                    *flag.lock().unwrap() = Some(Instant::now());
-                    match req {
-                        Request::Build { token, hwnd, target } => {
-                            let menu = match &target {
-                                Target::Items(paths) => ShellMenu::for_items(hwnd, paths),
-                                Target::Background(dir) => ShellMenu::for_background(hwnd, dir),
-                            };
-                            let reply = match menu {
-                                Ok(m) => {
-                                    let items = m.items.clone();
-                                    menus.insert(token, m);
-                                    Reply::Ready { token, items }
-                                }
-                                Err(e) => Reply::Failed { token, error: e.message().to_string() },
-                            };
-                            let _ = replies.send(reply);
-                            ctx.request_repaint();
-                        }
-                        Request::Invoke { token, hwnd, id } => {
-                            if let Some(m) = menus.remove(&token) {
-                                if let Err(e) = m.invoke(hwnd, id) {
-                                    let _ = replies.send(Reply::Failed { token, error: e.message().to_string() });
-                                    ctx.request_repaint();
-                                }
-                            }
-                        }
-                        Request::Close { token } => {
-                            menus.remove(&token);
-                        }
-                        Request::Properties { path } => crate::platform::show_properties(&path),
+/// Each menu gets its own STA thread, which ends once the menu is used or
+/// dismissed. Measured on a PC with the PS4 SDK's shell extension
+/// (OrbisNeighborhoodx64.dll): after a menu was released, the next one
+/// blocked inside that DLL (every other right click showed nothing), and a
+/// menu queued behind a blocked one never appeared. So each menu has a fresh
+/// thread, and a build that does not answer within a second is started again
+/// on another thread (with that, 8 of 8 menus showed and the thread count
+/// stayed flat; keeping menus unreleased instead leaked ~2 threads each).
+fn spawn_menu_thread(token: u64, hwnd: isize, target: Target, replies: Sender<Reply>, ctx: egui::Context) -> Sender<Request> {
+    let (tx, rx) = channel::<Request>();
+    let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || {
+        shell::com_init();
+        let menu = match &target {
+            Target::Items(paths) => ShellMenu::for_items(hwnd, paths),
+            Target::Background(dir) => ShellMenu::for_background(hwnd, dir),
+        };
+        let menu = match menu {
+            Ok(m) => {
+                let _ = replies.send(Reply::Ready { token, items: m.items.clone() });
+                ctx.request_repaint();
+                m
+            }
+            Err(e) => {
+                let _ = replies.send(Reply::Failed { token, error: e.message().to_string() });
+                ctx.request_repaint();
+                return;
+            }
+        };
+        loop {
+            match rx.recv_timeout(Duration::from_millis(30)) {
+                Ok(Request::Invoke { hwnd, id }) => {
+                    if let Err(e) = menu.invoke(hwnd, id) {
+                        let _ = replies.send(Reply::Failed { token, error: e.message().to_string() });
+                        ctx.request_repaint();
                     }
-                    *flag.lock().unwrap() = None;
-                    shell::pump_messages();
+                    break;
                 }
-            })
-            .expect("shell menu thread");
-        Self { tx, busy }
-    }
-
-    fn stuck(&self) -> bool {
-        self.busy.lock().unwrap().is_some_and(|t| t.elapsed() > STUCK)
-    }
+                Ok(Request::Close) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => shell::pump_messages(),
+            }
+        }
+        // Let the shell finish what the command started (dialogs it opened
+        // run on threads of their own) before the menu goes away.
+        let until = std::time::Instant::now() + Duration::from_millis(500);
+        while std::time::Instant::now() < until {
+            shell::pump_messages();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(menu);
+    });
+    tx
 }
+
+/// A menu still being built, possibly by several attempts.
+struct Pending {
+    hwnd: isize,
+    target: Target,
+    attempts: Vec<(u64, Sender<Request>)>,
+    last: std::time::Instant,
+}
+
+/// Start another attempt when a build has not answered for this long.
+const RETRY_AFTER: Duration = Duration::from_millis(1000);
+const MAX_ATTEMPTS: usize = 3;
 
 pub struct MenuService {
-    worker: Worker,
-    /// Which worker owns each live menu (they cannot move between threads).
+    /// The thread of each live menu (menus cannot move between threads).
     owners: HashMap<u64, Sender<Request>>,
+    pending: HashMap<u64, Pending>,
+    /// Attempt token -> menu token.
+    attempt_of: HashMap<u64, u64>,
     replies_tx: Sender<Reply>,
     replies: Receiver<Reply>,
     ctx: egui::Context,
@@ -111,8 +106,9 @@ impl MenuService {
     pub fn new(ctx: &egui::Context) -> Self {
         let (replies_tx, replies) = channel();
         Self {
-            worker: Worker::spawn(replies_tx.clone(), ctx.clone()),
             owners: HashMap::new(),
+            pending: HashMap::new(),
+            attempt_of: HashMap::new(),
             replies_tx,
             replies,
             ctx: ctx.clone(),
@@ -120,43 +116,104 @@ impl MenuService {
         }
     }
 
-    fn sender(&mut self) -> Sender<Request> {
-        if self.worker.stuck() {
-            // Abandon the hung worker; it ends on its own if it ever returns.
-            self.worker = Worker::spawn(self.replies_tx.clone(), self.ctx.clone());
-        }
-        self.worker.tx.clone()
-    }
-
     /// Starts building a menu; the result arrives through `poll`.
     pub fn request(&mut self, hwnd: isize, target: Target) -> u64 {
         let token = self.next;
         self.next += 1;
-        let tx = self.sender();
-        let _ = tx.send(Request::Build { token, hwnd, target });
-        self.owners.insert(token, tx);
+        self.pending.insert(token, Pending { hwnd, target, attempts: Vec::new(), last: std::time::Instant::now() });
+        self.attempt(token);
         token
+    }
+
+    fn attempt(&mut self, token: u64) {
+        let id = self.next;
+        self.next += 1;
+        let Some(p) = self.pending.get_mut(&token) else { return };
+        let tx = spawn_menu_thread(id, p.hwnd, p.target.clone(), self.replies_tx.clone(), self.ctx.clone());
+        p.attempts.push((id, tx));
+        p.last = std::time::Instant::now();
+        self.attempt_of.insert(id, token);
     }
 
     pub fn invoke(&mut self, token: u64, hwnd: isize, id: u32) {
         if let Some(tx) = self.owners.remove(&token) {
-            let _ = tx.send(Request::Invoke { token, hwnd, id });
+            let _ = tx.send(Request::Invoke { hwnd, id });
         }
     }
 
     pub fn close(&mut self, token: u64) {
         if let Some(tx) = self.owners.remove(&token) {
-            let _ = tx.send(Request::Close { token });
+            let _ = tx.send(Request::Close);
+        }
+        if let Some(p) = self.pending.remove(&token) {
+            // Attempts still running end as soon as they answer.
+            for (_, tx) in p.attempts {
+                let _ = tx.send(Request::Close);
+            }
         }
     }
 
+    /// The Properties dialog, from a thread of its own.
     pub fn properties(&mut self, path: PathBuf) {
-        let tx = self.sender();
-        let _ = tx.send(Request::Properties { path });
+        let _ = std::thread::Builder::new().name("shell-properties".into()).spawn(move || {
+            shell::com_init();
+            crate::platform::show_properties(&path);
+            let until = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < until {
+                shell::pump_messages();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        });
     }
 
     pub fn poll(&mut self) -> Vec<Reply> {
-        self.replies.try_iter().collect()
+        let mut out = Vec::new();
+        let replies: Vec<Reply> = self.replies.try_iter().collect();
+        for r in replies {
+            let id = match &r {
+                Reply::Ready { token, .. } | Reply::Failed { token, .. } => *token,
+            };
+            let Some(token) = self.attempt_of.remove(&id) else { continue };
+            let Some(p) = self.pending.get_mut(&token) else {
+                // The shown menu's command failed; other late answers are dropped.
+                if let Reply::Failed { error, .. } = r {
+                    out.push(Reply::Failed { token, error });
+                }
+                continue;
+            };
+            match r {
+                Reply::Ready { items, .. } => {
+                    let p = self.pending.remove(&token).unwrap();
+                    for (aid, tx) in p.attempts {
+                        if aid == id {
+                            self.owners.insert(token, tx);
+                            self.attempt_of.insert(aid, token);
+                        } else {
+                            let _ = tx.send(Request::Close);
+                        }
+                    }
+                    out.push(Reply::Ready { token, items });
+                }
+                Reply::Failed { error, .. } => {
+                    p.attempts.retain(|(aid, _)| *aid != id);
+                    if p.attempts.is_empty() {
+                        self.pending.remove(&token);
+                        out.push(Reply::Failed { token, error });
+                    }
+                }
+            }
+        }
+        // Builds that do not answer are tried again on fresh threads.
+        let slow: Vec<u64> = self
+            .pending
+            .iter()
+            .filter(|(_, p)| p.last.elapsed() > RETRY_AFTER && p.attempts.len() < MAX_ATTEMPTS)
+            .map(|(t, _)| *t)
+            .collect();
+        for t in slow {
+            self.attempt(t);
+        }
+        out
     }
 }
 
@@ -173,25 +230,34 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "x").unwrap();
-        let token = s.request(0, Target::Items(vec![file]));
-        let start = Instant::now();
-        let items = loop {
-            if let Some(r) = s.poll().into_iter().next() {
-                match r {
-                    Reply::Ready { token: t, items } => {
-                        assert_eq!(t, token);
-                        break items;
+        // The service retries builds that a shell extension blocks.
+        let wait = |s: &mut MenuService, token: u64| {
+            let start = std::time::Instant::now();
+            loop {
+                if let Some(r) = s.poll().into_iter().next() {
+                    match r {
+                        Reply::Ready { token: t, items } => {
+                            assert_eq!(t, token);
+                            return items;
+                        }
+                        Reply::Failed { error, .. } => panic!("{error}"),
                     }
-                    Reply::Failed { error, .. } => panic!("{error}"),
                 }
+                assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");
+                std::thread::sleep(Duration::from_millis(20));
             }
-            assert!(start.elapsed() < Duration::from_secs(20), "menu not built");
-            std::thread::sleep(Duration::from_millis(20));
         };
+        let token = s.request(0, Target::Items(vec![file.clone()]));
+        let items = wait(&mut s, token);
         assert!(items.iter().any(|i| i.verb == "properties"));
         // Accelerator hints stay, as in File Pilot ("開く(O)" / "Open").
         assert!(items.iter().all(|i| !i.text.contains('&') || i.text.contains("&&") || i.text.contains(" & ")));
         s.close(token);
+        // The empty area of a folder has a menu too (New, Paste, ...).
+        let bg = s.request(0, Target::Background(dir.clone()));
+        assert!(!wait(&mut s, bg).is_empty());
+        s.close(bg);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+

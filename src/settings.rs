@@ -122,6 +122,7 @@ pub struct Options {
     pub new_tab_show: NewTabShow,
     pub startup: Startup,
     pub confirm_delete: bool,
+    pub reverse_scroll: bool,
 }
 
 impl Default for Options {
@@ -151,6 +152,7 @@ impl Default for Options {
             new_tab_show: NewTabShow::Current,
             startup: Startup::LastSession,
             confirm_delete: true,
+            reverse_scroll: false,
         }
     }
 }

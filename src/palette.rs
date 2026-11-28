@@ -41,6 +41,10 @@ pub struct PRow {
     pub indent: f32,
     pub bar: Option<f32>,
     pub pinned: Option<bool>,
+    /// Differs from the default: show a reset button before the control.
+    pub reset: bool,
+    /// The row's dropdown is open (draws the choice button pressed).
+    pub open: bool,
 }
 
 impl Default for PRow {
@@ -61,6 +65,8 @@ impl Default for PRow {
             indent: 0.0,
             bar: None,
             pinned: None,
+            reset: false,
+            open: false,
         }
     }
 }
@@ -82,6 +88,7 @@ pub enum PEvent {
     CtrlEnter(usize),
     SetValue(usize, f32),
     TogglePin(usize),
+    Reset(usize),
     /// Backspace with an empty query (go up a level).
     Back,
 }
@@ -91,6 +98,10 @@ pub struct PaletteState {
     pub query: String,
     pub sel: usize,
     pub opened: bool,
+    /// Select the whole query when the palette opens.
+    pub select_all: bool,
+    /// Screen rects of the rows' choice buttons, for dropdowns.
+    pub anchors: Vec<(usize, Rect)>,
     scroll_to: bool,
     last_query: String,
 }
@@ -108,6 +119,8 @@ pub struct Spec<'a> {
     pub title: Option<String>,
     /// Place the popup at this point (context menus) instead of the top center.
     pub anchor: Option<Pos2>,
+    /// Another popup on top owns the input (a dropdown of an option).
+    pub inert: bool,
 }
 
 const ROW_H: f32 = 26.0;
@@ -158,7 +171,8 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     }
 
     // Keyboard (consumed before the text field sees it).
-    let take = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+    let inert = spec.inert;
+    let take = |m: Modifiers, k: Key| !inert && ctx.input_mut(|i| i.consume_key(m, k));
     if take(Modifiers::NONE, Key::Escape) {
         return PEvent::Close;
     }
@@ -242,10 +256,24 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                                 .desired_width(te_w)
                                 .font(font.clone()),
                         );
+                        let te_id = egui::Id::new(("palette_query", spec.id));
                         if !st.opened {
                             te.request_focus();
                             st.opened = true;
-                        } else if !te.has_focus() {
+                            if st.select_all {
+                                if let Some(mut state) = egui::TextEdit::load_state(ctx, te_id) {
+                                    let n = st.query.chars().count();
+                                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                        egui::text::CCursor::new(0),
+                                        egui::text::CCursor::new(n),
+                                    )));
+                                    state.store(ctx, te_id);
+                                } else {
+                                    // The state exists from the next frame on.
+                                    st.opened = false;
+                                }
+                            }
+                        } else if !te.has_focus() && !inert {
                             te.request_focus();
                         }
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -266,26 +294,34 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                     }
                     ui.add_space(4.0);
 
+                    st.anchors.clear();
                     egui::ScrollArea::vertical()
                         .max_height(max_list_h)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for (i, r) in rows.iter().enumerate() {
                                 let h = row_height(r);
-                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width - 12.0, h), Sense::click());
+                                let sense = if inert {
+                                    Sense::hover()
+                                } else if matches!(r.right, RowRight::Slider(_)) {
+                                    Sense::click_and_drag()
+                                } else {
+                                    Sense::click()
+                                };
+                                let (rect, resp) = ui.allocate_exact_size(Vec2::new(width - 12.0, h), sense);
                                 let rect = rect.translate(Vec2::new(6.0, 0.0));
                                 if r.separator {
                                     ui.painter().hline(rect.x_range(), rect.center().y, Stroke::new(1.0_f32, p.border));
                                     continue;
                                 }
-                                if resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
+                                if !inert && resp.hovered() && ctx.input(|i| i.pointer.delta() != Vec2::ZERO) {
                                     st.sel = i;
                                 }
                                 let selected = i == st.sel;
                                 if selected && st.scroll_to {
                                     ui.scroll_to_rect(rect, None);
                                 }
-                                paint_row(ui, p, rect, r, selected, &font, &small, spec.round, i, &mut ev, &resp);
+                                paint_row(ui, p, rect, r, selected, &font, &small, spec.round, i, &mut ev, &resp, &mut st.anchors);
                                 if resp.clicked() && matches!(ev, PEvent::None) {
                                     ev = PEvent::Activate(i);
                                 }
@@ -312,12 +348,20 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                 });
         });
 
-    let clicked_outside = ctx.input(|i| i.pointer.any_pressed())
+    // A press outside closes the palette -- but not one that moves or
+    // resizes the window (title bar, window edges), as in File Pilot.
+    let screen = ctx.screen_rect();
+    let window_chrome = |pos: Pos2| pos.y < screen.top() + crate::app::TITLE_H || !screen.shrink(6.0).contains(pos);
+    let clicked_outside = !inert
+        && ctx.input(|i| i.pointer.any_pressed())
         && ctx
             .input(|i| i.pointer.interact_pos())
-            .is_some_and(|pos| !area.response.rect.contains(pos));
+            .is_some_and(|pos| !area.response.rect.contains(pos) && !window_chrome(pos));
     if clicked_outside {
         return PEvent::Close;
+    }
+    if inert {
+        return PEvent::None;
     }
     ev
 }
@@ -335,6 +379,7 @@ fn paint_row(
     i: usize,
     ev: &mut PEvent,
     resp: &egui::Response,
+    anchors: &mut Vec<(usize, Rect)>,
 ) {
     let painter = ui.painter();
     if selected {
@@ -406,27 +451,49 @@ fn paint_row(
             right -= 168.0;
         }
         RowRight::Slider(f) => {
-            let sr = Rect::from_min_max(Pos2::new(right - 156.0, rect.center().y - 3.0), Pos2::new(right - 4.0, rect.center().y + 3.0));
-            painter.rect_filled(sr, CornerRadius::same(3), p.control);
+            let sr = Rect::from_min_max(Pos2::new(right - 156.0, rect.center().y - 4.0), Pos2::new(right - 4.0, rect.center().y + 4.0));
+            painter.rect_filled(sr, widgets::rr(4), p.control);
             let fx = sr.left() + sr.width() * f.clamp(0.0, 1.0);
-            painter.rect_filled(Rect::from_min_max(sr.min, Pos2::new(fx, sr.bottom())), CornerRadius::same(3), p.accent);
-            painter.circle_filled(Pos2::new(fx, sr.center().y), 8.0, p.accent);
-            if resp.clicked() || resp.dragged() {
+            painter.rect_filled(Rect::from_min_max(sr.min, Pos2::new(fx, sr.bottom())), widgets::rr(4), p.accent);
+            let knob = Pos2::new(fx, sr.center().y);
+            if widgets::is_round() {
+                painter.circle_filled(knob, 9.0, p.accent);
+            } else {
+                painter.rect_filled(Rect::from_center_size(knob, Vec2::new(10.0, 18.0)), CornerRadius::ZERO, p.accent);
+            }
+            // Click or drag anywhere on the track; a drag that started on
+            // the track keeps following the pointer.
+            let on_track = |pos: Pos2| pos.x >= sr.left() - 10.0 && pos.x <= sr.right() + 10.0;
+            let started_on_track = resp.ctx.input(|inp| inp.pointer.press_origin()).is_some_and(on_track);
+            if (resp.clicked() || resp.dragged()) && started_on_track {
                 if let Some(pos) = resp.interact_pointer_pos() {
-                    if pos.x >= sr.left() - 8.0 {
-                        *ev = PEvent::SetValue(i, ((pos.x - sr.left()) / sr.width()).clamp(0.0, 1.0));
-                    }
+                    *ev = PEvent::SetValue(i, ((pos.x - sr.left()) / sr.width()).clamp(0.0, 1.0));
                 }
             }
             right -= 164.0;
         }
         RowRight::Choice(v) => {
             let sr = Rect::from_min_max(Pos2::new(right - 160.0, rect.center().y - 11.0), Pos2::new(right, rect.center().y + 11.0));
-            painter.rect(sr, widgets::radius(round, 5), p.control, Stroke::NONE, StrokeKind::Inside);
+            anchors.push((i, sr));
+            let fill = if r.open { p.accent } else { p.control };
+            painter.rect(sr, widgets::radius(round, 5), fill, Stroke::NONE, StrokeKind::Inside);
             painter.text(sr.center(), Align2::CENTER_CENTER, v, font.clone(), p.text);
-            paint_glyph(ui, Pos2::new(sr.right() - 12.0, sr.center().y), glyph::CHEVRON_RIGHT_SMALL, 9.0, p.text);
+            let g = if r.open { glyph::CHEVRON_DOWN_SMALL } else { glyph::CHEVRON_RIGHT_SMALL };
+            paint_glyph(ui, Pos2::new(sr.right() - 12.0, sr.center().y), g, 9.0, p.text);
             right -= 168.0;
         }
+    }
+    if r.reset {
+        let rr_ = Rect::from_center_size(Pos2::new(right - 10.0, rect.center().y), Vec2::splat(22.0));
+        let hovered = resp.hover_pos().is_some_and(|pos| rr_.contains(pos));
+        if hovered {
+            painter.rect_filled(rr_, widgets::radius(round, 4), p.hover);
+        }
+        paint_glyph(ui, rr_.center(), glyph::RESET, 12.0, p.text);
+        if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| rr_.contains(pos)) {
+            *ev = PEvent::Reset(i);
+        }
+        right -= 28.0;
     }
     if let Some(pinned) = r.pinned {
         if selected {
@@ -462,9 +529,9 @@ fn paint_row(
     }
     if let Some(frac) = r.bar {
         let br = Rect::from_min_size(Pos2::new(x, rect.bottom() - 5.0), Vec2::new(90.0, 3.0));
-        painter.rect_filled(br, CornerRadius::same(1), p.control);
+        painter.rect_filled(br, widgets::rr(1), p.control);
         let fill = if frac > 0.9 { p.danger } else { p.accent };
-        painter.rect_filled(Rect::from_min_size(br.min, Vec2::new(90.0 * frac, 3.0)), CornerRadius::same(1), fill);
+        painter.rect_filled(Rect::from_min_size(br.min, Vec2::new(90.0 * frac, 3.0)), widgets::rr(1), fill);
     }
 }
 

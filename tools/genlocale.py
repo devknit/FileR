@@ -148,6 +148,9 @@ opts = {
     "language": ("Language", "言語", "Language of the user interface. Add languages by placing JSON files in the language files folder.", "画面の表示言語。言語ファイルのフォルダーに JSON を置くと言語を追加できます。"),
     "font_size": ("Font Size", "フォント サイズ", "Determines the scale of the whole UI.", "UI 全体の大きさを決めます。"),
     "inspector_font_size": ("Inspector Font Size", "インスペクターのフォント サイズ", "Font size used to display text contents in the inspector.", "インスペクターでテキストを表示するときの文字サイズ。"),
+    "animations": ("Animations", "アニメーション", "Applies animations to new popups, view scrolling and the text cursor.", "ポップアップの表示やスクロール、テキストカーソルにアニメーションを付けます。"),
+    "show_tooltips": ("Show Tooltips", "ツールチップを表示", "Show tooltips when hovering over files, folders and interface elements.", "ファイルやフォルダー、画面の部品にポインターを重ねたときにツールチップを表示します。"),
+    "reverse_scroll": ("Reverse Scroll Direction", "スクロール方向を反転", "Reverses the scroll direction in scrollable views.", "スクロールできる表示でスクロールの向きを逆にします。"),
     "spacing": ("Spacing", "行間", "Defines the space between items in a list.", "一覧の項目どうしの間隔。"),
     "round_corners": ("Round Corners", "角を丸くする", "Applies rounding to the corners of popups, buttons and selections.", "ポップアップ、ボタン、選択範囲の角を丸くします。"),
     "follow_system": ("System Light / Dark Scheme", "システムのライト/ダークに従う", "Automatically adapt between light and dark color schemes based on system settings.", "システム設定に合わせてライト/ダークを自動で切り替えます。"),
@@ -179,6 +182,9 @@ t("opt.location.current", "Current", "現在のフォルダー")
 t("opt.location.home", "Home", "ホーム")
 t("opt.location.last_session", "Last Session", "前回のセッション")
 t("opt.open", "Open", "開く")
+t("opt.reset", "Reset to default", "既定値に戻す")
+t("key.mouse_middle", "MouseMiddle", "中ボタン")
+t("toast.menu_waiting", "Waiting for a shell extension to build the menu...", "シェル拡張がメニューを返すのを待っています…")
 
 C = {
     "toggle_subfolders": ("Toggle Subfolders", "サブフォルダーを含める", "Include files and folders from subfolders in the current listing.", "サブフォルダー内のファイルとフォルダーも一覧に含めます。"),

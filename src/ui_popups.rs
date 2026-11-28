@@ -24,11 +24,17 @@ struct DItem {
     enabled: bool,
     sep: bool,
     check: Option<bool>,
+    /// Radio button at the right (choices of an option).
+    radio: Option<bool>,
+    /// Checkbox at the right (toggles in menus).
+    checkbox: Option<bool>,
+    /// Color sample before the label (color schemes).
+    swatch: Option<Color32>,
 }
 
 impl DItem {
     fn new(label: impl Into<String>) -> Self {
-        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None }
+        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None }
     }
     fn sep() -> Self {
         Self { sep: true, enabled: false, ..Self::new("") }
@@ -57,6 +63,24 @@ impl DItem {
         let info = commands::info(c);
         Self::new(tr(&format!("cmd.{}", info.id))).keys(&info.keys.first().map(|k| commands::chip(k)).unwrap_or_default())
     }
+    /// A command with every key binding listed, as File Pilot's menus do.
+    fn cmd_all(c: Cmd) -> Self {
+        let info = commands::info(c);
+        let keys: Vec<String> = info.keys.iter().map(|k| commands::chip(k)).collect();
+        Self::new(tr(&format!("cmd.{}", info.id))).keys(&keys.join("   "))
+    }
+    fn radio(mut self, on: bool) -> Self {
+        self.radio = Some(on);
+        self
+    }
+    fn checkbox(mut self, on: bool) -> Self {
+        self.checkbox = Some(on);
+        self
+    }
+    fn swatch(mut self, c: Color32) -> Self {
+        self.swatch = Some(c);
+        self
+    }
 }
 
 enum DResult {
@@ -71,6 +95,7 @@ enum Opt {
     FontSize,
     InspectorFontSize,
     Spacing,
+    Animations,
     RoundCorners,
     FollowSystem,
     ColorScheme,
@@ -84,6 +109,8 @@ enum Opt {
     SelectionBoxes,
     SingleClick,
     DoubleClickParent,
+    ShowTooltips,
+    ReverseScroll,
     CharKey,
     NewTab,
     Startup,
@@ -91,27 +118,31 @@ enum Opt {
     LocaleFolder,
 }
 
-const OPTS: [Opt; 22] = [
+/// In File Pilot's order; Language and the last two are FileR's own.
+const OPTS: [Opt; 25] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
     Opt::Spacing,
+    Opt::Animations,
     Opt::RoundCorners,
     Opt::FollowSystem,
     Opt::ColorScheme,
     Opt::AlternatingRows,
     Opt::InactiveDim,
     Opt::ShowExtensions,
+    Opt::Breadcrumbs,
     Opt::ShowHidden,
     Opt::ShowSystem,
-    Opt::Breadcrumbs,
+    Opt::ShowTooltips,
     Opt::FolderSizes,
     Opt::SelectionBoxes,
     Opt::SingleClick,
     Opt::DoubleClickParent,
+    Opt::ReverseScroll,
     Opt::CharKey,
-    Opt::NewTab,
     Opt::Startup,
+    Opt::NewTab,
     Opt::ConfirmDelete,
     Opt::LocaleFolder,
 ];
@@ -122,6 +153,9 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::FontSize => "opt.font_size",
         Opt::InspectorFontSize => "opt.inspector_font_size",
         Opt::Spacing => "opt.spacing",
+        Opt::Animations => "opt.animations",
+        Opt::ShowTooltips => "opt.show_tooltips",
+        Opt::ReverseScroll => "opt.reverse_scroll",
         Opt::RoundCorners => "opt.round_corners",
         Opt::FollowSystem => "opt.follow_system",
         Opt::ColorScheme => "opt.color_scheme",
@@ -164,6 +198,7 @@ impl App {
             round: self.opts.round_corners,
             title: None,
             anchor: None,
+            inert: false,
         }
     }
 
@@ -191,7 +226,7 @@ impl App {
         self.popup = match popup {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
             Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
-            Popup::Options { st } => self.options_palette(ctx, st),
+            Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
             Popup::Context { st, token, items, stack, paths, anchor, icons } => {
                 let next = self.context_palette(ctx, st, token, items, stack, paths, anchor, icons);
                 if next.is_none() {
@@ -358,19 +393,25 @@ impl App {
                     expanded.file_name().map(|s| s.to_string_lossy().to_lowercase()).unwrap_or_default(),
                 )
             };
-            if expanded.exists() {
+            // "E:\\dir\\" lists the folder's contents like File Pilot's address
+            // bar; a partial name narrows them down.
+            let listing = partial.is_empty();
+            if expanded.exists() && !listing {
                 let tex = self.icons.item_icon(&icon_source(&expanded), 32);
                 rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() });
                 targets.push(GoTarget::Path(expanded.clone()));
             }
-            for sub in fsutil::list_subdirs(&dir, self.opts.show_hidden).into_iter().take(300) {
+            let mut entries: Vec<PathBuf> = fsutil::list_subdirs(&dir, self.opts.show_hidden);
+            entries.extend(list_files(&dir, self.opts.show_hidden));
+            for sub in entries.into_iter().take(400) {
                 let name = fsutil::display_name(&sub);
                 if let Some(hl) = match_name(&partial, &name) {
                     if sub == expanded {
                         continue;
                     }
                     let tex = self.icons.item_icon(&icon_source(&sub), 32);
-                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail: Some(compact(&dir)), ..Default::default() });
+                    let trail = if listing { None } else { Some(compact(&dir)) };
+                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail, ..Default::default() });
                     targets.push(GoTarget::Path(sub));
                 }
             }
@@ -453,6 +494,9 @@ impl App {
             Opt::FontSize => RowRight::Stepper(format!("{}", o_.font_size)),
             Opt::InspectorFontSize => RowRight::Stepper(format!("{}", o_.inspector_font_size)),
             Opt::Spacing => RowRight::Slider(o_.spacing),
+            Opt::Animations => onoff(o_.animations),
+            Opt::ShowTooltips => onoff(o_.show_tooltips),
+            Opt::ReverseScroll => onoff(o_.reverse_scroll),
             Opt::RoundCorners => onoff(o_.round_corners),
             Opt::FollowSystem => onoff(o_.follow_system_theme),
             Opt::ColorScheme => RowRight::Choice(tr(if o_.color_scheme == ColorScheme::Dark { "scheme.dark" } else { "scheme.light" })),
@@ -509,6 +553,9 @@ impl App {
             Opt::Spacing => o_.spacing = value.unwrap_or((o_.spacing + 0.1 * d as f32).clamp(0.0, 1.0)),
             Opt::InactiveDim => o_.inactive_dim = value.unwrap_or((o_.inactive_dim + 0.1 * d as f32).clamp(0.0, 1.0)),
             Opt::RoundCorners => o_.round_corners = !o_.round_corners,
+            Opt::Animations => o_.animations = !o_.animations,
+            Opt::ShowTooltips => o_.show_tooltips = !o_.show_tooltips,
+            Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
                 o_.color_scheme = if o_.color_scheme == ColorScheme::Dark { ColorScheme::Light } else { ColorScheme::Dark }
@@ -545,15 +592,151 @@ impl App {
         }
     }
 
-    fn options_palette(&mut self, ctx: &Context, mut st: palette::PaletteState) -> Option<Popup> {
+    /// Choices of an option shown as a dropdown: (label, selected, color sample).
+    fn opt_choices(&self, o: Opt) -> Option<Vec<(String, bool, Option<Color32>)>> {
+        let o_ = &self.opts;
+        Some(match o {
+            Opt::Language => {
+                let mut v = vec![(tr("opt.language_auto"), o_.language == "auto", None)];
+                v.extend(i18n::languages().into_iter().map(|(c, n)| (n, c == o_.language, None)));
+                v
+            }
+            Opt::ColorScheme => vec![
+                (tr("scheme.dark"), o_.color_scheme == ColorScheme::Dark, Some(crate::theme::Palette::dark().bg)),
+                (tr("scheme.light"), o_.color_scheme == ColorScheme::Light, Some(crate::theme::Palette::light().bg)),
+            ],
+            Opt::CharKey => [
+                (CharKeyAction::TypeInFilter, "opt.char_key.filter"),
+                (CharKeyAction::JumpToName, "opt.char_key.jump"),
+                (CharKeyAction::Ignore, "opt.char_key.ignore"),
+            ]
+            .into_iter()
+            .map(|(a, k)| (tr(k), a == o_.char_key_action, None))
+            .collect(),
+            Opt::NewTab => [
+                (NewTabShow::Current, "opt.location.current"),
+                (NewTabShow::Home, "opt.location.home"),
+                (NewTabShow::ThisPc, "place.this_pc"),
+            ]
+            .into_iter()
+            .map(|(a, k)| (tr(k), a == o_.new_tab_show, None))
+            .collect(),
+            Opt::Startup => [
+                (Startup::LastSession, "opt.location.last_session"),
+                (Startup::Home, "opt.location.home"),
+                (Startup::ThisPc, "place.this_pc"),
+            ]
+            .into_iter()
+            .map(|(a, k)| (tr(k), a == o_.startup, None))
+            .collect(),
+            _ => return None,
+        })
+    }
+
+    fn set_choice(&mut self, o: Opt, i: usize) {
+        let o_ = &mut self.opts;
+        match o {
+            Opt::Language => {
+                let mut codes: Vec<String> = vec!["auto".into()];
+                codes.extend(i18n::languages().into_iter().map(|(c, _)| c));
+                if let Some(c) = codes.get(i) {
+                    o_.language = c.clone();
+                    i18n::set_language(&o_.language);
+                }
+            }
+            Opt::ColorScheme => o_.color_scheme = if i == 0 { ColorScheme::Dark } else { ColorScheme::Light },
+            Opt::CharKey => {
+                o_.char_key_action = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore][i.min(2)]
+            }
+            Opt::NewTab => o_.new_tab_show = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc][i.min(2)],
+            Opt::Startup => o_.startup = [Startup::LastSession, Startup::Home, Startup::ThisPc][i.min(2)],
+            _ => {}
+        }
+    }
+
+    fn opt_is_default(&self, o: Opt) -> bool {
+        let d = crate::settings::Options::default();
+        let o_ = &self.opts;
+        let near = |a: f32, b: f32| (a - b).abs() < 0.005;
+        match o {
+            Opt::Language => o_.language == d.language,
+            Opt::FontSize => near(o_.font_size, d.font_size),
+            Opt::InspectorFontSize => near(o_.inspector_font_size, d.inspector_font_size),
+            Opt::Spacing => near(o_.spacing, d.spacing),
+            Opt::Animations => o_.animations == d.animations,
+            Opt::RoundCorners => o_.round_corners == d.round_corners,
+            Opt::FollowSystem => o_.follow_system_theme == d.follow_system_theme,
+            Opt::ColorScheme => o_.color_scheme == d.color_scheme,
+            Opt::AlternatingRows => o_.alternating_rows == d.alternating_rows,
+            Opt::InactiveDim => near(o_.inactive_dim, d.inactive_dim),
+            Opt::ShowExtensions => o_.show_extensions == d.show_extensions,
+            Opt::ShowHidden => o_.show_hidden == d.show_hidden,
+            Opt::ShowSystem => o_.show_system == d.show_system,
+            Opt::Breadcrumbs => o_.path_breadcrumbs == d.path_breadcrumbs,
+            Opt::ShowTooltips => o_.show_tooltips == d.show_tooltips,
+            Opt::FolderSizes => o_.folder_sizes == d.folder_sizes,
+            Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
+            Opt::SingleClick => o_.single_click_open == d.single_click_open,
+            Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
+            Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
+            Opt::CharKey => o_.char_key_action == d.char_key_action,
+            Opt::NewTab => o_.new_tab_show == d.new_tab_show,
+            Opt::Startup => o_.startup == d.startup,
+            Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
+            Opt::LocaleFolder => true,
+        }
+    }
+
+    fn reset_opt(&mut self, o: Opt) {
+        let d = crate::settings::Options::default();
+        let o_ = &mut self.opts;
+        match o {
+            Opt::Language => {
+                o_.language = d.language;
+                i18n::set_language(&o_.language);
+            }
+            Opt::FontSize => o_.font_size = d.font_size,
+            Opt::InspectorFontSize => o_.inspector_font_size = d.inspector_font_size,
+            Opt::Spacing => o_.spacing = d.spacing,
+            Opt::Animations => o_.animations = d.animations,
+            Opt::RoundCorners => o_.round_corners = d.round_corners,
+            Opt::FollowSystem => o_.follow_system_theme = d.follow_system_theme,
+            Opt::ColorScheme => o_.color_scheme = d.color_scheme,
+            Opt::AlternatingRows => o_.alternating_rows = d.alternating_rows,
+            Opt::InactiveDim => o_.inactive_dim = d.inactive_dim,
+            Opt::ShowExtensions => o_.show_extensions = d.show_extensions,
+            Opt::ShowHidden => o_.show_hidden = d.show_hidden,
+            Opt::ShowSystem => o_.show_system = d.show_system,
+            Opt::Breadcrumbs => o_.path_breadcrumbs = d.path_breadcrumbs,
+            Opt::ShowTooltips => o_.show_tooltips = d.show_tooltips,
+            Opt::FolderSizes => {
+                o_.folder_sizes = d.folder_sizes;
+                self.stats.clear();
+            }
+            Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
+            Opt::SingleClick => o_.single_click_open = d.single_click_open,
+            Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,
+            Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
+            Opt::CharKey => o_.char_key_action = d.char_key_action,
+            Opt::NewTab => o_.new_tab_show = d.new_tab_show,
+            Opt::Startup => o_.startup = d.startup,
+            Opt::ConfirmDelete => o_.confirm_delete = d.confirm_delete,
+            Opt::LocaleFolder => {}
+        }
+    }
+
+    fn options_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, choice: Option<(u8, Rect, usize)>) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
         let mut ids = Vec::new();
         let mut rows = Vec::new();
+        let open_opt = choice.map(|(c, _, _)| OPTS[c as usize]);
         for o in OPTS {
             let mut row = self.option_row(o);
             let hl = match_name(&q, &row.title);
             if q.is_empty() || hl.is_some() || row.desc.as_ref().is_some_and(|d| d.to_lowercase().contains(&q)) {
                 row.hl = hl.unwrap_or_default();
+                row.reset = !self.opt_is_default(o);
+                row.open = open_opt == Some(o);
                 rows.push(row);
                 ids.push(o);
             }
@@ -564,16 +747,57 @@ impl App {
             (vec!["Enter"], tr("hint.use")),
             (vec!["Escape"], tr("hint.dismiss")),
         ];
-        let spec = self.spec("options", tr("palette.options"), footer, true);
-        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+        let mut spec = self.spec("options", tr("palette.options"), footer, true);
+        spec.inert = choice.is_some();
+        let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
+        // An open dropdown of choices owns the input.
+        if let Some((ci, rect, mut sel)) = choice {
+            let o = OPTS[ci as usize];
+            let items: Vec<DItem> = self
+                .opt_choices(o)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(label, on, sw)| {
+                    let d = DItem::new(label).radio(on);
+                    match sw {
+                        Some(c) => d.swatch(c),
+                        None => d,
+                    }
+                })
+                .collect();
+            let pos = rect.left_bottom() + Vec2::new(0.0, 4.0);
+            let next = match self.dropdown_ex(ctx, "optchoice", pos, &mut sel, &items, rect.width() + 16.0) {
+                DResult::Close => None,
+                DResult::Chose(i) => {
+                    self.set_choice(o, i);
+                    None
+                }
+                DResult::None => Some((ci, rect, sel)),
+            };
+            return Some(Popup::Options { st, choice: next });
+        }
+        let mut choice = None;
+        match ev {
             PEvent::Close => return None,
-            PEvent::Activate(i) => self.change_option(ids[i], 0, None),
+            PEvent::Activate(i) => {
+                let o = ids[i];
+                let anchor = st.anchors.iter().find(|(r, _)| *r == i).map(|(_, rect)| *rect);
+                match (self.opt_choices(o), anchor) {
+                    (Some(list), Some(rect)) => {
+                        let sel = list.iter().position(|(_, on, _)| *on).unwrap_or(0);
+                        let ci = OPTS.iter().position(|x| *x == o).unwrap_or(0) as u8;
+                        choice = Some((ci, rect, sel));
+                    }
+                    _ => self.change_option(o, 0, None),
+                }
+            }
             PEvent::Left(i) => self.change_option(ids[i], -1, None),
             PEvent::Right(i) => self.change_option(ids[i], 1, None),
             PEvent::SetValue(i, v) => self.change_option(ids[i], 0, Some(v)),
+            PEvent::Reset(i) => self.reset_opt(ids[i]),
             _ => {}
         }
-        Some(Popup::Options { st })
+        Some(Popup::Options { st, choice })
     }
 
     // ------------------------------------------------------------ context menu
@@ -707,6 +931,10 @@ impl App {
     // ------------------------------------------------------------ dropdowns
 
     fn dropdown(&mut self, ctx: &Context, key: &str, pos: Pos2, sel: &mut usize, items: &[DItem]) -> DResult {
+        self.dropdown_ex(ctx, key, pos, sel, items, 160.0)
+    }
+
+    fn dropdown_ex(&mut self, ctx: &Context, key: &str, pos: Pos2, sel: &mut usize, items: &[DItem], min_w: f32) -> DResult {
         let p = self.pal;
         let round = self.opts.round_corners;
         let font = FontId::proportional(self.font_px());
@@ -734,7 +962,12 @@ impl App {
         let galley_w = |s: &str| ctx.fonts(|f| f.layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x);
         let label_w = items.iter().map(|d| galley_w(&d.label)).fold(0.0, f32::max);
         let key_w = items.iter().map(|d| galley_w(&d.shortcut)).fold(0.0, f32::max);
-        let width = (label_w + key_w + 80.0).clamp(160.0, 520.0);
+        // Every label starts at the same x: when any item has an icon, the
+        // column is kept for all of them (File Pilot's menus).
+        let icon_col = items.iter().any(|d| d.glyph.is_some() || d.tex.is_some() || d.swatch.is_some());
+        let right_col = items.iter().any(|d| d.radio.is_some() || d.checkbox.is_some());
+        let extra = if icon_col { 24.0 } else { 0.0 } + if right_col { 30.0 } else { 0.0 };
+        let width = (label_w + key_w + 80.0 + extra).clamp(min_w, 560.0);
         let row_h = (self.font_px() + 14.0).round();
         let screen = ctx.screen_rect();
         let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + 12.0;
@@ -782,11 +1015,33 @@ impl App {
                                 } else if let Some(t) = d.tex {
                                     ui.painter().image(t, Rect::from_center_size(Pos2::new(x + 8.0, r.center().y), Vec2::splat(16.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                                     x += 24.0;
+                                } else if let Some(c) = d.swatch {
+                                    let sc = Pos2::new(x + 7.0, r.center().y);
+                                    if widgets::is_round() {
+                                        ui.painter().circle(sc, 7.0, c, Stroke::new(1.0_f32, p.text_dim));
+                                    } else {
+                                        ui.painter().rect(Rect::from_center_size(sc, Vec2::splat(14.0)), egui::CornerRadius::ZERO, c, Stroke::new(1.0_f32, p.text_dim), egui::StrokeKind::Inside);
+                                    }
+                                    x += 24.0;
+                                } else if icon_col {
+                                    x += 24.0;
                                 }
-                                let lr = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(r.right() - key_w - 16.0, r.bottom()));
+                                let mut kr = r.right() - 10.0;
+                                let highlighted = d.enabled && *sel == i;
+                                if let Some(on) = d.radio {
+                                    widgets::paint_radio(ui, &p, Pos2::new(r.right() - 16.0, r.center().y), on, highlighted);
+                                    kr -= 30.0;
+                                } else if let Some(on) = d.checkbox {
+                                    let cr = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(15.0));
+                                    widgets::paint_check(ui, &p, cr, on);
+                                    kr -= 30.0;
+                                } else if right_col {
+                                    kr -= 30.0;
+                                }
+                                let lr = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(kr - key_w - 6.0, r.bottom()));
                                 widgets::paint_truncated(ui, lr, widgets::simple_job(&d.label, font.clone(), color), false);
                                 if !d.shortcut.is_empty() {
-                                    ui.painter().text(Pos2::new(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, &d.shortcut, font.clone(), p.text_dim);
+                                    ui.painter().text(Pos2::new(kr, r.center().y), Align2::RIGHT_CENTER, &d.shortcut, font.clone(), p.text_dim);
                                 }
                                 if resp.clicked() {
                                     result = DResult::Chose(i);
@@ -1002,34 +1257,57 @@ impl App {
                 }
             }
             Popup::PanelMenu { panel, pos, mut sel } => {
-                let multi = self.panels.len() > 1;
-                let inspector = self.panel(panel).is_some_and(|p| p.inspector.is_some());
+                // File Pilot's panel menu: every row has an icon, toggles
+                // carry a checkbox at the right.
+                let (inspector, subfolders) = self
+                    .panel(panel)
+                    .map(|p| (p.inspector.is_some(), p.tab().subfolders))
+                    .unwrap_or_default();
+                let (ext, hidden, system) = (self.opts.show_extensions, self.opts.show_hidden, self.opts.show_system);
                 let cmds: Vec<Option<Cmd>> = vec![
-                    Some(Cmd::SplitRight),
-                    Some(Cmd::SplitBottom),
-                    Some(Cmd::ClosePanel),
-                    None,
-                    Some(Cmd::ToggleInspector),
                     Some(Cmd::ToggleSubfolders),
                     None,
-                    Some(Cmd::ToggleHidden),
-                    Some(Cmd::ToggleExtensions),
+                    Some(Cmd::ToggleInspector),
                     None,
-                    Some(Cmd::NewFolder),
-                    Some(Cmd::CopyPath),
+                    Some(Cmd::SplitRight),
+                    Some(Cmd::SplitBottom),
+                    None,
+                    Some(Cmd::NewTab),
+                    Some(Cmd::CloseTab),
+                    None,
+                    Some(Cmd::Options),
                     Some(Cmd::OpenFileExplorer),
                     Some(Cmd::OpenConsole),
-                    Some(Cmd::Properties),
+                    None,
+                    Some(Cmd::ToggleExtensions),
+                    Some(Cmd::ToggleHidden),
+                    Some(Cmd::ToggleSystem),
                 ];
                 let items: Vec<DItem> = cmds
                     .iter()
                     .map(|c| match c {
                         None => DItem::sep(),
-                        Some(Cmd::ClosePanel) => DItem::cmd(Cmd::ClosePanel).on(multi),
-                        Some(Cmd::ToggleInspector) => DItem::cmd(Cmd::ToggleInspector).check(inspector),
-                        Some(Cmd::ToggleHidden) => DItem::cmd(Cmd::ToggleHidden).check(self.opts.show_hidden),
-                        Some(Cmd::ToggleExtensions) => DItem::cmd(Cmd::ToggleExtensions).check(self.opts.show_extensions),
-                        Some(c) => DItem::cmd(*c),
+                        Some(c) => {
+                            let d = DItem::cmd_all(*c);
+                            match c {
+                                Cmd::ToggleSubfolders => d.g(glyph::SUBFOLDERS).checkbox(subfolders),
+                                Cmd::ToggleInspector => d.g(glyph::EYE).checkbox(inspector),
+                                Cmd::SplitRight => d.g(glyph::SPLIT_V),
+                                Cmd::SplitBottom => d.g(glyph::SPLIT_H),
+                                Cmd::NewTab => d.g(glyph::NEW_TAB),
+                                Cmd::CloseTab => {
+                                    let keys = format!("{}   {}", tr("key.mouse_middle"), d.shortcut);
+                                    d.g(glyph::CLOSE).keys(&keys)
+                                }
+                                Cmd::Options => d.g(glyph::SETTINGS),
+                                Cmd::OpenFileExplorer => d.g(glyph::EXPLORER),
+                                Cmd::OpenConsole => d.g(glyph::COMMAND),
+                                Cmd::ToggleExtensions => d.g(glyph::EXTENSION).checkbox(ext),
+                                Cmd::ToggleHidden => d.g(glyph::HIDDEN).checkbox(hidden),
+                                Cmd::ToggleSystem => d.g(glyph::SYSTEM).checkbox(system).on(hidden),
+                                _ => d,
+                            }
+                        }
                     })
                     .collect();
                 match self.dropdown(ctx, "panelmenu", pos, &mut sel, &items) {
@@ -1292,4 +1570,21 @@ fn verb_keys(verb: &str) -> RowRight {
         }
         None => RowRight::None,
     }
+}
+
+/// Files of a folder, sorted by name (hidden and dot files only when shown).
+fn list_files(dir: &Path, show_hidden: bool) -> Vec<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut v: Vec<PathBuf> = rd
+        .flatten()
+        .filter(|e| {
+            let Ok(md) = e.metadata() else { return false };
+            let hidden = md.file_attributes() & 2 != 0 || e.file_name().to_string_lossy().starts_with('.');
+            md.is_file() && (show_hidden || !hidden)
+        })
+        .map(|e| e.path())
+        .collect();
+    v.sort_by(|a, b| fsutil::natural_cmp(&fsutil::display_name(a), &fsutil::display_name(b)));
+    v
 }

@@ -115,6 +115,16 @@ pub mod glyph {
     pub const MISC: char = '\u{E712}';
     pub const SCROLL: char = '\u{EC8F}';
     pub const CLEAR_FILTER: char = '\u{E71C}';
+    pub const RESET: char = '\u{E72C}';
+    pub const EYE: char = '\u{E7B3}';
+    pub const EXTENSION: char = '\u{E943}';
+    pub const HIDDEN: char = '\u{ED1A}';
+    pub const SYSTEM: char = '\u{E770}';
+    pub const EXPLORER: char = '\u{EC50}';
+    // Private-use codes drawn by `widgets::paint_glyph`.
+    pub const SPLIT_V: char = '\u{F0001}';
+    pub const SPLIT_H: char = '\u{F0002}';
+    pub const NEW_TAB: char = '\u{F0003}';
 }
 
 pub fn icon_font(size: f32) -> FontId {

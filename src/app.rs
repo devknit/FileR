@@ -12,6 +12,7 @@ use crate::ops::{self, Job, OpKind};
 use crate::palette::PaletteState;
 use crate::platform::{self, DriveInfo};
 use crate::settings::{ColorScheme, NewTabShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
+use crate::widgets;
 use crate::shell_menu::{MenuService, Reply, Target};
 use crate::tab::{ListOptions, SortKey, Tab};
 use crate::theme::{self, Palette};
@@ -64,7 +65,7 @@ impl Panel {
 pub enum Popup {
     Commands { st: PaletteState, open_cat: Option<commands::Cat> },
     GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
-    Options { st: PaletteState },
+    Options { st: PaletteState, choice: Option<(u8, egui::Rect, usize)> },
     Context {
         st: PaletteState,
         token: u64,
@@ -106,7 +107,7 @@ pub enum Act {
     ToggleBookmarkPath(PathBuf),
     RemoveBookmark(PathBuf),
     ToggleExpand(u64, PathBuf),
-    SubmitAddress(u64, String),
+    Address(u64),
     DropTab { from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool },
 }
 
@@ -129,8 +130,10 @@ pub struct App {
     pub icons: IconCache,
     pub stats: FolderStats,
     pub menus: MenuService,
-    /// Menu being built: token, anchor, target paths.
-    pending_menu: Option<(u64, Pos2, Vec<PathBuf>)>,
+    /// Menu being built: token, anchor, target paths, request time.
+    pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant)>,
+    /// The "still waiting for the shell" notice was shown for this token.
+    menu_wait_noted: u64,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     pub sidebar_visible: bool,
     pub sidebar_w: f32,
@@ -144,7 +147,6 @@ pub struct App {
     pub toast: Option<(String, bool, Instant)>,
     pub confirm: Option<Confirm>,
     pub fullscreen: bool,
-    pub address_edit: Option<(u64, String, bool)>,
     pub filter_focus: bool,
     pub col_w: [f32; 5],
     paste_key_down: bool,
@@ -156,6 +158,8 @@ pub struct App {
     pub popup_age: u8,
     last_paste: Instant,
     applied: (String, f32, bool),
+    /// Round corners, animations, tooltips as last applied to the style.
+    applied_misc: Option<(bool, bool, bool)>,
     last_paths: HashMap<u64, PathBuf>,
 }
 
@@ -231,6 +235,7 @@ impl App {
             stats: FolderStats::new(&ctx),
             menus: MenuService::new(&ctx),
             pending_menu: None,
+            menu_wait_noted: 0,
             ctx,
             hwnd,
             opts,
@@ -254,7 +259,6 @@ impl App {
             toast: None,
             confirm: None,
             fullscreen: false,
-            address_edit: None,
             filter_focus: false,
             col_w: [110.0, 150.0, 66.0, 66.0, 80.0],
             paste_key_down: false,
@@ -265,6 +269,7 @@ impl App {
             popup_age: 0,
             last_paste: Instant::now(),
             applied: (lang, font, dark),
+            applied_misc: None,
             last_paths: HashMap::new(),
         }
     }
@@ -411,7 +416,43 @@ impl App {
             self.dark = dark;
             theme::apply_style(&self.ctx, &self.pal, dark, self.opts.font_size);
             self.applied = (lang, self.opts.font_size, dark);
+            self.applied_misc = None;
         }
+        let misc = (self.opts.round_corners, self.opts.animations, self.opts.show_tooltips);
+        if self.applied_misc != Some(misc) {
+            self.applied_misc = Some(misc);
+            widgets::set_round(misc.0);
+            let r = egui::CornerRadius::same(if misc.0 { 6 } else { 0 });
+            self.ctx.style_mut(|s| {
+                let w = &mut s.visuals.widgets;
+                for v in [&mut w.noninteractive, &mut w.inactive, &mut w.hovered, &mut w.active, &mut w.open] {
+                    v.corner_radius = r;
+                }
+                s.visuals.window_corner_radius = r;
+                s.visuals.menu_corner_radius = r;
+                s.animation_time = if misc.1 { 1.0 / 12.0 } else { 0.0 };
+                s.interaction.tooltip_delay = if misc.2 { 0.5 } else { f32::INFINITY };
+            });
+        }
+        if self.opts.reverse_scroll {
+            self.ctx.input_mut(|i| {
+                i.smooth_scroll_delta = -i.smooth_scroll_delta;
+                i.raw_scroll_delta = -i.raw_scroll_delta;
+            });
+        }
+    }
+
+    /// File Pilot's address bar: the GoTo palette, filled with the current
+    /// folder and selected so typing replaces it.
+    pub fn open_address(&mut self, panel: u64) {
+        self.active_panel = panel;
+        let path = self.tab().path.clone();
+        let mut st = PaletteState::default();
+        if !fsutil::is_this_pc(&path) {
+            st.query = format!("{}\\", path.display().to_string().trim_end_matches('\\'));
+            st.select_all = true;
+        }
+        self.popup = Some(Popup::GoTo { st, collapsed: HashSet::new() });
     }
 
     pub fn save_all(&mut self) {
@@ -657,7 +698,7 @@ impl App {
                 let (id, i) = (self.active_panel, self.active().active);
                 self.close_tab(id, i);
             }
-            Cmd::Options => self.popup = Some(Popup::Options { st: PaletteState::default() }),
+            Cmd::Options => self.popup = Some(Popup::Options { st: PaletteState::default(), choice: None }),
             Cmd::OpenFileExplorer => {
                 let p = self.tab().path.clone();
                 platform::open_in_explorer(&p);
@@ -736,10 +777,7 @@ impl App {
             Cmd::Back => self.tab_mut().go_back(),
             Cmd::Forward => self.tab_mut().go_forward(),
             Cmd::Up => self.tab_mut().go_up(),
-            Cmd::AddressBar => {
-                let t = self.tab();
-                self.address_edit = Some((t.id, t.path.display().to_string(), true));
-            }
+            Cmd::AddressBar => self.open_address(self.active_panel),
             Cmd::Properties => {
                 let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
                 self.menus.properties(target);
@@ -1229,19 +1267,29 @@ impl App {
             .filter(|p| rect.contains(*p))
             .map_or(rect.left() + 160.0, |p| p.x);
         let anchor = Pos2::new(x, TITLE_H);
-        if let Some((old, _, _)) = self.pending_menu.take() {
+        if let Some((old, _, _, _)) = self.pending_menu.take() {
             self.menus.close(old);
         }
         let token = self.menus.request(self.hwnd, target);
-        self.pending_menu = Some((token, anchor, paths));
+        self.pending_menu = Some((token, anchor, paths, Instant::now()));
     }
 
     /// Opens menus the shell worker has finished building.
     fn poll_menus(&mut self) {
+        // A shell extension that never answers would otherwise look like a
+        // right click that did nothing.
+        if let Some((token, _, _, at)) = &self.pending_menu {
+            let token = *token;
+            if at.elapsed() > Duration::from_secs(3) && self.menu_wait_noted != token {
+                self.menu_wait_noted = token;
+                self.toast(tr("toast.menu_waiting"), false);
+            }
+            self.ctx.request_repaint_after(Duration::from_millis(250));
+        }
         for reply in self.menus.poll() {
             match reply {
                 Reply::Ready { token, items } => {
-                    let Some((_, anchor, paths)) = self.pending_menu.take_if(|(t, _, _)| *t == token) else {
+                    let Some((_, anchor, paths, _)) = self.pending_menu.take_if(|(t, _, _, _)| *t == token) else {
                         self.menus.close(token);
                         continue;
                     };
@@ -1260,7 +1308,7 @@ impl App {
                     self.popup = Some(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons });
                 }
                 Reply::Failed { token, error } => {
-                    if self.pending_menu.take_if(|(t, _, _)| *t == token).is_some() || !error.is_empty() {
+                    if self.pending_menu.take_if(|(t, _, _, _)| *t == token).is_some() || !error.is_empty() {
                         self.toast(error, true);
                     }
                 }
@@ -1333,18 +1381,7 @@ impl App {
                     }
                 }
                 Act::DropTab { from, index, to, zone, copy } => self.drop_tab(from, index, to, zone, copy),
-                Act::SubmitAddress(id, text) => {
-                    self.active_panel = id;
-                    let p = fsutil::expand_path(&text);
-                    if text.trim().is_empty() {
-                    } else if p.is_dir() {
-                        self.tab_mut().navigate(p);
-                    } else if p.is_file() {
-                        self.open_file(&p);
-                    } else {
-                        self.toast(trf("error.path_not_found", &[("path", &text)]), true);
-                    }
-                }
+                Act::Address(id) => self.open_address(id),
             }
         }
     }

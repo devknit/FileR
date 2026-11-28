@@ -4,8 +4,24 @@ use crate::theme::{icon_font, Palette};
 use egui::text::LayoutJob;
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Response, Sense, Stroke, StrokeKind, TextFormat, Ui, Vec2};
 
+static ROUND: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// The "Round Corners" option, read by widgets that are not handed it.
+pub fn set_round(on: bool) {
+    ROUND.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn is_round() -> bool {
+    ROUND.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Corner radius `r` when corners are rounded, square otherwise.
+pub fn rr(r: u8) -> CornerRadius {
+    radius(true, r)
+}
+
 pub fn radius(round: bool, r: u8) -> CornerRadius {
-    if round {
+    if round && is_round() {
         CornerRadius::same(r)
     } else {
         CornerRadius::ZERO
@@ -13,8 +29,47 @@ pub fn radius(round: bool, r: u8) -> CornerRadius {
 }
 
 pub fn paint_glyph(ui: &Ui, center: egui::Pos2, g: char, size: f32, color: Color32) {
+    use crate::theme::glyph;
+    // Drawn glyphs that the icon font lacks.
+    if g == glyph::SPLIT_V || g == glyph::SPLIT_H || g == glyph::NEW_TAB {
+        let r = Rect::from_center_size(center, Vec2::new(size * 0.95, size * 0.8));
+        let s = Stroke::new(1.0_f32, color);
+        ui.painter().rect_stroke(r, rr(2), s, StrokeKind::Inside);
+        match g {
+            glyph::SPLIT_V => {
+                ui.painter().vline(r.center().x, r.y_range(), s);
+            }
+            glyph::SPLIT_H => {
+                ui.painter().hline(r.x_range(), r.center().y, s);
+            }
+            _ => {
+                ui.painter().hline(r.x_range(), r.top() + size * 0.25, s);
+                let c = r.center() + Vec2::new(0.0, size * 0.1);
+                ui.painter().hline((c.x - size * 0.18)..=(c.x + size * 0.18), c.y, s);
+                ui.painter().vline(c.x, (c.y - size * 0.18)..=(c.y + size * 0.18), s);
+            }
+        }
+        return;
+    }
     ui.painter()
         .text(center, Align2::CENTER_CENTER, g, icon_font(size), color);
+}
+
+/// Radio button of dropdown choices.
+pub fn paint_radio(ui: &Ui, p: &Palette, center: egui::Pos2, on: bool, highlighted: bool) {
+    let ring = if highlighted { Color32::WHITE } else { p.text_dim };
+    if is_round() {
+        ui.painter().circle_stroke(center, 7.0, Stroke::new(1.0_f32, ring));
+        if on {
+            ui.painter().circle_filled(center, 3.5, ring);
+        }
+    } else {
+        let r = Rect::from_center_size(center, Vec2::splat(14.0));
+        ui.painter().rect_stroke(r, CornerRadius::ZERO, Stroke::new(1.0_f32, ring), StrokeKind::Inside);
+        if on {
+            ui.painter().rect_filled(r.shrink(4.0), CornerRadius::ZERO, ring);
+        }
+    }
 }
 
 /// Square icon button. `on` draws it in the pressed / accent state.
@@ -45,10 +100,15 @@ pub fn paint_icon_button(ui: &Ui, p: &Palette, rect: Rect, resp: &Response, g: c
 pub fn paint_switch(ui: &Ui, p: &Palette, rect: Rect, on: bool) {
     let r = rect.height() / 2.0;
     let fill = if on { p.accent } else { p.control };
-    ui.painter().rect_filled(rect, CornerRadius::same(r as u8), fill);
+    ui.painter().rect_filled(rect, rr(r as u8), fill);
     let knob_x = if on { rect.right() - r } else { rect.left() + r };
     let c = egui::pos2(knob_x, rect.center().y);
-    ui.painter().circle_filled(c, r - 3.0, if on { Color32::from_gray(235) } else { p.text_dim });
+    let knob = if on { Color32::from_gray(235) } else { p.text_dim };
+    if is_round() {
+        ui.painter().circle_filled(c, r - 3.0, knob);
+    } else {
+        ui.painter().rect_filled(Rect::from_center_size(c, Vec2::splat((r - 3.0) * 2.0)), CornerRadius::ZERO, knob);
+    }
     let g = if on { crate::theme::glyph::ACCEPT } else { crate::theme::glyph::CLOSE };
     paint_glyph(ui, c, g, r * 0.9, if on { p.accent } else { p.control });
 }
@@ -58,7 +118,7 @@ pub fn chip(ui: &Ui, p: &Palette, right: f32, cy: f32, text: &str, font: FontId)
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, p.text_dim);
     let w = galley.size().x + 12.0;
     let rect = Rect::from_center_size(egui::pos2(right - w / 2.0, cy), Vec2::new(w, galley.size().y + 6.0));
-    ui.painter().rect(rect, CornerRadius::same(4), p.chrome, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
+    ui.painter().rect(rect, rr(4), p.chrome, Stroke::new(1.0_f32, p.border), StrokeKind::Inside);
     ui.painter().galley(rect.center() - galley.size() / 2.0, galley, p.text_dim);
     w
 }
@@ -117,9 +177,9 @@ pub fn paint_more(ui: &Ui, center: egui::Pos2, color: Color32) {
 /// Checkbox square used for selection boxes.
 pub fn paint_check(ui: &Ui, p: &Palette, rect: Rect, checked: bool) {
     if checked {
-        ui.painter().rect_filled(rect, CornerRadius::same(3), p.accent);
+        ui.painter().rect_filled(rect, rr(3), p.accent);
         paint_glyph(ui, rect.center(), crate::theme::glyph::ACCEPT, rect.height() * 0.75, Color32::WHITE);
     } else {
-        ui.painter().rect_stroke(rect, CornerRadius::same(3), Stroke::new(1.0_f32, p.text_dim), StrokeKind::Inside);
+        ui.painter().rect_stroke(rect, rr(3), Stroke::new(1.0_f32, p.text_dim), StrokeKind::Inside);
     }
 }

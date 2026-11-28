@@ -156,39 +156,8 @@ impl App {
         let more_rect = Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::new(26.0, 26.0));
         let crumbs = Rect::from_min_max(Pos2::new(crumbs_left + 4.0, r.top() + 2.0), Pos2::new(more_rect.left() - 6.0, r.bottom() - 2.0));
 
-        let editing = matches!(&self.address_edit, Some((t, _, _)) if *t == tab_id);
-        if editing {
-            let (_, text, first) = self.address_edit.as_mut().unwrap();
-            let mut cui = ui.new_child(egui::UiBuilder::new().max_rect(crumbs));
-            ui.painter().rect_filled(crumbs, widgets::radius(round, 5), p.chrome);
-            let te_id = egui::Id::new(("address", tab_id));
-            let resp = cui.add(
-                egui::TextEdit::singleline(text)
-                    .id(te_id)
-                    .frame(false)
-                    .margin(egui::Margin::symmetric(8, 4))
-                    .desired_width(crumbs.width()),
-            );
-            if *first {
-                *first = false;
-                resp.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), te_id) {
-                    let n = text.chars().count();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
-                    state.store(ui.ctx(), te_id);
-                }
-            }
-            if resp.lost_focus() {
-                let submit = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                let text = text.clone();
-                self.address_edit = None;
-                if submit {
-                    self.acts.push(Act::SubmitAddress(id, text));
-                }
-            }
-        } else {
-            self.draw_crumbs(ui, pi, crumbs);
-        }
+        let _ = tab_id;
+        self.draw_crumbs(ui, pi, crumbs);
 
         let mr = ui.interact(more_rect, ui.id().with(("more", id)), Sense::click());
         paint_icon_button(ui, &p, more_rect, &mr, '\u{0}', true, false, round);
@@ -218,10 +187,7 @@ impl App {
         // Clicking the empty area opens the address bar.
         let bg = ui.interact(area, ui.id().with(("crumbs", id)), Sense::click());
         if bg.clicked() {
-            let tab_id = t.id;
-            let text = t.path.display().to_string();
-            self.address_edit = Some((tab_id, text, true));
-            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Address(id));
         }
         let painter = ui.painter().with_clip_rect(area);
         let mut x = area.left();
