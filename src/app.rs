@@ -538,6 +538,15 @@ impl App {
                 visited.push((t.id, t.path.clone()));
             }
         }
+        // How the recents are kept: a change is written at once (so the
+        // recents leave the state file when they are no longer kept there).
+        if self.state.store_recents != self.opts.store_recents {
+            self.state.store_recents = self.opts.store_recents;
+            if self.state.store_recents == crate::settings::StoreRecents::Off {
+                self.state.recents.clear();
+            }
+            self.state.save();
+        }
         for (id, path) in visited {
             self.state.touch_recent(&path);
             self.last_paths.insert(id, path);

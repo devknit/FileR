@@ -186,6 +186,7 @@ opts = {
     "overscroll": ("Scroll Past Last Item", "最後の項目より先までスクロール", "Lets the file list scroll past its last item, so the end of the list is not stuck at the bottom edge.", "ファイルの一覧で最後の項目より先までスクロールできるようにし、一覧の終わりが下端に張り付かないようにします。"),
     "thumbnails": ("Load Thumbnails", "サムネイルを読み込む", "Where to make thumbnails of images, videos and documents. Making one reads the file, which is slow on network drives.", "画像や動画、文書のサムネイルを作る場所です。サムネイルを作るにはファイルを読むため、ネットワーク ドライブでは時間がかかります。"),
     "cache_size": ("Thumbnail Cache Size", "サムネイルのキャッシュ サイズ", "Memory kept for thumbnails. Beyond it, those shown longest ago are let go.", "サムネイルのために使うメモリーの上限です。超えると、表示してから時間のたったものから手放します。"),
+    "store_recents": ("Store Recents", "最近使った項目の保存", "How the folders you visit are kept for Recents.", "最近使った項目に、開いたフォルダーをどう残すかです。"),
     "reverse_scroll": ("Reverse Scroll Direction", "スクロール方向を反転", "Reverses the scroll direction in scrollable views.", "スクロールできる表示でスクロールの向きを逆にします。"),
     "spacing": ("Spacing", "行間", "Defines the space between items in a list.", "一覧の項目どうしの間隔。"),
     "round_corners": ("Round Corners", "角を丸くする", "Applies rounding to the corners of popups, buttons and selections.", "ポップアップ、ボタン、選択範囲の角を丸くします。"),
@@ -215,6 +216,9 @@ t("opt.language_auto", "Automatic (system)", "自動 (システムの言語)")
 t("opt.thumbnails.always", "Always", "常に")
 t("opt.thumbnails.local", "Local Disks Only", "ローカル ディスクのみ")
 t("opt.thumbnails.never", "Never", "読み込まない")
+t("opt.store_recents.persistent", "Persistent", "保存する")
+t("opt.store_recents.session", "This Session Only", "起動中のみ")
+t("opt.store_recents.off", "Don't Keep", "記録しない")
 t("opt.char_key.filter", "Type In Filter", "フィルターに入力")
 t("opt.char_key.jump", "Jump To Name", "名前へジャンプ")
 t("opt.char_key.ignore", "Do Nothing", "何もしない")

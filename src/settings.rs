@@ -82,6 +82,18 @@ pub enum Thumbnails {
     Never,
 }
 
+/// What becomes of the folders visited (File Pilot's Store Recents).
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug, Default)]
+pub enum StoreRecents {
+    /// Kept across runs (written to the state file).
+    #[default]
+    Persistent,
+    /// Kept while FileR runs, never written.
+    Session,
+    /// Not kept at all.
+    Off,
+}
+
 /// The memory kept for thumbnails, in MiB (File Pilot's Asset Cache Size):
 /// from this up to `CACHE_MB_MAX`, doubling.
 pub const CACHE_MB_MIN: u32 = 128;
@@ -130,6 +142,7 @@ pub struct Options {
     pub folder_sizes: bool,
     pub thumbnails: Thumbnails,
     pub cache_mb: u32,
+    pub store_recents: StoreRecents,
     pub show_selection_boxes: bool,
     pub single_click_open: bool,
     pub double_click_parent: bool,
@@ -166,6 +179,7 @@ impl Default for Options {
             folder_sizes: true,
             thumbnails: Thumbnails::LocalDisk,
             cache_mb: 1024,
+            store_recents: StoreRecents::Persistent,
             show_selection_boxes: true,
             single_click_open: false,
             double_click_parent: false,
@@ -270,6 +284,9 @@ pub struct State {
     /// Which sidebar sections and items show, and in what order.
     pub sidebar: SidebarLayout,
     pub recents: Vec<PathBuf>,
+    /// How the recents are kept (from the options).
+    #[serde(skip)]
+    pub store_recents: StoreRecents,
     pub pinned_commands: Vec<String>,
     pub session: Option<SavedNode>,
     /// Windows other than the main one, open at exit.
@@ -298,7 +315,7 @@ pub struct State {
 
 impl State {
     pub fn touch_recent(&mut self, p: &Path) {
-        if p.as_os_str().is_empty() {
+        if p.as_os_str().is_empty() || self.store_recents == StoreRecents::Off {
             return;
         }
         self.recents.retain(|r| r != p);
@@ -346,6 +363,12 @@ impl State {
         load_json("state.json")
     }
     pub fn save(&self) {
-        save_json("state.json", self);
+        if self.store_recents == StoreRecents::Persistent {
+            save_json("state.json", self);
+        } else {
+            let mut s = self.clone();
+            s.recents.clear();
+            save_json("state.json", &s);
+        }
     }
 }

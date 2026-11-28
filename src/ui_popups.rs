@@ -194,6 +194,7 @@ enum Opt {
     FolderSizes,
     Thumbnails,
     CacheSize,
+    StoreRecents,
     SelectionBoxes,
     SingleClick,
     DoubleClickParent,
@@ -209,7 +210,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language and the last two are FileR's own.
-const OPTS: [Opt; 29] = [
+const OPTS: [Opt; 30] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -228,6 +229,7 @@ const OPTS: [Opt; 29] = [
     Opt::FolderSizes,
     Opt::Thumbnails,
     Opt::CacheSize,
+    Opt::StoreRecents,
     Opt::SelectionBoxes,
     Opt::SingleClick,
     Opt::DoubleClickParent,
@@ -249,6 +251,17 @@ fn thumbs_key(t: crate::settings::Thumbnails) -> &'static str {
         crate::settings::Thumbnails::Always => "opt.thumbnails.always",
         crate::settings::Thumbnails::LocalDisk => "opt.thumbnails.local",
         crate::settings::Thumbnails::Never => "opt.thumbnails.never",
+    }
+}
+
+const RECENTS: [crate::settings::StoreRecents; 3] =
+    [crate::settings::StoreRecents::Persistent, crate::settings::StoreRecents::Session, crate::settings::StoreRecents::Off];
+
+fn recents_key(t: crate::settings::StoreRecents) -> &'static str {
+    match t {
+        crate::settings::StoreRecents::Persistent => "opt.store_recents.persistent",
+        crate::settings::StoreRecents::Session => "opt.store_recents.session",
+        crate::settings::StoreRecents::Off => "opt.store_recents.off",
     }
 }
 
@@ -274,6 +287,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::FolderSizes => "opt.folder_sizes",
         Opt::Thumbnails => "opt.thumbnails",
         Opt::CacheSize => "opt.cache_size",
+        Opt::StoreRecents => "opt.store_recents",
         Opt::SelectionBoxes => "opt.selection_boxes",
         Opt::SingleClick => "opt.single_click",
         Opt::DoubleClickParent => "opt.double_click_parent",
@@ -654,6 +668,7 @@ impl App {
             Opt::FolderSizes => onoff(o_.folder_sizes),
             Opt::Thumbnails => RowRight::Choice(tr(thumbs_key(o_.thumbnails))),
             Opt::CacheSize => RowRight::Stepper(format!("{} MiB", o_.cache_mb)),
+            Opt::StoreRecents => RowRight::Choice(tr(recents_key(o_.store_recents))),
             Opt::SelectionBoxes => onoff(o_.show_selection_boxes),
             Opt::SingleClick => onoff(o_.single_click_open),
             Opt::DoubleClickParent => onoff(o_.double_click_parent),
@@ -725,6 +740,10 @@ impl App {
                 let i = THUMBS.iter().position(|a| *a == o_.thumbnails).unwrap_or(0) as i32;
                 o_.thumbnails = THUMBS[((i + d).rem_euclid(3)) as usize];
             }
+            Opt::StoreRecents => {
+                let i = RECENTS.iter().position(|a| *a == o_.store_recents).unwrap_or(0) as i32;
+                o_.store_recents = RECENTS[((i + d).rem_euclid(3)) as usize];
+            }
             Opt::CacheSize => {
                 // Doubling or halving, within the bounds.
                 let v = if d > 0 { o_.cache_mb.saturating_mul(2) } else { o_.cache_mb / 2 };
@@ -776,6 +795,7 @@ impl App {
             .map(|(a, k)| (tr(k), a == o_.char_key_action, None))
             .collect(),
             Opt::Thumbnails => THUMBS.iter().map(|a| (tr(thumbs_key(*a)), *a == o_.thumbnails, None)).collect(),
+            Opt::StoreRecents => RECENTS.iter().map(|a| (tr(recents_key(*a)), *a == o_.store_recents, None)).collect(),
             Opt::NewTab => [
                 (NewTabShow::Current, "opt.location.current"),
                 (NewTabShow::Home, "opt.location.home"),
@@ -813,6 +833,7 @@ impl App {
             }
             Opt::NewTab => o_.new_tab_show = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc][i.min(2)],
             Opt::Thumbnails => o_.thumbnails = THUMBS[i.min(2)],
+            Opt::StoreRecents => o_.store_recents = RECENTS[i.min(2)],
             Opt::Startup => o_.startup = [Startup::LastSession, Startup::Home, Startup::ThisPc][i.min(2)],
             _ => {}
         }
@@ -841,6 +862,7 @@ impl App {
             Opt::FolderSizes => o_.folder_sizes == d.folder_sizes,
             Opt::Thumbnails => o_.thumbnails == d.thumbnails,
             Opt::CacheSize => o_.cache_mb == d.cache_mb,
+            Opt::StoreRecents => o_.store_recents == d.store_recents,
             Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open == d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
@@ -883,6 +905,7 @@ impl App {
             }
             Opt::Thumbnails => o_.thumbnails = d.thumbnails,
             Opt::CacheSize => o_.cache_mb = d.cache_mb,
+            Opt::StoreRecents => o_.store_recents = d.store_recents,
             Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,
