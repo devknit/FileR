@@ -128,6 +128,8 @@
   "confirm.delete_one": "Permanently delete \"{name}\"?",
   "confirm.delete_many": "Permanently delete {count} items?",
   "confirm.irreversible": "This cannot be undone.",
+  "confirm.bookmark_one": "Remove the bookmark \"{name}\"? (The folder itself is not deleted.)",
+  "confirm.bookmark_folder": "Delete the bookmark folder \"{name}\" and the {count} bookmarks in it? (Folders on disk are not deleted.)",
   "common.ok": "OK",
   "common.cancel": "Cancel",
   "error.name_empty": "Please enter a name",

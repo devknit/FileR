@@ -129,7 +129,6 @@ pub enum Act {
     ToggleMaximize,
     SortBy(u64, SortKey),
     ToggleBookmarkPath(PathBuf),
-    RemoveBookmark(PathBuf),
     Bookmarks(BmOp),
     /// A sidebar item dragged next to another of its section.
     SidebarMove { section: String, from: String, to: String, after: bool },
@@ -148,6 +147,8 @@ pub enum Act {
 pub struct Confirm {
     pub paths: Vec<PathBuf>,
     pub permanent: bool,
+    /// Removing a bookmark or bookmark folder (not files) instead.
+    pub bookmark: Option<crate::bookmarks::BmPath>,
 }
 
 pub struct App {
@@ -1076,6 +1077,12 @@ impl App {
                     self.paste(dir);
                 }
             }
+            // Delete in the sidebar removes the chosen bookmark or folder
+            // (with what it holds, as "Delete Folder" in its menu).
+            Cmd::Delete | Cmd::DeletePermanently if self.side_focus && self.bm_selected.is_some() => {
+                let at = self.bm_selected.clone().unwrap();
+                self.ask_remove_bookmark(at);
+            }
             Cmd::Delete | Cmd::DeletePermanently => {
                 let paths = self.tab().targets();
                 let permanent = cmd == Cmd::DeletePermanently;
@@ -1083,7 +1090,7 @@ impl App {
                     return;
                 }
                 if permanent || self.opts.confirm_delete {
-                    self.confirm = Some(Confirm { paths, permanent });
+                    self.confirm = Some(Confirm { paths, permanent, bookmark: None });
                 } else {
                     self.start_job(OpKind::Trash, paths, None);
                 }
@@ -1499,6 +1506,13 @@ impl App {
         }
     }
 
+    /// Asks before removing a bookmark or a bookmark folder.
+    pub fn ask_remove_bookmark(&mut self, at: crate::bookmarks::BmPath) {
+        if crate::bookmarks::get(self.bm_tree(), &at).is_some() {
+            self.confirm = Some(Confirm { paths: Vec::new(), permanent: false, bookmark: Some(at) });
+        }
+    }
+
     pub fn bookmark_op(&mut self, op: BmOp) {
         use crate::bookmarks::{self, Bm};
         match op {
@@ -1883,10 +1897,7 @@ impl App {
                     self.sort_by(key);
                 }
                 Act::ToggleBookmarkPath(p) => self.toggle_bookmark(p),
-                Act::RemoveBookmark(p) => {
-                    crate::bookmarks::remove_path(self.bm_tree_mut(), &p);
-                    self.bookmarks_changed();
-                }
+                Act::Bookmarks(BmOp::Remove(at)) => self.ask_remove_bookmark(at),
                 Act::Bookmarks(op) => self.bookmark_op(op),
                 Act::SidebarMove { section, from, to, after } => {
                     // Starts from the order shown now (every item, hidden ones too).

@@ -1,37 +1,23 @@
 """Draws the FileR application icon (assets/filer.ico, assets/filer.png).
 
-A blue rounded square with a folder and a white "R". Drawn large and scaled
-down for each size so the edges stay smooth.
+Three folders overlapping diagonally on a clear background. Drawn large and
+scaled down for each size so the edges stay smooth.
 
     python tools/genicon.py
 """
 
 import os
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
 S = 1024
 
 
-def lerp(a, b, t):
-    return tuple(int(a[i] + (b[i] - a[i]) * t) for i in range(len(a)))
-
-
-def draw():
+def folder(scale):
+    """One folder (the same design as before) drawn on its own canvas."""
     img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
-    # Background: rounded square, vertical blue gradient.
-    grad = Image.new("RGBA", (S, S))
-    gd = ImageDraw.Draw(grad)
-    top, bottom = (58, 140, 246, 255), (24, 86, 196, 255)
-    for y in range(S):
-        gd.line([(0, y), (S, y)], fill=lerp(top, bottom, y / (S - 1)))
-    mask = Image.new("L", (S, S), 0)
-    ImageDraw.Draw(mask).rounded_rectangle([40, 40, S - 40, S - 40], radius=210, fill=255)
-    img.paste(grad, (0, 0), mask)
-
     d = ImageDraw.Draw(img)
-    # Folder: back with a tab, then the front panel.
     back = (255, 196, 61, 255)
     front = (255, 214, 102, 255)
     shade = (230, 160, 30, 255)
@@ -39,22 +25,35 @@ def draw():
     d.rounded_rectangle([190, 360, 834, 760], radius=56, fill=back)          # back
     d.rounded_rectangle([190, 430, 834, 790], radius=56, fill=shade)         # shadow edge
     d.rounded_rectangle([190, 420, 834, 780], radius=56, fill=front)         # front
+    # Crop to the folder and scale it.
+    img = img.crop((190, 300, 834, 790))
+    w, h = img.size
+    return img.resize((int(w * scale), int(h * scale)), Image.LANCZOS)
 
-    # A white "R" on the folder.
-    font = None
-    for name in ("segoeuib.ttf", "arialbd.ttf"):
-        path = os.path.join(os.environ.get("WINDIR", r"C:\Windows"), "Fonts", name)
-        if os.path.exists(path):
-            font = ImageFont.truetype(path, 400)
-            break
-    if font is None:
-        font = ImageFont.load_default()
-    box = d.textbbox((0, 0), "R", font=font)
-    w, h = box[2] - box[0], box[3] - box[1]
-    cx, cy = 512, 600
-    pos = (cx - w / 2 - box[0], cy - h / 2 - box[1])
-    d.text((pos[0] + 8, pos[1] + 10), "R", font=font, fill=(150, 95, 10, 160))   # soft shadow
-    d.text(pos, "R", font=font, fill=(255, 255, 255, 255))
+
+def draw():
+    """Three folders overlapping diagonally (back to front, up-right to down-left)."""
+    img = Image.new("RGBA", (S, S), (0, 0, 0, 0))
+    f = folder(0.98)
+    w, h = f.size
+    step = 120
+    x0 = (S - (w + 2 * step)) // 2
+    y0 = (S - (h + 2 * step)) // 2
+    for i in range(3):
+        layer = f
+        if i < 2:
+            # The folders behind are a little darker, so the stack reads.
+            dark = Image.new("RGBA", f.size, (0, 0, 0, 0))
+            dark.paste((120, 80, 0, 60), (0, 0), f.split()[3])
+            layer = Image.alpha_composite(f, dark)
+        # A soft edge between the folders.
+        sh = Image.new("RGBA", f.size, (0, 0, 0, 0))
+        sh.paste((0, 0, 0, 70), (0, 0), f.split()[3])
+        # Back to front from the upper right to the lower left.
+        x = x0 + (2 - i) * step
+        y = y0 + i * step
+        img.alpha_composite(sh, (x + 6, y - 6))
+        img.alpha_composite(layer, (x, y))
     return img
 
 
@@ -65,6 +64,7 @@ def main():
     sizes = [16, 20, 24, 32, 40, 48, 64, 128, 256]
     big.resize((256, 256), Image.LANCZOS).save(os.path.join(out, "filer.png"))
     big.resize((256, 256), Image.LANCZOS).save(os.path.join(out, "filer.ico"), sizes=[(s, s) for s in sizes])
+    big.resize((512, 512), Image.LANCZOS).save(os.path.join(os.environ.get("ICON_PREVIEW_DIR", out), "filer-preview.png"))
     print("written", out)
 
 

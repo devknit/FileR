@@ -639,15 +639,21 @@ impl App {
     #[allow(clippy::too_many_arguments)]
     fn bm_path_row(&mut self, ui: &mut Ui, row_h: f32, at: &[usize], p: &Path, indent: f32, current: &Path, mods: egui::Modifiers, movable: bool) {
         let tex = self.icons.item_icon(&icon_source(p), 32);
-        let resp = self.place_row(ui, row_h, tex, &fsutil::display_name(p), current == p, None, indent, movable);
+        let selected = self.side_focus && self.bm_selected.as_deref() == Some(at);
+        let resp = self.place_row(ui, row_h, tex, &fsutil::display_name(p), current == p || selected, None, indent, movable);
         if movable {
             self.bm_drag_and_drop(ui, &resp, at, false);
         }
+        // A click (or right click) chooses the bookmark: Delete removes it.
+        if resp.clicked() || resp.secondary_clicked() {
+            self.bm_selected = Some(at.to_vec());
+            self.side_focus = true;
+        }
         self.place_actions(&resp, p, mods);
-        let (acts, at, pb) = (&mut self.acts, at.to_vec(), p.to_path_buf());
+        let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {
             if ui.button(tr("sidebar.remove_bookmark")).clicked() {
-                acts.push(Act::RemoveBookmark(pb.clone()));
+                acts.push(Act::Bookmarks(crate::app::BmOp::Remove(at.clone())));
                 ui.close_menu();
             }
             if ui.button(tr("bookmarks.new_folder")).clicked() {
@@ -681,7 +687,13 @@ impl App {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
             let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
             if focus {
+                // The whole name is chosen, as when renaming a file.
                 te.request_focus();
+                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                    let n = text.chars().count();
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                    state.store(ui.ctx(), id);
+                }
             }
             let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
             let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));

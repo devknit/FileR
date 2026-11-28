@@ -2067,7 +2067,15 @@ impl App {
         let Some(c) = &self.confirm else { return };
         ctx.request_repaint();
         let p = self.pal;
-        let msg = if c.paths.len() == 1 {
+        let bm_node = c.bookmark.as_deref().and_then(|at| crate::bookmarks::get(self.bm_tree(), at)).cloned();
+        let msg = if let Some(node) = &bm_node {
+            match node {
+                crate::bookmarks::Bm::Path(b) => trf("confirm.bookmark_one", &[("name", &fsutil::display_name(b))]),
+                crate::bookmarks::Bm::Folder { name, items, .. } => {
+                    trf("confirm.bookmark_folder", &[("name", name), ("count", &crate::bookmarks::flatten(items).len())])
+                }
+            }
+        } else if c.paths.len() == 1 {
             let name = fsutil::display_name(&c.paths[0]);
             trf(if c.permanent { "confirm.delete_one" } else { "confirm.trash_one" }, &[("name", &name)])
         } else {
@@ -2113,7 +2121,11 @@ impl App {
         }
         if let Some(ok) = result {
             let c = self.confirm.take().unwrap();
-            if ok {
+            if let Some(at) = c.bookmark {
+                if ok {
+                    self.bookmark_op(crate::app::BmOp::Remove(at));
+                }
+            } else if ok {
                 self.start_job(if c.permanent { OpKind::Delete } else { OpKind::Trash }, c.paths, None);
             }
         }

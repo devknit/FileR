@@ -133,6 +133,8 @@ t("confirm.trash_many", "Move {count} items to the Recycle Bin?", "{count} 個�
 t("confirm.delete_one", 'Permanently delete "{name}"?', "「{name}」を完全に削除しますか?")
 t("confirm.delete_many", "Permanently delete {count} items?", "{count} 個の項目を完全に削除しますか?")
 t("confirm.irreversible", "This cannot be undone.", "この操作は元に戻せません。")
+t("confirm.bookmark_one", 'Remove the bookmark "{name}"? (The folder itself is not deleted.)', "ブックマーク「{name}」を削除しますか?（フォルダー自体は削除されません）")
+t("confirm.bookmark_folder", 'Delete the bookmark folder "{name}" and the {count} bookmarks in it? (Folders on disk are not deleted.)', "ブックマークのフォルダー「{name}」と、中のブックマーク {count} 件を削除しますか?（実際のフォルダーは削除されません）")
 t("common.ok", "OK", "OK")
 t("common.cancel", "Cancel", "キャンセル")
 t("error.name_empty", "Please enter a name", "名前を入力してください")
