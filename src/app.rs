@@ -73,7 +73,8 @@ pub enum Popup {
         st: PaletteState,
         token: u64,
         items: Vec<crate::shell::MenuItem>,
-        stack: Vec<usize>,
+        /// Submenus expanded in place (paths of item indices).
+        stack: Vec<Vec<usize>>,
         paths: Vec<PathBuf>,
         anchor: Pos2,
         icons: HashMap<Vec<usize>, egui::TextureHandle>,
@@ -170,6 +171,8 @@ pub struct App {
     applied: (String, f32, bool),
     /// Round corners, animations, tooltips as last applied to the style.
     applied_misc: Option<(bool, bool, bool)>,
+    /// Window corner rounding as last applied (needs the window handle).
+    applied_corners: Option<bool>,
     last_paths: HashMap<u64, PathBuf>,
 }
 
@@ -284,6 +287,7 @@ impl App {
             last_paste: Instant::now(),
             applied: (lang, font, dark),
             applied_misc: None,
+            applied_corners: None,
             last_paths: HashMap::new(),
         }
     }
@@ -433,6 +437,10 @@ impl App {
             self.applied_misc = None;
         }
         let misc = (self.opts.round_corners, self.opts.animations, self.opts.show_tooltips);
+        if self.hwnd != 0 && self.applied_corners != Some(misc.0) {
+            self.applied_corners = Some(misc.0);
+            platform::set_window_corners(self.hwnd, misc.0);
+        }
         if self.applied_misc != Some(misc) {
             self.applied_misc = Some(misc);
             widgets::set_round(misc.0);

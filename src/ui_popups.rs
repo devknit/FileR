@@ -1018,39 +1018,61 @@ impl App {
         mut st: palette::PaletteState,
         token: u64,
         items: Vec<MenuItem>,
-        mut stack: Vec<usize>,
+        mut stack: Vec<Vec<usize>>,
         paths: Vec<PathBuf>,
         anchor: Pos2,
         icons: std::collections::HashMap<Vec<usize>, egui::TextureHandle>,
     ) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let mut level: &Vec<MenuItem> = &items;
-        let mut crumbs = Vec::new();
-        for &i in &stack {
-            if let Some(it) = level.get(i) {
-                crumbs.push(it.text.clone());
-                level = &it.submenu;
-            }
-        }
         let mut rows = Vec::new();
         let mut targets: Vec<(Vec<usize>, bool)> = Vec::new();
         let icon_of = |path: &Vec<usize>| icons.get(path).map(|t| RowIcon::Tex(t.id())).unwrap_or(RowIcon::None);
         if q.is_empty() {
-            for (i, it) in level.iter().enumerate() {
-                let mut p = stack.clone();
-                p.push(i);
-                rows.push(PRow {
-                    separator: it.separator,
-                    title: it.text.clone(),
-                    enabled: it.enabled,
-                    submenu: !it.submenu.is_empty(),
-                    icon: icon_of(&p),
-                    right: verb_keys(&it.verb),
-                    action: (!it.separator && verb_cmd(&it.verb).is_none()).then_some(glyph::BLOCKED),
-                    ..Default::default()
-                });
-                targets.push((p, !it.submenu.is_empty()));
+            // As in File Pilot, a submenu opens in place under its item,
+            // indented one step per level; the parent menu stays.
+            #[allow(clippy::too_many_arguments)]
+            fn tree(
+                items: &[MenuItem],
+                path: &mut Vec<usize>,
+                depth: usize,
+                expanded: &[Vec<usize>],
+                icon_of: &dyn Fn(&Vec<usize>) -> RowIcon,
+                rows: &mut Vec<PRow>,
+                targets: &mut Vec<(Vec<usize>, bool)>,
+            ) {
+                for (i, it) in items.iter().enumerate() {
+                    path.push(i);
+                    let sub = !it.submenu.is_empty();
+                    let open = sub && expanded.contains(path);
+                    rows.push(PRow {
+                        separator: it.separator,
+                        title: it.text.clone(),
+                        enabled: it.enabled,
+                        submenu: sub,
+                        expanded: open,
+                        indent: depth as f32 * 24.0,
+                        icon: icon_of(path),
+                        right: verb_keys(&it.verb),
+                        action: (!it.separator && verb_cmd(&it.verb).is_none()).then_some(glyph::BLOCKED),
+                        ..Default::default()
+                    });
+                    targets.push((path.clone(), sub));
+                    if open {
+                        // A top-level group is set off by separators.
+                        if depth == 0 {
+                            rows.push(PRow { separator: true, ..Default::default() });
+                            targets.push((Vec::new(), false));
+                        }
+                        tree(&it.submenu, path, depth + 1, expanded, icon_of, rows, targets);
+                        if depth == 0 && !items.get(i + 1).is_some_and(|n| n.separator) {
+                            rows.push(PRow { separator: true, ..Default::default() });
+                            targets.push((Vec::new(), false));
+                        }
+                    }
+                    path.pop();
+                }
             }
+            tree(&items, &mut Vec::new(), 0, &stack, &icon_of, &mut rows, &mut targets);
         } else {
             fn walk(items: &[MenuItem], path: &mut Vec<usize>, parent: &str, q: &str, rows: &mut Vec<PRow>, targets: &mut Vec<(Vec<usize>, bool)>) {
                 for (i, it) in items.iter().enumerate() {
@@ -1085,9 +1107,6 @@ impl App {
         let mut spec = self.spec("context", tr("palette.context"), Vec::new(), true);
         spec.width = 250.0;
         spec.anchor = Some(anchor);
-        if !crumbs.is_empty() {
-            spec.title = Some(crumbs.join(" › "));
-        }
         let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
         let mut invoke: Option<Vec<usize>> = None;
         if let PEvent::Action(i) = ev {
@@ -1106,17 +1125,44 @@ impl App {
         }
         match ev {
             PEvent::Close => return None,
-            PEvent::Back | PEvent::Left(_) => {
+            PEvent::Back => {
                 stack.pop();
-                st.sel = 0;
+            }
+            PEvent::Left(i) => {
+                // Collapse the submenu, or the one the item is in.
+                if let Some((path, _)) = targets.get(i).cloned() {
+                    if let Some(pos) = stack.iter().position(|p| *p == path) {
+                        stack.remove(pos);
+                    } else if path.len() > 1 {
+                        let parent = path[..path.len() - 1].to_vec();
+                        stack.retain(|p| !p.starts_with(&parent));
+                        if let Some(row) = targets.iter().position(|(p, _)| *p == parent) {
+                            st.sel = row;
+                        }
+                    }
+                }
             }
             PEvent::Activate(i) | PEvent::Right(i) | PEvent::Tab(i) => {
                 if let Some((path, sub)) = targets.get(i).cloned() {
                     if sub {
-                        stack = path;
-                        st.sel = 0;
-                        st.query.clear();
-                    } else if !matches!(ev, PEvent::Right(_)) {
+                        if st.query.trim().is_empty() {
+                            // Toggle in place (Right only opens).
+                            if !stack.contains(&path) {
+                                stack.push(path);
+                            } else if !matches!(ev, PEvent::Right(_)) {
+                                stack.retain(|p| !p.starts_with(&path));
+                            }
+                        } else {
+                            // From search results: open it in the full menu.
+                            for n in 1..=path.len() {
+                                let p = path[..n].to_vec();
+                                if !stack.contains(&p) {
+                                    stack.push(p);
+                                }
+                            }
+                            st.query.clear();
+                        }
+                    } else if !matches!(ev, PEvent::Right(_)) && !path.is_empty() {
                         invoke = Some(path);
                     }
                 }

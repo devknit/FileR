@@ -42,6 +42,21 @@ fn from_wide_buf(buf: &[u16]) -> String {
 }
 
 /// Process-wide setup: suppress "insert a disk" system dialogs when probing drives.
+/// Rounds the window's corners as Windows 11 does for framed windows (a
+/// window without the standard frame is left square unless asked).
+/// Without effect on Windows 10.
+pub fn set_window_corners(hwnd: isize, round: bool) {
+    #[link(name = "dwmapi")]
+    unsafe extern "system" {
+        fn DwmSetWindowAttribute(hwnd: isize, attr: u32, value: *const u32, size: u32) -> i32;
+    }
+    const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+    let pref: u32 = if round { 2 } else { 1 }; // DWMWCP_ROUND / DWMWCP_DONOTROUND
+    unsafe {
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &pref, 4);
+    }
+}
+
 pub fn init_process() {
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);

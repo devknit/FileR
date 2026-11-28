@@ -330,7 +330,8 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                                 }
                                 let selected = i == st.sel;
                                 if just_opened && i == 0 {
-                                    ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                                    // No animation: a new palette simply starts at the top.
+                                    ui.scroll_to_rect_animation(rect, Some(egui::Align::TOP), egui::style::ScrollAnimation::none());
                                 } else if selected && st.scroll_to && !just_opened {
                                     ui.scroll_to_rect(rect, None);
                                 }
@@ -537,7 +538,7 @@ fn paint_row(
         }
     }
     if r.submenu || r.header {
-        let g = if r.header && r.expanded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT };
+        let g = if r.expanded { glyph::CHEVRON_DOWN } else { glyph::CHEVRON_RIGHT };
         paint_glyph(ui, Pos2::new(rect.right() - 14.0, rect.center().y), g, 11.0, text_color);
         right = right.min(rect.right() - 28.0);
     }
