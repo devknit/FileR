@@ -25,7 +25,6 @@ pub enum FolderOrder {
 }
 
 impl FolderOrder {
-    pub const ALL: [FolderOrder; 3] = [FolderOrder::FoldersFirst, FolderOrder::FilesFirst, FolderOrder::Mixed];
 
     pub fn label_key(self) -> &'static str {
         match self {
@@ -76,6 +75,17 @@ pub enum TabZone {
 /// Drag-and-drop payload: the dragged paths.
 #[derive(Clone, Debug)]
 pub struct DragPaths(pub Vec<PathBuf>);
+
+/// Takes dropped paths if (and only if) the payload being released is a
+/// `DragPaths`. egui's `dnd_release_payload::<T>()` removes *any* payload
+/// before checking its type, which would silently swallow a dragged tab.
+pub fn take_dropped_paths(resp: &egui::Response) -> Option<std::sync::Arc<DragPaths>> {
+    if egui::DragAndDrop::has_payload_of_type::<DragPaths>(&resp.ctx) {
+        resp.dnd_release_payload::<DragPaths>()
+    } else {
+        None
+    }
+}
 
 /// One visible row.
 #[derive(Clone, Debug)]
@@ -144,6 +154,9 @@ pub struct Tab {
     pub sort: SortKey,
     pub ascending: bool,
     pub folder_order: FolderOrder,
+    /// Folders / files taken out of the listing from the bottom bar.
+    pub hide_dirs: bool,
+    pub hide_files: bool,
     pub filter: String,
     pub hidden_types: HashSet<String>,
     pub view: ViewMode,
@@ -184,6 +197,8 @@ impl Tab {
             sort: SortKey::Name,
             ascending: true,
             folder_order: FolderOrder::FoldersFirst,
+            hide_dirs: false,
+            hide_files: false,
             filter: String::new(),
             hidden_types: HashSet::new(),
             view,
@@ -357,14 +372,34 @@ impl Tab {
     /// Sets the content zoom; outside the tree view the zoom also picks the
     /// view (details, list, icons), so the slider changes it seamlessly.
     pub fn set_zoom(&mut self, zoom: u32) {
-        self.zoom = zoom.min(100);
-        if self.view != ViewMode::Tree {
-            let v = ViewMode::for_zoom(self.zoom);
-            if v != self.view {
-                self.view = v;
-                self.dirty = true;
-            }
+        self.zoom = ViewMode::snap_zoom(zoom);
+        let v = ViewMode::for_zoom(self.zoom);
+        if v != self.view {
+            self.view = v;
+            self.dirty = true;
         }
+    }
+
+    /// One zoom step (10% below 30%, 5% above), as Ctrl + wheel does.
+    pub fn zoom_step(&mut self, up: bool) {
+        let z = self.zoom;
+        let next = match (up, z) {
+            (true, z) if z < 30 => z + 10,
+            (true, z) => z + 5,
+            (false, z) if z <= 30 => z.saturating_sub(10),
+            (false, z) => z - 5,
+        };
+        self.set_zoom(next);
+    }
+
+    pub fn toggle_hide_dirs(&mut self) {
+        self.hide_dirs = !self.hide_dirs;
+        self.dirty = true;
+    }
+
+    pub fn toggle_hide_files(&mut self) {
+        self.hide_files = !self.hide_files;
+        self.dirty = true;
     }
 
     pub fn set_folder_order(&mut self, order: FolderOrder) {
@@ -536,6 +571,8 @@ impl Tab {
         (opts.show_hidden || !e.hidden)
             && (opts.show_system || !(e.system && e.hidden))
             && (e.is_dir || !self.hidden_types.contains(&e.ext))
+            && !(e.is_dir && self.hide_dirs)
+            && !(!e.is_dir && self.hide_files)
     }
 
     fn sorted(&self, mut list: Vec<Entry>, opts: &ListOptions) -> Vec<Entry> {
@@ -568,11 +605,17 @@ impl Tab {
         if let Some(w) = &self.walk {
             source.extend(w.results.lock().unwrap().iter().cloned());
         }
+        // Totals count everything in the folder (hidden items included);
+        // the shown counts are what the listing actually displays.
+        let dirs_total = source.iter().filter(|e| e.is_dir).count();
+        let files_total = source.len() - dirs_total;
         let list = self.sorted(source, opts);
         let mut rows = Vec::with_capacity(list.len());
         let mut counts = Counts::default();
         let tree = self.view == ViewMode::Tree;
         self.push_rows(&list, 0, &query, tree, opts, &mut rows, &mut counts);
+        counts.dirs_total = dirs_total;
+        counts.files_total = files_total;
         self.rows = rows;
         self.counts = counts;
         self.dirty = false;

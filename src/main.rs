@@ -13,7 +13,54 @@ mod palette;
 mod platform;
 mod settings;
 mod shell;
+mod shell_menu;
 mod tab;
+#[cfg(test)]
+mod ui_tests;
+/// Shell extensions are not safe to load from several test threads at once.
+#[cfg(test)]
+pub static SHELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub fn crash_reporter() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn AddVectoredExceptionHandler(first: u32, handler: Option<unsafe extern "system" fn(*mut *mut u32) -> i32>) -> *mut u8;
+        fn GetModuleHandleExW(flags: u32, addr: *const u8, out: *mut isize) -> i32;
+        fn GetModuleFileNameW(m: isize, buf: *mut u16, n: u32) -> u32;
+        fn RtlCaptureStackBackTrace(skip: u32, n: u32, out: *mut *const u8, hash: *mut u32) -> u16;
+    }
+    fn module_of(addr: *const u8) -> String {
+        let mut h = 0isize;
+        let mut buf = [0u16; 260];
+        unsafe {
+            if GetModuleHandleExW(4 | 2, addr, &mut h) == 0 {
+                return "?".into();
+            }
+            let n = GetModuleFileNameW(h, buf.as_mut_ptr(), 260);
+            String::from_utf16_lossy(&buf[..n as usize])
+        }
+    }
+    unsafe extern "system" fn handler(info: *mut *mut u32) -> i32 {
+        let code = unsafe { **info };
+        if code as u32 == 0xC0000005 {
+            let rec = unsafe { *info } as *const u8;
+            let at = unsafe { *(rec.add(16) as *const *const u8) };
+            eprintln!("AV MODULE {} at {:?}", module_of(at), at);
+            let mut frames = [std::ptr::null::<u8>(); 32];
+            let n = unsafe { RtlCaptureStackBackTrace(0, 32, frames.as_mut_ptr(), std::ptr::null_mut()) };
+            for f in &frames[..n as usize] {
+                eprintln!("AV FRAME {} {:?}", module_of(*f), f);
+            }
+            eprintln!("ACCESS VIOLATION on {:?}
+{}", std::thread::current().name(), std::backtrace::Backtrace::force_capture());
+        }
+        0
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        AddVectoredExceptionHandler(1, Some(handler));
+    });
+}
 mod textload;
 mod theme;
 mod ui_chrome;

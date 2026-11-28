@@ -38,6 +38,19 @@ fn wide(s: &OsStr) -> Vec<u16> {
     s.encode_wide().chain(Some(0)).collect()
 }
 
+/// Dispatches pending window messages of the calling thread (shell
+/// extensions living on an STA thread rely on it).
+pub fn pump_messages() {
+    use windows::Win32::UI::WindowsAndMessaging::{DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE};
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
 /// Initializes COM for the calling thread (single-threaded apartment).
 pub fn com_init() {
     unsafe {
@@ -263,7 +276,7 @@ pub struct MenuItem {
     pub icon: Option<std::sync::Arc<Image>>,
 }
 
-/// A live shell context menu. Must be used and dropped on the UI thread.
+/// A live shell context menu. Must be used and dropped on the thread that made it.
 pub struct ShellMenu {
     cm: IContextMenu,
     hmenu: HMENU,
@@ -309,13 +322,6 @@ fn clean_text(s: &str) -> String {
             continue;
         }
         out.push(c);
-    }
-    // Drop "(&X)" style accelerators that became "(X)".
-    if let Some(start) = out.rfind('(') {
-        let tail = &out[start..];
-        if tail.len() <= 4 && tail.ends_with(')') && tail.chars().nth(1).is_some_and(|c| c.is_ascii_alphanumeric()) {
-            out.truncate(start);
-        }
     }
     out.trim().to_string()
 }
@@ -496,22 +502,25 @@ mod tests {
 
     #[test]
     fn overlay_handlers_load() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         com_init();
         let o = Overlays::load();
         // Every Windows install registers a few (EnhancedStorageShell, Offline Files, ...).
         assert!(o.count() > 0);
         assert_eq!(o.index_for("C:\\Windows\\no-such-file.xyz"), 0);
+        std::mem::forget(o);
     }
 
     #[test]
-    fn accelerators_are_removed() {
+    fn accelerator_markers_are_removed() {
         assert_eq!(clean_text("&Open"), "Open");
-        assert_eq!(clean_text("開く(&O)"), "開く");
+        assert_eq!(clean_text("開く(&O)"), "開く(O)");
         assert_eq!(clean_text("Cut && paste\tCtrl+X"), "Cut & paste");
     }
 
     #[test]
     fn context_menu_for_a_file_and_a_folder_background() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         com_init();
         let dir = std::env::temp_dir().join(format!("filer_menu_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -530,6 +539,7 @@ mod tests {
 
     #[test]
     fn icons_for_files_and_virtual_folders() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         com_init();
         let exe = std::env::current_exe().unwrap();
         let img = item_image(&exe.to_string_lossy(), 32, false, false).expect("exe icon");

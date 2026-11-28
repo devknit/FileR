@@ -99,7 +99,6 @@ pub mod glyph {
     pub const PAGE: char = '\u{E7C3}';
     pub const LIST: char = '\u{E8FD}';
     pub const TREE: char = '\u{E8A9}';
-    pub const GRID: char = '\u{F0E2}';
     pub const ACCEPT: char = '\u{E8FB}';
     pub const RETURN: char = '\u{E751}';
     pub const SUBFOLDERS: char = '\u{E8F1}';
@@ -247,6 +246,9 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool, font_pt: f32) {
     v.widgets.inactive.weak_bg_fill = p.chrome;
     v.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
     v.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+    v.widgets.inactive.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.hovered.corner_radius = egui::CornerRadius::same(6);
+    v.widgets.active.corner_radius = egui::CornerRadius::same(6);
     v.widgets.hovered.bg_fill = p.hover;
     v.widgets.hovered.weak_bg_fill = p.hover;
     v.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, p.text);
@@ -256,6 +258,23 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool, font_pt: f32) {
     v.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, p.on_accent());
     v.text_cursor.stroke = egui::Stroke::new(1.5_f32, p.text);
     style.visuals = v;
+    // Scroll bars: no track, a 12 px pill-shaped thumb in the control color.
+    style.spacing.scroll = egui::style::ScrollStyle {
+        floating: true,
+        bar_width: 12.0,
+        floating_width: 12.0,
+        floating_allocated_width: 0.0,
+        handle_min_length: 22.0,
+        bar_inner_margin: 2.0,
+        bar_outer_margin: 0.0,
+        foreground_color: false,
+        dormant_background_opacity: 0.0,
+        active_background_opacity: 0.0,
+        interact_background_opacity: 0.0,
+        dormant_handle_opacity: 1.0,
+        active_handle_opacity: 1.0,
+        interact_handle_opacity: 1.0,
+    };
     style.spacing.item_spacing = egui::vec2(6.0, 2.0);
     style.spacing.button_padding = egui::vec2(6.0, 3.0);
     style.spacing.interact_size.y = (px + 10.0).round();

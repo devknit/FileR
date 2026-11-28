@@ -209,7 +209,12 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     let font = FontId::proportional(12.0);
     let small = FontId::proportional(11.0);
     let screen = ctx.screen_rect();
-    let max_list_h = (screen.bottom() - pos.y - 110.0).clamp(120.0, 430.0);
+    // Context menus may run down to the bottom of the window.
+    let max_list_h = if spec.anchor.is_some() {
+        (screen.bottom() - pos.y - 60.0).max(120.0)
+    } else {
+        (screen.bottom() - pos.y - 110.0).clamp(120.0, 430.0)
+    };
 
     let area = egui::Area::new(egui::Id::new(("palette", spec.id)))
         .order(egui::Order::Foreground)

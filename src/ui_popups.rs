@@ -192,7 +192,14 @@ impl App {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
             Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
             Popup::Options { st } => self.options_palette(ctx, st),
-            Popup::Context { st, menu, stack, paths, anchor, icons } => self.context_palette(ctx, st, menu, stack, paths, anchor, icons),
+            Popup::Context { st, token, items, stack, paths, anchor, icons } => {
+                let next = self.context_palette(ctx, st, token, items, stack, paths, anchor, icons);
+                if next.is_none() {
+                    // Closed without running anything: release the shell menu.
+                    self.menus.close(token);
+                }
+                next
+            }
             other => self.dropdown_popup(ctx, other),
         };
         if self.popup.is_none() {
@@ -575,14 +582,15 @@ impl App {
         &mut self,
         ctx: &Context,
         mut st: palette::PaletteState,
-        menu: crate::shell::ShellMenu,
+        token: u64,
+        items: Vec<MenuItem>,
         mut stack: Vec<usize>,
         paths: Vec<PathBuf>,
         anchor: Pos2,
         icons: std::collections::HashMap<Vec<usize>, egui::TextureHandle>,
     ) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let mut level: &Vec<MenuItem> = &menu.items;
+        let mut level: &Vec<MenuItem> = &items;
         let mut crumbs = Vec::new();
         for &i in &stack {
             if let Some(it) = level.get(i) {
@@ -603,6 +611,7 @@ impl App {
                     enabled: it.enabled,
                     submenu: !it.submenu.is_empty(),
                     icon: icon_of(&p),
+                    right: verb_keys(&it.verb),
                     ..Default::default()
                 });
                 targets.push((p, !it.submenu.is_empty()));
@@ -631,19 +640,14 @@ impl App {
                     path.pop();
                 }
             }
-            walk(&menu.items, &mut Vec::new(), "", &q, &mut rows, &mut targets);
+            walk(&items, &mut Vec::new(), "", &q, &mut rows, &mut targets);
             for (r, (p, _)) in rows.iter_mut().zip(&targets) {
                 r.icon = icon_of(p);
             }
         }
-        // A compact menu at the pointer, as wide as its longest item.
-        let font = FontId::proportional(12.0);
-        let longest = rows
-            .iter()
-            .map(|r| ctx.fonts(|f| f.layout_no_wrap(r.title.clone(), font.clone(), Color32::WHITE).size().x) + if r.trail.is_some() { 90.0 } else { 0.0 })
-            .fold(0.0, f32::max);
+        // File Pilot: a fixed-width menu at the pointer's x, below the title bar.
         let mut spec = self.spec("context", tr("palette.context"), Vec::new(), true);
-        spec.width = (longest + 80.0).clamp(260.0, 460.0);
+        spec.width = 250.0;
         spec.anchor = Some(anchor);
         if !crumbs.is_empty() {
             spec.title = Some(crumbs.join(" › "));
@@ -670,7 +674,7 @@ impl App {
             _ => {}
         }
         if let Some(path) = invoke {
-            let mut level: &Vec<MenuItem> = &menu.items;
+            let mut level: &Vec<MenuItem> = &items;
             let mut item: Option<&MenuItem> = None;
             for i in path {
                 item = level.get(i);
@@ -680,20 +684,16 @@ impl App {
             }
             if let Some(it) = item {
                 if !it.enabled {
-                    return Some(Popup::Context { st, menu, stack, paths, anchor, icons });
+                    return Some(Popup::Context { st, token, items, stack, paths, anchor, icons });
                 }
-                match it.verb.as_str() {
-                    "rename" => self.exec(Cmd::Rename),
-                    "copy" => self.exec(Cmd::Copy),
-                    "cut" => self.exec(Cmd::Cut),
-                    "paste" => self.exec(Cmd::Paste),
-                    "delete" => self.exec(Cmd::Delete),
-                    "properties" => self.exec(Cmd::Properties),
-                    _ => {
-                        if let Err(e) = menu.invoke(self.hwnd, it.id) {
-                            self.toast(e.message().to_string(), true);
-                        }
+                // The menu closes right away; the shell runs the command on
+                // its own thread so a slow extension cannot freeze the UI.
+                match verb_cmd(&it.verb) {
+                    Some(cmd) => {
+                        self.menus.close(token);
+                        self.exec(cmd);
                     }
+                    None => self.menus.invoke(token, self.hwnd, it.id),
                 }
             }
             for p in &mut self.panels {
@@ -701,7 +701,7 @@ impl App {
             }
             return None;
         }
-        Some(Popup::Context { st, menu, stack, paths, anchor, icons })
+        Some(Popup::Context { st, token, items, stack, paths, anchor, icons })
     }
 
     // ------------------------------------------------------------ dropdowns
@@ -1044,53 +1044,9 @@ impl App {
                     DResult::None => Some(Popup::PanelMenu { panel, pos, sel }),
                 }
             }
-            Popup::ViewMenu { panel, pos, mut sel } => {
-                let current = self.panel(panel).map(|p| p.tab().view).unwrap_or(ViewMode::Details);
-                let views = [
-                    (ViewMode::Details, Cmd::ViewDetails),
-                    (ViewMode::Tree, Cmd::ViewTree),
-                    (ViewMode::List, Cmd::ViewList),
-                    (ViewMode::MediumIcons, Cmd::ViewMediumIcons),
-                    (ViewMode::LargeIcons, Cmd::ViewLargeIcons),
-                    (ViewMode::XlIcons, Cmd::ViewXlIcons),
-                ];
-                let mut items: Vec<DItem> = views.iter().map(|(v, c)| DItem::cmd(*c).check(*v == current)).collect();
-                items.push(DItem::sep());
-                items.push(DItem::cmd(Cmd::ZoomIn));
-                items.push(DItem::cmd(Cmd::ZoomOut));
-                let y = pos.y - (items.len() as f32 * (self.font_px() + 14.0)) - 20.0;
-                match self.dropdown(ctx, "viewmenu", Pos2::new(pos.x, y), &mut sel, &items) {
-                    DResult::Close => None,
-                    DResult::Chose(i) => {
-                        self.active_panel = panel;
-                        let c = if i < views.len() { views[i].1 } else if i == views.len() + 1 { Cmd::ZoomIn } else { Cmd::ZoomOut };
-                        self.exec(c);
-                        if i > views.len() { Some(Popup::ViewMenu { panel, pos, sel }) } else { None }
-                    }
-                    DResult::None => Some(Popup::ViewMenu { panel, pos, sel }),
-                }
-            }
-            Popup::FolderOrder { panel, pos, mut sel } => {
-                let current = self.panel(panel).map(|p| p.tab().folder_order);
-                let items: Vec<DItem> = crate::tab::FolderOrder::ALL
-                    .iter()
-                    .map(|o| DItem::new(tr(o.label_key())).check(Some(*o) == current))
-                    .collect();
-                let y = pos.y - items.len() as f32 * (self.font_px() + 14.0) - 18.0;
-                match self.dropdown(ctx, "folderorder", Pos2::new(pos.x, y), &mut sel, &items) {
-                    DResult::Close => None,
-                    DResult::Chose(i) => {
-                        if let Some(p) = self.panel_mut(panel) {
-                            p.tab_mut().set_folder_order(crate::tab::FolderOrder::ALL[i]);
-                        }
-                        None
-                    }
-                    DResult::None => Some(Popup::FolderOrder { panel, pos, sel }),
-                }
-            }
-            Popup::Zoom { panel, pos } => {
-                if self.zoom_slider(ctx, panel, pos) {
-                    Some(Popup::Zoom { panel, pos })
+            Popup::ViewMenu { panel, pos, sel } => {
+                if self.view_popup(ctx, panel, pos) {
+                    Some(Popup::ViewMenu { panel, pos, sel })
                 } else {
                     None
                 }
@@ -1099,30 +1055,36 @@ impl App {
         }
     }
 
-    /// Slider that runs seamlessly from details to extra large icons.
-    /// Returns false when the popup should close.
-    fn zoom_slider(&mut self, ctx: &Context, panel: u64, anchor: Pos2) -> bool {
+    /// File Pilot's view popup: the views stacked at their zoom position
+    /// (extra large icons on top, details at the bottom) with a vertical zoom
+    /// slider on the right. `anchor` is the top-right corner of the button.
+    /// Returns false when it should close.
+    fn view_popup(&mut self, ctx: &Context, panel: u64, anchor: Pos2) -> bool {
         let p = self.pal;
         let round = self.opts.round_corners;
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape) || i.consume_key(Modifiers::NONE, Key::Enter)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             return false;
         }
-        let Some((zoom, view)) = self.panel(panel).map(|pn| (pn.tab().zoom, pn.tab().view)) else {
+        let Some((zoom, current)) = self.panel(panel).map(|pn| (pn.tab().zoom, pn.tab().view)) else {
             return false;
         };
-        let step = if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-            5
-        } else if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft)) {
-            -5
-        } else {
-            0
-        };
-        let mut new_zoom: Option<u32> = (step != 0).then(|| (zoom as i32 + step).clamp(0, 100) as u32);
-        let width = 340.0;
-        let height = 74.0;
-        let pos = Pos2::new((anchor.x - width).max(4.0), anchor.y - height - 8.0);
-        let font = FontId::proportional(self.font_px() * 0.92);
-        let area = egui::Area::new(egui::Id::new("zoom_slider"))
+        let font = FontId::proportional(self.font_px());
+        let row_h = (self.font_px() + 8.0).round();
+        let range = 10.0 * row_h; // 100% of the slider
+        let width = 190.0;
+        let height = range + row_h + 20.0;
+        let pos = Pos2::new(anchor.x - width, anchor.y - height - 6.0);
+        let views = [
+            ViewMode::XlIcons,
+            ViewMode::LargeIcons,
+            ViewMode::MediumIcons,
+            ViewMode::List,
+            ViewMode::Tree,
+            ViewMode::Details,
+        ];
+        let mut set_zoom: Option<u32> = None;
+        let mut set_view: Option<ViewMode> = None;
+        let area = egui::Area::new(egui::Id::new("view_popup"))
             .order(egui::Order::Foreground)
             .fixed_pos(pos)
             .show(ctx, |ui| {
@@ -1131,45 +1093,86 @@ impl App {
                     .stroke(Stroke::new(1.0_f32, p.border))
                     .corner_radius(widgets::radius(round, 8))
                     .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(12.0)
+                    .inner_margin(10.0)
                     .show(ui, |ui| {
-                        let (r, resp) = ui.allocate_exact_size(Vec2::new(width - 24.0, height - 24.0), Sense::click_and_drag());
-                        let track = Rect::from_min_max(Pos2::new(r.left() + 8.0, r.top() + 10.0), Pos2::new(r.right() - 8.0, r.top() + 14.0));
-                        ui.painter().rect_filled(track, egui::CornerRadius::same(2), p.control);
-                        let fx = track.left() + track.width() * zoom as f32 / 100.0;
-                        ui.painter().rect_filled(Rect::from_min_max(track.min, Pos2::new(fx, track.bottom())), egui::CornerRadius::same(2), p.accent);
-                        ui.painter().circle_filled(Pos2::new(fx, track.center().y), 8.0, p.accent);
-                        let labels = [
-                            (0u32, ViewMode::Details),
-                            (20, ViewMode::List),
-                            (40, ViewMode::MediumIcons),
-                            (60, ViewMode::LargeIcons),
-                            (80, ViewMode::XlIcons),
-                        ];
-                        for (z, v) in labels {
-                            let x = track.left() + track.width() * z as f32 / 100.0;
-                            ui.painter().vline(x, (track.bottom() + 3.0)..=(track.bottom() + 8.0), Stroke::new(1.0_f32, p.text_dim));
-                            let color = if v == view { p.text } else { p.text_dim };
-                            ui.painter().text(Pos2::new(x, track.bottom() + 12.0), Align2::LEFT_TOP, tr(v.label_key()), font.clone(), color);
-                        }
-                        if resp.dragged() || resp.clicked() {
-                            if let Some(pt) = resp.interact_pointer_pos() {
-                                let f = ((pt.x - track.left()) / track.width()).clamp(0.0, 1.0);
-                                new_zoom = Some((f * 100.0).round() as u32);
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(width - 20.0, height - 20.0), Sense::hover());
+                        let bottom = r.bottom() - row_h / 2.0;
+                        let y_of = |z: u32| bottom - range * z as f32 / 100.0;
+                        let list_r = r.right() - 30.0;
+                        for v in views {
+                            let cy = y_of(v.default_zoom());
+                            let item = Rect::from_min_max(Pos2::new(r.left(), cy - row_h / 2.0 + 1.0), Pos2::new(list_r, cy + row_h / 2.0 - 1.0));
+                            let resp = ui.interact(item, ui.id().with(("view", v.label_key())), Sense::click());
+                            if v == current {
+                                ui.painter().rect_filled(item, widgets::radius(round, 4), p.accent);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(item, widgets::radius(round, 4), p.accent.gamma_multiply(0.4));
+                            }
+                            ui.painter().hline(item.x_range(), item.bottom() + 1.0, Stroke::new(1.0_f32, p.border));
+                            let g = match v {
+                                ViewMode::Details => glyph::LIST,
+                                ViewMode::Tree => glyph::TREE,
+                                ViewMode::List => glyph::LIST,
+                                _ => glyph::IMAGE,
+                            };
+                            paint_glyph(ui, Pos2::new(item.left() + 14.0, cy), g, 13.0, p.text);
+                            ui.painter().text(Pos2::new(item.left() + 30.0, cy), Align2::LEFT_CENTER, tr(v.label_key()), font.clone(), p.text);
+                            let cmd = match v {
+                                ViewMode::Details => Cmd::ViewDetails,
+                                ViewMode::Tree => Cmd::ViewTree,
+                                ViewMode::List => Cmd::ViewList,
+                                ViewMode::MediumIcons => Cmd::ViewMediumIcons,
+                                ViewMode::LargeIcons => Cmd::ViewLargeIcons,
+                                ViewMode::XlIcons => Cmd::ViewXlIcons,
+                            };
+                            let info = commands::info(cmd);
+                            let tip = format!(
+                                "{} {}",
+                                trf("bottom.cmd", &[("name", &tr(&format!("cmd.{}", info.id)))]),
+                                info.keys.first().map(|k| commands::chip(k)).unwrap_or_default()
+                            );
+                            if resp.on_hover_text(tip).clicked() {
+                                set_view = Some(v);
                             }
                         }
-                        if let Some(delta) = resp.hover_pos().map(|_| ui.input(|i| i.raw_scroll_delta.y)).filter(|d| *d != 0.0) {
-                            new_zoom = Some((zoom as f32 + delta.signum() * 5.0).clamp(0.0, 100.0) as u32);
+                        // Vertical slider: drag the knob (the track itself does not jump).
+                        let track = Rect::from_min_max(Pos2::new(r.right() - 12.0, y_of(100)), Pos2::new(r.right() - 6.0, y_of(0)));
+                        ui.painter().rect_filled(track.expand2(Vec2::new(0.0, 3.0)), egui::CornerRadius::same(3), p.control);
+                        let knob = Pos2::new(track.center().x, y_of(zoom));
+                        let knob_rect = Rect::from_center_size(knob, Vec2::splat(18.0));
+                        let kresp = ui.interact(knob_rect, ui.id().with("view_knob"), Sense::drag());
+                        let knob_color = if kresp.hovered() || kresp.dragged() { Color32::from_gray(225) } else { p.accent };
+                        ui.painter().circle_filled(knob, 8.0, knob_color);
+                        ui.painter().circle_stroke(knob, 8.0, Stroke::new(1.0_f32, p.accent));
+                        if kresp.dragged() {
+                            if let Some(pt) = ctx.pointer_latest_pos() {
+                                let f = ((y_of(0) - pt.y) / range).clamp(0.0, 1.0);
+                                set_zoom = Some((f * 100.0).round() as u32);
+                            }
                         }
                     });
             });
-        if let Some(z) = new_zoom {
-            if let Some(pn) = self.panel_mut(panel) {
-                pn.tab_mut().set_zoom(z);
+        if let Some(pn) = self.panel_mut(panel) {
+            let t = pn.tab_mut();
+            if let Some(v) = set_view {
+                t.set_view(v);
+            }
+            if let Some(z) = set_zoom {
+                t.set_zoom(z);
             }
         }
-        let outside = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pt| !area.response.rect.contains(pt));
-        !outside
+        if set_view.is_some() {
+            return false;
+        }
+        // Close on a click outside, or when the pointer wanders well away
+        // from the popup and its button (File Pilot closes on leaving).
+        let popup_rect = area.response.rect;
+        let button = Rect::from_min_max(Pos2::new(anchor.x - 260.0, anchor.y), Pos2::new(anchor.x, anchor.y + 40.0));
+        let near = |pt: Pos2| popup_rect.expand(24.0).contains(pt) || button.expand(8.0).contains(pt);
+        let dragging = ctx.dragged_id().is_some();
+        let outside_click = ctx.input(|i| i.pointer.any_pressed()) && ctx.input(|i| i.pointer.interact_pos()).is_some_and(|pt| !popup_rect.contains(pt));
+        let wandered = !dragging && ctx.pointer_latest_pos().is_some_and(|pt| !near(pt));
+        !(outside_click || wandered)
     }
 
     // ------------------------------------------------------------ dialogs
@@ -1261,4 +1264,32 @@ fn compact(p: &Path) -> String {
         }
     }
     s
+}
+
+/// Shell verbs FileR runs itself (with its own undo, progress and dialogs).
+fn verb_cmd(verb: &str) -> Option<Cmd> {
+    match verb {
+        "rename" => Some(Cmd::Rename),
+        "copy" => Some(Cmd::Copy),
+        "cut" => Some(Cmd::Cut),
+        "paste" => Some(Cmd::Paste),
+        "delete" => Some(Cmd::Delete),
+        "properties" => Some(Cmd::Properties),
+        _ => None,
+    }
+}
+
+/// Key chips shown next to a shell menu item, as File Pilot does.
+fn verb_keys(verb: &str) -> RowRight {
+    match verb_cmd(verb) {
+        Some(cmd) => {
+            let keys: Vec<String> = commands::info(cmd).keys.iter().map(|k| commands::chip(k)).collect();
+            if keys.is_empty() {
+                RowRight::None
+            } else {
+                RowRight::Chips(keys)
+            }
+        }
+        None => RowRight::None,
+    }
 }

@@ -21,20 +21,31 @@ impl ViewMode {
             ViewMode::Details => 0,
             ViewMode::Tree => 10,
             ViewMode::List => 20,
-            ViewMode::MediumIcons => 40,
+            ViewMode::MediumIcons => 30,
             ViewMode::LargeIcons => 65,
-            ViewMode::XlIcons => 85,
+            ViewMode::XlIcons => 100,
         }
     }
 
-    /// The zoom slider runs seamlessly from details to extra large icons;
-    /// each view owns a range of it. The tree view keeps its own layout.
+    /// Snaps a zoom value: below 30% the slider stops at 0 / 10 / 20 / 30.
+    pub fn snap_zoom(zoom: u32) -> u32 {
+        let z = zoom.min(100);
+        if z < 30 {
+            ((z + 5) / 10) * 10
+        } else {
+            z
+        }
+    }
+
+    /// The zoom slider runs seamlessly through every view: 0 details,
+    /// 10 tree, 20 list, 30-64 medium, 65-99 large and 100 extra large icons.
     pub fn for_zoom(zoom: u32) -> ViewMode {
         match zoom {
-            0..=19 => ViewMode::Details,
-            20..=39 => ViewMode::List,
-            40..=59 => ViewMode::MediumIcons,
-            60..=79 => ViewMode::LargeIcons,
+            0..=4 => ViewMode::Details,
+            5..=14 => ViewMode::Tree,
+            15..=29 => ViewMode::List,
+            30..=64 => ViewMode::MediumIcons,
+            65..=99 => ViewMode::LargeIcons,
             _ => ViewMode::XlIcons,
         }
     }

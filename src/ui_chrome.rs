@@ -172,7 +172,7 @@ impl App {
                     self.acts.push(Act::ActivateTab(id, i));
                 }
             }
-            if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+            if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
                 self.acts.push(Act::Drop(payload.0.clone(), path.clone(), mods));
             }
             if active && is_active_panel {
@@ -517,7 +517,7 @@ impl App {
         if resp.middle_clicked() {
             self.acts.push(Act::NewTabAt(path.to_path_buf()));
         }
-        if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+        if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
             if !fsutil::is_this_pc(path) {
                 self.acts.push(Act::Drop(payload.0.clone(), path.to_path_buf(), mods));
             }

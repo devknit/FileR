@@ -42,12 +42,13 @@ impl Entry {
                 .map(|e| e.to_string_lossy().to_lowercase())
                 .unwrap_or_default()
         };
+        let hidden = attrs & ATTR_HIDDEN != 0 || name.starts_with('.');
         Entry {
             name,
             is_dir,
             size: if is_dir { 0 } else { md.len() },
             modified: md.modified().ok(),
-            hidden: attrs & ATTR_HIDDEN != 0,
+            hidden,
             system: attrs & ATTR_SYSTEM != 0,
             custom_icon: is_dir && attrs & (ATTR_READONLY | ATTR_SYSTEM | ATTR_REPARSE) != 0,
             ext,

@@ -245,7 +245,7 @@ impl App {
             if resp.clicked() {
                 self.acts.push(Act::Navigate(id, s.path.clone()));
             }
-            if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+            if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
                 let mods = ui.input(|i| i.modifiers);
                 self.acts.push(Act::Drop(payload.0.clone(), s.path.clone(), mods));
             }
@@ -282,7 +282,8 @@ impl App {
         let font_px = self.font_px();
         let view = self.panels[pi].tab().view;
         let zoom = self.panels[pi].tab().zoom;
-        let icon = zoom_px(zoom);
+        // Rows keep small icons; only the icon views scale with the zoom.
+        let icon = if view.is_icons() { zoom_px(zoom) } else { 16.0 };
         let row_h = self.row_h(if view.is_icons() { 16.0 } else { icon });
         let ppp = ui.ctx().pixels_per_point();
         let mods = ui.input(|i| i.modifiers);
@@ -291,9 +292,7 @@ impl App {
         // Ctrl + wheel zooms the content.
         let zoom_delta = ui.input(|i| i.zoom_delta());
         if zoom_delta != 1.0 && ui.rect_contains_pointer(area) {
-            let t = self.panels[pi].tab_mut();
-            let z = if zoom_delta > 1.0 { t.zoom + 5 } else { t.zoom.saturating_sub(5) };
-            t.set_zoom(z);
+            self.panels[pi].tab_mut().zoom_step(zoom_delta > 1.0);
         }
 
         let App { panels, icons, stats, acts, opts, cut_set, col_w, pal, .. } = self;
@@ -358,7 +357,7 @@ impl App {
         paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, p.text_dim);
         let (total, has_filter, subfolders, loading) = {
             let t = self.panels[pi].tab();
-            (t.counts.dirs_total + t.counts.files_total, !t.filter.is_empty(), t.subfolders, t.is_loading())
+            (t.counts.dirs + t.counts.files, !t.filter.is_empty(), t.subfolders, t.is_loading())
         };
         let buttons = if has_filter { 5 } else { 1 };
         let btn_w = 26.0;
@@ -420,11 +419,21 @@ impl App {
             self.acts.push(Act::Cmd(Cmd::ToggleSubfolders));
         }
 
-        // Right cluster: counts, folders-first, view, zoom
+        // Right cluster: folder / file counts (click to hide them), folder
+        // order, view and zoom -- laid out like File Pilot's.
         let t = self.panels[pi].tab();
         let c = t.counts;
-        let dirs = if has_filter { format!("{}/{}", c.dirs, c.dirs_total) } else { c.dirs_total.to_string() };
-        let files = if has_filter { format!("{}/{}", c.files, c.files_total) } else { c.files_total.to_string() };
+        let (hide_dirs, hide_files, order) = (t.hide_dirs, t.hide_files, t.folder_order);
+        let frac = |shown: usize, total: usize| {
+            if shown == total {
+                short_count(total)
+            } else {
+                format!("{}/{}", short_count(shown), short_count(total))
+            }
+        };
+        let dirs = frac(c.dirs, c.dirs_total);
+        let files = frac(c.files, c.files_total);
+        let any_hidden = c.dirs < c.dirs_total || c.files < c.files_total;
         let sel = t.selected.len();
         let view_label = tr(t.view.label_key());
         let zoom = t.zoom;
@@ -432,57 +441,89 @@ impl App {
             ViewMode::Details => glyph::LIST,
             ViewMode::Tree => glyph::TREE,
             ViewMode::List => glyph::LIST,
-            _ => glyph::GRID,
+            _ => glyph::IMAGE,
         };
         let galley = |s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), p.text).size().x;
         let sel_text = if sel > 1 { trf("status.selected", &[("count", &sel)]) } else { String::new() };
-        let cluster_w = 24.0 + galley(&dirs) + 30.0 + galley(&files) + 18.0 + 34.0 + 26.0 + galley(&view_label) + 16.0 + 50.0;
+        let dir_w = 26.0 + galley(&dirs) + 6.0;
+        let file_w = 26.0 + galley(&files) + 6.0;
+        let view_w = 26.0 + galley(&view_label) + 8.0;
+        let cluster_w = 6.0 + dir_w + 2.0 + file_w + 4.0 + 30.0 + 8.0 + view_w + 6.0 + 46.0;
         let cl = Rect::from_min_max(Pos2::new(inner.right() - cluster_w, inner.top()), inner.max);
         ui.painter().rect_filled(cl, widgets::radius(round, 6), p.chrome);
-        let mut x = cl.left() + 10.0;
         let cy = cl.center().y;
-        paint_glyph(ui, Pos2::new(x + 8.0, cy), glyph::FOLDER, 13.0, p.text);
-        x += 20.0;
-        ui.painter().text(Pos2::new(x, cy), Align2::LEFT_CENTER, &dirs, font.clone(), p.text);
-        x += galley(&dirs) + 12.0;
-        paint_glyph(ui, Pos2::new(x + 8.0, cy), glyph::PAGE, 13.0, p.text);
-        x += 20.0;
-        ui.painter().text(Pos2::new(x, cy), Align2::LEFT_CENTER, &files, font.clone(), p.text);
-        x += galley(&files) + 10.0;
-        let ff = Rect::from_min_size(Pos2::new(x, cl.top() + 1.0), Vec2::new(28.0, cl.height() - 2.0));
-        let ffr = ui.interact(ff, ui.id().with(("ff", id)), Sense::click());
-        let order = self.panels[pi].tab().folder_order;
-        paint_icon_button(ui, &p, ff, &ffr, glyph::FOLDER, true, false, round);
-        let mark = match order {
-            crate::tab::FolderOrder::FoldersFirst => glyph::UP,
-            crate::tab::FolderOrder::FilesFirst => '\u{E74B}',
-            crate::tab::FolderOrder::Mixed => glyph::SORT,
-        };
-        paint_glyph(ui, ff.right_bottom() + Vec2::new(-7.0, -8.0), mark, 8.0, p.accent);
-        if ffr.on_hover_text(tr(order.label_key())).clicked() {
-            self.acts.push(Act::Popup(Popup::FolderOrder { panel: id, pos: ff.left_top(), sel: 0 }));
+        let mut x = cl.left() + 6.0;
+
+        // Folder / file counts: toggles that take them out of the listing.
+        let counts = [
+            (dir_w, glyph::FOLDER, dirs.clone(), hide_dirs, Cmd::ToggleFolders, "bottom.folders_listed", "bottom.folders_hidden", "cmd.toggle_folders"),
+            (file_w, glyph::PAGE, files.clone(), hide_files, Cmd::ToggleFiles, "bottom.files_listed", "bottom.files_hidden", "cmd.toggle_files"),
+        ];
+        for (w, g, text, hidden, cmd, on_key, off_key, cmd_key) in counts {
+            let r = Rect::from_min_size(Pos2::new(x, cl.top() + 2.0), Vec2::new(w, cl.height() - 4.0));
+            let resp = ui.interact(r, ui.id().with(("count", id, g as u32)), Sense::click());
+            if hidden {
+                ui.painter().rect_filled(r, widgets::radius(round, 4), p.accent.gamma_multiply(0.35));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, widgets::radius(round, 4), p.hover);
+            }
+            let gc = Pos2::new(r.left() + 12.0, cy);
+            paint_glyph(ui, gc, g, 13.0, p.text);
+            if hidden {
+                ui.painter().line_segment([gc + Vec2::new(-7.0, 7.0), gc + Vec2::new(7.0, -7.0)], Stroke::new(1.3_f32, p.text));
+            }
+            ui.painter().text(Pos2::new(r.left() + 24.0, cy), Align2::LEFT_CENTER, &text, font.clone(), p.text);
+            let mut tip = tr(if hidden { off_key } else { on_key });
+            if !hidden && any_hidden && !self.opts.show_hidden {
+                tip.push('\n');
+                tip.push_str(&tr("bottom.excluding_hidden"));
+            }
+            tip.push('\n');
+            tip.push_str(&trf("bottom.cmd", &[("name", &tr(cmd_key))]));
+            if resp.on_hover_text(tip).clicked() {
+                self.acts.push(Act::ActivatePanel(id));
+                self.acts.push(Act::Cmd(cmd));
+            }
+            x += w + 2.0;
         }
-        x += 34.0;
-        ui.painter().vline(x - 3.0, cl.y_range().shrink(5.0), Stroke::new(1.0_f32, p.border));
-        let vr = Rect::from_min_size(Pos2::new(x, cl.top() + 1.0), Vec2::new(26.0 + galley(&view_label) + 8.0, cl.height() - 2.0));
+
+        // Folder order: cycles folders first -> files first -> mixed.
+        x += 2.0;
+        let ff = Rect::from_min_size(Pos2::new(x, cl.top() + 2.0), Vec2::new(30.0, cl.height() - 4.0));
+        let ffr = ui.interact(ff, ui.id().with(("ff", id)), Sense::click());
+        if ffr.hovered() {
+            ui.painter().rect_filled(ff, widgets::radius(round, 4), p.hover);
+        }
+        paint_folder_order(ui, ff.center(), order, p.text);
+        let tip = format!("{}\n{}", tr(order.label_key()), trf("bottom.cmd", &[("name", &tr("cmd.cycle_folders_order"))]));
+        if ffr.on_hover_text(tip).clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Cmd(Cmd::CycleFoldersOrder));
+        }
+        x += 30.0 + 4.0;
+        ui.painter().vline(x, cl.y_range().shrink(6.0), Stroke::new(1.0_f32, p.border));
+        x += 4.0;
+
+        // View button and zoom box both open the view / zoom popup.
+        let vr = Rect::from_min_size(Pos2::new(x, cl.top() + 2.0), Vec2::new(view_w, cl.height() - 4.0));
         let vresp = ui.interact(vr, ui.id().with(("viewbtn", id)), Sense::click());
         if vresp.hovered() {
             ui.painter().rect_filled(vr, widgets::radius(round, 4), p.hover);
         }
         paint_glyph(ui, Pos2::new(vr.left() + 12.0, cy), view_glyph, 13.0, p.text);
         ui.painter().text(Pos2::new(vr.left() + 26.0, cy), Align2::LEFT_CENTER, &view_label, font.clone(), p.text);
-        if vresp.clicked() {
-            self.acts.push(Act::Popup(Popup::ViewMenu { panel: id, pos: vr.left_top(), sel: 0 }));
-        }
-        let zr = Rect::from_min_max(Pos2::new(cl.right() - 44.0, cl.top() + 2.0), cl.max - Vec2::new(3.0, 2.0));
+        let zr = Rect::from_min_max(Pos2::new(cl.right() - 46.0, cl.top() + 3.0), cl.max - Vec2::new(4.0, 3.0));
         let zresp = ui.interact(zr, ui.id().with(("zoom", id)), Sense::click_and_drag());
-        ui.painter().rect_filled(zr, widgets::radius(round, 4), if zoom > 0 { p.accent } else { p.control });
-        ui.painter().text(zr.center(), Align2::CENTER_CENTER, format!("{zoom}%"), font.clone(), if zoom > 0 { Color32::WHITE } else { p.text });
-        if zresp.hovered() || zresp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        // The zoom box is a small progress bar.
+        ui.painter().rect_filled(zr, widgets::radius(round, 4), p.control);
+        if zoom > 0 {
+            let fill = Rect::from_min_size(zr.min, Vec2::new(zr.width() * zoom as f32 / 100.0, zr.height()));
+            ui.painter().rect_filled(fill, widgets::radius(round, 4), p.accent);
         }
+        ui.painter().text(zr.center(), Align2::CENTER_CENTER, format!("{zoom}%"), font.clone(), if zoom > 0 { Color32::WHITE } else { p.text });
         if zresp.dragged() {
             // Dragging the box sideways scrubs the zoom.
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             let acc_id = ui.id().with(("zoom_acc", id));
             let acc = ui.data_mut(|d| {
                 let v = d.get_temp_mut_or(acc_id, 0.0f32);
@@ -497,8 +538,10 @@ impl App {
                 t.set_zoom(z);
             }
         }
-        if zresp.on_hover_text(tr("bottom.zoom")).clicked() {
-            self.acts.push(Act::Popup(Popup::Zoom { panel: id, pos: zr.right_top() }));
+        let anchor = Rect::from_min_max(vr.min, zr.max);
+        if vresp.clicked() || zresp.on_hover_text(tr("bottom.zoom")).clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Popup(Popup::ViewMenu { panel: id, pos: anchor.right_top(), sel: 0 }));
         }
 
         // Middle: selection, jobs, loading
@@ -527,6 +570,39 @@ impl App {
                 job.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             mx += 120.0;
+        }
+    }
+}
+
+/// "4800" -> "4.8K", as File Pilot abbreviates large counts.
+fn short_count(n: usize) -> String {
+    if n >= 1000 {
+        let k = n as f32 / 1000.0;
+        if k < 10.0 {
+            format!("{:.1}K", k).replace(".0K", "K")
+        } else {
+            format!("{}K", k.round() as usize)
+        }
+    } else {
+        n.to_string()
+    }
+}
+
+/// Icon of the folder order button: which kind is listed on top.
+fn paint_folder_order(ui: &Ui, c: Pos2, order: crate::tab::FolderOrder, color: Color32) {
+    use crate::tab::FolderOrder;
+    match order {
+        FolderOrder::FoldersFirst => {
+            paint_glyph(ui, c + Vec2::new(0.0, -3.0), glyph::FOLDER, 11.0, color);
+            ui.painter().hline((c.x - 6.0)..=(c.x + 6.0), c.y + 5.0, Stroke::new(1.2_f32, color));
+        }
+        FolderOrder::FilesFirst => {
+            paint_glyph(ui, c + Vec2::new(0.0, -3.0), glyph::PAGE, 11.0, color);
+            ui.painter().hline((c.x - 6.0)..=(c.x + 6.0), c.y + 5.0, Stroke::new(1.2_f32, color));
+        }
+        FolderOrder::Mixed => {
+            paint_glyph(ui, c + Vec2::new(-3.0, -2.0), glyph::PAGE, 10.0, color);
+            paint_glyph(ui, c + Vec2::new(3.0, 2.0), glyph::FOLDER, 10.0, color);
         }
     }
 }
@@ -762,7 +838,7 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
-    if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+    if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
         let dest = if e.is_dir && !payload.0.contains(&e.path) { e.path.clone() } else { tab.path.clone() };
         cx.acts.push(Act::Drop(payload.0.clone(), dest, cx.mods));
     }
@@ -784,7 +860,7 @@ fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Respon
         tab.clear_selection();
         cx.acts.push(Act::ContextMenu(cx.panel, true));
     }
-    if let Some(payload) = resp.dnd_release_payload::<DragPaths>() {
+    if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
         cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
     }
     let _ = ui;

@@ -12,7 +12,7 @@ use crate::ops::{self, Job, OpKind};
 use crate::palette::PaletteState;
 use crate::platform::{self, DriveInfo};
 use crate::settings::{ColorScheme, NewTabShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
-use crate::shell::ShellMenu;
+use crate::shell_menu::{MenuService, Reply, Target};
 use crate::tab::{ListOptions, SortKey, Tab};
 use crate::theme::{self, Palette};
 use egui::{Context, Event, Key, Modifiers, Pos2, Rect};
@@ -67,7 +67,8 @@ pub enum Popup {
     Options { st: PaletteState },
     Context {
         st: PaletteState,
-        menu: ShellMenu,
+        token: u64,
+        items: Vec<crate::shell::MenuItem>,
         stack: Vec<usize>,
         paths: Vec<PathBuf>,
         anchor: Pos2,
@@ -82,8 +83,6 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
-    FolderOrder { panel: u64, pos: Pos2, sel: usize },
-    Zoom { panel: u64, pos: Pos2 },
 }
 
 /// Deferred UI requests, applied after drawing.
@@ -129,6 +128,9 @@ pub struct App {
     pub panel_rects: Vec<(u64, Rect)>,
     pub icons: IconCache,
     pub stats: FolderStats,
+    pub menus: MenuService,
+    /// Menu being built: token, anchor, target paths.
+    pending_menu: Option<(u64, Pos2, Vec<PathBuf>)>,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     pub sidebar_visible: bool,
     pub sidebar_w: f32,
@@ -158,8 +160,12 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, mut state: State, start: Option<PathBuf>) -> Self {
-        let ctx = cc.egui_ctx.clone();
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>) -> Self {
+        Self::with_context(cc.egui_ctx.clone(), window_handle(cc), opts, state, start)
+    }
+
+    /// Builds the app on any egui context (used by tests to drive the UI).
+    pub fn with_context(ctx: Context, hwnd: isize, opts: Options, mut state: State, start: Option<PathBuf>) -> Self {
         crate::shell::com_init();
         let lang = i18n::current();
         theme::install_fonts(&ctx, &lang);
@@ -167,7 +173,6 @@ impl App {
         let pal = if dark { Palette::dark() } else { Palette::light() };
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 
-        let hwnd = window_handle(cc);
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
         let mut panels = Vec::new();
         let root = match (&start, opts.startup, state.session.take()) {
@@ -224,6 +229,8 @@ impl App {
         Self {
             icons: IconCache::new(&ctx),
             stats: FolderStats::new(&ctx),
+            menus: MenuService::new(&ctx),
+            pending_menu: None,
             ctx,
             hwnd,
             opts,
@@ -349,6 +356,7 @@ impl App {
         }
         self.icons.poll(&self.ctx);
         self.stats.poll();
+        self.poll_menus();
         self.poll_jobs();
         if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(6)) {
             self.toast = None;
@@ -734,7 +742,7 @@ impl App {
             }
             Cmd::Properties => {
                 let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
-                platform::show_properties(&target);
+                self.menus.properties(target);
             }
             Cmd::ContextMenu => {
                 let bg = self.tab().targets().is_empty();
@@ -803,17 +811,14 @@ impl App {
             Cmd::ViewMediumIcons => self.tab_mut().set_view(ViewMode::MediumIcons),
             Cmd::ViewLargeIcons => self.tab_mut().set_view(ViewMode::LargeIcons),
             Cmd::ViewXlIcons => self.tab_mut().set_view(ViewMode::XlIcons),
-            Cmd::ZoomIn | Cmd::ZoomOut => {
-                let t = self.tab_mut();
-                let z = if cmd == Cmd::ZoomIn { t.zoom + 5 } else { t.zoom.saturating_sub(5) };
-                t.set_zoom(z);
-            }
+            Cmd::ZoomIn | Cmd::ZoomOut => self.tab_mut().zoom_step(cmd == Cmd::ZoomIn),
             Cmd::CycleFoldersOrder => {
                 let t = self.tab_mut();
                 let next = t.folder_order.next();
                 t.set_folder_order(next);
-                self.toast(tr(next.label_key()), false);
             }
+            Cmd::ToggleFolders => self.tab_mut().toggle_hide_dirs(),
+            Cmd::ToggleFiles => self.tab_mut().toggle_hide_files(),
             Cmd::SortName => self.sort_by(SortKey::Name),
             Cmd::SortType => self.sort_by(SortKey::Type),
             Cmd::SortModified => self.sort_by(SortKey::Modified),
@@ -1208,23 +1213,39 @@ impl App {
             return;
         }
         let paths = if background { Vec::new() } else { self.tab().targets() };
-        let menu = if background {
-            ShellMenu::for_background(self.hwnd, &dir)
+        let target = if background {
+            Target::Background(dir)
         } else if paths.is_empty() {
             return;
         } else {
-            ShellMenu::for_items(self.hwnd, &paths)
+            Target::Items(paths.clone())
         };
-        // Open at the pointer when it is over the panel, else near its top left.
+        // File Pilot opens the menu at the pointer's x, from just below the
+        // title bar; without a pointer over the panel, near its left side.
         let rect = self.panel_rect(panel);
-        let anchor = self
+        let x = self
             .ctx
             .input(|i| i.pointer.hover_pos())
             .filter(|p| rect.contains(*p))
-            .unwrap_or(rect.left_top() + egui::vec2(160.0, TITLE_H + TOOLBAR_H + HEADER_H + 20.0));
-        match menu {
-            Ok(menu) => {
-                let mut icons = HashMap::new();
+            .map_or(rect.left() + 160.0, |p| p.x);
+        let anchor = Pos2::new(x, TITLE_H);
+        if let Some((old, _, _)) = self.pending_menu.take() {
+            self.menus.close(old);
+        }
+        let token = self.menus.request(self.hwnd, target);
+        self.pending_menu = Some((token, anchor, paths));
+    }
+
+    /// Opens menus the shell worker has finished building.
+    fn poll_menus(&mut self) {
+        for reply in self.menus.poll() {
+            match reply {
+                Reply::Ready { token, items } => {
+                    let Some((_, anchor, paths)) = self.pending_menu.take_if(|(t, _, _)| *t == token) else {
+                        self.menus.close(token);
+                        continue;
+                    };
+                    let mut icons = HashMap::new();
                 fn walk(ctx: &Context, items: &[crate::shell::MenuItem], path: &mut Vec<usize>, out: &mut HashMap<Vec<usize>, egui::TextureHandle>) {
                     for (i, it) in items.iter().enumerate() {
                         path.push(i);
@@ -1235,10 +1256,15 @@ impl App {
                         path.pop();
                     }
                 }
-                walk(&self.ctx, &menu.items, &mut Vec::new(), &mut icons);
-                self.popup = Some(Popup::Context { st: PaletteState::default(), menu, stack: Vec::new(), paths, anchor, icons });
+                    walk(&self.ctx, &items, &mut Vec::new(), &mut icons);
+                    self.popup = Some(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons });
+                }
+                Reply::Failed { token, error } => {
+                    if self.pending_menu.take_if(|(t, _, _)| *t == token).is_some() || !error.is_empty() {
+                        self.toast(error, true);
+                    }
+                }
             }
-            Err(e) => self.toast(e.message().to_string(), true),
         }
     }
 
@@ -1329,6 +1355,13 @@ impl eframe::App for App {
         if self.hwnd == 0 {
             self.hwnd = frame_hwnd(frame);
         }
+        self.frame(ctx);
+    }
+}
+
+impl App {
+    /// One UI frame.
+    pub fn frame(&mut self, ctx: &Context) {
         self.apply_appearance();
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(1000));

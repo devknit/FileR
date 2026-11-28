@@ -41,6 +41,7 @@ enum Done {
 struct Queue {
     items: Mutex<Vec<Job>>,
     cv: Condvar,
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl Queue {
@@ -53,14 +54,24 @@ impl Queue {
         self.cv.notify_one();
     }
 
-    fn pop(&self) -> Job {
+    /// Next job; `None` once the cache is gone and the worker should end.
+    fn pop(&self) -> Option<Job> {
         let mut q = self.items.lock().unwrap();
         loop {
+            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                return None;
+            }
             if let Some(r) = q.pop() {
-                return r;
+                return Some(r);
             }
             q = self.cv.wait(q).unwrap();
         }
+    }
+
+    fn close(&self) {
+        let _q = self.items.lock().unwrap();
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.cv.notify_all();
     }
 }
 
@@ -209,6 +220,15 @@ impl IconCache {
     }
 }
 
+impl Drop for IconCache {
+    fn drop(&mut self) {
+        // Let the workers release their COM objects and leave.
+        self.icons.close();
+        self.thumbs.close();
+        self.overlays.close();
+    }
+}
+
 pub fn texture(ctx: &egui::Context, name: &str, img: &shell::Image) -> TextureHandle {
     let color = ColorImage::from_rgba_premultiplied([img.width, img.height], &img.rgba);
     ctx.load_texture(name, color, TextureOptions::LINEAR)
@@ -219,8 +239,8 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         shell::com_init();
         // Overlay handlers are COM objects bound to this thread; load lazily.
         let mut overlays: Option<shell::Overlays> = None;
-        loop {
-            let done = match queue.pop() {
+        while let Some(job) = queue.pop() {
+            let done = match job {
                 Job::Image { key, source, thumb, need_alpha } => {
                     let img = match key.0 {
                         IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
@@ -234,10 +254,13 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                 }
             };
             if tx.send(done).is_err() {
-                return;
+                break;
             }
             ctx.request_repaint();
         }
+        // Some overlay handlers (e.g. the PS4 SDK's OrbisNeighborhood) crash
+        // on their own thread once released, so they live until exit.
+        std::mem::forget(overlays);
     });
 }
 

@@ -55,7 +55,13 @@ t("filter.hint", "Filter {count} files...", "{count} 件を絞り込み...")
 t("filter.clear", "Clear filter", "フィルターを解除")
 t("filter.select_matches", "Select all matches", "一致した項目をすべて選択")
 t("filter.types", "Filter by type", "種類で絞り込み")
-t("bottom.zoom", "Content zoom (click to reset)", "表示の拡大率 (クリックでリセット)")
+t("bottom.zoom", "Content zoom (click for views, drag to change)", "表示の拡大率 (クリックで表示切替、ドラッグで変更)")
+t("bottom.cmd", "Cmd: {name}", "コマンド: {name}")
+t("bottom.folders_listed", "Folders are listed.", "フォルダーを表示しています。")
+t("bottom.folders_hidden", "Folders are not listed.", "フォルダーを表示していません。")
+t("bottom.files_listed", "Files are listed.", "ファイルを表示しています。")
+t("bottom.files_hidden", "Files are not listed.", "ファイルを表示していません。")
+t("bottom.excluding_hidden", "Excluding system and hidden files.", "システムファイルと隠しファイルは除きます。")
 t("status.loading", "Loading…", "読み込み中…")
 t("status.items", "{count} items", "{count} 個の項目")
 t("status.selected", "{count} selected", "{count} 個を選択")
@@ -227,6 +233,8 @@ C = {
     "sort_type": ("Sort By Type", "種類で並べ替え", "Sort contents by file type.", "ファイルの種類で並べ替えます。"),
     "sort_modified": ("Sort By Date Modified", "更新日時で並べ替え", "Sort contents by last modified date.", "更新日時で並べ替えます。"),
     "sort_size": ("Sort By Size", "サイズで並べ替え", "Sort contents by size.", "サイズで並べ替えます。"),
+    "toggle_folders": ("Toggle Folders", "フォルダーの表示切替", "Show or hide folders in the current listing.", "現在の一覧でフォルダーを表示／非表示にします。"),
+    "toggle_files": ("Toggle Files", "ファイルの表示切替", "Show or hide files in the current listing.", "現在の一覧でファイルを表示／非表示にします。"),
     "cycle_folders_order": ("Cycle Folders Sort Order", "フォルダーの並び順を切り替え", "Cycle how folders and files are sorted: folders first, files first or mixed together.", "フォルダーとファイルの並べ方を、フォルダーが先・ファイルが先・混在の順に切り替えます。"),
     "sort_reverse": ("Reverse Sort Order", "並び順を反転", "Switch between ascending and descending order.", "昇順と降順を切り替えます。"),
     "toggle_inspector_layout": ("Toggle Inspector Layout", "インスペクターの配置切り替え", "Toggle inspector layout between horizontal and vertical.", "インスペクターの配置を右/下で切り替えます。"),
