@@ -172,6 +172,8 @@
   "opt.animations.desc": "Applies animations to new popups, view scrolling and the text cursor.",
   "opt.show_tooltips": "Show Tooltips",
   "opt.show_tooltips.desc": "Show tooltips when hovering over files, folders and interface elements.",
+  "opt.overscroll": "Scroll Past Last Item",
+  "opt.overscroll.desc": "Lets the file list scroll past its last item, so the end of the list is not stuck at the bottom edge.",
   "opt.reverse_scroll": "Reverse Scroll Direction",
   "opt.reverse_scroll.desc": "Reverses the scroll direction in scrollable views.",
   "opt.spacing": "Spacing",

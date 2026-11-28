@@ -172,6 +172,8 @@
   "opt.animations.desc": "ポップアップの表示やスクロール、テキストカーソルにアニメーションを付けます。",
   "opt.show_tooltips": "ツールチップを表示",
   "opt.show_tooltips.desc": "ファイルやフォルダー、画面の部品にポインターを重ねたときにツールチップを表示します。",
+  "opt.overscroll": "最後の項目より先までスクロール",
+  "opt.overscroll.desc": "ファイルの一覧で最後の項目より先までスクロールできるようにし、一覧の終わりが下端に張り付かないようにします。",
   "opt.reverse_scroll": "スクロール方向を反転",
   "opt.reverse_scroll.desc": "スクロールできる表示でスクロールの向きを逆にします。",
   "opt.spacing": "行間",

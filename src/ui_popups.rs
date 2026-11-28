@@ -196,6 +196,7 @@ enum Opt {
     SingleClick,
     DoubleClickParent,
     ShowTooltips,
+    Overscroll,
     ReverseScroll,
     CharKey,
     NewTab,
@@ -206,7 +207,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language and the last two are FileR's own.
-const OPTS: [Opt; 26] = [
+const OPTS: [Opt; 27] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -226,6 +227,7 @@ const OPTS: [Opt; 26] = [
     Opt::SelectionBoxes,
     Opt::SingleClick,
     Opt::DoubleClickParent,
+    Opt::Overscroll,
     Opt::ReverseScroll,
     Opt::CharKey,
     Opt::Startup,
@@ -243,6 +245,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::Spacing => "opt.spacing",
         Opt::Animations => "opt.animations",
         Opt::ShowTooltips => "opt.show_tooltips",
+        Opt::Overscroll => "opt.overscroll",
         Opt::ReverseScroll => "opt.reverse_scroll",
         Opt::RoundCorners => "opt.round_corners",
         Opt::FollowSystem => "opt.follow_system",
@@ -620,6 +623,7 @@ impl App {
             Opt::Spacing => RowRight::Slider(o_.spacing),
             Opt::Animations => onoff(o_.animations),
             Opt::ShowTooltips => onoff(o_.show_tooltips),
+            Opt::Overscroll => onoff(o_.overscroll),
             Opt::ReverseScroll => onoff(o_.reverse_scroll),
             Opt::RoundCorners => onoff(o_.round_corners),
             Opt::FollowSystem => onoff(o_.follow_system_theme),
@@ -683,6 +687,7 @@ impl App {
             Opt::RoundCorners => o_.round_corners = !o_.round_corners,
             Opt::Animations => o_.animations = !o_.animations,
             Opt::ShowTooltips => o_.show_tooltips = !o_.show_tooltips,
+            Opt::Overscroll => o_.overscroll = !o_.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
@@ -807,6 +812,7 @@ impl App {
             Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open == d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
+            Opt::Overscroll => o_.overscroll == d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
             Opt::CharKey => o_.char_key_action == d.char_key_action,
             Opt::NewTab => o_.new_tab_show == d.new_tab_show,
@@ -846,6 +852,7 @@ impl App {
             Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,
+            Opt::Overscroll => o_.overscroll = d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
             Opt::CharKey => o_.char_key_action = d.char_key_action,
             Opt::NewTab => o_.new_tab_show = d.new_tab_show,

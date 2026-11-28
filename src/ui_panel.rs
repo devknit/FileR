@@ -1205,8 +1205,9 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
     let mut rename_rect = None;
     let folder_total = if cx.col_order.contains(&columns::FOLDER_USAGE) { folder_total(cx.stats, tab, cx.opts.folder_sizes) } else { 0 };
-    let out = area.show_rows(&mut sui, row_h, n, |ui, range| {
-        for i in range {
+    let shown = n + overscroll_rows(cx.opts.overscroll, n, pitch, body.height());
+    let out = area.show_rows(&mut sui, row_h, shown, |ui, range| {
+        for i in range.start..range.end.min(n) {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(body.right() - PAD + 4.0, r.bottom()));
             let e = tab.rows[i].e.clone();
@@ -1348,7 +1349,8 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
     let mut rename_rect = None;
     let out = area_sc.show_viewport(&mut sui, |ui, viewport| {
-        ui.set_min_size(Vec2::new(ncols as f32 * col_w, body.height() - 14.0));
+        let past = overscroll_rows(cx.opts.overscroll, ncols, col_w, body.width());
+        ui.set_min_size(Vec2::new((ncols + past) as f32 * col_w, body.height() - 14.0));
         let origin = ui.min_rect().min;
         let first = (viewport.left() / col_w).floor().max(0.0) as usize;
         let last = ((viewport.right() / col_w).ceil() as usize).min(ncols);
@@ -1431,8 +1433,9 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
     let mut rename_rect = None;
     let px = (icon * cx.ppp).round() as u32;
-    let out = sa.show_rows(&mut sui, tile_h, nrows, |ui, range| {
-        for row in range {
+    let shown = nrows + overscroll_rows(cx.opts.overscroll, nrows, pitch, body.height());
+    let out = sa.show_rows(&mut sui, tile_h, shown, |ui, range| {
+        for row in range.start..range.end.min(nrows) {
             let (rr, _) = ui.allocate_exact_size(Vec2::new(body.width(), tile_h), Sense::hover());
             for c in 0..per_row {
                 let i = row * per_row + c;
@@ -1546,6 +1549,15 @@ fn usage_bar(ui: &Ui, p: &Palette, cell: Rect, ratio: f64, font: FontId, selecte
     ui.painter().text(r.center(), Align2::CENTER_CENTER, percent(ratio as f64), font, p.text);
 }
 
+/// Empty rows after the last one when the listing scrolls past its end (as
+/// File Pilot does): up to half the view, only when the items do not fit.
+fn overscroll_rows(on: bool, n: usize, pitch: f32, view: f32) -> usize {
+    if !on || pitch <= 0.0 || n as f32 * pitch <= view {
+        return 0;
+    }
+    (view / 2.0 / pitch).floor() as usize
+}
+
 /// A row under the pointer (File Pilot's look): a light accent tint with a
 /// 1 px accent outline.
 fn hover_row(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius) {
@@ -1559,5 +1571,8 @@ fn overlay_at(cx: &mut Ctx, e: &Entry, ir: Rect) -> Option<(egui::TextureId, Rec
     let side = ir.width().min(48.0);
     let px = (side * cx.ppp).round() as u32;
     let tex = cx.icons.overlay(e, px)?;
-    Some((tex, Rect::from_min_size(Pos2::new(ir.left(), ir.bottom() - side), Vec2::splat(side))))
+    // Beyond large icons the shell's picture leaves a margin: towards the
+    // centre (up and right) by part of it.
+    let inset = (ir.width() - 64.0).max(0.0) * 0.12;
+    Some((tex, Rect::from_min_size(Pos2::new(ir.left() + inset, ir.bottom() - side - inset), Vec2::splat(side))))
 }

@@ -112,7 +112,6 @@ pub struct Options {
     pub show_hidden: bool,
     pub show_system: bool,
     pub path_breadcrumbs: bool,
-    pub highlight_recents: bool,
     pub show_tooltips: bool,
     pub folder_sizes: bool,
     pub show_selection_boxes: bool,
@@ -122,6 +121,9 @@ pub struct Options {
     pub new_tab_show: NewTabShow,
     pub startup: Startup,
     pub confirm_delete: bool,
+    /// The listings scroll on past the last item, up to half a view of
+    /// empty space (File Pilot's Overscroll).
+    pub overscroll: bool,
     pub reverse_scroll: bool,
     /// Shell extension DLLs (file names) never loaded into FileR.
     pub ignored_shell_extensions: Vec<String>,
@@ -144,7 +146,6 @@ impl Default for Options {
             show_hidden: false,
             show_system: false,
             path_breadcrumbs: true,
-            highlight_recents: false,
             show_tooltips: true,
             folder_sizes: true,
             show_selection_boxes: true,
@@ -154,6 +155,7 @@ impl Default for Options {
             new_tab_show: NewTabShow::Current,
             startup: Startup::LastSession,
             confirm_delete: true,
+            overscroll: true,
             reverse_scroll: false,
             ignored_shell_extensions: Vec::new(),
         }
