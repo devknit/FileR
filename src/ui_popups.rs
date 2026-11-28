@@ -280,7 +280,8 @@ impl App {
             placeholder,
             footer,
             arrows_lr: arrows,
-            nav_buttons: false,
+            nav: None,
+            folder: false,
             width,
             top: screen.top() + 78.0,
             center_x: screen.center().x,
@@ -314,7 +315,7 @@ impl App {
         let Some(popup) = self.popup.take() else { return };
         self.popup = match popup {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
-            Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
+            Popup::GoTo { st, collapsed, nav } => self.goto_palette(ctx, st, collapsed, nav),
             Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
             Popup::IgnoredExtensions { st, probed } => self.ignored_extensions_palette(ctx, st, probed),
             Popup::IgnoreItem { st, label, target, probing, found } => self.ignore_item_palette(ctx, st, label, target, probing, found),
@@ -433,7 +434,7 @@ impl App {
 
     // ------------------------------------------------------------ goto
 
-    fn goto_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut collapsed: std::collections::HashSet<&'static str>) -> Option<Popup> {
+    fn goto_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut collapsed: std::collections::HashSet<&'static str>, mut nav: crate::app::GoNav) -> Option<Popup> {
         let q = st.query.trim().to_string();
         let mut rows: Vec<PRow> = Vec::new();
         let mut targets: Vec<GoTarget> = Vec::new();
@@ -531,7 +532,21 @@ impl App {
             (vec!["Ctrl+Enter"], tr("hint.open_in_panel")),
             (vec!["Escape"], tr("hint.dismiss")),
         ];
-        let spec = self.spec("goto", tr("palette.goto"), footer, false);
+        // After "up": the folder we came from is chosen.
+        if let Some(want) = nav.select.take() {
+            if let Some(i) = targets.iter().position(|t| matches!(t, GoTarget::Path(p) if *p == want)) {
+                st.select(i);
+            }
+        }
+        // The folder the query browses (for "up").
+        let browsing = looks_like_path.then(|| {
+            let e = fsutil::expand_path(&q);
+            if q.ends_with('\\') || q.ends_with('/') { e } else { e.parent().map(Path::to_path_buf).unwrap_or_default() }
+        });
+        let up_to = browsing.as_ref().and_then(|d| d.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| (p.to_path_buf(), d.clone())));
+        let mut spec = self.spec("goto", tr("palette.goto"), footer, false);
+        spec.nav = Some([!nav.back.is_empty(), !nav.forward.is_empty(), up_to.is_some()]);
+        spec.folder = browsing.is_some();
         match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
             PEvent::Close => return None,
             PEvent::Activate(i) => match targets.get(i) {
@@ -553,7 +568,23 @@ impl App {
             },
             PEvent::Tab(i) => {
                 if let Some(GoTarget::Path(p)) = targets.get(i) {
-                    st.query = format!("{}\\", p.display().to_string().trim_end_matches('\\'));
+                    nav.go(&mut st.query, format!("{}\\", p.display().to_string().trim_end_matches('\\')));
+                }
+            }
+            PEvent::NavUp => {
+                if let Some((parent, from)) = up_to {
+                    nav.go(&mut st.query, format!("{}\\", parent.display().to_string().trim_end_matches('\\')));
+                    nav.select = Some(from);
+                }
+            }
+            PEvent::NavBack => {
+                if let Some(q) = nav.back.pop() {
+                    nav.forward.push(std::mem::replace(&mut st.query, q));
+                }
+            }
+            PEvent::NavForward => {
+                if let Some(q) = nav.forward.pop() {
+                    nav.back.push(std::mem::replace(&mut st.query, q));
                 }
             }
             PEvent::CtrlEnter(i) => {
@@ -565,7 +596,7 @@ impl App {
             }
             _ => {}
         }
-        Some(Popup::GoTo { st, collapsed })
+        Some(Popup::GoTo { st, collapsed, nav })
     }
 
     // ------------------------------------------------------------ options

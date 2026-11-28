@@ -64,7 +64,7 @@ impl Panel {
 
 pub enum Popup {
     Commands { st: PaletteState, open_cat: Option<commands::Cat> },
-    GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
+    GoTo { st: PaletteState, collapsed: HashSet<&'static str>, nav: GoNav },
     Options { st: PaletteState, choice: Option<(u8, egui::Rect, usize)> },
     IgnoredExtensions { st: PaletteState, probed: bool },
     /// Which extension adds a context menu item, and ignoring it.
@@ -92,6 +92,26 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
+}
+
+/// Where the GoTo palette has been (File Pilot's back / forward / up in the
+/// palette): earlier queries.
+#[derive(Default)]
+pub struct GoNav {
+    pub back: Vec<String>,
+    pub forward: Vec<String>,
+    /// Choose this entry once the listing is built (after "up").
+    pub select: Option<PathBuf>,
+}
+
+impl GoNav {
+    /// Moves the palette to `to`, remembering where it was.
+    pub fn go(&mut self, query: &mut String, to: String) {
+        if *query != to {
+            self.back.push(std::mem::replace(query, to));
+            self.forward.clear();
+        }
+    }
 }
 
 /// Changes to the bookmarks (positions are `bookmarks::BmPath`).
@@ -612,7 +632,7 @@ impl App {
             st.query = format!("{}\\", path.display().to_string().trim_end_matches('\\'));
             st.select_all = true;
         }
-        self.popup = Some(Popup::GoTo { st, collapsed: HashSet::new() });
+        self.popup = Some(Popup::GoTo { st, collapsed: HashSet::new(), nav: GoNav::default() });
     }
 
     /// While files are dragged: the dragged item under the pointer with what
@@ -1268,7 +1288,7 @@ impl App {
                 }
             }
             Cmd::GoTo => {
-                self.popup = Some(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new() })
+                self.popup = Some(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new(), nav: GoNav::default() })
             }
             Cmd::Commands => {
                 self.popup = Some(Popup::Commands { st: PaletteState::default(), open_cat: Some(commands::Cat::Quick) })

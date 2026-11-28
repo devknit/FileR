@@ -95,6 +95,11 @@ pub enum PEvent {
     Action(usize),
     /// Backspace with an empty query (go up a level).
     Back,
+    /// The back / forward / up buttons (or Alt+arrows) of a palette that
+    /// browses folders.
+    NavBack,
+    NavForward,
+    NavUp,
 }
 
 #[derive(Default)]
@@ -110,12 +115,25 @@ pub struct PaletteState {
     last_query: String,
 }
 
+impl PaletteState {
+    /// Chooses row `i` (and keeps it chosen although the query changed).
+    pub fn select(&mut self, i: usize) {
+        self.sel = i;
+        self.scroll_to = true;
+        self.last_query = self.query.clone();
+    }
+}
+
 pub struct Spec<'a> {
     pub id: &'a str,
     pub placeholder: String,
     pub footer: Vec<(Vec<&'static str>, String)>,
     pub arrows_lr: bool,
-    pub nav_buttons: bool,
+    /// Back, forward and up buttons in the search row, and whether each is
+    /// enabled (a palette that browses folders).
+    pub nav: Option<[bool; 3]>,
+    /// The search row shows a folder instead of the magnifier (browsing).
+    pub folder: bool,
     pub width: f32,
     pub top: f32,
     pub center_x: f32,
@@ -182,6 +200,18 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     let take = |m: Modifiers, k: Key| !inert && ctx.input_mut(|i| i.consume_key(m, k));
     if take(Modifiers::NONE, Key::Escape) {
         return PEvent::Close;
+    }
+    // Alt+arrows first: the plain arrows below also match them.
+    if let Some([back, fwd, up]) = spec.nav {
+        let x1 = !inert && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra1));
+        let x2 = !inert && ctx.input(|i| i.pointer.button_pressed(egui::PointerButton::Extra2));
+        if back && (take(Modifiers::ALT, Key::ArrowLeft) || x1) {
+            ev = PEvent::NavBack;
+        } else if fwd && (take(Modifiers::ALT, Key::ArrowRight) || x2) {
+            ev = PEvent::NavForward;
+        } else if up && take(Modifiers::ALT, Key::ArrowUp) {
+            ev = PEvent::NavUp;
+        }
     }
     if take(Modifiers::NONE, Key::ArrowDown) {
         st.sel = step(rows, st.sel, 1);
@@ -253,8 +283,8 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                         ui.set_height(36.0);
                         ui.add_space(10.0);
                         let (r, _) = ui.allocate_exact_size(Vec2::new(16.0, 16.0), Sense::hover());
-                        paint_glyph(ui, r.center(), glyph::SEARCH, 13.0, p.text_dim);
-                        let te_w = width - if spec.nav_buttons { 150.0 } else { 80.0 };
+                        paint_glyph(ui, r.center(), if spec.folder { glyph::FOLDER } else { glyph::SEARCH }, 13.0, p.text_dim);
+                        let te_w = width - if spec.nav.is_some() { 160.0 } else { 80.0 };
                         let te = ui.add(
                             egui::TextEdit::singleline(&mut st.query)
                                 .id(egui::Id::new(("palette_query", spec.id)))
@@ -287,6 +317,21 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                             ui.add_space(6.0);
                             if widgets::icon_button(ui, p, glyph::CLOSE, 26.0, true, false, spec.round).clicked() {
                                 ev = PEvent::Close;
+                            }
+                            if let Some([back, fwd, up]) = spec.nav {
+                                // As in File Pilot: ← → ↑, then a divider before ×.
+                                let (d, _) = ui.allocate_exact_size(Vec2::new(9.0, 20.0), Sense::hover());
+                                ui.painter().vline(d.center().x, d.y_range(), Stroke::new(1.0_f32, p.border));
+                                let tip = |key: &str, keys: &str| format!("{}  ({keys})", crate::i18n::tr(key));
+                                if widgets::icon_button(ui, p, glyph::UP, 26.0, up, false, spec.round).on_hover_text(tip("palette.nav_up", "Alt+Up")).clicked() {
+                                    ev = PEvent::NavUp;
+                                }
+                                if widgets::icon_button(ui, p, glyph::FORWARD, 26.0, fwd, false, spec.round).on_hover_text(tip("palette.nav_forward", "Alt+Right")).clicked() {
+                                    ev = PEvent::NavForward;
+                                }
+                                if widgets::icon_button(ui, p, glyph::BACK, 26.0, back, false, spec.round).on_hover_text(tip("palette.nav_back", "Alt+Left")).clicked() {
+                                    ev = PEvent::NavBack;
+                                }
                             }
                         });
                     });

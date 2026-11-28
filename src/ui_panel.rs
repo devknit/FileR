@@ -176,7 +176,8 @@ impl App {
         let p = self.pal;
         let id = self.panels[pi].id;
         let t = self.panels[pi].tab();
-        let segs = crumb_segments(&t.path, t.crumb_tail.as_deref(), self.opts.path_breadcrumbs);
+        let drives = self.drives.lock().map(|d| d.clone()).unwrap_or_default();
+        let segs = crumb_segments(&t.path, t.crumb_tail.as_deref(), self.opts.path_breadcrumbs, &drives);
         let font = FontId::proportional(self.font_px());
         let sep_w = 18.0;
         let widths: Vec<f32> = segs
@@ -600,26 +601,16 @@ struct Crumb {
     tail: bool,
 }
 
-fn compact_roots() -> Vec<PathBuf> {
-    let mut v: Vec<PathBuf> = [
-        dirs::home_dir(),
-        dirs::desktop_dir(),
-        dirs::document_dir(),
-        dirs::download_dir(),
-        dirs::picture_dir(),
-        dirs::audio_dir(),
-        dirs::video_dir(),
-        dirs::data_local_dir(),
-        dirs::data_dir(),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
-    v.sort_by_key(|p| std::cmp::Reverse(p.components().count()));
-    v
+/// "Label (E:)" for a drive's root, as in the sidebar; other roots as they are.
+fn volume_label(root: &Path, drives: &[crate::platform::DriveInfo]) -> String {
+    drives
+        .iter()
+        .find(|d| d.root == root || d.root.to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(root.to_string_lossy().trim_end_matches('\\')))
+        .map(|d| Entry::drive(d).name)
+        .unwrap_or_else(|| fsutil::display_name(root))
 }
 
-fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool) -> Vec<Crumb> {
+fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool, drives: &[crate::platform::DriveInfo]) -> Vec<Crumb> {
     if fsutil::is_this_pc(path) {
         let mut v = vec![Crumb { label: fsutil::display_name(path), path: PathBuf::new(), tail: false }];
         if let (true, Some(t)) = (show_tail, tail) {
@@ -637,18 +628,19 @@ fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool) -> Vec<Crum
         (true, Some(t)) if t.starts_with(path) => t.to_path_buf(),
         _ => path.to_path_buf(),
     };
-    let root = compact_roots().into_iter().find(|r| path.starts_with(r));
     let mut ancestors: Vec<PathBuf> = full.ancestors().map(Path::to_path_buf).collect();
     ancestors.reverse();
+    // As in File Pilot: "This PC › Volume (E:) › ..." (network shares start
+    // at the share).
     let mut out = Vec::new();
-    for a in ancestors {
-        if let Some(r) = &root {
-            if !a.starts_with(r) {
-                continue;
-            }
-        }
+    let unc = full.to_string_lossy().starts_with("\\\\");
+    if !unc {
+        out.push(Crumb { label: tr("place.this_pc"), path: PathBuf::new(), tail: false });
+    }
+    for (k, a) in ancestors.into_iter().enumerate() {
         let is_tail = a.components().count() > path.components().count();
-        out.push(Crumb { label: fsutil::display_name(&a), path: a, tail: is_tail });
+        let label = if k == 0 { volume_label(&a, drives) } else { fsutil::display_name(&a) };
+        out.push(Crumb { label, path: a, tail: is_tail });
     }
     out
 }
@@ -1226,7 +1218,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             } else if resp.dnd_hover_payload::<DragPaths>().is_some() && e.is_dir {
                 ui.painter().rect_filled(row, rad, p.accent.gamma_multiply(0.5));
             } else if resp.hovered() {
-                ui.painter().rect_filled(row, rad, p.hover);
+                hover_row(ui, &p, row, rad);
             } else if cx.opts.alternating_rows && i % 2 == 1 {
                 ui.painter().rect_filled(row, rad, p.alt_row);
             }
@@ -1268,8 +1260,8 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             if let Some(t) = tex {
                 ui.painter().image(t, ir, UV, if faded { Color32::from_white_alpha(130) } else { Color32::WHITE });
             }
-            if let Some(o) = cx.icons.overlay(&e, px) {
-                ui.painter().image(o, ir, UV, Color32::WHITE);
+            if let Some((o, or)) = overlay_at(cx, &e, ir) {
+                ui.painter().image(o, or, UV, Color32::WHITE);
             }
             x += icon + 8.0;
             let name_r = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(cols.name().1 - 6.0, r.bottom()));
@@ -1374,7 +1366,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 if selected {
                     ui.painter().rect_filled(r, rad, p.accent);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(r, rad, p.hover);
+                    hover_row(ui, &p, r, rad);
                 }
                 if tab.cursor == Some(i) && !selected && cx.active {
                     ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
@@ -1384,8 +1376,8 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 if let Some(t) = cx.icons.entry_icon(&e, px) {
                     ui.painter().image(t, ir, UV, Color32::WHITE);
                 }
-                if let Some(o) = cx.icons.overlay(&e, px) {
-                    ui.painter().image(o, ir, UV, Color32::WHITE);
+                if let Some((o, or)) = overlay_at(cx, &e, ir) {
+                    ui.painter().image(o, or, UV, Color32::WHITE);
                 }
                 let nr = Rect::from_min_max(Pos2::new(r.left() + icon + 14.0, r.top()), r.max - Vec2::new(4.0, 0.0));
                 if renaming.as_ref() == Some(&e.path) {
@@ -1455,7 +1447,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                 if selected {
                     ui.painter().rect_filled(r, rad, p.accent);
                 } else if resp.hovered() {
-                    ui.painter().rect_filled(r, rad, p.hover);
+                    hover_row(ui, &p, r, rad);
                 }
                 if tab.cursor == Some(i) && !selected && cx.active {
                     ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
@@ -1470,8 +1462,8 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                         ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, Color32::WHITE);
                     }
                 }
-                if let Some(o) = cx.icons.overlay(&e, px) {
-                    ui.painter().image(o, ir, UV, Color32::WHITE);
+                if let Some((o, or)) = overlay_at(cx, &e, ir) {
+                    ui.painter().image(o, or, UV, Color32::WHITE);
                 }
                 let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + cx.font_px * 2.6));
                 if renaming.as_ref() == Some(&e.path) {
@@ -1518,16 +1510,25 @@ mod tests {
     }
 
     #[test]
-    fn crumbs_start_at_known_folder_and_keep_tail() {
-        let home = dirs::home_dir().unwrap();
-        let docs = home.join("Documents");
-        let deep = docs.join("a").join("b");
-        let segs = crumb_segments(&docs.join("a"), Some(&deep), true);
+    fn crumbs_start_at_this_pc_and_the_volume_and_keep_tail() {
+        let drive = crate::platform::DriveInfo {
+            root: PathBuf::from(r"E:\"),
+            letter: 'E',
+            label: "Data".into(),
+            kind: crate::platform::DriveKind::Fixed,
+            total: 0,
+            free: 0,
+        };
+        let deep = PathBuf::from(r"E:\Projects\FileR\src");
+        let segs = crumb_segments(Path::new(r"E:\Projects"), Some(&deep), true, &[drive]);
         let labels: Vec<&str> = segs.iter().map(|s| s.label.as_str()).collect();
-        assert_eq!(labels.last(), Some(&"b"));
-        assert!(segs.last().unwrap().tail);
-        assert!(!segs[segs.len() - 2].tail);
-        assert!(segs.len() <= 4, "{labels:?}");
+        assert_eq!(labels, vec![crate::i18n::tr("place.this_pc").as_str(), "Data (E:)", "Projects", "FileR", "src"]);
+        assert!(segs[0].path.as_os_str().is_empty(), "This PC");
+        assert_eq!(segs[1].path, PathBuf::from(r"E:\"));
+        assert!(!segs[2].tail && segs[3].tail && segs[4].tail);
+        // Without the history, up to the folder itself.
+        let segs = crumb_segments(Path::new(r"E:\Projects"), Some(&deep), false, &[]);
+        assert_eq!(segs.len(), 3);
     }
 }
 
@@ -1543,4 +1544,20 @@ fn usage_bar(ui: &Ui, p: &Palette, cell: Rect, ratio: f64, font: FontId, selecte
     }
     ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0_f32, if selected { p.on_accent() } else { p.border }), StrokeKind::Inside);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, percent(ratio as f64), font, p.text);
+}
+
+/// A row under the pointer (File Pilot's look): a light accent tint with a
+/// 1 px accent outline.
+fn hover_row(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius) {
+    ui.painter().rect(r, rad, p.accent.gamma_multiply(0.35), Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
+}
+
+/// The overlay of an item (version control state, shortcuts...) for the icon
+/// in `ir`: as large as the icon up to 48 px, at its lower left, as Explorer
+/// draws them on large icons.
+fn overlay_at(cx: &mut Ctx, e: &Entry, ir: Rect) -> Option<(egui::TextureId, Rect)> {
+    let side = ir.width().min(48.0);
+    let px = (side * cx.ppp).round() as u32;
+    let tex = cx.icons.overlay(e, px)?;
+    Some((tex, Rect::from_min_size(Pos2::new(ir.left(), ir.bottom() - side), Vec2::splat(side))))
 }

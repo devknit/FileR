@@ -243,8 +243,11 @@ fn wildcard(p: &[char], t: &[char]) -> bool {
     pi == p.len()
 }
 
+/// "517 B", "1 KiB", "107.6 KiB", "9.3 GiB": 1024-based, one decimal cut
+/// off (not rounded) and left out when it is 0, as File Pilot shows sizes
+/// (with binary unit names).
 pub fn format_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     if bytes < 1024 {
         return format!("{bytes} B");
     }
@@ -254,10 +257,11 @@ pub fn format_size(bytes: u64) -> String {
         v /= 1024.0;
         u += 1;
     }
-    if v < 10.0 {
-        format!("{v:.1} {}", UNITS[u])
+    let tenths = (v * 10.0).floor() as u64;
+    if tenths % 10 == 0 {
+        format!("{} {}", tenths / 10, UNITS[u])
     } else {
-        format!("{v:.0} {}", UNITS[u])
+        format!("{}.{} {}", tenths / 10, tenths % 10, UNITS[u])
     }
 }
 
@@ -415,6 +419,17 @@ pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sizes_use_binary_units_with_one_decimal_cut_off() {
+        assert_eq!(format_size(517), "517 B");
+        assert_eq!(format_size(1042), "1 KiB");
+        assert_eq!(format_size(1728), "1.6 KiB");
+        assert_eq!(format_size(110_253), "107.6 KiB");
+        assert_eq!(format_size(5459), "5.3 KiB");
+        assert_eq!(format_size(5 * 1024 * 1024 * 1024), "5 GiB");
+        assert_eq!(format_size(1023 * 1024 + 1023), "1023.9 KiB");
+    }
 
     #[test]
     fn natural_order() {
