@@ -1454,40 +1454,18 @@ impl App {
         result
     }
 
-    fn dropdown_popup(&mut self, ctx: &Context, popup: Popup) -> Option<Popup> {
-        match popup {
-            Popup::Hamburger { pos, mut sel } => {
-                let items = vec![
-                    DItem::cmd(Cmd::GoTo).g(glyph::GOTO).keys("Ctrl+P  F4"),
-                    DItem::cmd(Cmd::Commands).g(glyph::COMMAND),
-                    DItem::cmd(Cmd::Options).g(glyph::SETTINGS),
-                    DItem::sep(),
-                    DItem::cmd(Cmd::OpenConfigFolder).g(glyph::FOLDER),
-                    DItem::sep(),
-                    DItem::new(format!("FILER v{}", env!("CARGO_PKG_VERSION"))).on(false),
-                ];
-                match self.dropdown(ctx, "hamburger", pos, &mut sel, &items) {
-                    DResult::Close => None,
-                    DResult::Chose(i) => {
-                        let cmd = match i {
-                            0 => Cmd::GoTo,
-                            1 => Cmd::Commands,
-                            2 => Cmd::Options,
-                            4 => Cmd::OpenConfigFolder,
-                            _ => return None,
-                        };
-                        self.exec(cmd);
-                        self.popup.take()
-                    }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Hamburger { pos, sel }),
-                }
-            }
-            Popup::ColumnMenu { panel, col, pos, mut sel } => {
+    /// The menu of a details column header (on the working copy of the
+    /// tab's columns).
+    fn column_menu(&mut self, ctx: &Context, panel: u64, col: usize, pos: Pos2, mut sel: usize) -> Option<Popup> {
                 use crate::columns::{self, FACTORY, FACTORY_WIDTHS};
                 let at = self.col_order.iter().position(|c| *c == col).unwrap_or(0);
                 let n = self.col_order.len();
                 let factory_order = self.col_order == FACTORY;
                 let factory_widths = FACTORY.iter().all(|c| (self.col_w[*c] - FACTORY_WIDTHS[*c]).abs() < 0.5);
+                // "Default": the columns of the default view (Set as default).
+                let def = crate::views::default_view();
+                let def_w = columns::widths_from(&def.widths);
+                let is_default = self.col_order == def.columns && def_w.iter().zip(self.col_w.iter()).all(|(a, b)| (a - b).abs() < 0.5);
                 let mut items = vec![
                     DItem::new(tr("colmenu.shift_left")).g(glyph::SHIFT_LEFT).on(at > 0),
                     DItem::new(tr("colmenu.shift_right")).g(glyph::SHIFT_RIGHT).on(at + 1 < n),
@@ -1495,7 +1473,7 @@ impl App {
                     DItem::new(tr("colmenu.close")).g(glyph::CLOSE).keys(&tr("key.mouse_middle")).on(col != columns::NAME),
                     DItem::sep(),
                     DItem::cmd(Cmd::SizeAllColumnsToFit).g(glyph::FIT_WIDTH),
-                    DItem::new(tr("colmenu.restore_default")).g(glyph::RESET).on(!factory_order),
+                    DItem::new(tr("colmenu.restore_default")).g(glyph::RESET).on(!is_default),
                     DItem::new(tr("colmenu.restore_factory")).g(glyph::RESET).on(!(factory_order && factory_widths)),
                     DItem::sep(),
                 ];
@@ -1533,9 +1511,10 @@ impl App {
                             2 => self.fit_columns(panel, Some(col)),
                             3 => self.col_order.retain(|c| *c != col),
                             5 => self.fit_columns(panel, None),
-                            // Default: the columns out of the box, keeping
-                            // the widths; factory: their widths too.
-                            6 => self.col_order = FACTORY.to_vec(),
+                            6 => {
+                                self.col_order = def.columns.clone();
+                                self.col_w = def_w;
+                            }
                             7 => {
                                 self.col_order = FACTORY.to_vec();
                                 self.col_w = FACTORY_WIDTHS;
@@ -1552,6 +1531,88 @@ impl App {
                         None
                     }
                     DResult::None => Some(Popup::ColumnMenu { panel, col, pos, sel }),
+                }
+                }
+
+    fn dropdown_popup(&mut self, ctx: &Context, popup: Popup) -> Option<Popup> {
+        match popup {
+            Popup::Hamburger { pos, mut sel } => {
+                let items = vec![
+                    DItem::cmd(Cmd::GoTo).g(glyph::GOTO).keys("Ctrl+P  F4"),
+                    DItem::cmd(Cmd::Commands).g(glyph::COMMAND),
+                    DItem::cmd(Cmd::Options).g(glyph::SETTINGS),
+                    DItem::sep(),
+                    DItem::cmd(Cmd::OpenConfigFolder).g(glyph::FOLDER),
+                    DItem::sep(),
+                    DItem::new(format!("FILER v{}", env!("CARGO_PKG_VERSION"))).on(false),
+                ];
+                match self.dropdown(ctx, "hamburger", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        let cmd = match i {
+                            0 => Cmd::GoTo,
+                            1 => Cmd::Commands,
+                            2 => Cmd::Options,
+                            4 => Cmd::OpenConfigFolder,
+                            _ => return None,
+                        };
+                        self.exec(cmd);
+                        self.popup.take()
+                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Hamburger { pos, sel }),
+                }
+            }
+            Popup::ColumnMenu { panel, col, pos, sel } => {
+                // The column menu works on the tab's own columns.
+                self.swap_columns(panel);
+                let next = self.column_menu(ctx, panel, col, pos, sel);
+                self.swap_columns(panel);
+                next
+            }
+            Popup::FolderViewMenu { panel, pos, mut sel } => {
+                use crate::views::{self, Source};
+                let Some((path, cur)) = self.panel(panel).map(|p| (p.tab().path.clone(), p.tab().current_view())) else { return None };
+                let (src, modified) = views::status(&path, &cur);
+                let name = |p: &std::path::Path| fsutil::display_name(p);
+                let header = match (&src, modified) {
+                    (Source::Inherited(from), false) => trf("fvmenu.header_inherited", &[("name", &name(from))]),
+                    (Source::Inherited(from), true) => trf("fvmenu.header_modified_from", &[("name", &name(from))]),
+                    (_, true) => tr("fvmenu.header_modified"),
+                    _ => tr("fvmenu.header"),
+                };
+                let own = matches!(src, Source::Saved { recursive: false });
+                let rec = matches!(src, Source::Saved { recursive: true });
+                let items = vec![
+                    DItem::new(header).on(false),
+                    DItem::sep(),
+                    DItem::new(tr("fvmenu.not_saved")).radio(!own && !rec),
+                    DItem::new(tr(if own { "fvmenu.this_update" } else { "fvmenu.this" })).radio(own),
+                    DItem::new(tr(if rec { "fvmenu.recursive_update" } else { "fvmenu.recursive" })).radio(rec),
+                    DItem::sep(),
+                    DItem::new(tr("fvmenu.revert")).g(glyph::RESET).on(modified),
+                    DItem::new(tr("fvmenu.set_default")).g(glyph::PIN),
+                ];
+                match self.dropdown_ex(ctx, "fvmenu", pos, &mut sel, &items, 280.0) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        match i {
+                            2 => views::remove(&path),
+                            3 => views::save(&path, cur, false),
+                            4 => views::save(&path, cur, true),
+                            6 => {
+                                let (v, _) = views::resolve(&path);
+                                if let Some(p) = self.panel_mut(panel) {
+                                    p.tab_mut().apply_view(&v);
+                                }
+                            }
+                            7 => views::set_default(cur),
+                            _ => {}
+                        }
+                        self.store_views();
+                        self.state.save();
+                        None
+                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::FolderViewMenu { panel, pos, sel }),
                 }
             }
             Popup::TabMenu { panel, tab, pos, mut sel } => {

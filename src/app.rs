@@ -83,6 +83,8 @@ pub enum Popup {
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
     /// The menu of a details column header.
     ColumnMenu { panel: u64, col: usize, pos: Pos2, sel: usize },
+    /// The options of a folder's saved view (the padlock button).
+    FolderViewMenu { panel: u64, pos: Pos2, sel: usize },
     Folder { panel: u64, dir: PathBuf, pos: Pos2, sel: usize, items: Vec<PathBuf> },
     History { panel: u64, pos: Pos2, sel: usize },
     Types { panel: u64, pos: Pos2, sel: usize },
@@ -658,9 +660,7 @@ impl App {
     }
 
     pub fn save_all(&mut self) {
-        self.state.folder_views = crate::tab::saved_folder_views();
-        self.state.column_widths = Some(self.col_w.to_vec());
-        self.state.column_order = Some(self.col_order.clone());
+        self.store_views();
         {
             let prev = self.cur;
             self.activate(0);
@@ -1081,7 +1081,16 @@ impl App {
             Cmd::ToggleFiles => self.tab_mut().toggle_hide_files(),
             Cmd::SizeAllColumnsToFit => {
                 let panel = self.active_panel;
+                self.swap_columns(panel);
                 self.fit_columns(panel, None);
+                self.swap_columns(panel);
+            }
+            Cmd::CycleFolderView => self.cycle_folder_view(),
+            Cmd::ClearFolderViews => {
+                crate::views::clear();
+                self.store_views();
+                self.state.save();
+                self.toast(tr("fv.cleared"), false);
             }
             Cmd::SortName => self.sort_by(SortKey::Name),
             Cmd::SortType => self.sort_by(SortKey::Type),
@@ -1395,6 +1404,40 @@ impl App {
         if !copy {
             self.remove_if_empty(from);
         }
+    }
+
+    /// Puts the saved folder views into the state (the earlier per-folder
+    /// sort memory has been carried over into them).
+    pub fn store_views(&mut self) {
+        let (saved, default) = crate::views::snapshot();
+        self.state.saved_views = saved;
+        self.state.default_view = Some(default);
+        self.state.folder_views.clear();
+    }
+
+    /// Swaps the detail columns of a panel's tab with the working copy in
+    /// `col_order` / `col_w` (drawing, the column menu and fitting use it).
+    pub fn swap_columns(&mut self, panel: u64) {
+        let App { panels, col_order, col_w, .. } = self;
+        if let Some(p) = panels.iter_mut().find(|p| p.id == panel) {
+            let t = p.tab_mut();
+            std::mem::swap(col_order, &mut t.columns);
+            std::mem::swap(col_w, &mut t.col_widths);
+        }
+    }
+
+    /// Saves, saves for subfolders too, or stops saving the view of the
+    /// active tab's folder, in turn (File Pilot's "Cycle Folder View").
+    pub fn cycle_folder_view(&mut self) {
+        use crate::views::{self, Source};
+        let (path, cur) = (self.tab().path.clone(), self.tab().current_view());
+        match views::status(&path, &cur).0 {
+            Source::Saved { recursive: false } => views::save(&path, cur, true),
+            Source::Saved { recursive: true } => views::remove(&path),
+            _ => views::save(&path, cur, false),
+        }
+        self.store_views();
+        self.state.save();
     }
 
     pub fn toggle_bookmark(&mut self, p: PathBuf) {
@@ -1882,6 +1925,7 @@ fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node {
                 .filter(|t| fsutil::is_this_pc(&t.path) || t.path.is_dir())
                 .map(|t| {
                     let mut tab = Tab::new(ctx, t.path.clone(), t.view);
+                    tab.view = t.view;
                     tab.zoom = t.zoom;
                     tab
                 })

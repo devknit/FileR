@@ -16,54 +16,13 @@ pub fn next_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-/// How a folder is sorted; remembered per folder for every tab.
+/// How a folder was sorted in the earlier per-folder memory (read once to
+/// carry it over into saved folder views).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct FolderView {
     pub sort: SortKey,
     pub ascending: bool,
     pub order: FolderOrder,
-}
-
-impl Default for FolderView {
-    fn default() -> Self {
-        Self { sort: SortKey::Name, ascending: true, order: FolderOrder::FoldersFirst }
-    }
-}
-
-static FOLDER_VIEWS: std::sync::OnceLock<Mutex<HashMap<String, FolderView>>> = std::sync::OnceLock::new();
-
-fn folder_views() -> &'static Mutex<HashMap<String, FolderView>> {
-    FOLDER_VIEWS.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn view_key(path: &Path) -> String {
-    path.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase()
-}
-
-/// The remembered view of a folder, or the default one.
-pub fn folder_view(path: &Path) -> FolderView {
-    folder_views().lock().unwrap().get(&view_key(path)).copied().unwrap_or_default()
-}
-
-/// Remembers how a folder is sorted (the default view is not stored).
-pub fn remember_folder_view(path: &Path, v: FolderView) {
-    let mut map = folder_views().lock().unwrap();
-    if v == FolderView::default() {
-        map.remove(&view_key(path));
-    } else {
-        map.insert(view_key(path), v);
-    }
-}
-
-/// Loads the remembered views (from `state.json`).
-pub fn load_folder_views(views: &std::collections::BTreeMap<String, FolderView>) {
-    let mut map = folder_views().lock().unwrap();
-    map.extend(views.iter().map(|(k, v)| (k.clone(), *v)));
-}
-
-/// The remembered views, for saving.
-pub fn saved_folder_views() -> std::collections::BTreeMap<String, FolderView> {
-    folder_views().lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect()
 }
 
 /// Where folders go relative to files.
@@ -255,6 +214,9 @@ pub struct Tab {
     pub hidden_types: HashSet<String>,
     pub view: ViewMode,
     pub zoom: u32,
+    /// Detail columns shown, in order, and the width of each (by id).
+    pub columns: Vec<usize>,
+    pub col_widths: [f32; crate::columns::COUNT],
     pub subfolders: bool,
     walk: Option<Walk>,
     pub error: Option<String>,
@@ -329,12 +291,13 @@ impl Tab {
             band: None,
             drag_over_item: false,
             band_pending: None,
+            columns: crate::columns::FACTORY.to_vec(),
+            col_widths: crate::columns::FACTORY_WIDTHS,
         };
-        // A restored or new tab starts with the folder's remembered view.
-        let v = folder_view(&t.path);
-        t.sort = v.sort;
-        t.ascending = v.ascending;
-        t.folder_order = v.order;
+        // A restored or new tab starts with the folder's view (its saved
+        // one, one inherited from a parent, or the default).
+        let (v, _) = crate::views::resolve(&t.path);
+        t.apply_view(&v);
         t.reload();
         t
     }
@@ -397,12 +360,11 @@ impl Tab {
 
     fn change_path(&mut self, path: PathBuf, select: Option<PathBuf>) {
         self.path = path;
-        // The sort order and the folder order are remembered per folder; the
-        // folders-only / files-only toggles reset, as in File Pilot.
-        let v = folder_view(&self.path);
-        self.sort = v.sort;
-        self.ascending = v.ascending;
-        self.folder_order = v.order;
+        // Each folder opens with its view (changes not saved are left
+        // behind); the folders-only / files-only toggles reset, as in File
+        // Pilot.
+        let (v, _) = crate::views::resolve(&self.path);
+        self.apply_view(&v);
         self.hide_dirs = false;
         self.hide_files = false;
         self.filter.clear();
@@ -530,18 +492,36 @@ impl Tab {
     pub fn set_folder_order(&mut self, order: FolderOrder) {
         self.folder_order = order;
         self.dirty = true;
-        self.remember_view();
     }
 
     pub fn set_sort(&mut self, key: SortKey, ascending: bool) {
         self.sort = key;
         self.ascending = ascending;
         self.dirty = true;
-        self.remember_view();
     }
 
-    fn remember_view(&self) {
-        remember_folder_view(&self.path, FolderView { sort: self.sort, ascending: self.ascending, order: self.folder_order });
+    /// How the folder is shown now.
+    pub fn current_view(&self) -> crate::views::View {
+        crate::views::View {
+            sort: self.sort,
+            ascending: self.ascending,
+            order: self.folder_order,
+            mode: self.view,
+            zoom: self.zoom,
+            columns: self.columns.clone(),
+            widths: self.col_widths.to_vec(),
+        }
+    }
+
+    pub fn apply_view(&mut self, v: &crate::views::View) {
+        self.sort = v.sort;
+        self.ascending = v.ascending;
+        self.folder_order = v.order;
+        self.view = v.mode;
+        self.zoom = v.zoom;
+        self.columns = if crate::columns::valid_order(&v.columns) { v.columns.clone() } else { crate::columns::FACTORY.to_vec() };
+        self.col_widths = crate::columns::widths_from(&v.widths);
+        self.dirty = true;
     }
 
     pub fn set_filter(&mut self, text: String) {
@@ -1028,7 +1008,10 @@ mod tests {
     }
 
     #[test]
-    fn sort_and_folder_order_are_remembered_per_folder() {
+    fn folders_open_with_their_saved_view_and_leave_changes_behind() {
+        let _guard = crate::views_test_lock();
+        crate::views::clear();
+        crate::views::set_default(crate::views::View::default());
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_views_{}", std::process::id()));
         let (a, b) = (base.join("a"), base.join("b"));
@@ -1038,23 +1021,21 @@ mod tests {
         t.set_sort(SortKey::Modified, false);
         t.set_folder_order(FolderOrder::FilesFirst);
         t.toggle_hide_dirs();
+        // Not saved: going away and back brings the default view back.
         t.navigate(b.clone());
-        // An unseen folder gets the default view; the toggles reset.
+        t.go_back();
         assert_eq!((t.sort, t.ascending, t.folder_order), (SortKey::Name, true, FolderOrder::FoldersFirst));
         assert!(!t.hide_dirs);
+        // Saved for this folder: it comes back, also in another tab.
+        t.set_sort(SortKey::Modified, false);
+        crate::views::save(&a, t.current_view(), false);
+        t.navigate(b.clone());
+        assert_eq!(t.sort, SortKey::Name);
         t.go_back();
-        assert_eq!((t.sort, t.ascending, t.folder_order), (SortKey::Modified, false, FolderOrder::FilesFirst));
-        assert!(!t.hide_dirs);
-        // Another tab sees it too.
-        let t2 = {
-            let mut t2 = Tab::new(&ctx, b.clone(), ViewMode::Details);
-            t2.navigate(a.clone());
-            t2
-        };
-        assert_eq!(t2.sort, SortKey::Modified);
-        // A tab opened on the folder (as at startup) starts with its view.
+        assert_eq!((t.sort, t.ascending), (SortKey::Modified, false));
         let t3 = Tab::new(&ctx, a.clone(), ViewMode::Details);
-        assert_eq!((t3.sort, t3.ascending, t3.folder_order), (SortKey::Modified, false, FolderOrder::FilesFirst));
+        assert_eq!(t3.sort, SortKey::Modified);
+        crate::views::clear();
         let _ = std::fs::remove_dir_all(&base);
     }
 

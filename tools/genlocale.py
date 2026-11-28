@@ -53,6 +53,30 @@ t("colmenu.fit", "Size Column To Fit", "列の幅を合わせる")
 t("colmenu.close", "Close Column", "列を閉じる")
 t("colmenu.restore_default", "Restore Default Columns", "既定の列に戻す")
 t("colmenu.restore_factory", "Restore Factory Columns", "出荷時の列に戻す")
+t("fv.off1", "No saved view settings.", "保存された表示設定はありません。")
+t("fv.off2", "Using default view settings.", "既定の表示設定を使っています。")
+t("fv.off_mod1", "View settings modified from default.", "既定の表示設定から変更されています。")
+t("fv.off_mod2", "Not saved for this folder.", "このフォルダーには保存されていません。")
+t("fv.saved", "View settings saved for this folder.", "このフォルダーの表示設定が保存されています。")
+t("fv.saved_mod", "View settings modified for this folder.", "このフォルダーの表示設定が変更されています。")
+t("fv.recursive", "View settings saved for this folder and subfolders.", "このフォルダーとサブフォルダーの表示設定が保存されています。")
+t("fv.recursive_mod", "View settings modified for this folder and subfolders.", "このフォルダーとサブフォルダーの表示設定が変更されています。")
+t("fv.inherited", "View settings inherited from parent folder:", "親フォルダーの表示設定を引き継いでいます:")
+t("fv.inherited_mod", "View settings modified from inherited view:", "引き継いだ表示設定から変更されています:")
+t("fv.details", "Icons, sort, folders first, list columns.", "アイコン、並べ替え、フォルダーを先に、一覧の列。")
+t("fv.cmd_hint", "Click: {cmd}  Right click: options", "クリック: {cmd}　右クリック: オプション")
+t("fv.cleared", "Removed the saved view settings of all folders", "すべてのフォルダーの保存された表示設定を削除しました")
+t("fvmenu.header", "Saved view settings", "保存された表示設定")
+t("fvmenu.header_inherited", "Saved view settings — Inherited from {name}", "保存された表示設定 — {name} から引き継ぎ")
+t("fvmenu.header_modified", "Saved view settings — Modified", "保存された表示設定 — 変更あり")
+t("fvmenu.header_modified_from", "Saved view settings — Modified from {name}", "保存された表示設定 — {name} から変更")
+t("fvmenu.not_saved", "Not saved", "保存しない")
+t("fvmenu.this", "This folder", "このフォルダー")
+t("fvmenu.this_update", "Update this folder", "このフォルダーを更新")
+t("fvmenu.recursive", "This folder and subfolders", "このフォルダーとサブフォルダー")
+t("fvmenu.recursive_update", "Update this folder and subfolders", "このフォルダーとサブフォルダーを更新")
+t("fvmenu.revert", "Restore view", "表示を元に戻す")
+t("fvmenu.set_default", "Set as default", "既定に設定")
 t("view.details", "Details", "詳細")
 t("view.tree", "Tree", "ツリー")
 t("view.list", "List", "一覧")
@@ -320,6 +344,8 @@ C = {
     "goto": ("GoTo", "移動", "Open or expand a folder by name or path.", "名前やパスでフォルダーを開きます。"),
     "commands": ("Commands", "コマンド", "Search and run commands.", "コマンドを検索して実行します。"),
     "close_window": ("Close Window", "ウィンドウを閉じる", "Close the currently opened window.", "現在のウィンドウを閉じます。"),
+    "cycle_folder_view": ("Cycle Folder View", "フォルダー表示を切り替える", "Cycle how view settings are saved: none, this folder or with subfolders. Includes layout, sorting and columns.", "表示設定の保存のしかたを、保存しない・このフォルダー・サブフォルダーも含む、の順に切り替えます。表示の形式、並べ替え、列を含みます。"),
+    "clear_folder_views": ("Clear Folder Views", "フォルダー表示をすべて消去", "Remove saved view settings for all folders.", "すべてのフォルダーの保存された表示設定を削除します。"),
     "size_all_columns_to_fit": ("Size All Columns To Fit", "すべての列の幅を合わせる", "Fit every detail column to its content.", "詳細表示のすべての列の幅を、中身に合わせます。"),
     "minimize_window": ("Minimize Window", "ウィンドウを最小化", "Minimize the currently opened window.", "現在のウィンドウを最小化します。"),
     "toggle_fullscreen": ("Toggle Fullscreen", "全画面表示の切り替え", "Toggle fullscreen mode.", "全画面表示を切り替えます。"),

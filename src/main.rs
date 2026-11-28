@@ -22,6 +22,13 @@ mod ui_tests;
 /// Shell extensions are not safe to load from several test threads at once.
 #[cfg(test)]
 pub static SHELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// The saved folder views are shared by the whole process.
+#[cfg(test)]
+static VIEWS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[cfg(test)]
+pub fn views_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    VIEWS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
 #[cfg(test)]
 pub fn crash_reporter() {
     #[link(name = "kernel32")]
@@ -68,10 +75,36 @@ mod theme;
 mod ui_chrome;
 mod ui_panel;
 mod ui_popups;
+mod views;
 mod widgets;
 mod wins;
 
 use std::path::PathBuf;
+
+/// Loads the saved folder views. The first time, the folders whose sort was
+/// remembered before become folders with a saved view, and the columns
+/// shown so far become the default view.
+fn load_views(state: &settings::State) {
+    let mut default = state.default_view.clone().unwrap_or_else(|| {
+        let mut v = views::View::default();
+        if let Some(o) = state.column_order.clone().filter(|o| columns::valid_order(o)) {
+            v.columns = o;
+        }
+        if let Some(w) = &state.column_widths {
+            v.widths = columns::widths_from(w).to_vec();
+        }
+        v
+    });
+    default.widths = columns::widths_from(&default.widths).to_vec();
+    let mut saved = state.saved_views.clone();
+    if saved.is_empty() {
+        for (k, old) in &state.folder_views {
+            let view = views::View { sort: old.sort, ascending: old.ascending, order: old.order, ..default.clone() };
+            saved.insert(k.clone(), (PathBuf::from(k), views::Saved { view, recursive: false }));
+        }
+    }
+    views::load(&saved, Some(default));
+}
 
 fn main() -> eframe::Result {
     platform::init_process();
@@ -79,7 +112,7 @@ fn main() -> eframe::Result {
     let opts = settings::Options::load();
     shell_block::configure(&opts.ignored_shell_extensions);
     let state = settings::State::load();
-    tab::load_folder_views(&state.folder_views);
+    load_views(&state);
     i18n::init(settings::config_dir().map(|d| d.join("locales")));
     i18n::set_language(&opts.language);
 

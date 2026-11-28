@@ -116,6 +116,9 @@ pub mod glyph {
     pub const SCROLL: char = '\u{EC8F}';
     pub const CLEAR_FILTER: char = '\u{E71C}';
     pub const RESET: char = '\u{E72C}';
+    pub const LOCK: char = '\u{E72E}';
+    pub const UNLOCK: char = '\u{E785}';
+    pub const PIN: char = '\u{E718}';
     pub const BLOCKED: char = '\u{E733}';
     pub const EYE: char = '\u{E7B3}';
     pub const EXTENSION: char = '\u{E943}';

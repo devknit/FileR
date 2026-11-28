@@ -159,6 +159,8 @@ pub enum Cmd {
     // Misc
     CloseWindow,
     SizeAllColumnsToFit,
+    CycleFolderView,
+    ClearFolderViews,
     MinimizeWindow,
     ToggleFullscreen,
     ToggleQuickAccess,
@@ -275,6 +277,8 @@ pub static ALL: &[Info] = &[
     c!(Cmd::Commands, "commands", GoTo, ["Ctrl+Shift+P"]),
     c!(Cmd::CloseWindow, "close_window", Misc, ["Alt+F4"]),
     c!(Cmd::SizeAllColumnsToFit, "size_all_columns_to_fit", View, ["Ctrl+Equals"]),
+    c!(Cmd::CycleFolderView, "cycle_folder_view", View, []),
+    c!(Cmd::ClearFolderViews, "clear_folder_views", View, []),
     c!(Cmd::MinimizeWindow, "minimize_window", Misc, ["Alt+M"]),
     c!(Cmd::ToggleFullscreen, "toggle_fullscreen", Misc, ["F11"]),
     c!(Cmd::ToggleQuickAccess, "toggle_quick_access", Misc, ["Ctrl+B"]),

@@ -197,7 +197,12 @@ pub struct State {
     /// add, kept so they can be shown after the extension is ignored.
     pub extension_items: std::collections::BTreeMap<String, Vec<String>>,
     /// Sort order and folder order per folder (lower-case path).
+    /// The earlier per-folder sort memory (read once, then carried over).
     pub folder_views: std::collections::BTreeMap<String, crate::tab::FolderView>,
+    /// Views saved for folders (key: lower-case path).
+    pub saved_views: std::collections::BTreeMap<String, (PathBuf, crate::views::Saved)>,
+    /// The view of folders without a saved one ("Set as default").
+    pub default_view: Option<crate::views::View>,
     /// Widths of the detail columns after the name (type, modified,
     /// folders, files, size).
     pub column_widths: Option<Vec<f32>>,

@@ -142,13 +142,28 @@ impl App {
             self.acts.push(Act::Popup(Popup::History { panel: id, pos: tui.min_rect().right_bottom(), sel: 0 }));
         }
         separator(&tui, &p);
-        if widgets::icon_button(&mut tui, &p, glyph::SUBFOLDERS, s, can_up, subfolders, round)
-            .on_hover_text(tr("cmd.toggle_subfolders"))
-            .clicked()
-        {
-            self.acts.push(Act::ActivatePanel(id));
-            self.acts.push(Act::Cmd(Cmd::ToggleSubfolders));
+        // The folder's view: saved (padlock shut) or not, as in File Pilot.
+        let (src, modified) = {
+            let t = self.panels[pi].tab();
+            crate::views::status(&t.path, &t.current_view())
+        };
+        let _ = subfolders;
+        let saved = !matches!(src, crate::views::Source::Default);
+        let own = matches!(src, crate::views::Source::Saved { .. });
+        let lock = widgets::icon_button(&mut tui, &p, if saved { glyph::LOCK } else { glyph::UNLOCK }, s, true, own, round);
+        if modified {
+            tui.painter().circle_filled(lock.rect.right_top() + Vec2::new(-6.0, 6.0), 3.0, p.accent);
         }
+        let tip = folder_view_tip(&src, modified);
+        if lock.clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Cmd(Cmd::CycleFolderView));
+        }
+        if lock.secondary_clicked() {
+            self.acts.push(Act::ActivatePanel(id));
+            self.acts.push(Act::Popup(Popup::FolderViewMenu { panel: id, pos: lock.rect.left_bottom(), sel: 2 }));
+        }
+        lock.on_hover_text(tip);
         let marked = self.is_bookmarked(&path);
         if widgets::icon_button(&mut tui, &p, if marked { glyph::STAR_FILLED } else { glyph::STAR }, s, can_up, false, round)
             .on_hover_text(tr("cmd.toggle_bookmark"))
@@ -267,6 +282,9 @@ impl App {
             self.panels[pi].tab_mut().zoom_step(zoom_delta > 1.0);
         }
 
+        // The tab's own columns are the working copy while it is drawn.
+        let swap_id = self.panels[pi].id;
+        self.swap_columns(swap_id);
         let volume_total = volume_total(&self.drives, &self.panels[pi].tab().path);
         let menu_open = matches!(self.popup, Some(Popup::ColumnMenu { panel, .. }) if panel == self.panels[pi].id);
         let App { panels, icons, stats, acts, opts, cut_set, col_w, col_order, pal, .. } = self;
@@ -315,6 +333,7 @@ impl App {
                 panel.page_rows = per_row.max(1) * 3;
             }
         }
+        self.swap_columns(swap_id);
     }
 
     // ------------------------------------------------------------ bottom bar
@@ -932,6 +951,7 @@ fn folder_total(stats: &mut FolderStats, tab: &Tab, folder_sizes: bool) -> u64 {
 impl App {
     /// Fits a detail column (or every one) to its header and the texts of
     /// the listed items.
+    /// (Works on the working copy of the columns: swap the tab's in first.)
     pub fn fit_columns(&mut self, panel: u64, col: Option<usize>) {
         let Some(pi) = self.panels.iter().position(|p| p.id == panel) else { return };
         let font = FontId::proportional(self.font_px());
@@ -1518,4 +1538,25 @@ fn usage_bar(ui: &Ui, p: &Palette, cell: Rect, ratio: f64, font: FontId, selecte
     }
     ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0_f32, if selected { p.on_accent() } else { p.border }), StrokeKind::Inside);
     ui.painter().text(r.center(), Align2::CENTER_CENTER, percent(ratio as f64), font, p.text);
+}
+
+/// What the padlock button tells about a folder's view (File Pilot's texts).
+fn folder_view_tip(src: &crate::views::Source, modified: bool) -> String {
+    use crate::views::Source;
+    let lines: Vec<String> = match (src, modified) {
+        (Source::Default, false) => vec![tr("fv.off1"), tr("fv.off2")],
+        (Source::Default, true) => vec![tr("fv.off_mod1"), tr("fv.off_mod2")],
+        (Source::Saved { recursive: false }, false) => vec![tr("fv.saved")],
+        (Source::Saved { recursive: false }, true) => vec![tr("fv.saved_mod")],
+        (Source::Saved { recursive: true }, false) => vec![tr("fv.recursive")],
+        (Source::Saved { recursive: true }, true) => vec![tr("fv.recursive_mod")],
+        (Source::Inherited(from), false) => vec![tr("fv.inherited"), from.to_string_lossy().into_owned()],
+        (Source::Inherited(from), true) => vec![tr("fv.inherited_mod"), from.to_string_lossy().into_owned()],
+    };
+    let mut out = lines.join("\n");
+    out.push('\n');
+    out.push_str(&tr("fv.details"));
+    out.push_str("\n\n");
+    out.push_str(&trf("fv.cmd_hint", &[("cmd", &tr("cmd.cycle_folder_view"))]));
+    out
 }
