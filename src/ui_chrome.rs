@@ -435,7 +435,9 @@ impl App {
         let q = self.sidebar_filter.trim().to_lowercase();
         let current = self.tab().path.clone();
         let mods = ui.input(|i| i.modifiers);
-        let row_h = (self.font_px() + 13.0).round();
+        // The list's row height: font size and the spacing option (File Pilot
+        // applies spacing to the sidebar too).
+        let row_h = (self.font_px() + 9.0 + self.opts.spacing * 8.0).round();
 
         egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink([false, false]).show(&mut bui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;

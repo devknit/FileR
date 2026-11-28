@@ -282,6 +282,8 @@ impl App {
             arrows_lr: arrows,
             nav: None,
             folder: false,
+            // The list's row height without icons: font size and spacing.
+            row_h: (self.font_px() + 9.0 + self.opts.spacing * 8.0).round(),
             width,
             top: screen.top() + 78.0,
             center_x: screen.center().x,

@@ -134,6 +134,8 @@ pub struct Spec<'a> {
     pub nav: Option<[bool; 3]>,
     /// The search row shows a folder instead of the magnifier (browsing).
     pub folder: bool,
+    /// Height of a row (the "spacing" option applies, as in File Pilot).
+    pub row_h: f32,
     pub width: f32,
     pub top: f32,
     pub center_x: f32,
@@ -145,18 +147,18 @@ pub struct Spec<'a> {
     pub inert: bool,
 }
 
-const ROW_H: f32 = 26.0;
-const ROW_DESC_H: f32 = 42.0;
-
-fn row_height(r: &PRow) -> f32 {
+/// A row's height: `row_h` (from the font size and the spacing option, as
+/// the list's rows) and a little more for headers and rows with a
+/// description.
+fn row_height(r: &PRow, row_h: f32) -> f32 {
     if r.separator {
         9.0
     } else if r.header {
-        38.0
+        row_h + 12.0
     } else if r.desc.is_some() {
-        ROW_DESC_H
+        row_h + 16.0
     } else {
-        ROW_H
+        row_h
     }
 }
 
@@ -247,7 +249,7 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     }
 
     let width = spec.width;
-    let est_h = 44.0 + rows.iter().map(row_height).sum::<f32>().min(430.0) + if spec.footer.is_empty() { 0.0 } else { 30.0 };
+    let est_h = 44.0 + rows.iter().map(|r| row_height(r, spec.row_h)).sum::<f32>().min(430.0) + if spec.footer.is_empty() { 0.0 } else { 30.0 };
     let pos = match spec.anchor {
         Some(a) => {
             let screen = ctx.screen_rect();
@@ -349,14 +351,14 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                     st.anchors.clear();
                     // Sized from the rows themselves: the scroll area would
                     // otherwise start from the content size it remembered.
-                    let rows_h: f32 = rows.iter().map(row_height).sum();
+                    let rows_h: f32 = rows.iter().map(|r| row_height(r, spec.row_h)).sum();
                     egui::ScrollArea::vertical()
                         .max_height(max_list_h)
                         .min_scrolled_height(rows_h.min(max_list_h))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for (i, r) in rows.iter().enumerate() {
-                                let h = row_height(r);
+                                let h = row_height(r, spec.row_h);
                                 let sense = if inert {
                                     Sense::hover()
                                 } else if matches!(r.right, RowRight::Slider(_)) {
