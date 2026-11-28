@@ -51,6 +51,19 @@ pub fn pump_messages() {
     }
 }
 
+/// When this thread put data on the clipboard through OLE (for example the
+/// "Copy as path" command), renders it so it outlives the thread.
+pub fn flush_own_clipboard() {
+    use windows::Win32::System::Threading::GetCurrentThreadId;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+    unsafe {
+        let Ok(owner) = windows::Win32::System::DataExchange::GetClipboardOwner() else { return };
+        if !owner.is_invalid() && GetWindowThreadProcessId(owner, None) == GetCurrentThreadId() {
+            let _ = windows::Win32::System::Ole::OleFlushClipboard();
+        }
+    }
+}
+
 /// Initializes COM for the calling thread (single-threaded apartment).
 pub fn com_init() {
     unsafe {
@@ -441,6 +454,18 @@ unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU
 }
 
 impl ShellMenu {
+    /// Frees the menu handles but never releases the shell extensions'
+    /// objects (see `shell_menu`: releasing them makes the next menu block).
+    pub fn keep_extensions(self) {
+        let this = std::mem::ManuallyDrop::new(self);
+        unsafe {
+            let _ = DestroyMenu(this.hmenu);
+            std::mem::forget(std::ptr::read(&this.cm));
+            drop(std::ptr::read(&this.items));
+            drop(std::ptr::read(&this.dir));
+        }
+    }
+
     fn build(cm: IContextMenu, dir: PathBuf) -> windows::core::Result<Self> {
         unsafe {
             let hmenu = CreatePopupMenu()?;

@@ -26,13 +26,17 @@ pub enum Reply {
 }
 
 /// Each menu gets its own STA thread, which ends once the menu is used or
-/// dismissed. Measured on a PC with the PS4 SDK's shell extension
-/// (OrbisNeighborhoodx64.dll): after a menu was released, the next one
-/// blocked inside that DLL (every other right click showed nothing), and a
-/// menu queued behind a blocked one never appeared. So each menu has a fresh
-/// thread, and a build that does not answer within a second is started again
-/// on another thread (with that, 8 of 8 menus showed and the thread count
-/// stayed flat; keeping menus unreleased instead leaked ~2 threads each).
+/// dismissed. Measured on a PC with the PS4 / PS5 SDK shell extensions
+/// (OrbisNeighborhoodx64.dll, ProsperoTargetManagerx64.dll):
+/// - after a menu is released, the next menu built in the process blocks
+///   inside the extension for good (so every right click waited for a
+///   retry: ~1.3 s);
+/// - two menus built at the same moment crash the process in the PS5 one.
+/// Menus are therefore never released: over 24 right clicks that showed
+/// every menu in 167 ms on average and grew the process by 42 threads and
+/// 66 MB -- less than releasing them (79 threads, 74 MB), since each blocked
+/// build keeps its thread and memory too. A build that still does not
+/// answer is started again on a fresh thread, one at a time.
 fn spawn_menu_thread(token: u64, hwnd: isize, target: Target, replies: Sender<Reply>, ctx: egui::Context) -> Sender<Request> {
     let (tx, rx) = channel::<Request>();
     let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || {
@@ -53,27 +57,32 @@ fn spawn_menu_thread(token: u64, hwnd: isize, target: Target, replies: Sender<Re
                 return;
             }
         };
-        loop {
+        let invoked = loop {
             match rx.recv_timeout(Duration::from_millis(30)) {
                 Ok(Request::Invoke { hwnd, id }) => {
                     if let Err(e) = menu.invoke(hwnd, id) {
                         let _ = replies.send(Reply::Failed { token, error: e.message().to_string() });
                         ctx.request_repaint();
                     }
-                    break;
+                    break true;
                 }
-                Ok(Request::Close) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Ok(Request::Close) | Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break false,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => shell::pump_messages(),
             }
+        };
+        // Let the shell finish what a command started (dialogs it opened
+        // run on threads of their own) before the thread ends. A dismissed
+        // menu ends it at once.
+        if invoked {
+            let until = std::time::Instant::now() + Duration::from_millis(1000);
+            while std::time::Instant::now() < until {
+                shell::pump_messages();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // Clipboard data put by the command belongs to this thread.
+            shell::flush_own_clipboard();
         }
-        // Let the shell finish what the command started (dialogs it opened
-        // run on threads of their own) before the menu goes away.
-        let until = std::time::Instant::now() + Duration::from_millis(500);
-        while std::time::Instant::now() < until {
-            shell::pump_messages();
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        drop(menu);
+        menu.keep_extensions();
     });
     tx
 }

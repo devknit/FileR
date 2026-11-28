@@ -158,6 +158,10 @@ fn step(rows: &[PRow], from: usize, delta: isize) -> usize {
 
 pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec, rows: &[PRow]) -> PEvent {
     let mut ev = PEvent::None;
+    if !st.opened {
+        // A new palette starts at the top, not where the last one scrolled.
+        st.scroll_to = true;
+    }
     if st.query != st.last_query {
         st.last_query = st.query.clone();
         st.sel = 0;
@@ -295,8 +299,12 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                     ui.add_space(4.0);
 
                     st.anchors.clear();
+                    // Sized from the rows themselves: the scroll area would
+                    // otherwise start from the content size it remembered.
+                    let rows_h: f32 = rows.iter().map(row_height).sum();
                     egui::ScrollArea::vertical()
                         .max_height(max_list_h)
+                        .min_scrolled_height(rows_h.min(max_list_h))
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
                             for (i, r) in rows.iter().enumerate() {
