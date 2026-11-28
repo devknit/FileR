@@ -356,19 +356,21 @@ impl App {
     /// Makes the window following the pointer see-through (or not). It stays
     /// shown: hiding the main window would stop its frames, which drive
     /// every window.
+    ///
+    /// Checked against the window itself every frame: winit sets the
+    /// window's extended style again when its level changes (the window is
+    /// put on top as it starts to follow the pointer), which drops the
+    /// see-through style set just before.
     fn set_floating_hidden(&mut self, vid: ViewportId, hidden: bool) {
-        if self.floating_hidden == hidden {
-            return;
-        }
         let Some(i) = self.wins.iter().position(|w| w.vid == vid) else {
             self.floating_hidden = false;
             return;
         };
         let hwnd = self.hwnd_of(i);
-        if hwnd != 0 {
+        if hwnd != 0 && crate::platform::is_see_through(hwnd) != hidden {
             crate::platform::set_window_alpha(hwnd, if hidden { 0 } else { 255 });
-            self.floating_hidden = hidden;
         }
+        self.floating_hidden = hidden;
     }
 
     /// Takes a tab out of its panel (or a copy of it).

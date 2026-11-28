@@ -268,6 +268,19 @@ pub fn top_window_at(x: i32, y: i32, skip: isize) -> isize {
     0
 }
 
+/// Whether a window has been made see-through (`set_window_alpha` below 255).
+pub fn is_see_through(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetLayeredWindowAttributes, GetWindowLongW, GWL_EXSTYLE, WS_EX_LAYERED};
+    unsafe {
+        if GetWindowLongW(hwnd as _, GWL_EXSTYLE) as u32 & WS_EX_LAYERED == 0 {
+            return false;
+        }
+        let mut alpha: u8 = 255;
+        let mut flags = 0;
+        GetLayeredWindowAttributes(hwnd as _, std::ptr::null_mut(), &mut alpha, &mut flags) != 0 && alpha < 255
+    }
+}
+
 /// Sets how opaque a window is (0 = see-through, 255 = normal).
 pub fn set_window_alpha(hwnd: isize, alpha: u8) {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongW, SetLayeredWindowAttributes, SetWindowLongW, GWL_EXSTYLE, LWA_ALPHA, WS_EX_LAYERED};
