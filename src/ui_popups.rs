@@ -231,6 +231,7 @@ impl App {
             Popup::GoTo { st, collapsed } => self.goto_palette(ctx, st, collapsed),
             Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
             Popup::IgnoredExtensions { st, probed } => self.ignored_extensions_palette(ctx, st, probed),
+            Popup::IgnoreItem { st, label, target, probing, found } => self.ignore_item_palette(ctx, st, label, target, probing, found),
             Popup::Context { st, token, items, stack, paths, anchor, icons } => {
                 let next = self.context_palette(ctx, st, token, items, stack, paths, anchor, icons);
                 if next.is_none() {
@@ -947,6 +948,68 @@ impl App {
         Some(Popup::IgnoredExtensions { st, probed })
     }
 
+    /// From a context menu item: finds the shell extension that adds it
+    /// (from earlier lookups, or by looking at this menu now) and offers to
+    /// ignore it.
+    fn ignore_item_palette(
+        &mut self,
+        ctx: &Context,
+        mut st: palette::PaletteState,
+        label: String,
+        target: crate::shell_menu::Target,
+        mut probing: bool,
+        mut found: Option<Option<String>>,
+    ) -> Option<Popup> {
+        self.ensure_ext_scan();
+        if found.is_none() && self.ext_scan.is_some() {
+            if let Some(dll) = self.extension_of_item(&label) {
+                found = Some(Some(dll));
+            } else if !probing {
+                self.probe_target(target.clone());
+                probing = true;
+            } else if !self.ext_probing {
+                found = Some(None);
+            }
+        }
+        let mut rows = Vec::new();
+        let message = match &found {
+            None => trf("ignore_item.finding", &[("label", &label)]),
+            Some(None) => trf("ignore_item.not_found", &[("label", &label)]),
+            Some(Some(dll)) => trf("ignore_item.found", &[("label", &label), ("dll", dll)]),
+        };
+        if let Some(Some(dll)) = &found {
+            let info = self.ext_scan.as_ref().and_then(|s| s.iter().find(|d| d.file.eq_ignore_ascii_case(dll)).cloned());
+            rows.push(PRow {
+                icon: RowIcon::Glyph(glyph::BLOCKED),
+                title: trf("ignore_item.ignore", &[("dll", dll)]),
+                desc: Some(format!("{}  |  {}", tr("ignore_item.ignore_desc"), self.ext_desc(info.as_ref()))),
+                ..Default::default()
+            });
+        }
+        let last = if matches!(found, Some(None)) { "ignore_item.close" } else { "ignore_item.cancel" };
+        rows.push(PRow { icon: RowIcon::Glyph(glyph::CLOSE), title: tr(last), ..Default::default() });
+        let mut spec = self.spec("ignore_item", message.clone(), self.basic_footer(), false);
+        spec.title = Some(message);
+        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+            PEvent::Close => return None,
+            PEvent::Activate(i) => {
+                if let (Some(Some(dll)), 0) = (&found, i) {
+                    if !self.opts.ignored_shell_extensions.iter().any(|l| l.eq_ignore_ascii_case(dll)) {
+                        self.opts.ignored_shell_extensions.push(dll.clone());
+                        self.opts.save();
+                    }
+                    self.toast(tr("ignored.restart"), false);
+                }
+                return None;
+            }
+            _ => {}
+        }
+        if found.is_none() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        Some(Popup::IgnoreItem { st, label, target, probing, found })
+    }
+
     // ------------------------------------------------------------ context menu
 
     fn context_palette(
@@ -983,6 +1046,7 @@ impl App {
                     submenu: !it.submenu.is_empty(),
                     icon: icon_of(&p),
                     right: verb_keys(&it.verb),
+                    action: (!it.separator && verb_cmd(&it.verb).is_none()).then_some(glyph::BLOCKED),
                     ..Default::default()
                 });
                 targets.push((p, !it.submenu.is_empty()));
@@ -1025,6 +1089,20 @@ impl App {
         }
         let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
         let mut invoke: Option<Vec<usize>> = None;
+        if let PEvent::Action(i) = ev {
+            // An item inside a submenu belongs to the extension of the
+            // top-level entry ("7-Zip ›").
+            if let Some(top) = targets.get(i).and_then(|(path, _)| path.first()).and_then(|&t| items.get(t)) {
+                let label = if top.submenu.is_empty() { top.text.clone() } else { format!("{} ›", top.text) };
+                let target = if paths.is_empty() {
+                    crate::shell_menu::Target::Background(self.tab().path.clone())
+                } else {
+                    crate::shell_menu::Target::Items(paths.clone())
+                };
+                self.menus.close(token);
+                return Some(Popup::IgnoreItem { st: palette::PaletteState::default(), label, target, probing: false, found: None });
+            }
+        }
         match ev {
             PEvent::Close => return None,
             PEvent::Back | PEvent::Left(_) => {

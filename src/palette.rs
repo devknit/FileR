@@ -45,6 +45,8 @@ pub struct PRow {
     pub reset: bool,
     /// The row's dropdown is open (draws the choice button pressed).
     pub open: bool,
+    /// A button shown on the selected or hovered row (`PEvent::Action`).
+    pub action: Option<char>,
 }
 
 impl Default for PRow {
@@ -67,6 +69,7 @@ impl Default for PRow {
             pinned: None,
             reset: false,
             open: false,
+            action: None,
         }
     }
 }
@@ -89,6 +92,7 @@ pub enum PEvent {
     SetValue(usize, f32),
     TogglePin(usize),
     Reset(usize),
+    Action(usize),
     /// Backspace with an empty query (go up a level).
     Back,
 }
@@ -158,10 +162,9 @@ fn step(rows: &[PRow], from: usize, delta: isize) -> usize {
 
 pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec, rows: &[PRow]) -> PEvent {
     let mut ev = PEvent::None;
-    if !st.opened {
-        // A new palette starts at the top, not where the last one scrolled.
-        st.scroll_to = true;
-    }
+    // A new palette starts at the top, not where the last one scrolled
+    // (nor at a row the pointer happens to be over when it opens).
+    let just_opened = !st.opened;
     if st.query != st.last_query {
         st.last_query = st.query.clone();
         st.sel = 0;
@@ -326,7 +329,9 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                                     st.sel = i;
                                 }
                                 let selected = i == st.sel;
-                                if selected && st.scroll_to {
+                                if just_opened && i == 0 {
+                                    ui.scroll_to_rect(rect, Some(egui::Align::TOP));
+                                } else if selected && st.scroll_to && !just_opened {
                                     ui.scroll_to_rect(rect, None);
                                 }
                                 paint_row(ui, p, rect, r, selected, &font, &small, spec.round, i, &mut ev, &resp, &mut st.anchors);
@@ -500,6 +505,24 @@ fn paint_row(
         paint_glyph(ui, rr_.center(), glyph::RESET, 12.0, p.text);
         if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| rr_.contains(pos)) {
             *ev = PEvent::Reset(i);
+        }
+        right -= 28.0;
+    }
+    if let Some(g) = r.action {
+        // Left of a submenu's chevron.
+        if r.submenu {
+            right = right.min(rect.right() - 28.0);
+        }
+        if selected || resp.hovered() {
+            let ar = Rect::from_center_size(Pos2::new(right - 12.0, rect.center().y), Vec2::splat(22.0));
+            let over = resp.hover_pos().is_some_and(|pos| ar.contains(pos));
+            if over {
+                painter.rect_filled(ar, widgets::radius(round, 4), p.hover);
+            }
+            paint_glyph(ui, ar.center(), g, 12.0, if over { p.text } else { p.text_dim });
+            if resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| ar.contains(pos)) {
+                *ev = PEvent::Action(i);
+            }
         }
         right -= 28.0;
     }

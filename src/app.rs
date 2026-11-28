@@ -67,6 +67,8 @@ pub enum Popup {
     GoTo { st: PaletteState, collapsed: HashSet<&'static str> },
     Options { st: PaletteState, choice: Option<(u8, egui::Rect, usize)> },
     IgnoredExtensions { st: PaletteState, probed: bool },
+    /// Which extension adds a context menu item, and ignoring it.
+    IgnoreItem { st: PaletteState, label: String, target: Target, probing: bool, found: Option<Option<String>> },
     Context {
         st: PaletteState,
         token: u64,
@@ -1350,6 +1352,29 @@ impl App {
             ctx.request_repaint();
         });
         self.ext_scan_rx = Some(rx);
+    }
+
+    /// Looks up which items each (not ignored) context menu handler adds to
+    /// the menu of `target`.
+    pub fn probe_target(&mut self, target: Target) {
+        let Some(scan) = self.ext_scan.clone() else { return };
+        let ignored: Vec<String> = self.opts.ignored_shell_extensions.iter().map(|d| d.to_lowercase()).collect();
+        let clsids: Vec<String> = scan
+            .iter()
+            .filter(|d| !ignored.contains(&d.file.to_lowercase()))
+            .flat_map(|d| d.classes.iter())
+            .filter(|c| c.roles.contains(&crate::shell_block::Role::ContextMenu))
+            .map(|c| c.clsid.clone())
+            .collect();
+        self.ext_probing = true;
+        self.menus.probe(self.hwnd, target, clsids);
+    }
+
+    /// The DLL whose context menu handler was seen adding `label`.
+    pub fn extension_of_item(&self, label: &str) -> Option<String> {
+        let scan = self.ext_scan.as_ref()?;
+        let clsid = self.state.extension_items.iter().find(|(_, items)| items.iter().any(|i| i == label)).map(|(c, _)| c)?;
+        scan.iter().find(|d| d.classes.iter().any(|c| &c.clsid == clsid)).map(|d| d.file.clone())
     }
 
     /// Looks up which items each (not ignored) context menu handler adds to
