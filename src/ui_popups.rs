@@ -192,6 +192,8 @@ enum Opt {
     ShowSystem,
     Breadcrumbs,
     FolderSizes,
+    Thumbnails,
+    CacheSize,
     SelectionBoxes,
     SingleClick,
     DoubleClickParent,
@@ -207,7 +209,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language and the last two are FileR's own.
-const OPTS: [Opt; 27] = [
+const OPTS: [Opt; 29] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -224,6 +226,8 @@ const OPTS: [Opt; 27] = [
     Opt::ShowSystem,
     Opt::ShowTooltips,
     Opt::FolderSizes,
+    Opt::Thumbnails,
+    Opt::CacheSize,
     Opt::SelectionBoxes,
     Opt::SingleClick,
     Opt::DoubleClickParent,
@@ -236,6 +240,17 @@ const OPTS: [Opt; 27] = [
     Opt::IgnoredExtensions,
     Opt::LocaleFolder,
 ];
+
+const THUMBS: [crate::settings::Thumbnails; 3] =
+    [crate::settings::Thumbnails::Always, crate::settings::Thumbnails::LocalDisk, crate::settings::Thumbnails::Never];
+
+fn thumbs_key(t: crate::settings::Thumbnails) -> &'static str {
+    match t {
+        crate::settings::Thumbnails::Always => "opt.thumbnails.always",
+        crate::settings::Thumbnails::LocalDisk => "opt.thumbnails.local",
+        crate::settings::Thumbnails::Never => "opt.thumbnails.never",
+    }
+}
 
 fn opt_key(o: Opt) -> &'static str {
     match o {
@@ -257,6 +272,8 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::ShowSystem => "opt.show_system",
         Opt::Breadcrumbs => "opt.breadcrumbs",
         Opt::FolderSizes => "opt.folder_sizes",
+        Opt::Thumbnails => "opt.thumbnails",
+        Opt::CacheSize => "opt.cache_size",
         Opt::SelectionBoxes => "opt.selection_boxes",
         Opt::SingleClick => "opt.single_click",
         Opt::DoubleClickParent => "opt.double_click_parent",
@@ -635,6 +652,8 @@ impl App {
             Opt::ShowSystem => onoff(o_.show_system),
             Opt::Breadcrumbs => onoff(o_.path_breadcrumbs),
             Opt::FolderSizes => onoff(o_.folder_sizes),
+            Opt::Thumbnails => RowRight::Choice(tr(thumbs_key(o_.thumbnails))),
+            Opt::CacheSize => RowRight::Stepper(format!("{} MiB", o_.cache_mb)),
             Opt::SelectionBoxes => onoff(o_.show_selection_boxes),
             Opt::SingleClick => onoff(o_.single_click_open),
             Opt::DoubleClickParent => onoff(o_.double_click_parent),
@@ -702,6 +721,15 @@ impl App {
                 o_.folder_sizes = !o_.folder_sizes;
                 self.stats.clear();
             }
+            Opt::Thumbnails => {
+                let i = THUMBS.iter().position(|a| *a == o_.thumbnails).unwrap_or(0) as i32;
+                o_.thumbnails = THUMBS[((i + d).rem_euclid(3)) as usize];
+            }
+            Opt::CacheSize => {
+                // Doubling or halving, within the bounds.
+                let v = if d > 0 { o_.cache_mb.saturating_mul(2) } else { o_.cache_mb / 2 };
+                o_.cache_mb = v.clamp(crate::settings::CACHE_MB_MIN, crate::settings::CACHE_MB_MAX);
+            }
             Opt::SelectionBoxes => o_.show_selection_boxes = !o_.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = !o_.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = !o_.double_click_parent,
@@ -747,6 +775,7 @@ impl App {
             .into_iter()
             .map(|(a, k)| (tr(k), a == o_.char_key_action, None))
             .collect(),
+            Opt::Thumbnails => THUMBS.iter().map(|a| (tr(thumbs_key(*a)), *a == o_.thumbnails, None)).collect(),
             Opt::NewTab => [
                 (NewTabShow::Current, "opt.location.current"),
                 (NewTabShow::Home, "opt.location.home"),
@@ -783,6 +812,7 @@ impl App {
                 o_.char_key_action = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore][i.min(2)]
             }
             Opt::NewTab => o_.new_tab_show = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc][i.min(2)],
+            Opt::Thumbnails => o_.thumbnails = THUMBS[i.min(2)],
             Opt::Startup => o_.startup = [Startup::LastSession, Startup::Home, Startup::ThisPc][i.min(2)],
             _ => {}
         }
@@ -809,6 +839,8 @@ impl App {
             Opt::Breadcrumbs => o_.path_breadcrumbs == d.path_breadcrumbs,
             Opt::ShowTooltips => o_.show_tooltips == d.show_tooltips,
             Opt::FolderSizes => o_.folder_sizes == d.folder_sizes,
+            Opt::Thumbnails => o_.thumbnails == d.thumbnails,
+            Opt::CacheSize => o_.cache_mb == d.cache_mb,
             Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open == d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
@@ -849,6 +881,8 @@ impl App {
                 o_.folder_sizes = d.folder_sizes;
                 self.stats.clear();
             }
+            Opt::Thumbnails => o_.thumbnails = d.thumbnails,
+            Opt::CacheSize => o_.cache_mb = d.cache_mb,
             Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,

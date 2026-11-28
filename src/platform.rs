@@ -167,6 +167,16 @@ pub fn drive_kind(root: &str) -> DriveKind {
     kind_of(unsafe { GetDriveTypeW(w.as_ptr()) })
 }
 
+/// The drive a path is on is a disk of this PC (not a network share).
+pub fn on_local_disk(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    if s.starts_with("\\\\") {
+        return false;
+    }
+    let root: String = s.chars().take(2).collect::<String>() + "\\";
+    !matches!(drive_kind(&root), DriveKind::Network)
+}
+
 /// Opens another FileR window (a new process) at `path`.
 pub fn spawn_new_window(path: &Path) {
     if let Ok(exe) = std::env::current_exe() {

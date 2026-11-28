@@ -2,6 +2,7 @@
 //! to COM and hand pixels back; textures are created on the UI thread.
 
 use crate::fsutil::Entry;
+use crate::settings::{Thumbnails, CACHE_MB_MAX, CACHE_MB_MIN};
 use crate::shell;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::HashMap;
@@ -85,7 +86,14 @@ pub struct IconCache {
     thumbs: Arc<Queue>,
     overlays: Arc<Queue>,
     rx: Receiver<Done>,
-    thumb_count: usize,
+    /// Size and the frame each thumbnail was last drawn in; the least
+    /// recently drawn go first once they take more than `limit` bytes.
+    thumb_use: HashMap<Key, (usize, u64)>,
+    thumb_bytes: usize,
+    frame: u64,
+    limit: usize,
+    mode: Thumbnails,
+    local: HashMap<String, bool>,
     overlay_index: HashMap<PathBuf, (u8, Instant, bool)>,
 }
 
@@ -110,19 +118,35 @@ impl IconCache {
             thumbs,
             overlays,
             rx,
-            thumb_count: 0,
+            thumb_use: HashMap::new(),
+            thumb_bytes: 0,
+            frame: 0,
+            limit: 1024 << 20,
+            mode: Thumbnails::LocalDisk,
+            local: HashMap::new(),
             overlay_index: HashMap::new(),
         }
     }
 
+    /// Where thumbnails are made and how much memory they may take.
+    pub fn configure(&mut self, mode: Thumbnails, cache_mb: u32) {
+        self.mode = mode;
+        self.limit = (cache_mb.clamp(CACHE_MB_MIN, CACHE_MB_MAX) as usize) << 20;
+    }
+
     /// Moves finished work into the caches. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
+        self.frame += 1;
         while let Ok(done) = self.rx.try_recv() {
             match done {
                 Done::Image(key, img) => {
                     let tex = img.map(|img| texture(ctx, &format!("icon-{key:?}"), &img));
                     if matches!(key.0, IconKey::Thumb(_)) {
-                        self.thumb_count += 1;
+                        let bytes = tex.as_ref().map_or(0, |t| t.size()[0] * t.size()[1] * 4);
+                        self.thumb_bytes += bytes;
+                        if let Some((old, _)) = self.thumb_use.insert(key.clone(), (bytes, self.frame)) {
+                            self.thumb_bytes -= old;
+                        }
                     }
                     self.textures.insert(key, tex);
                 }
@@ -131,9 +155,26 @@ impl IconCache {
                 }
             }
         }
-        if self.thumb_count > 1500 {
-            self.textures.retain(|k, _| !matches!(k.0, IconKey::Thumb(_)));
-            self.thumb_count = 0;
+        self.trim();
+    }
+
+    /// Lets go of the thumbnails drawn longest ago until they fit in the
+    /// limit (with some room, so this does not run every frame). Those on
+    /// screen now are kept.
+    fn trim(&mut self) {
+        if self.thumb_bytes <= self.limit {
+            return;
+        }
+        let mut by_age: Vec<(u64, Key, usize)> = self.thumb_use.iter().map(|(k, (b, f))| (*f, k.clone(), *b)).collect();
+        by_age.sort_by_key(|(f, _, _)| *f);
+        let target = self.limit / 10 * 9;
+        for (f, k, b) in by_age {
+            if self.thumb_bytes <= target || f + 1 >= self.frame {
+                break;
+            }
+            self.thumb_use.remove(&k);
+            self.textures.remove(&k);
+            self.thumb_bytes -= b;
         }
     }
 
@@ -144,6 +185,9 @@ impl IconCache {
     fn get_ex(&mut self, key: IconKey, px: u32, source: &str, need_alpha: bool) -> Option<TextureId> {
         let k = (key, px);
         if let Some(t) = self.textures.get(&k) {
+            if let Some(u) = self.thumb_use.get_mut(&k) {
+                u.1 = self.frame;
+            }
             return t.as_ref().map(|t| t.id());
         }
         let thumb = matches!(k.0, IconKey::Thumb(_));
@@ -177,6 +221,18 @@ impl IconCache {
 
     /// Thumbnail for icon views (images, videos, documents, folders).
     pub fn entry_thumb(&mut self, e: &Entry, px: u32) -> Option<TextureId> {
+        let allowed = match self.mode {
+            Thumbnails::Always => true,
+            Thumbnails::Never => false,
+            Thumbnails::LocalDisk => {
+                let s = e.path.to_string_lossy();
+                let root: String = if s.starts_with("\\\\") { s.split('\\').take(4).collect::<Vec<_>>().join("\\") } else { s.chars().take(2).collect() };
+                *self.local.entry(root).or_insert_with(|| crate::platform::on_local_disk(&e.path))
+            }
+        };
+        if !allowed {
+            return None;
+        }
         let source = e.path.to_string_lossy();
         let bucket = px.next_power_of_two().clamp(32, 256);
         self.get_ex(IconKey::Thumb(source.to_string()), bucket, &source, e.is_dir)
@@ -216,7 +272,9 @@ impl IconCache {
     pub fn clear(&mut self) {
         self.textures.clear();
         self.overlay_index.clear();
-        self.thumb_count = 0;
+        self.thumb_use.clear();
+        self.thumb_bytes = 0;
+        self.local.clear();
     }
 }
 

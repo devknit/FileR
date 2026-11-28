@@ -542,6 +542,7 @@ impl App {
             self.state.touch_recent(&path);
             self.last_paths.insert(id, path);
         }
+        self.icons.configure(self.opts.thumbnails, self.opts.cache_mb);
         self.icons.poll(&self.ctx);
         self.stats.poll();
         self.poll_menus();

@@ -73,6 +73,20 @@ pub enum CharKeyAction {
     Ignore,
 }
 
+/// Where thumbnails are made (File Pilot's Load Thumbnails): making one
+/// reads the file, which is slow over a network.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum Thumbnails {
+    Always,
+    LocalDisk,
+    Never,
+}
+
+/// The memory kept for thumbnails, in MiB (File Pilot's Asset Cache Size):
+/// from this up to `CACHE_MB_MAX`, doubling.
+pub const CACHE_MB_MIN: u32 = 128;
+pub const CACHE_MB_MAX: u32 = 4096;
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum NewTabShow {
     Current,
@@ -114,6 +128,8 @@ pub struct Options {
     pub path_breadcrumbs: bool,
     pub show_tooltips: bool,
     pub folder_sizes: bool,
+    pub thumbnails: Thumbnails,
+    pub cache_mb: u32,
     pub show_selection_boxes: bool,
     pub single_click_open: bool,
     pub double_click_parent: bool,
@@ -148,6 +164,8 @@ impl Default for Options {
             path_breadcrumbs: true,
             show_tooltips: true,
             folder_sizes: true,
+            thumbnails: Thumbnails::LocalDisk,
+            cache_mb: 1024,
             show_selection_boxes: true,
             single_click_open: false,
             double_click_parent: false,
