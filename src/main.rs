@@ -68,6 +68,7 @@ mod ui_chrome;
 mod ui_panel;
 mod ui_popups;
 mod widgets;
+mod wins;
 
 use std::path::PathBuf;
 
@@ -83,15 +84,6 @@ fn main() -> eframe::Result {
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let start = args.get(1).map(PathBuf::from).filter(|p| p.is_dir());
-    // A window opened from a torn-off tab: where to put it. It keeps the
-    // saved session of the main window as it is.
-    let window_at = args
-        .iter()
-        .position(|a| a == "--window")
-        .and_then(|i| args.get(i + 1))
-        .and_then(|v| v.to_str())
-        .and_then(|v| v.split_once(','))
-        .and_then(|(x, y)| Some((x.trim().parse::<f32>().ok()?, y.trim().parse::<f32>().ok()?)));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -103,21 +95,11 @@ fn main() -> eframe::Result {
             .with_drag_and_drop(true),
         ..Default::default()
     };
-    let mut options = options;
-    if let Some((x, y)) = window_at {
-        // Physical pixels from the parent; egui positions are in points.
-        let scale = platform::system_scale();
-        let (x, y) = platform::fit_in_work_area((x, y), (1100.0 * scale, 680.0 * scale));
-        options.viewport = options.viewport.with_position([x / scale, y / scale]);
-    }
+
 
     eframe::run_native(
         "FileR",
         options,
-        Box::new(move |cc| {
-            let mut a = app::App::new(cc, opts, state, start);
-            a.keep_session = window_at.is_none();
-            Ok(Box::new(a))
-        }),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts, state, start)))),
     )
 }

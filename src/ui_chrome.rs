@@ -54,10 +54,11 @@ impl App {
     /// the button is released. Away from the guides and the tab strips the
     /// tab opens in a window of its own (as in File Pilot).
     fn tab_drop_targets(&mut self, ui: &mut Ui) {
-        use crate::tab::{TabDrag, TabZone};
+        use crate::tab::TabZone;
         let ctx = ui.ctx().clone();
-        let Some(drag) = egui::DragAndDrop::payload::<TabDrag>(&ctx) else { return };
-        let Some(pos) = ctx.pointer_latest_pos() else { return };
+        let Some(drag) = self.tab_drag.map(|d| d.drag) else { return };
+        // Only the window under the pointer shows where the tab would land.
+        let Some(pos) = self.tab_drag_local(&ctx) else { return };
         let p = self.pal;
         let target = self.panel_rects.iter().find(|(_, r)| r.contains(pos)).copied();
         let mut zone_rect = None;
@@ -97,15 +98,12 @@ impl App {
             painter.rect_stroke(zr, widgets::radius(self.opts.round_corners, 6), Stroke::new(1.5_f32, p.accent), egui::StrokeKind::Inside);
         }
         self.draw_tab_guides(&ctx, &shown, hit);
-        self.draw_dragged_tab(&ctx, *drag, pos);
-        if ctx.input(|i| i.pointer.any_released()) {
-            egui::DragAndDrop::clear_payload(&ctx);
-            let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-            match drop {
-                Some((to, zone)) => self.acts.push(Act::DropTab { from: drag.panel, index: drag.index, to, zone, copy }),
-                None => self.acts.push(Act::TearOffTab { from: drag.panel, index: drag.index, copy }),
-            }
+        // A window following the pointer is the dragged tab's picture itself.
+        if self.tab_drag.is_some_and(|d| d.floating.is_none()) {
+            self.draw_dragged_tab(&ctx, drag, pos);
         }
+        // Applied on release (see `tab_drag_tick`).
+        self.tab_drop = drop;
     }
 
     /// The area all panels share.
@@ -230,8 +228,10 @@ impl App {
                 }
                 paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
             }
-            if resp.drag_started() {
-                resp.dnd_set_drag_payload(crate::tab::TabDrag { panel: id, index: i });
+            if resp.drag_started() && self.tab_drag.is_none() {
+                // From the window's top-left corner, for a window that follows the pointer.
+                let grab = resp.interact_pointer_pos().map_or(Vec2::new(120.0, 20.0), |p| p.to_vec2());
+                self.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None });
             }
             if close_resp.clicked() || resp.middle_clicked() {
                 self.acts.push(Act::CloseTab(id, i));

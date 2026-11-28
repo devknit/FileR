@@ -90,12 +90,6 @@ pub enum Popup {
     TabList { panel: u64, pos: Pos2, sel: usize },
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tabs torn off in tests (no window is opened there).
-    pub static TORN_OFF: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// Deferred UI requests, applied after drawing.
 pub enum Act {
     Cmd(Cmd),
@@ -187,20 +181,34 @@ pub struct App {
     /// Round corners, animations, tooltips as last applied to the style.
     applied_misc: Option<(bool, bool, bool)>,
     /// Window corner rounding as last applied (needs the window handle).
-    applied_corners: Option<bool>,
+    pub applied_corners: Option<bool>,
     /// A drag handed to Windows ate the button release; send egui one.
     inject_release: bool,
     /// The pointer left the window during a drag: one frame without the
     /// drag card is shown first, since the window is not repainted while
     /// Windows runs the drag.
     handoff_pending: bool,
-    /// False in a window opened from a torn-off tab: it does not overwrite
-    /// the saved session (the main window's).
-    pub keep_session: bool,
     /// A drag handed to Windows came back over the window: no new hand-off
     /// until egui has seen the pointer inside again.
     drag_returned: bool,
     last_paths: HashMap<u64, PathBuf>,
+    /// Every window; the current one's state is swapped into the fields
+    /// above (see `wins`). Index 0 is the main window.
+    pub wins: Vec<crate::wins::Win>,
+    pub cur: usize,
+    pub next_window: u64,
+    /// A tab being dragged (across windows too).
+    pub tab_drag: Option<crate::wins::TabDragState>,
+    /// Where the dragged tab would land: (panel, zone), from the window under the pointer.
+    pub tab_drop: Option<(u64, crate::tab::TabZone)>,
+    /// The window under a dragged tab.
+    pub tab_target: Option<usize>,
+    /// The main window lost its last panel to another window.
+    pub main_empty: bool,
+    /// The window a popup, confirmation or toast belongs to.
+    popup_vid: Option<egui::ViewportId>,
+    confirm_vid: Option<egui::ViewportId>,
+    toast_vid: Option<egui::ViewportId>,
 }
 
 impl App {
@@ -218,6 +226,7 @@ impl App {
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
+        let more_windows = if start.is_none() && opts.startup == Startup::LastSession { std::mem::take(&mut state.windows) } else { Vec::new() };
         let mut panels = Vec::new();
         let root = match (&start, opts.startup, state.session.take()) {
             (None, Startup::LastSession, Some(saved)) => restore(&ctx, &saved, &mut panels),
@@ -233,13 +242,32 @@ impl App {
                 Node::Leaf(id)
             }
         };
-        if panels.is_empty() {
+        let mut app = if panels.is_empty() {
             let p = Panel::new(Tab::new(&ctx, home, ViewMode::Details));
             let id = p.id;
             panels.push(p);
-            return Self::finish(ctx, hwnd, opts, state, pal, dark, panels, Node::Leaf(id), lang);
+            Self::finish(ctx, hwnd, opts, state, pal, dark, panels, Node::Leaf(id), lang)
+        } else {
+            Self::finish(ctx, hwnd, opts, state, pal, dark, panels, root, lang)
+        };
+        for w in more_windows {
+            let mut panels = Vec::new();
+            let root = restore(&app.ctx, &w.session, &mut panels);
+            if panels.is_empty() {
+                continue;
+            }
+            let active = panels[0].id;
+            app.panels.extend(panels);
+            app.next_window += 1;
+            let size = w.size.map_or(crate::wins::WINDOW_SIZE, |s| egui::Vec2::new(s[0], s[1]));
+            app.wins.push(crate::wins::Win {
+                vid: egui::ViewportId::from_hash_of(("filer-window", app.next_window)),
+                st: crate::wins::WinState { root, active_panel: active, ..Default::default() },
+                builder: crate::wins::window_builder(w.pos.map(|p| Pos2::new(p[0], p[1])), size),
+                closing: false,
+            });
         }
-        Self::finish(ctx, hwnd, opts, state, pal, dark, panels, root, lang)
+        app
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -329,9 +357,18 @@ impl App {
             applied_corners: None,
             inject_release: false,
             handoff_pending: false,
-            keep_session: true,
             drag_returned: false,
             last_paths: HashMap::new(),
+            wins: vec![crate::wins::Win::main()],
+            cur: 0,
+            next_window: 0,
+            tab_drag: None,
+            tab_drop: None,
+            tab_target: None,
+            main_empty: false,
+            popup_vid: None,
+            confirm_vid: None,
+            toast_vid: None,
         }
     }
 
@@ -480,10 +517,6 @@ impl App {
             self.applied_misc = None;
         }
         let misc = (self.opts.round_corners, self.opts.animations, self.opts.show_tooltips);
-        if self.hwnd != 0 && self.applied_corners != Some(misc.0) {
-            self.applied_corners = Some(misc.0);
-            platform::set_window_corners(self.hwnd, misc.0);
-        }
         if self.applied_misc != Some(misc) {
             self.applied_misc = Some(misc);
             widgets::set_round(misc.0);
@@ -624,11 +657,23 @@ impl App {
         self.state.folder_views = crate::tab::saved_folder_views();
         self.state.column_widths = Some(self.col_w);
         self.state.column_order = Some(self.col_order);
-        if !self.keep_session {
-            // Another window's session stays as saved.
-            self.state.session = State::load().session;
-        } else {
+        {
+            let prev = self.cur;
+            self.activate(0);
             self.state.session = Some(save_node(&self.root, &self.panels));
+            self.state.windows = (1..self.wins.len())
+                .map(|i| {
+                    let ppp = self.ctx.pixels_per_point();
+                    let outer = platform::window_rect(self.wins[i].st.hwnd).map(|(l, t, r, b)| egui::Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
+                    let inner = outer;
+                    crate::settings::SavedWindow {
+                        session: save_node(&self.wins[i].st.root, &self.panels),
+                        pos: outer.map(|r| [r.min.x, r.min.y]),
+                        size: inner.map(|r| [r.width(), r.height()]),
+                    }
+                })
+                .collect();
+            self.activate(prev);
         }
         self.state.sidebar_visible = Some(self.sidebar_visible);
         self.state.sidebar_width = Some(self.sidebar_w);
@@ -1267,28 +1312,22 @@ impl App {
     }
 
     /// A tab dropped away from the guides: it opens in a window of its own
-    /// (a new FileR process at the pointer), and leaves this one unless
-    /// copied. The last tab of the window stays.
+    /// at the pointer, and leaves this one unless copied. The last tab of
+    /// the window stays.
     pub fn tear_off_tab(&mut self, from: u64, index: usize, copy: bool) {
-        let Some(path) = self.panel(from).and_then(|p| p.tabs.get(index)).map(|t| t.path.clone()) else { return };
-        let last = self.panels.len() == 1 && self.panel(from).is_some_and(|p| p.tabs.len() == 1);
+        let Some(w) = self.window_of(from) else { return };
+        let last = matches!(self.in_window(w, |s| s.root.clone()), Node::Leaf(_)) && self.panel(from).is_some_and(|p| p.tabs.len() == 1);
         if last && !copy {
             return;
         }
-        #[cfg(test)]
-        TORN_OFF.with(|t| t.borrow_mut().push(path.clone()));
-        #[cfg(not(test))]
-        {
-            let Ok(exe) = std::env::current_exe() else { return };
-            let (x, y) = platform::cursor_pos();
-            let spawned = std::process::Command::new(exe).arg(&path).arg("--window").arg(format!("{},{}", x - 120, y - 20)).spawn();
-            if let Err(e) = spawned {
-                self.toast(e.to_string(), true);
-                return;
-            }
-        }
+        let Some(tab) = self.take_tab(from, index, copy) else { return };
+        let at = self.ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        let (x, y) = platform::cursor_pos();
+        let ppp = self.ctx.pixels_per_point();
+        let screen = if cfg!(test) { at } else { Pos2::new(x as f32 / ppp, y as f32 / ppp) };
+        self.new_window(tab, screen - egui::Vec2::new(120.0, 20.0));
         if !copy {
-            self.close_tab(from, index);
+            self.remove_if_empty(from);
         }
     }
 
@@ -1299,58 +1338,54 @@ impl App {
         if index >= src.tabs.len() || self.panel(to).is_none() {
             return;
         }
+        let Some(tw) = self.window_of(to) else { return };
         let splitting = !matches!(zone, TabZone::Strip(_) | TabZone::Center);
         let only_tab = src.tabs.len() == 1;
         let window_side = matches!(zone, TabZone::WindowLeft | TabZone::WindowRight | TabZone::WindowTop | TabZone::WindowBottom);
-        if from == to && only_tab && !copy && !(window_side && self.panels.len() > 1) {
+        let panels_there = {
+            let mut ids = Vec::new();
+            self.in_window(tw, |s| s.root.leaves(&mut ids));
+            ids.len()
+        };
+        if from == to && only_tab && !copy && !(window_side && panels_there > 1) {
             return; // nothing would change (or the panel would split with itself)
         }
         if from == to && zone == TabZone::Center && !copy {
             return;
         }
-        let tab = if copy {
-            src.tabs[index].duplicate()
-        } else {
-            let p = self.panel_mut(from).unwrap();
-            let t = p.tabs.remove(index);
-            if p.active > index || p.active >= p.tabs.len() {
-                p.active = p.active.saturating_sub(1);
-            }
-            t
-        };
-        let mut target_index = None;
-        if splitting {
-            let (vertical, new_first) = match zone {
-                TabZone::Left | TabZone::WindowLeft => (false, true),
-                TabZone::Right | TabZone::WindowRight => (false, false),
-                TabZone::Top | TabZone::WindowTop => (true, true),
-                _ => (true, false),
-            };
-            let panel = Panel::new(tab);
-            let new_id = panel.id;
-            self.panels.push(panel);
-            if window_side {
-                self.root.wrap(new_id, vertical, new_first);
-            } else {
-                self.root.split_side(to, new_id, vertical, new_first);
-            }
-            self.active_panel = new_id;
-        } else if let Some(p) = self.panel_mut(to) {
-            let at = match zone {
-                TabZone::Strip(i) => {
-                    let i = if from == to && !copy && i > index { i - 1 } else { i };
-                    i.min(p.tabs.len())
+        let Some(tab) = self.take_tab(from, index, copy) else { return };
+        self.in_window(tw, |s| {
+            if splitting {
+                let (vertical, new_first) = match zone {
+                    TabZone::Left | TabZone::WindowLeft => (false, true),
+                    TabZone::Right | TabZone::WindowRight => (false, false),
+                    TabZone::Top | TabZone::WindowTop => (true, true),
+                    _ => (true, false),
+                };
+                let panel = Panel::new(tab);
+                let new_id = panel.id;
+                s.panels.push(panel);
+                if window_side {
+                    s.root.wrap(new_id, vertical, new_first);
+                } else {
+                    s.root.split_side(to, new_id, vertical, new_first);
                 }
-                _ => p.tabs.len(),
-            };
-            p.tabs.insert(at, tab);
-            p.active = at;
-            target_index = Some(at);
-            self.active_panel = to;
-        }
-        let _ = target_index;
-        if !copy && self.panel(from).is_some_and(|p| p.tabs.is_empty()) {
-            self.close_panel(from);
+                s.active_panel = new_id;
+            } else if let Some(p) = s.panel_mut(to) {
+                let at = match zone {
+                    TabZone::Strip(i) => {
+                        let i = if from == to && !copy && i > index { i - 1 } else { i };
+                        i.min(p.tabs.len())
+                    }
+                    _ => p.tabs.len(),
+                };
+                p.tabs.insert(at, tab);
+                p.active = at;
+                s.active_panel = to;
+            }
+        });
+        if !copy {
+            self.remove_if_empty(from);
         }
     }
 
@@ -1718,17 +1753,40 @@ impl eframe::App for App {
             self.hwnd = frame_hwnd(frame);
         }
         self.frame(ctx);
+        self.show_windows(ctx);
     }
 }
 
 impl App {
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
+        self.activate(0);
         self.apply_appearance();
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(1000));
+        self.tab_drag_tick(ctx);
+        if std::mem::take(&mut self.main_empty) {
+            if self.wins.len() > 1 {
+                self.adopt_window(ctx, self.wins.len() - 1);
+            } else if let Some(p) = self.panels.iter_mut().find(|p| p.tabs.is_empty()) {
+                let home = dirs::home_dir().unwrap_or_default();
+                p.tabs.push(Tab::new(ctx, home, ViewMode::Details));
+                p.active = 0;
+            }
+        }
+        self.window_ui(ctx);
+    }
 
-        self.handle_keys(ctx);
+    /// One frame of the current window.
+    pub fn window_ui(&mut self, ctx: &Context) {
+        let vid = ctx.viewport_id();
+        if self.hwnd != 0 && self.applied_corners != Some(self.opts.round_corners) {
+            self.applied_corners = Some(self.opts.round_corners);
+            platform::set_window_corners(self.hwnd, self.opts.round_corners);
+        }
+        if ctx.input(|i| i.focused) {
+            self.handle_keys(ctx);
+        }
         self.handle_os_drop(ctx);
 
         egui::CentralPanel::default()
@@ -1736,14 +1794,33 @@ impl App {
             .show(ctx, |ui| {
                 self.draw(ui);
             });
-        self.draw_popups(ctx);
-        self.draw_confirm(ctx);
-        self.draw_toast(ctx);
+        if self.popup_vid.is_none_or(|v| v == vid) {
+            self.draw_popups(ctx);
+        }
+        if self.confirm_vid.is_none_or(|v| v == vid) {
+            self.draw_confirm(ctx);
+        }
+        if self.toast_vid.is_none_or(|v| v == vid) {
+            self.draw_toast(ctx);
+        }
         self.draw_drag(ctx);
         self.apply_acts();
+        // Popups and messages stay in the window that opened them.
+        self.popup_vid = self.popup.as_ref().map(|_| self.popup_vid.unwrap_or(vid));
+        self.confirm_vid = self.confirm.as_ref().map(|_| self.confirm_vid.unwrap_or(vid));
+        self.toast_vid = self.toast.as_ref().map(|_| self.toast_vid.unwrap_or(vid));
 
         if ctx.input(|i| i.viewport().close_requested()) {
-            self.save_all();
+            if self.cur != 0 {
+                let cur = self.cur;
+                self.wins[cur].closing = true;
+            } else if self.wins.len() > 1 {
+                // Another window lives on: the main window takes it over.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.adopt_window(ctx, self.wins.len() - 1);
+            } else {
+                self.save_all();
+            }
         }
     }
 }

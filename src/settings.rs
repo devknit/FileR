@@ -173,6 +173,14 @@ pub enum SavedNode {
     Split { vertical: bool, ratio: f32, a: Box<SavedNode>, b: Box<SavedNode> },
 }
 
+/// A window other than the main one: its panels, place and size (points).
+#[derive(Clone, Serialize, Deserialize, Debug)]
+pub struct SavedWindow {
+    pub session: SavedNode,
+    pub pos: Option<[f32; 2]>,
+    pub size: Option<[f32; 2]>,
+}
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct State {
@@ -180,6 +188,8 @@ pub struct State {
     pub recents: Vec<PathBuf>,
     pub pinned_commands: Vec<String>,
     pub session: Option<SavedNode>,
+    /// Windows other than the main one, open at exit.
+    pub windows: Vec<SavedWindow>,
     pub sidebar_visible: Option<bool>,
     pub sidebar_width: Option<f32>,
     pub collapsed_sections: Vec<String>,

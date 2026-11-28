@@ -14,6 +14,12 @@ pub enum Node {
     },
 }
 
+impl Default for Node {
+    fn default() -> Self {
+        Node::Leaf(0)
+    }
+}
+
 /// A draggable divider between two subtrees.
 pub struct Splitter {
     pub path: Vec<bool>,

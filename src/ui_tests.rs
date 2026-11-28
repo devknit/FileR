@@ -120,11 +120,13 @@ fn drag_tab_off_the_guides_tears_it_off() {
     let r = h.app.panel_rect(id);
     let from = h.tab_center(id, 1);
     let path = h.app.panel(id).unwrap().tabs[1].path.clone();
-    crate::app::TORN_OFF.with(|t| t.borrow_mut().clear());
     // Near the right edge but not on a guide: a window of its own.
     h.drag(from, Pos2::new(r.right() - 20.0, r.center().y + 120.0));
     assert_eq!(h.layout(), vec![1], "left this window");
-    assert_eq!(crate::app::TORN_OFF.with(|t| t.borrow().clone()), vec![path]);
+    assert_eq!(h.app.wins.len(), 2, "a second window");
+    let mut ids = Vec::new();
+    h.app.wins[1].st.root.leaves(&mut ids);
+    assert_eq!(h.app.panel(ids[0]).unwrap().tabs[0].path, path);
 }
 
 #[test]

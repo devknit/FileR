@@ -221,31 +221,70 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 /// True while the primary mouse button is physically held down (the right
 /// one when the buttons are swapped).
-/// Moves a window of `size` (physical pixels) at `at` inside the work area of
-/// the monitor holding `at`.
-pub fn fit_in_work_area(at: (f32, f32), size: (f32, f32)) -> (f32, f32) {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
-    unsafe {
-        let m = MonitorFromPoint(POINT { x: at.0 as i32, y: at.1 as i32 }, MONITOR_DEFAULTTONEAREST);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(m, &mut info) == 0 {
-            return at;
+/// Visible top-level windows of the calling thread made by winit (the
+/// app's own windows).
+#[cfg_attr(test, allow(dead_code))]
+pub fn thread_windows() -> Vec<isize> {
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, IsWindowVisible};
+    unsafe extern "system" fn each(h: windows_sys::Win32::Foundation::HWND, l: windows_sys::Win32::Foundation::LPARAM) -> i32 {
+        let out = &mut *(l as *mut Vec<isize>);
+        let mut buf = [0u16; 64];
+        let n = GetClassNameW(h, buf.as_mut_ptr(), 64);
+        if IsWindowVisible(h) != 0 && String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Window Class" {
+            out.push(h as isize);
         }
-        let w = info.rcWork;
-        let x = at.0.min(w.right as f32 - size.0).max(w.left as f32);
-        let y = at.1.min(w.bottom as f32 - size.1).max(w.top as f32);
-        (x, y)
+        1
     }
+    let mut out: Vec<isize> = Vec::new();
+    unsafe {
+        EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut out as *mut _ as isize);
+    }
+    out
 }
 
-/// The scale of the primary monitor (1.0 = 96 dpi).
-pub fn system_scale() -> f32 {
-    unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0 }
+/// The top-most visible window at a screen point (physical pixels),
+/// skipping `skip`; 0 when there is none.
+#[cfg_attr(test, allow(dead_code))]
+pub fn top_window_at(x: i32, y: i32, skip: isize) -> isize {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetTopWindow, GetWindow, GetWindowLongW, GetWindowRect, IsIconic, IsWindowVisible, GWL_EXSTYLE, GW_HWNDNEXT, WS_EX_TRANSPARENT};
+    unsafe {
+        let mut h = GetTopWindow(std::ptr::null_mut());
+        while !h.is_null() {
+            let mut cloaked: u32 = 0;
+            DwmGetWindowAttribute(h, DWMWA_CLOAKED as u32, &mut cloaked as *mut _ as *mut _, 4);
+            let ex = GetWindowLongW(h, GWL_EXSTYLE) as u32;
+            if h as isize != skip && IsWindowVisible(h) != 0 && IsIconic(h) == 0 && cloaked == 0 && ex & WS_EX_TRANSPARENT == 0 {
+                let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+                if GetWindowRect(h, &mut r) != 0 && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                    return h as isize;
+                }
+            }
+            h = GetWindow(h, GW_HWNDNEXT);
+        }
+    }
+    0
+}
+
+/// A window's rectangle on the screen (physical pixels): left, top, right, bottom.
+pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    let mut r = windows_sys::Win32::Foundation::RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    (hwnd != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as _, &mut r) } != 0).then_some((r.left, r.top, r.right, r.bottom))
+}
+
+/// A screen point (physical pixels) in a window's client coordinates.
+#[cfg_attr(test, allow(dead_code))]
+pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
+    let mut p = POINT { x, y };
+    unsafe {
+        windows_sys::Win32::Graphics::Gdi::ScreenToClient(hwnd as _, &mut p);
+    }
+    (p.x, p.y)
 }
 
 /// The cursor position on the screen, in physical pixels.
-#[cfg_attr(test, allow(dead_code))]
 pub fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };
     unsafe {
