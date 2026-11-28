@@ -29,6 +29,9 @@ pub struct Progress {
     pub current: String,
     pub finished: bool,
     pub errors: Vec<String>,
+    /// Items the Recycle Bin did not take (with why), for asking whether to
+    /// delete them permanently instead.
+    pub not_trashed: Vec<(PathBuf, String)>,
 }
 
 pub struct Job {
@@ -289,7 +292,20 @@ impl Worker {
             }
             self.set_current(s);
             if let Err(e) = trash::delete(s) {
-                self.error(s, e);
+                let (code, text) = match &e {
+                    trash::Error::Os { code, description } => (Some(*code as u32), description.clone()),
+                    other => (None, other.to_string()),
+                };
+                let reason = code.map_or(text, |c| format!("0x{c:08X}"));
+                // In use or not allowed: deleting it for good would fail too.
+                const IN_USE: [u32; 5] = [0x8027_0027, 0x8027_0028, 0x8007_0020, 0x8007_0021, 0x8007_0005];
+                if fs::symlink_metadata(s).is_err() || code.is_some_and(|c| IN_USE.contains(&c)) {
+                    self.error(s, crate::i18n::trf("job.not_trashed", &[("code", &reason)]));
+                } else {
+                    // Still there: the Recycle Bin refused it (a path too
+                    // long for the shell, a drive without a Recycle Bin...).
+                    self.progress.lock().unwrap().not_trashed.push((s.clone(), reason));
+                }
             }
             self.add_item();
         }

@@ -2117,6 +2117,12 @@ impl App {
                     trf("confirm.bookmark_folder", &[("name", name), ("count", &crate::bookmarks::flatten(items).len())])
                 }
             }
+        } else if c.not_trashed.is_some() {
+            if c.paths.len() == 1 {
+                trf("confirm.not_trashed_one", &[("name", &fsutil::display_name(&c.paths[0]))])
+            } else {
+                trf("confirm.not_trashed_many", &[("count", &c.paths.len())])
+            }
         } else if c.paths.len() == 1 {
             let name = fsutil::display_name(&c.paths[0]);
             trf(if c.permanent { "confirm.delete_one" } else { "confirm.trash_one" }, &[("name", &name)])
@@ -2124,6 +2130,7 @@ impl App {
             trf(if c.permanent { "confirm.delete_many" } else { "confirm.trash_many" }, &[("count", &c.paths.len())])
         };
         let permanent = c.permanent;
+        let why = c.not_trashed.clone();
         let mut result = None;
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("confirm"))
@@ -2141,6 +2148,9 @@ impl App {
                         ui.label(egui::RichText::new(tr("confirm.title")).strong().size(self.font_px() * 1.15));
                         ui.add_space(6.0);
                         ui.label(&msg);
+                        if let Some(why) = &why {
+                            ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
+                        }
                         if permanent {
                             ui.colored_label(p.danger, tr("confirm.irreversible"));
                         }

@@ -169,6 +169,9 @@ pub struct Confirm {
     pub permanent: bool,
     /// Removing a bookmark or bookmark folder (not files) instead.
     pub bookmark: Option<crate::bookmarks::BmPath>,
+    /// Why the Recycle Bin did not take these (asking to delete them
+    /// permanently instead).
+    pub not_trashed: Option<String>,
 }
 
 pub struct App {
@@ -553,7 +556,7 @@ impl App {
         self.jobs.retain(|j| {
             let p = j.progress.lock().unwrap();
             if p.finished {
-                finished.push((j.kind, j.count, p.errors.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed)));
+                finished.push((j.kind, j.count, p.errors.clone(), p.not_trashed.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed)));
                 false
             } else {
                 true
@@ -562,7 +565,20 @@ impl App {
         if finished.is_empty() {
             return;
         }
-        for (kind, count, errors, cancelled) in finished {
+        for (kind, count, errors, not_trashed, cancelled) in finished {
+            // What the Recycle Bin refused: delete permanently instead? (as
+            // Explorer asks)
+            if let Some((_, why)) = not_trashed.first() {
+                let why = why.clone();
+                let paths: Vec<PathBuf> = not_trashed.into_iter().map(|(p, _)| p).collect();
+                if self.confirm.is_none() {
+                    self.confirm = Some(Confirm { paths, permanent: true, bookmark: None, not_trashed: Some(why) });
+                    continue;
+                }
+                let first = format!("{}: {why}", paths[0].display());
+                self.toast(trf("job.errors", &[("count", &paths.len()), ("first", &first)]), true);
+                continue;
+            }
             if let Some(first) = errors.first() {
                 self.toast(trf("job.errors", &[("count", &errors.len()), ("first", first)]), true);
             } else if cancelled {
@@ -1110,7 +1126,7 @@ impl App {
                     return;
                 }
                 if permanent || self.opts.confirm_delete {
-                    self.confirm = Some(Confirm { paths, permanent, bookmark: None });
+                    self.confirm = Some(Confirm { paths, permanent, bookmark: None, not_trashed: None });
                 } else {
                     self.start_job(OpKind::Trash, paths, None);
                 }
@@ -1529,7 +1545,7 @@ impl App {
     /// Asks before removing a bookmark or a bookmark folder.
     pub fn ask_remove_bookmark(&mut self, at: crate::bookmarks::BmPath) {
         if crate::bookmarks::get(self.bm_tree(), &at).is_some() {
-            self.confirm = Some(Confirm { paths: Vec::new(), permanent: false, bookmark: Some(at) });
+            self.confirm = Some(Confirm { paths: Vec::new(), permanent: false, bookmark: Some(at), not_trashed: None });
         }
     }
 
