@@ -711,7 +711,8 @@ impl Tab {
             group.then_with(|| {
                 let o = match key {
                     SortKey::Name | SortKey::Folders | SortKey::Files => fsutil::natural_cmp(&x.name, &y.name),
-                    SortKey::Type => x.ext.cmp(&y.ext),
+                    // By the kind's name (as shown), then the extension.
+                    SortKey::Type => fsutil::natural_cmp(&fsutil::type_label(x), &fsutil::type_label(y)).then_with(|| x.ext.cmp(&y.ext)),
                     SortKey::Modified => x.modified.cmp(&y.modified),
                     SortKey::Size => x.size.cmp(&y.size),
                     SortKey::Created => x.created.cmp(&y.created),

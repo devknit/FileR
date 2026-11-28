@@ -330,6 +330,35 @@ pub fn double_click_secs() -> f64 {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() as f64 / 1000.0 }
 }
 
+/// The shell's name for a kind of file ("テキスト ドキュメント") by its
+/// extension, or for folders. Taken from the registry by name only
+/// (SHGFI_USEFILEATTRIBUTES): the file is not opened and no shell extension
+/// is loaded. Remembered per extension.
+pub fn shell_type_name(ext: &str, dir: bool) -> Option<String> {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows_sys::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_TYPENAME, SHGFI_USEFILEATTRIBUTES};
+    static CACHE: OnceLock<Mutex<HashMap<(String, bool), Option<String>>>> = OnceLock::new();
+    let key = (ext.to_lowercase(), dir);
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(&key).cloned()) {
+        return v;
+    }
+    let name = if dir { "folder".to_string() } else if ext.is_empty() { "file".to_string() } else { format!("file.{ext}") };
+    let w = wide(OsStr::new(&name));
+    let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
+    let attr = if dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
+    let ok = unsafe { SHGetFileInfoW(w.as_ptr(), attr, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) } != 0;
+    let t = &info.szTypeName;
+    let text = String::from_utf16_lossy(&t[..t.iter().position(|c| *c == 0).unwrap_or(t.len())]);
+    let v = (ok && !text.trim().is_empty()).then_some(text);
+    if let Ok(mut c) = cache.lock() {
+        c.insert(key, v.clone());
+    }
+    v
+}
+
 /// The cursor position on the screen, in physical pixels.
 pub fn cursor_pos() -> (i32, i32) {
     let mut p = POINT { x: 0, y: 0 };

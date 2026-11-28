@@ -1846,8 +1846,10 @@ impl App {
                     .unwrap_or_default();
                 let mut items = vec![DItem::new(tr("dropdown.all_types")).check(hidden.is_empty()), DItem::sep()];
                 for t in &types {
-                    let label = if t.is_empty() { tr("type.file") } else { trf("type.ext_file", &[("ext", &t.to_uppercase())]) };
-                    items.push(DItem::new(label).check(!hidden.contains(t)));
+                    // The kind's name, with the extension at the right.
+                    let label = fsutil::ext_type_label(t, false);
+                    let ext = if t.is_empty() { String::new() } else { format!(".{t}") };
+                    items.push(DItem::new(label).keys(&ext).check(!hidden.contains(t)));
                 }
                 match self.dropdown(ctx, "types", pos, &mut sel, &items) {
                     DResult::Close => None,

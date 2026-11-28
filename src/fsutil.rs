@@ -275,16 +275,27 @@ pub fn format_time(t: SystemTime) -> String {
     trf("format.datetime", &[("date", &date), ("weekday", &weekday), ("time", &time)])
 }
 
+/// The type column: the shell's name for the kind of item, as Explorer and
+/// File Pilot show it.
 pub fn type_label(e: &Entry) -> String {
     if e.drive.is_some() {
         tr("type.drive")
-    } else if e.is_dir {
-        tr("type.folder")
-    } else if e.ext.is_empty() {
-        tr("type.file")
     } else {
-        trf("type.ext_file", &[("ext", &e.ext.to_uppercase())])
+        ext_type_label(&e.ext, e.is_dir)
     }
+}
+
+/// The shell's name for files with an extension (or folders).
+pub fn ext_type_label(ext: &str, dir: bool) -> String {
+    crate::platform::shell_type_name(ext, dir).unwrap_or_else(|| {
+        if dir {
+            tr("type.folder")
+        } else if ext.is_empty() {
+            tr("type.file")
+        } else {
+            trf("type.ext_file", &[("ext", &ext.to_uppercase())])
+        }
+    })
 }
 
 const IMAGE_EXT: &[&str] = &["png", "jpg", "jpeg", "gif", "bmp", "webp", "ico", "tif", "tiff"];
@@ -419,6 +430,17 @@ pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn types_come_from_the_shell() {
+        let folder = ext_type_label("", true);
+        assert!(!folder.is_empty());
+        let txt = ext_type_label("txt", false);
+        assert!(!txt.is_empty());
+        assert_ne!(txt, ext_type_label("png", false), "different kinds have different names");
+        // The same answer twice (remembered).
+        assert_eq!(txt, ext_type_label("TXT", false));
+    }
 
     #[test]
     fn sizes_use_binary_units_with_one_decimal_cut_off() {
