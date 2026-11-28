@@ -71,6 +71,11 @@ impl Harness {
         Pos2::new(x + index as f32 * (w + 2.0) + w / 2.0, r.top() + 22.0)
     }
 
+    /// The middle of a panel's drop guide for `zone`.
+    fn guide(&self, panel: u64, zone: crate::tab::TabZone) -> Pos2 {
+        self.app.tab_guides_of(panel).iter().find(|g| g.zone == zone).map(|g| g.rect.center()).unwrap()
+    }
+
     fn layout(&self) -> Vec<usize> {
         let mut ids = Vec::new();
         self.app.root.leaves(&mut ids);
@@ -90,10 +95,10 @@ fn drag_tab_to_panel_edge_splits_and_back_merges() {
     assert_eq!(h.layout(), vec![2]);
     let first = h.app.panels[0].id;
 
-    // Drop the first tab near the right edge of the panel body: split right.
-    let r = h.app.panel_rect(first);
+    // Drop the first tab on the right guide: split right.
     let from = h.tab_center(first, 0);
-    h.drag(from, Pos2::new(r.right() - 20.0, r.center().y));
+    let to = h.guide(first, crate::tab::TabZone::Right);
+    h.drag(from, to);
     assert_eq!(h.layout(), vec![1, 1], "split right");
 
     // Drag the new panel's tab back into the middle of the first panel: merge.
@@ -101,9 +106,55 @@ fn drag_tab_to_panel_edge_splits_and_back_merges() {
     h.app.root.leaves(&mut ids);
     let (left, right) = (ids[0], ids[1]);
     let from = h.tab_center(right, 0);
-    let target = h.app.panel_rect(left);
-    h.drag(from, target.center());
+    let to = h.guide(left, crate::tab::TabZone::Center);
+    h.drag(from, to);
     assert_eq!(h.layout(), vec![2], "merged back");
+}
+
+#[test]
+fn drag_tab_off_the_guides_tears_it_off() {
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    let from = h.tab_center(id, 1);
+    let path = h.app.panel(id).unwrap().tabs[1].path.clone();
+    crate::app::TORN_OFF.with(|t| t.borrow_mut().clear());
+    // Near the right edge but not on a guide: a window of its own.
+    h.drag(from, Pos2::new(r.right() - 20.0, r.center().y + 120.0));
+    assert_eq!(h.layout(), vec![1], "left this window");
+    assert_eq!(crate::app::TORN_OFF.with(|t| t.borrow().clone()), vec![path]);
+}
+
+#[test]
+fn guides_of_two_panels_split_the_window_or_slot_between() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    // Side by side first.
+    let from = h.tab_center(first, 0);
+    let to = h.guide(first, TabZone::Right);
+    h.drag(from, to);
+    assert_eq!(h.layout(), vec![2, 1]);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let zones: Vec<TabZone> = h.app.tab_guides_of(ids[0]).iter().map(|g| g.zone).collect();
+    // In a row: stacked split/merge in the middle; window edges on three
+    // sides; a slot towards the right neighbour.
+    for z in [TabZone::Top, TabZone::Center, TabZone::Bottom, TabZone::WindowLeft, TabZone::WindowTop, TabZone::WindowBottom, TabZone::Right] {
+        assert!(zones.contains(&z), "{z:?} in {zones:?}");
+    }
+    assert!(!zones.contains(&TabZone::WindowRight));
+    // A tab of the left panel along the whole bottom of the window.
+    let from = h.tab_center(ids[0], 0);
+    let to = h.guide(ids[0], TabZone::WindowBottom);
+    h.drag(from, to);
+    assert_eq!(h.layout(), vec![1, 1, 1]);
+    assert!(matches!(h.app.root, crate::layout::Node::Split { vertical: true, .. }), "split the whole window");
 }
 
 #[test]
@@ -130,9 +181,9 @@ fn drag_tab_to_bottom_edge_splits_vertically() {
     h.app.exec(Cmd::NewTab);
     h.step(Vec::new());
     let id = h.app.panels[0].id;
-    let r = h.app.panel_rect(id);
     let from = h.tab_center(id, 1);
-    h.drag(from, Pos2::new(r.center().x, r.bottom() - 20.0));
+    let to = h.guide(id, crate::tab::TabZone::Bottom);
+    h.drag(from, to);
     assert_eq!(h.layout(), vec![1, 1]);
     assert!(matches!(h.app.root, crate::layout::Node::Split { vertical: true, .. }));
 }

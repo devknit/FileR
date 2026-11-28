@@ -90,6 +90,12 @@ pub enum Popup {
     TabList { panel: u64, pos: Pos2, sel: usize },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Tabs torn off in tests (no window is opened there).
+    pub static TORN_OFF: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Deferred UI requests, applied after drawing.
 pub enum Act {
     Cmd(Cmd),
@@ -113,6 +119,11 @@ pub enum Act {
     ToggleExpand(u64, PathBuf),
     Address(u64),
     DropTab { from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool },
+    TearOffTab {
+        from: u64,
+        index: usize,
+        copy: bool,
+    },
 }
 
 pub struct Confirm {
@@ -183,6 +194,9 @@ pub struct App {
     /// drag card is shown first, since the window is not repainted while
     /// Windows runs the drag.
     handoff_pending: bool,
+    /// False in a window opened from a torn-off tab: it does not overwrite
+    /// the saved session (the main window's).
+    pub keep_session: bool,
     /// A drag handed to Windows came back over the window: no new hand-off
     /// until egui has seen the pointer inside again.
     drag_returned: bool,
@@ -315,6 +329,7 @@ impl App {
             applied_corners: None,
             inject_release: false,
             handoff_pending: false,
+            keep_session: true,
             drag_returned: false,
             last_paths: HashMap::new(),
         }
@@ -609,7 +624,12 @@ impl App {
         self.state.folder_views = crate::tab::saved_folder_views();
         self.state.column_widths = Some(self.col_w);
         self.state.column_order = Some(self.col_order);
-        self.state.session = Some(save_node(&self.root, &self.panels));
+        if !self.keep_session {
+            // Another window's session stays as saved.
+            self.state.session = State::load().session;
+        } else {
+            self.state.session = Some(save_node(&self.root, &self.panels));
+        }
         self.state.sidebar_visible = Some(self.sidebar_visible);
         self.state.sidebar_width = Some(self.sidebar_w);
         self.state.collapsed_sections = self.collapsed.iter().cloned().collect();
@@ -1246,6 +1266,32 @@ impl App {
         }
     }
 
+    /// A tab dropped away from the guides: it opens in a window of its own
+    /// (a new FileR process at the pointer), and leaves this one unless
+    /// copied. The last tab of the window stays.
+    pub fn tear_off_tab(&mut self, from: u64, index: usize, copy: bool) {
+        let Some(path) = self.panel(from).and_then(|p| p.tabs.get(index)).map(|t| t.path.clone()) else { return };
+        let last = self.panels.len() == 1 && self.panel(from).is_some_and(|p| p.tabs.len() == 1);
+        if last && !copy {
+            return;
+        }
+        #[cfg(test)]
+        TORN_OFF.with(|t| t.borrow_mut().push(path.clone()));
+        #[cfg(not(test))]
+        {
+            let Ok(exe) = std::env::current_exe() else { return };
+            let (x, y) = platform::cursor_pos();
+            let spawned = std::process::Command::new(exe).arg(&path).arg("--window").arg(format!("{},{}", x - 120, y - 20)).spawn();
+            if let Err(e) = spawned {
+                self.toast(e.to_string(), true);
+                return;
+            }
+        }
+        if !copy {
+            self.close_tab(from, index);
+        }
+    }
+
     /// Moves (or copies) a dragged tab into a strip, a panel, or a new split.
     pub fn drop_tab(&mut self, from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool) {
         use crate::tab::TabZone;
@@ -1255,7 +1301,8 @@ impl App {
         }
         let splitting = !matches!(zone, TabZone::Strip(_) | TabZone::Center);
         let only_tab = src.tabs.len() == 1;
-        if from == to && only_tab && !copy {
+        let window_side = matches!(zone, TabZone::WindowLeft | TabZone::WindowRight | TabZone::WindowTop | TabZone::WindowBottom);
+        if from == to && only_tab && !copy && !(window_side && self.panels.len() > 1) {
             return; // nothing would change (or the panel would split with itself)
         }
         if from == to && zone == TabZone::Center && !copy {
@@ -1274,15 +1321,19 @@ impl App {
         let mut target_index = None;
         if splitting {
             let (vertical, new_first) = match zone {
-                TabZone::Left => (false, true),
-                TabZone::Right => (false, false),
-                TabZone::Top => (true, true),
+                TabZone::Left | TabZone::WindowLeft => (false, true),
+                TabZone::Right | TabZone::WindowRight => (false, false),
+                TabZone::Top | TabZone::WindowTop => (true, true),
                 _ => (true, false),
             };
             let panel = Panel::new(tab);
             let new_id = panel.id;
             self.panels.push(panel);
-            self.root.split_side(to, new_id, vertical, new_first);
+            if window_side {
+                self.root.wrap(new_id, vertical, new_first);
+            } else {
+                self.root.split_side(to, new_id, vertical, new_first);
+            }
             self.active_panel = new_id;
         } else if let Some(p) = self.panel_mut(to) {
             let at = match zone {
@@ -1634,6 +1685,7 @@ impl App {
                     }
                 }
                 Act::DropTab { from, index, to, zone, copy } => self.drop_tab(from, index, to, zone, copy),
+                Act::TearOffTab { from, index, copy } => self.tear_off_tab(from, index, copy),
                 Act::Address(id) => self.open_address(id),
             }
         }

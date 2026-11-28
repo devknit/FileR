@@ -120,6 +120,11 @@ pub enum TabZone {
     Right,
     Top,
     Bottom,
+    /// A new panel along a side of the whole window.
+    WindowLeft,
+    WindowRight,
+    WindowTop,
+    WindowBottom,
 }
 
 /// Drag-and-drop payload: the dragged paths.

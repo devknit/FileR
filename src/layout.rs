@@ -106,6 +106,33 @@ impl Node {
         }
     }
 
+    /// Puts `new_id` along a side of the whole tree.
+    pub fn wrap(&mut self, new_id: u64, vertical: bool, new_first: bool) {
+        let old = std::mem::replace(self, Node::Leaf(new_id));
+        let (a, b) = if new_first { (Node::Leaf(new_id), old) } else { (old, Node::Leaf(new_id)) };
+        *self = Node::Split {
+            vertical,
+            ratio: 0.5,
+            a: Box::new(a),
+            b: Box::new(b),
+        };
+    }
+
+    /// How the split directly holding leaf `id` is laid out (`Some(true)`
+    /// = stacked); None for the root leaf.
+    pub fn parent_vertical(&self, id: u64) -> Option<bool> {
+        match self {
+            Node::Leaf(_) => None,
+            Node::Split { vertical, a, b, .. } => {
+                if matches!(**a, Node::Leaf(l) if l == id) || matches!(**b, Node::Leaf(l) if l == id) {
+                    Some(*vertical)
+                } else {
+                    a.parent_vertical(id).or_else(|| b.parent_vertical(id))
+                }
+            }
+        }
+    }
+
     /// Removes leaf `id`; its sibling takes the parent's place. Returns false
     /// when `id` is the only leaf.
     pub fn remove(&mut self, id: u64) -> bool {

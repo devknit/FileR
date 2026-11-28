@@ -221,6 +221,39 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 /// True while the primary mouse button is physically held down (the right
 /// one when the buttons are swapped).
+/// Moves a window of `size` (physical pixels) at `at` inside the work area of
+/// the monitor holding `at`.
+pub fn fit_in_work_area(at: (f32, f32), size: (f32, f32)) -> (f32, f32) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    unsafe {
+        let m = MonitorFromPoint(POINT { x: at.0 as i32, y: at.1 as i32 }, MONITOR_DEFAULTTONEAREST);
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+        if GetMonitorInfoW(m, &mut info) == 0 {
+            return at;
+        }
+        let w = info.rcWork;
+        let x = at.0.min(w.right as f32 - size.0).max(w.left as f32);
+        let y = at.1.min(w.bottom as f32 - size.1).max(w.top as f32);
+        (x, y)
+    }
+}
+
+/// The scale of the primary monitor (1.0 = 96 dpi).
+pub fn system_scale() -> f32 {
+    unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() as f32 / 96.0 }
+}
+
+/// The cursor position on the screen, in physical pixels.
+#[cfg_attr(test, allow(dead_code))]
+pub fn cursor_pos() -> (i32, i32) {
+    let mut p = POINT { x: 0, y: 0 };
+    unsafe {
+        windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut p);
+    }
+    (p.x, p.y)
+}
+
 /// Sends the mouse input to the window until the button is released
 /// (also outside it).
 pub fn capture_mouse(hwnd: isize) {

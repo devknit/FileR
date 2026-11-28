@@ -49,8 +49,10 @@ impl App {
         self.resize_borders(ui, full);
     }
 
-    /// While a tab is dragged: highlight where it would land and apply the
-    /// drop when the button is released.
+    /// While a tab is dragged: show the guides of the panel under the
+    /// pointer, highlight where the tab would land and apply the drop when
+    /// the button is released. Away from the guides and the tab strips the
+    /// tab opens in a window of its own (as in File Pilot).
     fn tab_drop_targets(&mut self, ui: &mut Ui) {
         use crate::tab::{TabDrag, TabZone};
         let ctx = ui.ctx().clone();
@@ -60,53 +62,127 @@ impl App {
         let target = self.panel_rects.iter().find(|(_, r)| r.contains(pos)).copied();
         let mut zone_rect = None;
         let mut drop = None;
+        let mut shown: Vec<Guide> = Vec::new();
+        let mut hit = None;
         if let Some((pid, r)) = target {
-            let zone = if pos.y < r.top() + TITLE_H {
+            if pos.y < r.top() + TITLE_H {
                 let (start, w, n) = self.strips.get(&pid).copied().unwrap_or((r.left(), 150.0, 0));
                 let i = (((pos.x - start) / (w + 2.0)) + 0.5).floor().clamp(0.0, n as f32) as usize;
                 let x = start + i as f32 * (w + 2.0) - 1.0;
                 zone_rect = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + TITLE_H)));
-                TabZone::Strip(i)
-            } else {
-                let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
-                let fx = (pos.x - body.left()) / body.width();
-                let fy = (pos.y - body.top()) / body.height();
-                let (zone, zr) = if fx < 0.25 {
-                    (TabZone::Left, Rect::from_min_max(body.min, Pos2::new(body.center().x, body.bottom())))
-                } else if fx > 0.75 {
-                    (TabZone::Right, Rect::from_min_max(Pos2::new(body.center().x, body.top()), body.max))
-                } else if fy < 0.25 {
-                    (TabZone::Top, Rect::from_min_max(body.min, Pos2::new(body.right(), body.center().y)))
-                } else if fy > 0.75 {
-                    (TabZone::Bottom, Rect::from_min_max(Pos2::new(body.left(), body.center().y), body.max))
-                } else {
-                    (TabZone::Center, body)
-                };
-                zone_rect = Some(zr.shrink(4.0));
-                zone
-            };
-            drop = Some((pid, zone));
+                drop = Some((pid, TabZone::Strip(i)));
+            }
+            shown = self.tab_guides_of(pid);
+            if drop.is_none() {
+                if let Some(g) = shown.iter().find(|g| g.rect.contains(pos)) {
+                    hit = Some(g.zone);
+                    let content = self.content_rect();
+                    let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+                    let half = |area: Rect, zone: TabZone| match zone {
+                        TabZone::Left | TabZone::WindowLeft => Rect::from_min_max(area.min, Pos2::new(area.center().x, area.bottom())),
+                        TabZone::Right | TabZone::WindowRight => Rect::from_min_max(Pos2::new(area.center().x, area.top()), area.max),
+                        TabZone::Top | TabZone::WindowTop => Rect::from_min_max(area.min, Pos2::new(area.right(), area.center().y)),
+                        TabZone::Bottom | TabZone::WindowBottom => Rect::from_min_max(Pos2::new(area.left(), area.center().y), area.max),
+                        _ => area,
+                    };
+                    let area = if matches!(g.zone, TabZone::WindowLeft | TabZone::WindowRight | TabZone::WindowTop | TabZone::WindowBottom) { content } else { body };
+                    zone_rect = Some(half(area, g.zone).shrink(4.0));
+                    drop = Some((pid, g.zone));
+                }
+            }
         }
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tab_drop")));
         if let Some(zr) = zone_rect {
             painter.rect_filled(zr, widgets::radius(self.opts.round_corners, 6), p.accent.gamma_multiply(0.35));
             painter.rect_stroke(zr, widgets::radius(self.opts.round_corners, 6), Stroke::new(1.5_f32, p.accent), egui::StrokeKind::Inside);
         }
-        // The dragged tab follows the pointer.
-        if let Some(title) = self.panel(drag.panel).and_then(|pn| pn.tabs.get(drag.index)).map(|t| t.title()) {
-            let font = FontId::proportional(self.font_px());
-            let galley = painter.layout_no_wrap(title, font, p.text);
-            let r = Rect::from_min_size(pos + Vec2::new(14.0, 10.0), galley.size() + Vec2::new(20.0, 10.0));
-            painter.rect(r, widgets::radius(self.opts.round_corners, 6), p.bg, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
-            painter.galley(r.min + Vec2::new(10.0, 5.0), galley, p.text);
-        }
+        self.draw_tab_guides(&ctx, &shown, hit);
+        self.draw_dragged_tab(&ctx, *drag, pos);
         if ctx.input(|i| i.pointer.any_released()) {
             egui::DragAndDrop::clear_payload(&ctx);
-            if let Some((to, zone)) = drop {
-                let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
-                self.acts.push(Act::DropTab { from: drag.panel, index: drag.index, to, zone, copy });
+            let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+            match drop {
+                Some((to, zone)) => self.acts.push(Act::DropTab { from: drag.panel, index: drag.index, to, zone, copy }),
+                None => self.acts.push(Act::TearOffTab { from: drag.panel, index: drag.index, copy }),
             }
         }
+    }
+
+    /// The area all panels share.
+    fn content_rect(&self) -> Rect {
+        self.panel_rects.iter().map(|(_, r)| *r).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING)
+    }
+
+    /// The drop guides of a panel (see `tab_guides`).
+    pub(crate) fn tab_guides_of(&self, panel: u64) -> Vec<Guide> {
+        let r = self.panel_rect(panel);
+        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), self.panels.len() == 1)
+    }
+
+    /// The drop guides while a tab is dragged; the hovered one is lit.
+    fn draw_tab_guides(&self, ctx: &egui::Context, guides: &[Guide], hit: Option<crate::tab::TabZone>) {
+        use crate::tab::TabZone;
+        let p = self.pal;
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tab_guides")));
+        let round = self.opts.round_corners;
+        for g in guides {
+            let (zone, rect) = (g.zone, g.rect);
+            let lit = hit == Some(zone);
+            painter.rect_filled(rect, widgets::radius(round, 8), p.bg);
+            let border = if lit { p.accent } else { p.border };
+            painter.add(egui::Shape::dashed_line(&rounded_outline(rect, if round { 8.0 } else { 0.0 }), Stroke::new(1.0_f32, border), 4.0, 3.0));
+            let inner = rect.shrink(6.0);
+            let gap = 6.0;
+            let across = matches!(zone, TabZone::Left | TabZone::Right | TabZone::WindowLeft | TabZone::WindowRight);
+            // Along a line: the parts in the order they sit, and which one is
+            // where the tab goes.
+            let sizes: Vec<(f32, bool)> = if g.between {
+                vec![(0.25, false), (0.5, true), (0.25, false)]
+            } else if zone == TabZone::Center {
+                vec![(1.0, true)]
+            } else {
+                let first = matches!(zone, TabZone::Left | TabZone::Top | TabZone::WindowLeft | TabZone::WindowTop);
+                vec![(0.5, first), (0.5, !first)]
+            };
+            let total = if across { inner.width() } else { inner.height() } - gap * (sizes.len() as f32 - 1.0);
+            let mut at = if across { inner.left() } else { inner.top() };
+            for (share, target) in sizes {
+                let len = total * share;
+                let r = if across {
+                    Rect::from_min_size(Pos2::new(at, inner.top()), Vec2::new(len, inner.height()))
+                } else {
+                    Rect::from_min_size(Pos2::new(inner.left(), at), Vec2::new(inner.width(), len))
+                };
+                at += len + gap;
+                let fill = if target { p.accent.gamma_multiply(if lit { 0.55 } else { 0.3 }) } else { Color32::TRANSPARENT };
+                let stroke = if target { p.accent } else { p.border };
+                painter.rect(r, widgets::radius(round, 4), fill, Stroke::new(1.0_f32, stroke), egui::StrokeKind::Inside);
+            }
+        }
+    }
+
+    /// The dragged tab, drawn like a tab under the pointer, with what the
+    /// drop does below it.
+    fn draw_dragged_tab(&mut self, ctx: &egui::Context, drag: crate::tab::TabDrag, pos: Pos2) {
+        let Some((title, path)) = self.panel(drag.panel).and_then(|pn| pn.tabs.get(drag.index)).map(|t| (t.title(), t.path.clone())) else { return };
+        let p = self.pal;
+        let round = self.opts.round_corners;
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab_drag_card")));
+        let font = FontId::proportional(self.font_px());
+        let card = Rect::from_min_size(pos + Vec2::new(-95.0, 6.0), Vec2::new(190.0, 50.0));
+        let head = Rect::from_min_max(card.min, Pos2::new(card.right(), card.top() + 26.0));
+        painter.rect(card, widgets::radius(round, 4), p.bg, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
+        painter.rect_filled(head.shrink(1.0), widgets::radius(round, 4), p.chrome);
+        if let Some(t) = self.icons.item_icon(&icon_source(&path), 16) {
+            painter.image(t, Rect::from_center_size(Pos2::new(head.left() + 18.0, head.center().y), Vec2::splat(16.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+        }
+        let text_r = Rect::from_min_max(Pos2::new(head.left() + 32.0, head.top()), Pos2::new(head.right() - 26.0, head.bottom()));
+        let galley = painter.layout_no_wrap(title, font.clone(), p.text);
+        painter.with_clip_rect(text_r).galley(Pos2::new(text_r.left(), head.center().y - galley.size().y / 2.0), galley, p.text);
+        painter.text(Pos2::new(head.right() - 14.0, head.center().y), Align2::CENTER_CENTER, glyph::CLOSE, crate::theme::icon_font(10.0), p.text_dim);
+        let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        let label = if copy { tr("drag.copy") } else { tr("drag.move") };
+        painter.text(Pos2::new(card.center().x, (head.bottom() + card.bottom()) / 2.0), Align2::CENTER_CENTER, label, FontId::proportional(self.font_px() - 1.0), p.text);
     }
 
     /// Tab strip of a panel (in the title row when the panel touches the top).
@@ -539,3 +615,100 @@ pub fn icon_source(path: &Path) -> String {
     }
 }
 
+
+/// A drop guide shown while a tab is dragged.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Guide {
+    pub zone: crate::tab::TabZone,
+    pub rect: Rect,
+    /// Drawn as a slot between two panels (three bars).
+    pub between: bool,
+}
+
+/// The guides of the panel `panel` inside `content` (all panels), as File
+/// Pilot places them:
+/// - in the middle, split / merge / split across the way its row or column
+///   runs (`parent_vertical`), side by side when it is alone;
+/// - on each side at the edge of the window, a guide for a new panel along
+///   that whole side of the window;
+/// - on each side next to another panel, a slot on the border between them.
+pub(crate) fn tab_guides(panel: Rect, content: Rect, parent_vertical: Option<bool>, alone: bool) -> Vec<Guide> {
+    use crate::tab::TabZone;
+    let g = |zone, rect| Guide { zone, rect, between: false };
+    let c = panel.center();
+    let side = Vec2::new(70.0, 93.0);
+    let mid = Vec2::new(96.0, 93.0);
+    let edge = Vec2::new(118.0, 70.0);
+    let mut out = Vec::new();
+    if alone {
+        let off = mid.x / 2.0 + 12.0 + side.x / 2.0;
+        out.push(g(TabZone::Left, Rect::from_center_size(Pos2::new(c.x - off, c.y), side)));
+        out.push(g(TabZone::Center, Rect::from_center_size(c, mid)));
+        out.push(g(TabZone::Right, Rect::from_center_size(Pos2::new(c.x + off, c.y), side)));
+        out.push(g(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top() + 26.0 + edge.y / 2.0), edge)));
+        out.push(g(TabZone::Bottom, Rect::from_center_size(Pos2::new(c.x, panel.bottom() - 8.0 - edge.y / 2.0), edge)));
+        return out;
+    }
+    if parent_vertical == Some(false) {
+        // In a row: stacked top / merge / bottom.
+        let tall = Vec2::new(96.0, 70.0);
+        let big = Vec2::new(96.0, 96.0);
+        let off = big.y / 2.0 + 12.0 + tall.y / 2.0;
+        out.push(g(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, c.y - off), tall)));
+        out.push(g(TabZone::Center, Rect::from_center_size(c, big)));
+        out.push(g(TabZone::Bottom, Rect::from_center_size(Pos2::new(c.x, c.y + off), tall)));
+    } else {
+        let off = mid.x / 2.0 + 12.0 + side.x / 2.0;
+        out.push(g(TabZone::Left, Rect::from_center_size(Pos2::new(c.x - off, c.y), side)));
+        out.push(g(TabZone::Center, Rect::from_center_size(c, mid)));
+        out.push(g(TabZone::Right, Rect::from_center_size(Pos2::new(c.x + off, c.y), side)));
+    }
+    let near = |a: f32, b: f32| (a - b).abs() < 3.0;
+    let cc = content.center();
+    let slot_v = Vec2::new(90.0, 117.0);
+    let slot_h = Vec2::new(120.0, 96.0);
+    let between = |zone, rect| Guide { zone, rect, between: true };
+    if near(panel.left(), content.left()) {
+        out.push(g(TabZone::WindowLeft, Rect::from_center_size(Pos2::new(content.left() + 6.0 + side.x / 2.0, cc.y), side)));
+    } else {
+        out.push(between(TabZone::Left, Rect::from_center_size(Pos2::new(panel.left(), c.y), slot_v)));
+    }
+    if near(panel.right(), content.right()) {
+        out.push(g(TabZone::WindowRight, Rect::from_center_size(Pos2::new(content.right() - 6.0 - side.x / 2.0, cc.y), side)));
+    } else {
+        out.push(between(TabZone::Right, Rect::from_center_size(Pos2::new(panel.right(), c.y), slot_v)));
+    }
+    if near(panel.top(), content.top()) {
+        out.push(g(TabZone::WindowTop, Rect::from_center_size(Pos2::new(cc.x, content.top() + 20.0 + edge.y / 2.0), edge)));
+    } else {
+        out.push(between(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top()), slot_h)));
+    }
+    if near(panel.bottom(), content.bottom()) {
+        out.push(g(TabZone::WindowBottom, Rect::from_center_size(Pos2::new(cc.x, content.bottom() - 8.0 - edge.y / 2.0), edge)));
+    } else {
+        out.push(between(TabZone::Bottom, Rect::from_center_size(Pos2::new(c.x, panel.bottom()), slot_h)));
+    }
+    out
+}
+
+/// Points around a rounded rectangle (closed), for a dashed outline.
+fn rounded_outline(r: Rect, radius: f32) -> Vec<Pos2> {
+    let rad = radius.min(r.width() / 2.0).min(r.height() / 2.0);
+    let mut pts = Vec::new();
+    let corners = [
+        (Pos2::new(r.right() - rad, r.top() + rad), -90.0_f32),
+        (Pos2::new(r.right() - rad, r.bottom() - rad), 0.0),
+        (Pos2::new(r.left() + rad, r.bottom() - rad), 90.0),
+        (Pos2::new(r.left() + rad, r.top() + rad), 180.0),
+    ];
+    for (c, start) in corners {
+        for k in 0..=6 {
+            let a = (start + 15.0 * k as f32).to_radians();
+            pts.push(c + Vec2::new(a.cos(), a.sin()) * rad);
+        }
+    }
+    if let Some(first) = pts.first().copied() {
+        pts.push(first);
+    }
+    pts
+}
