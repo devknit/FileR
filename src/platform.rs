@@ -221,6 +221,14 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 /// True while the primary mouse button is physically held down (the right
 /// one when the buttons are swapped).
+/// Sends the mouse input to the window until the button is released
+/// (also outside it).
+pub fn capture_mouse(hwnd: isize) {
+    unsafe {
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::SetCapture(hwnd as _);
+    }
+}
+
 pub fn primary_button_down() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;

@@ -183,6 +183,9 @@ pub struct App {
     /// drag card is shown first, since the window is not repainted while
     /// Windows runs the drag.
     handoff_pending: bool,
+    /// A drag handed to Windows came back over the window: no new hand-off
+    /// until egui has seen the pointer inside again.
+    drag_returned: bool,
     last_paths: HashMap<u64, PathBuf>,
 }
 
@@ -312,6 +315,7 @@ impl App {
             applied_corners: None,
             inject_release: false,
             handoff_pending: false,
+            drag_returned: false,
             last_paths: HashMap::new(),
         }
     }
@@ -523,20 +527,35 @@ impl App {
             ctx.request_repaint();
             return;
         }
+        if ctx.screen_rect().contains(pointer) {
+            self.drag_returned = false;
+        }
         if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
+            if self.drag_returned {
+                ctx.request_repaint();
+                return;
+            }
             if !outside {
                 self.handoff_pending = true;
                 ctx.request_repaint();
                 return;
             }
             let image = crate::shell::item_image(&paths[0].to_string_lossy(), 96, true, true);
-            let effect = crate::shell::drag_out(self.hwnd, &paths, image.as_ref());
+            let texts = [tr("drag.copy"), tr("drag.move"), tr("drag.link")];
+            let out = crate::shell::drag_out(self.hwnd, &paths, image.as_ref(), &texts);
+            ctx.request_repaint();
+            if out.as_ref().is_ok_and(|o| o.returned) {
+                // Back over the window with the button held: the drag goes
+                // on inside, and the mouse is ours again for leaving later.
+                self.drag_returned = true;
+                platform::capture_mouse(self.hwnd);
+                return;
+            }
             egui::DragAndDrop::clear_payload(ctx);
             ctx.stop_dragging();
             self.inject_release = true;
-            ctx.request_repaint();
-            if let Ok(e) = effect {
-                if e != 0 {
+            if let Ok(o) = out {
+                if o.effect != 0 {
                     for p in &mut self.panels {
                         p.tab_mut().reload();
                     }

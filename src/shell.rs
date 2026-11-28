@@ -617,11 +617,23 @@ unsafe fn image_to_hbitmap(img: &Image) -> Option<HBITMAP> {
 /// so other programs can take them; `image` becomes the drag image. Runs a
 /// modal loop until the drop (or Escape) and returns the effect (1 copy,
 /// 2 move, 4 link, 0 none).
-pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>) -> windows::core::Result<u32> {
+/// How a drag handed to Windows ended.
+pub struct DragOut {
+    /// What the drop target did (a `DROPEFFECT`; 0 when nothing).
+    pub effect: u32,
+    /// The pointer came back over our window: the drag goes on there.
+    pub returned: bool,
+}
+
+/// The texts shown under the drag image when the drop target does not
+/// describe the drop itself: copy, move, create link.
+pub type DragTexts = [String; 3];
+
+pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>, texts: &DragTexts) -> windows::core::Result<DragOut> {
     use windows::Win32::Foundation::{COLORREF, POINT};
     use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-    use windows::Win32::UI::Shell::{IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, CLSID_DragDropHelper, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
+    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
     unsafe {
         let parent_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
         let same: Vec<&PathBuf> = paths.iter().filter(|p| p.parent().map(Path::to_path_buf) == parent_dir).collect();
@@ -635,24 +647,191 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>) -> window
                 CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER),
                 image_to_hbitmap(img),
             ) {
+                // Lets the drop target show what the drop does ("Move to ...").
+                if let Ok(h2) = helper.cast::<IDragSourceHelper2>() {
+                    let _ = h2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
+                }
                 let shdi = SHDRAGIMAGE {
                     sizeDragImage: SIZE { cx: img.width as i32, cy: img.height as i32 },
                     ptOffset: POINT { x: img.width as i32 / 2, y: img.height as i32 / 2 },
                     hbmpDragImage: hbmp,
                     crColorKey: COLORREF(0xFFFF_FFFF),
                 };
-                // Lets the drop target show what the drop does ("Move to ...").
-                if let Ok(h2) = helper.cast::<IDragSourceHelper2>() {
-                    let _ = h2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
-                }
                 // On success the helper owns the bitmap.
                 if helper.InitializeFromBitmap(&shdi, &data).is_err() {
                     let _ = DeleteObject(hbmp);
                 }
             }
         }
-        let effect = SHDoDragDrop(HWND(hwnd as *mut _), &data, None::<&IDropSource>, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
-        Ok(effect.0)
+        let source = DragSource {
+            hwnd,
+            data: data.clone(),
+            texts: texts.clone(),
+            shown: std::cell::RefCell::new(None),
+        };
+        let returned = std::rc::Rc::new(std::cell::Cell::new(false));
+        let source: IDropSource = DragSourceRef { inner: source, flag: returned.clone() }.into();
+        let effect = SHDoDragDrop(HWND(hwnd as *mut _), &data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
+        Ok(DragOut { effect: effect.0, returned: returned.get() })
+    }
+}
+
+struct DragSource {
+    hwnd: isize,
+    data: windows::Win32::System::Com::IDataObject,
+    texts: DragTexts,
+    /// The description we put on the data object last: (image type, text).
+    shown: std::cell::RefCell<Option<(i32, String)>>,
+}
+
+/// The drop source handed to `SHDoDragDrop`. Like Explorer's, it describes
+/// the drop when the target does not, shows the normal arrow over the drag
+/// image, and ends the drag when the pointer comes back over our window.
+#[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
+struct DragSourceRef {
+    inner: DragSource,
+    flag: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl windows::Win32::System::Ole::IDropSource_Impl for DragSourceRef_Impl {
+    fn QueryContinueDrag(&self, escape: windows::Win32::Foundation::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, POINT, S_OK};
+        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
+        if escape.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.0 & MK_LBUTTON.0 == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        let mut pt = POINT::default();
+        let over_us = unsafe { GetCursorPos(&mut pt).is_ok() && GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize == self.inner.hwnd };
+        if over_us {
+            self.flag.set(true);
+            return DRAGDROP_S_CANCEL;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, effect: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        use windows::Win32::Foundation::{DRAGDROP_S_USEDEFAULTCURSORS, S_OK};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+        use windows::Win32::UI::Shell::{DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGE_LINK, DROPIMAGE_MOVE, DROPIMAGE_NONE};
+        use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, PostMessageW, SetCursor, IDC_ARROW, WM_USER};
+        let s = &self.inner;
+        let current = drop_description(&s.data);
+        let ours = s.shown.borrow().clone();
+        // A description the target set (one that is not ours) stays.
+        let target_set = current.as_ref().is_some_and(|c| c.0 != DROPIMAGE_INVALID.0 && Some(c) != ours.as_ref());
+        if !target_set {
+            let want = if effect.0 & DROPEFFECT_MOVE.0 != 0 {
+                (DROPIMAGE_MOVE.0, s.texts[1].clone())
+            } else if effect.0 & DROPEFFECT_COPY.0 != 0 {
+                (DROPIMAGE_COPY.0, s.texts[0].clone())
+            } else if effect.0 & DROPEFFECT_LINK.0 != 0 {
+                (DROPIMAGE_LINK.0, s.texts[2].clone())
+            } else {
+                (DROPIMAGE_NONE.0, String::new())
+            };
+            if current.as_ref() != Some(&want) {
+                set_drop_description(&s.data, want.0, &want.1);
+            }
+            *s.shown.borrow_mut() = Some(want);
+        } else {
+            *s.shown.borrow_mut() = None;
+        }
+        // Redraw the drag image each time: a description set by the target is
+        // otherwise often drawn half way (the icon without its text).
+        if let Some(w) = drag_window(&s.data) {
+            // DDWM_UPDATEWINDOW
+            unsafe {
+                let _ = PostMessageW(w, WM_USER + 3, None, None);
+            }
+        }
+        if data_flag(&s.data, "IsShowingLayered") {
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(c);
+                }
+            }
+            S_OK
+        } else {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+}
+
+fn clip_format(name: &str) -> u16 {
+    let w = wide(OsStr::new(name));
+    unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(PCWSTR(w.as_ptr())) as u16 }
+}
+
+fn hglobal_format(name: &str) -> windows::Win32::System::Com::FORMATETC {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    FORMATETC { cfFormat: clip_format(name), ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// Reads an HGLOBAL format of the data object as bytes.
+fn data_bytes(data: &windows::Win32::System::Com::IDataObject, name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    unsafe {
+        let fmt = hglobal_format(name);
+        let mut medium = data.GetData(&fmt).ok()?;
+        let h = medium.u.hGlobal;
+        let p = GlobalLock(h) as *const u8;
+        let out = (!p.is_null()).then(|| std::slice::from_raw_parts(p, GlobalSize(h)).to_vec());
+        let _ = GlobalUnlock(h);
+        ReleaseStgMedium(&mut medium);
+        out
+    }
+}
+
+fn data_flag(data: &windows::Win32::System::Com::IDataObject, name: &str) -> bool {
+    data_bytes(data, name).is_some_and(|b| b.len() >= 4 && i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) != 0)
+}
+
+fn drag_window(data: &windows::Win32::System::Com::IDataObject) -> Option<HWND> {
+    let b = data_bytes(data, "DragWindow")?;
+    (b.len() >= 4).then(|| HWND(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize as *mut _))
+}
+
+/// The drop description on the data object: (image type, message).
+fn drop_description(data: &windows::Win32::System::Com::IDataObject) -> Option<(i32, String)> {
+    use windows::Win32::UI::Shell::DROPDESCRIPTION;
+    let b = data_bytes(data, "DropDescription")?;
+    if b.len() < std::mem::size_of::<DROPDESCRIPTION>() {
+        return None;
+    }
+    let d: DROPDESCRIPTION = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const DROPDESCRIPTION) };
+    let m = d.szMessage;
+    Some((d.r#type.0, String::from_utf16_lossy(&m[..m.iter().position(|c| *c == 0).unwrap_or(m.len())])))
+}
+
+fn set_drop_description(data: &windows::Win32::System::Com::IDataObject, kind: i32, message: &str) {
+    use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+    use windows::Win32::Foundation::GlobalFree;
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+    use windows::Win32::UI::Shell::{DROPDESCRIPTION, DROPIMAGETYPE};
+    let mut d = DROPDESCRIPTION { r#type: DROPIMAGETYPE(kind), szMessage: [0; 260], szInsert: [0; 260] };
+    for (i, c) in message.encode_utf16().take(259).enumerate() {
+        d.szMessage[i] = c;
+    }
+    unsafe {
+        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<DROPDESCRIPTION>()) else { return };
+        let p = GlobalLock(h) as *mut DROPDESCRIPTION;
+        if p.is_null() {
+            let _ = GlobalFree(h);
+            return;
+        }
+        std::ptr::write_unaligned(p, d);
+        let _ = GlobalUnlock(h);
+        let fmt = hglobal_format("DropDescription");
+        let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+        // With fRelease the data object takes the memory.
+        if data.SetData(&fmt, &medium, true).is_err() {
+            let _ = GlobalFree(h);
+        }
     }
 }
 
