@@ -257,6 +257,9 @@ pub struct Tab {
     /// A rubber band asked for by a row (a drag outside the name column):
     /// the screen position where the drag started.
     pub band_pending: Option<egui::Pos2>,
+    /// The item clicked last and when (egui time): a double click opens
+    /// only when both clicks were on the same item.
+    pub last_click: Option<(PathBuf, f64)>,
 }
 
 /// A rubber-band selection: where it started (in the listing's content
@@ -310,6 +313,7 @@ impl Tab {
             drag_over_item: false,
             drag_over_file: false,
             band_pending: None,
+            last_click: None,
             columns: crate::columns::FACTORY.to_vec(),
             col_widths: crate::columns::FACTORY_WIDTHS,
             remembered: None,
