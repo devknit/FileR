@@ -93,9 +93,10 @@ impl App {
             self.draw_bottom_bar(ui, pi, bottom);
         }
         if !active && self.opts.inactive_dim > 0.0 {
-            let a = (self.opts.inactive_dim * 200.0) as u8;
-            let c = self.pal.bg;
-            ui.painter().rect_filled(Rect::from_min_max(toolbar.min, main.max), 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a));
+            // Premultiplied in gamma space as egui blends: an unmultiplied
+            // light color would brighten to white instead of fading.
+            let a = self.opts.inactive_dim * 200.0 / 255.0;
+            ui.painter().rect_filled(Rect::from_min_max(toolbar.min, main.max), 0.0, self.pal.bg.gamma_multiply(a));
         }
 
         if let Some(ir) = insp_rect {
@@ -1494,8 +1495,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     });
     if let Some(rr) = rename_rect {
         // Dim everything else while renaming.
-        let c = p.bg;
-        ui.painter().rect_filled(body, 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 150));
+        ui.painter().rect_filled(body, 0.0, p.bg.gamma_multiply(150.0 / 255.0));
         rename_field(ui, cx, tab, rr, &font);
     }
 }
