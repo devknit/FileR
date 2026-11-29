@@ -767,11 +767,12 @@ impl App {
             Some(program) if launch => Some(trf("drag.open_with", &[("name", &fsutil::display_name(&program))])),
             Some(dest) => {
                 let name = fsutil::display_name(&dest);
-                Some(match crate::tab::drop_op(&paths, &dest, mods) {
-                    crate::tab::DropOp::Copy => trf("drag.copy_to", &[("name", &name)]),
-                    crate::tab::DropOp::Move => trf("drag.move_to", &[("name", &name)]),
-                    crate::tab::DropOp::Link => trf("drag.link_to", &[("name", &name)]),
-                })
+                match crate::tab::drop_op(&paths, &dest, mods) {
+                    crate::tab::DropOp::Copy => Some(trf("drag.copy_to", &[("name", &name)])),
+                    crate::tab::DropOp::Move => Some(trf("drag.move_to", &[("name", &name)])),
+                    crate::tab::DropOp::Link => Some(trf("drag.link_to", &[("name", &name)])),
+                    crate::tab::DropOp::Nothing => None,
+                }
             }
             None => None,
         };
@@ -1740,6 +1741,9 @@ impl App {
             return;
         }
         let op = crate::tab::drop_op(&paths, &dest, mods);
+        if op == crate::tab::DropOp::Nothing {
+            return;
+        }
         if op == crate::tab::DropOp::Link {
             for p in &paths {
                 let name = trf("drag.link_name", &[("name", &fsutil::display_name(p))]);

@@ -116,19 +116,25 @@ pub enum DropOp {
     Copy,
     Move,
     Link,
+    /// Nothing happens (into the folder the items are already in).
+    Nothing,
 }
 
-/// What dropping `paths` into `dest` does: Ctrl copies, Shift moves, Alt
-/// creates shortcuts; otherwise it moves, also to another drive (unlike
-/// Explorer), and copies only into the same folder, as File Pilot does.
+/// What dropping `paths` into `dest` does, as in Explorer: Ctrl copies,
+/// Shift moves, Alt or Ctrl+Shift creates shortcuts; otherwise it moves
+/// within a volume and copies to another one. Into the folder the items are
+/// already in, only a copy (Ctrl) or a shortcut does something.
 pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
-    if mods.alt {
+    let ctrl = mods.ctrl || mods.command;
+    if mods.alt || (ctrl && mods.shift) {
         DropOp::Link
-    } else if mods.ctrl || mods.command {
+    } else if ctrl {
         DropOp::Copy
+    } else if paths.first().is_some_and(|p| p.parent() == Some(dest)) {
+        DropOp::Nothing
     } else if mods.shift {
         DropOp::Move
-    } else if paths.first().is_some_and(|p| p.parent() == Some(dest)) {
+    } else if paths.first().is_some_and(|p| !crate::platform::same_volume(p, dest)) {
         DropOp::Copy
     } else {
         DropOp::Move
@@ -1055,15 +1061,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn drops_move_unless_a_key_says_otherwise() {
+    fn drops_move_within_a_volume_and_copy_across_unless_a_key_says_otherwise() {
         let none = egui::Modifiers::NONE;
         let file = [PathBuf::from(r"C:\Users\a\Downloads\x.json")];
-        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), none), DropOp::Move);
+        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), none), DropOp::Copy, "another drive");
+        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL | egui::Modifiers::SHIFT), DropOp::Link);
         assert_eq!(drop_op(&file, Path::new(r"C:\Users\a"), none), DropOp::Move);
-        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), none), DropOp::Copy);
+        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), none), DropOp::Nothing, "its own folder");
+        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::CTRL), DropOp::Copy);
         assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL), DropOp::Copy);
         assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::ALT), DropOp::Link);
-        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::SHIFT), DropOp::Nothing);
     }
 
     #[test]

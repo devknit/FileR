@@ -425,6 +425,7 @@ impl App {
             crate::tab::DropOp::Copy => crate::i18n::trf("drag.copy_to", &[("name", &name)]),
             crate::tab::DropOp::Move => crate::i18n::trf("drag.move_to", &[("name", &name)]),
             crate::tab::DropOp::Link => crate::i18n::trf("drag.link_to", &[("name", &name)]),
+            crate::tab::DropOp::Nothing => return,
         };
         let font = egui::FontId::proportional(self.font_px());
         let g = painter.layout_no_wrap(label, font, self.pal.text);
