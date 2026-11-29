@@ -174,8 +174,8 @@ t("order.files_first", "Files first, then folders", "ファイルが先、フォ
 t("order.mixed", "Files and folders mixed", "ファイルとフォルダーを混在")
 t("scheme.dark", "Dark", "ダーク")
 t("scheme.light", "Light", "ライト")
-t("scheme.dark_soft", "Dark (Soft)", "ダーク（淡い）")
-t("scheme.light_soft", "Light (Soft)", "ライト（淡い）")
+t("scheme.dark_soft", "Dark (Soft)", "ダークソフト")
+t("scheme.light_soft", "Light (Soft)", "ライトソフト")
 
 cats = {
     "quick": ("Quick", "クイック"),
@@ -224,6 +224,7 @@ opts = {
     "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
     "ignored_extensions": ("Ignored Shell Extensions", "無視するシェル拡張", "Shell extensions (DLL names) never loaded into FileR, for ones that hang or crash. Takes effect after a restart.", "FileR に読み込ませないシェル拡張 (DLL 名)。止まる・落ちる拡張を外すときに使います。再起動後に反映されます。"),
     "locale_folder": ("Language Files Folder", "言語ファイルのフォルダー", "Open the folder where additional <language-code>.json files can be placed.", "追加の言語ファイル (<言語コード>.json) を置くフォルダーを開きます。"),
+    "theme_folder": ("Color Scheme Files Folder", "配色ファイルのフォルダー", "Open the folder for additional <id>.json color schemes (sepia.json is an example).", "追加の配色ファイル (<ID>.json) のフォルダーを開きます。sepia.json が見本です。"),
 }
 for k, (en, ja, den, dja) in opts.items():
     t(f"opt.{k}", en, ja)

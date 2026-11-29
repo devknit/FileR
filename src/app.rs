@@ -11,7 +11,7 @@ use crate::layout::Node;
 use crate::ops::{self, Job, OpKind};
 use crate::palette::PaletteState;
 use crate::platform::{self, DriveInfo};
-use crate::settings::{ColorScheme, NewTabShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
+use crate::settings::{NewTabShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
 use crate::widgets;
 use crate::shell_menu::{MenuService, Reply, Target};
 use crate::tab::{ListOptions, SortKey, Tab};
@@ -240,7 +240,7 @@ pub struct App {
     pub strips: HashMap<u64, (f32, f32, usize)>,
     pub popup_age: u8,
     last_paste: Instant,
-    applied: (String, f32, ColorScheme),
+    applied: (String, f32, String),
     /// Round corners, animations, tooltips as last applied to the style.
     applied_misc: Option<(bool, bool, bool)>,
     /// Window corner rounding as last applied (needs the window handle).
@@ -305,9 +305,7 @@ impl App {
         crate::shell::com_init();
         let lang = i18n::current();
         theme::install_fonts(&ctx, &lang);
-        let scheme = resolve_scheme(&opts, &ctx);
-        let dark = scheme.is_dark();
-        let pal = Palette::for_scheme(scheme);
+        let (scheme, pal, dark) = resolve_scheme(&opts, &ctx);
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
@@ -331,9 +329,9 @@ impl App {
             let p = Panel::new(Tab::new(&ctx, home, ViewMode::Details));
             let id = p.id;
             panels.push(p);
-            Self::finish(ctx, hwnd, opts, state, pal, scheme, panels, Node::Leaf(id), lang)
+            Self::finish(ctx, hwnd, opts, state, pal, (scheme, dark), panels, Node::Leaf(id), lang)
         } else {
-            Self::finish(ctx, hwnd, opts, state, pal, scheme, panels, root, lang)
+            Self::finish(ctx, hwnd, opts, state, pal, (scheme, dark), panels, root, lang)
         };
         for w in more_windows {
             let mut panels = Vec::new();
@@ -362,7 +360,7 @@ impl App {
         opts: Options,
         state: State,
         pal: Palette,
-        scheme: ColorScheme,
+        (scheme, dark): (String, bool),
         panels: Vec<Panel>,
         root: Node,
         lang: String,
@@ -406,7 +404,7 @@ impl App {
             opts,
             state,
             pal,
-            dark: scheme.is_dark(),
+            dark,
             panels,
             root,
             active_panel,
@@ -644,13 +642,13 @@ impl App {
 
     fn apply_appearance(&mut self) {
         let lang = i18n::current();
-        let scheme = resolve_scheme(&self.opts, &self.ctx);
+        let (scheme, pal, dark) = resolve_scheme(&self.opts, &self.ctx);
         if lang != self.applied.0 {
             theme::install_fonts(&self.ctx, &lang);
         }
         if lang != self.applied.0 || (self.opts.font_size - self.applied.1).abs() > 0.01 || scheme != self.applied.2 {
-            self.pal = Palette::for_scheme(scheme);
-            self.dark = scheme.is_dark();
+            self.pal = pal;
+            self.dark = dark;
             theme::apply_style(&self.ctx, &self.pal, self.dark, self.opts.font_size);
             self.applied = (lang, self.opts.font_size, scheme);
             self.applied_misc = None;
@@ -1375,6 +1373,7 @@ impl App {
             Cmd::OpenConfigFolder => {
                 if let Some(d) = crate::settings::config_dir() {
                     let _ = std::fs::create_dir_all(d.join("locales"));
+                    crate::scheme::prepare_folder(&d.join("themes"));
                     platform::open_in_explorer(&d);
                 }
             }
@@ -2207,14 +2206,12 @@ impl App {
 
 // ---------------------------------------------------------------- helpers
 
-/// The chosen scheme; when following the system, its side (dark or light)
-/// comes from Windows and the softness from the chosen scheme.
-fn resolve_scheme(opts: &Options, ctx: &Context) -> ColorScheme {
-    if opts.follow_system_theme {
-        opts.color_scheme.with_dark(ctx.system_theme().map_or(true, |t| t == egui::Theme::Dark))
-    } else {
-        opts.color_scheme
-    }
+/// The chosen scheme `(id, palette, dark)`; when following the system, its
+/// side (dark or light) comes from Windows and the softness from the chosen
+/// scheme.
+fn resolve_scheme(opts: &Options, ctx: &Context) -> (String, Palette, bool) {
+    let system_dark = opts.follow_system_theme.then(|| ctx.system_theme().map_or(true, |t| t == egui::Theme::Dark));
+    crate::scheme::resolve(&opts.color_scheme, system_dark)
 }
 
 fn window_handle(cc: &eframe::CreationContext<'_>) -> isize {

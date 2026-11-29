@@ -7,7 +7,7 @@ use crate::fsutil;
 use crate::i18n::{self, tr, trf};
 use crate::ops::OpKind;
 use crate::palette::{self, PEvent, PRow, RowIcon, RowRight, Spec};
-use crate::settings::{CharKeyAction, ColorScheme, NewTabShow, Startup, ViewMode};
+use crate::settings::{CharKeyAction, NewTabShow, Startup, ViewMode};
 use crate::shell::MenuItem;
 use crate::tab::match_name;
 use crate::theme::glyph;
@@ -207,10 +207,11 @@ enum Opt {
     ConfirmDelete,
     IgnoredExtensions,
     LocaleFolder,
+    ThemeFolder,
 }
 
-/// In File Pilot's order; Language and the last two are FileR's own.
-const OPTS: [Opt; 30] = [
+/// In File Pilot's order; Language and the last three are FileR's own.
+const OPTS: [Opt; 31] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -241,6 +242,7 @@ const OPTS: [Opt; 30] = [
     Opt::ConfirmDelete,
     Opt::IgnoredExtensions,
     Opt::LocaleFolder,
+    Opt::ThemeFolder,
 ];
 
 const THUMBS: [crate::settings::Thumbnails; 3] =
@@ -297,6 +299,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::ConfirmDelete => "opt.confirm_delete",
         Opt::IgnoredExtensions => "opt.ignored_extensions",
         Opt::LocaleFolder => "opt.locale_folder",
+        Opt::ThemeFolder => "opt.theme_folder",
     }
 }
 
@@ -696,7 +699,7 @@ impl App {
             Opt::ReverseScroll => onoff(o_.reverse_scroll),
             Opt::RoundCorners => onoff(o_.round_corners),
             Opt::FollowSystem => onoff(o_.follow_system_theme),
-            Opt::ColorScheme => RowRight::Choice(tr(o_.color_scheme.locale_key())),
+            Opt::ColorScheme => RowRight::Choice(crate::scheme::display_name(&o_.color_scheme)),
             Opt::AlternatingRows => onoff(o_.alternating_rows),
             Opt::InactiveDim => RowRight::Slider(o_.inactive_dim),
             Opt::ShowExtensions => onoff(o_.show_extensions),
@@ -730,7 +733,7 @@ impl App {
                 0 => tr("ignored.none"),
                 n => trf("ignored.count", &[("count", &n)]),
             }),
-            Opt::LocaleFolder => RowRight::Choice(tr("opt.open")),
+            Opt::LocaleFolder | Opt::ThemeFolder => RowRight::Choice(tr("opt.open")),
         };
         PRow {
             title: tr(opt_key(o)),
@@ -763,9 +766,9 @@ impl App {
             Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
-                let all = ColorScheme::ALL;
-                let i = all.iter().position(|a| *a == o_.color_scheme).unwrap_or(0) as i32;
-                o_.color_scheme = all[((i + d).rem_euclid(all.len() as i32)) as usize];
+                let all = crate::scheme::list();
+                let i = all.iter().position(|a| a.0.eq_ignore_ascii_case(&o_.color_scheme)).unwrap_or(0) as i32;
+                o_.color_scheme = all[((i + d).rem_euclid(all.len() as i32)) as usize].0.clone();
             }
             Opt::AlternatingRows => o_.alternating_rows = !o_.alternating_rows,
             Opt::ShowExtensions => o_.show_extensions = !o_.show_extensions,
@@ -810,6 +813,13 @@ impl App {
             Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
             Opt::IgnoredExtensions => {}
             Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
+            Opt::ThemeFolder => {
+                if let Some(d) = crate::settings::config_dir() {
+                    let dir = d.join("themes");
+                    crate::scheme::prepare_folder(&dir);
+                    crate::platform::open_in_explorer(&dir);
+                }
+            }
         }
     }
 
@@ -822,9 +832,9 @@ impl App {
                 v.extend(i18n::languages().into_iter().map(|(c, n)| (n, c == o_.language, None)));
                 v
             }
-            Opt::ColorScheme => ColorScheme::ALL
-                .iter()
-                .map(|a| (tr(a.locale_key()), *a == o_.color_scheme, Some(crate::theme::Palette::for_scheme(*a).bg)))
+            Opt::ColorScheme => crate::scheme::list()
+                .into_iter()
+                .map(|(id, name, bg)| (name, id.eq_ignore_ascii_case(&o_.color_scheme), Some(bg)))
                 .collect(),
             Opt::CharKey => [
                 (CharKeyAction::TypeInFilter, "opt.char_key.filter"),
@@ -867,7 +877,11 @@ impl App {
                     i18n::set_language(&o_.language);
                 }
             }
-            Opt::ColorScheme => o_.color_scheme = ColorScheme::ALL[i.min(ColorScheme::ALL.len() - 1)],
+            Opt::ColorScheme => {
+                if let Some((id, _, _)) = crate::scheme::list().into_iter().nth(i) {
+                    o_.color_scheme = id;
+                }
+            }
             Opt::CharKey => {
                 o_.char_key_action = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore][i.min(2)]
             }
@@ -913,7 +927,7 @@ impl App {
             Opt::Startup => o_.startup == d.startup,
             Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
             Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty(),
-            Opt::LocaleFolder => true,
+            Opt::LocaleFolder | Opt::ThemeFolder => true,
         }
     }
 
@@ -931,7 +945,7 @@ impl App {
             Opt::Animations => o_.animations = d.animations,
             Opt::RoundCorners => o_.round_corners = d.round_corners,
             Opt::FollowSystem => o_.follow_system_theme = d.follow_system_theme,
-            Opt::ColorScheme => o_.color_scheme = d.color_scheme,
+            Opt::ColorScheme => o_.color_scheme = d.color_scheme.clone(),
             Opt::AlternatingRows => o_.alternating_rows = d.alternating_rows,
             Opt::InactiveDim => o_.inactive_dim = d.inactive_dim,
             Opt::ShowExtensions => o_.show_extensions = d.show_extensions,
@@ -961,7 +975,7 @@ impl App {
                     self.toast(tr("ignored.restart"), false);
                 }
             }
-            Opt::LocaleFolder => {}
+            Opt::LocaleFolder | Opt::ThemeFolder => {}
         }
     }
 

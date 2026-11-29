@@ -3,7 +3,6 @@
 //! Line icons come from the Windows system icon font (Segoe Fluent Icons on
 //! Windows 11, Segoe MDL2 Assets on Windows 10); no icon assets are bundled.
 
-use crate::settings::ColorScheme;
 use egui::{Color32, FontFamily, FontId};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,15 +28,6 @@ pub struct Palette {
 }
 
 impl Palette {
-    pub fn for_scheme(scheme: ColorScheme) -> Self {
-        match scheme {
-            ColorScheme::Dark => Self::dark(),
-            ColorScheme::DarkSoft => Self::dark_soft(),
-            ColorScheme::Light => Self::light(),
-            ColorScheme::LightSoft => Self::light_soft(),
-        }
-    }
-
     pub fn dark() -> Self {
         Self {
             bg: Color32::from_rgb(0x16, 0x18, 0x19),

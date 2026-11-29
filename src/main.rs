@@ -72,6 +72,7 @@ pub fn crash_reporter() {
     });
 }
 mod textload;
+mod scheme;
 mod theme;
 mod ui_chrome;
 mod ui_panel;
@@ -128,6 +129,7 @@ fn main() -> eframe::Result {
     }
     load_views(&state);
     i18n::init(settings::config_dir().map(|d| d.join("locales")));
+    scheme::init(settings::config_dir().map(|d| d.join("themes")));
     i18n::set_language(&opts.language);
 
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();

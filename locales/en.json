@@ -242,6 +242,8 @@
   "opt.ignored_extensions.desc": "Shell extensions (DLL names) never loaded into FileR, for ones that hang or crash. Takes effect after a restart.",
   "opt.locale_folder": "Language Files Folder",
   "opt.locale_folder.desc": "Open the folder where additional <language-code>.json files can be placed.",
+  "opt.theme_folder": "Color Scheme Files Folder",
+  "opt.theme_folder.desc": "Open the folder for additional <id>.json color schemes (sepia.json is an example).",
   "opt.language_auto": "Automatic (system)",
   "opt.thumbnails.always": "Always",
   "opt.thumbnails.local": "Local Disks Only",

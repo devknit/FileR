@@ -113,46 +113,6 @@ pub enum Startup {
     ThisPc,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
-pub enum ColorScheme {
-    Dark,
-    Light,
-    DarkSoft,
-    LightSoft,
-}
-
-impl ColorScheme {
-    /// In the order of the settings dropdown.
-    pub const ALL: [ColorScheme; 4] = [ColorScheme::Dark, ColorScheme::DarkSoft, ColorScheme::Light, ColorScheme::LightSoft];
-
-    pub fn is_dark(self) -> bool {
-        matches!(self, ColorScheme::Dark | ColorScheme::DarkSoft)
-    }
-
-    pub fn is_soft(self) -> bool {
-        matches!(self, ColorScheme::DarkSoft | ColorScheme::LightSoft)
-    }
-
-    /// The same softness on the given side (used when following the system).
-    pub fn with_dark(self, dark: bool) -> Self {
-        match (dark, self.is_soft()) {
-            (true, false) => ColorScheme::Dark,
-            (true, true) => ColorScheme::DarkSoft,
-            (false, false) => ColorScheme::Light,
-            (false, true) => ColorScheme::LightSoft,
-        }
-    }
-
-    pub fn locale_key(self) -> &'static str {
-        match self {
-            ColorScheme::Dark => "scheme.dark",
-            ColorScheme::DarkSoft => "scheme.dark_soft",
-            ColorScheme::Light => "scheme.light",
-            ColorScheme::LightSoft => "scheme.light_soft",
-        }
-    }
-}
-
 #[derive(Clone, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Options {
@@ -164,7 +124,8 @@ pub struct Options {
     pub animations: bool,
     pub round_corners: bool,
     pub follow_system_theme: bool,
-    pub color_scheme: ColorScheme,
+    /// Id of a scheme in `scheme` (built-in or a file in the themes folder).
+    pub color_scheme: String,
     pub alternating_rows: bool,
     /// How strongly inactive panels are dimmed (0 = not at all).
     pub inactive_dim: f32,
@@ -202,7 +163,7 @@ impl Default for Options {
             animations: true,
             round_corners: true,
             follow_system_theme: false,
-            color_scheme: ColorScheme::Dark,
+            color_scheme: crate::scheme::DEFAULT.into(),
             alternating_rows: true,
             inactive_dim: 0.45,
             show_extensions: true,
