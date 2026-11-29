@@ -511,6 +511,8 @@
   "cmd.commands.desc": "Search and run commands.",
   "cmd.new_window": "New Window",
   "cmd.new_window.desc": "Open a new window at the New Window Show location.",
+  "cmd.quit": "Quit",
+  "cmd.quit.desc": "Close every window and quit FileR, as Close All Windows on the taskbar. All windows open again at the next start.",
   "cmd.close_window": "Close Window",
   "cmd.close_window.desc": "Close the currently opened window.",
   "cmd.reset_view": "Reset View To Default",

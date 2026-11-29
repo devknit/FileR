@@ -511,6 +511,8 @@
   "cmd.commands.desc": "コマンドを検索して実行します。",
   "cmd.new_window": "新しいウィンドウ",
   "cmd.new_window.desc": "「新しいウィンドウの場所」の設定に従って新しいウィンドウを開きます。",
+  "cmd.quit": "終了",
+  "cmd.quit.desc": "タスクバーの「すべてのウィンドウを閉じる」と同じく、すべてのウィンドウを閉じて FileR を終了します。次に起動すると、すべてのウィンドウが復元されます。",
   "cmd.close_window": "ウィンドウを閉じる",
   "cmd.close_window.desc": "現在のウィンドウを閉じます。",
   "cmd.reset_view": "表示を既定に戻す",

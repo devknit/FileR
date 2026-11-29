@@ -160,6 +160,7 @@ pub enum Cmd {
     // Misc
     NewWindow,
     CloseWindow,
+    Quit,
     SizeAllColumnsToFit,
     ResetView,
     SetDefaultView,
@@ -285,6 +286,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::Commands, "commands", GoTo, ["Ctrl+Shift+P"]),
     c!(Cmd::NewWindow, "new_window", Misc, ["Ctrl+N"]),
     c!(Cmd::CloseWindow, "close_window", Misc, ["Alt+F4"]),
+    c!(Cmd::Quit, "quit", Misc, []),
     c!(Cmd::SizeAllColumnsToFit, "size_all_columns_to_fit", View, ["Ctrl+Equals"]),
     c!(Cmd::ResetView, "reset_view", View, []),
     c!(Cmd::SetDefaultView, "set_default_view", View, []),

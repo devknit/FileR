@@ -1672,6 +1672,11 @@ impl App {
                 self.open_popup(Popup::Commands { st: PaletteState::default(), open_cat: Some(commands::Cat::Quick) })
             }
             Cmd::CloseWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            // As "Close all windows" on the taskbar: every window is saved.
+            Cmd::Quit => {
+                let ctx = self.ctx.clone();
+                self.quit(&ctx);
+            }
             Cmd::MinimizeWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
             Cmd::ToggleFullscreen => {
                 self.fullscreen = !self.fullscreen;
@@ -2630,7 +2635,7 @@ impl App {
     }
 
     /// Saves every window and ends FileR.
-    fn quit(&mut self, ctx: &Context) {
+    pub fn quit(&mut self, ctx: &Context) {
         self.save_all();
         self.quitting = true;
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);

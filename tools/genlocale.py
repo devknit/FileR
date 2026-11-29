@@ -417,6 +417,7 @@ C = {
     "goto": ("GoTo", "移動", "Open or expand a folder by name or path.", "名前やパスでフォルダーを開きます。"),
     "commands": ("Commands", "コマンド", "Search and run commands.", "コマンドを検索して実行します。"),
     "new_window": ("New Window", "新しいウィンドウ", "Open a new window at the New Window Show location.", "「新しいウィンドウの場所」の設定に従って新しいウィンドウを開きます。"),
+    "quit": ("Quit", "終了", "Close every window and quit FileR, as Close All Windows on the taskbar. All windows open again at the next start.", "タスクバーの「すべてのウィンドウを閉じる」と同じく、すべてのウィンドウを閉じて FileR を終了します。次に起動すると、すべてのウィンドウが復元されます。"),
     "close_window": ("Close Window", "ウィンドウを閉じる", "Close the currently opened window.", "現在のウィンドウを閉じます。"),
     "reset_view": ("Reset View To Default", "表示を既定に戻す", "Show this folder with the default view settings (sort, folders first, view, columns).", "このフォルダーの表示（並べ替え、フォルダーを先に、表示の形式、列）を既定に戻します。"),
     "set_default_view": ("Set View As Default", "現在の表示を既定に設定", "Make how this folder is shown the default for folders shown no other way.", "このフォルダーの今の表示を、ほかに表示を変えていないフォルダーの既定にします。"),
