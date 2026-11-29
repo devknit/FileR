@@ -76,7 +76,6 @@ pub struct TabDrag {
 pub enum TabZone {
     /// Into the tab strip at this position.
     Strip(usize),
-    Center,
     Left,
     Right,
     Top,

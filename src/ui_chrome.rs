@@ -56,8 +56,10 @@ impl App {
 
     /// While a tab is dragged: show the guides of the panel under the
     /// pointer, highlight where the tab would land and apply the drop when
-    /// the button is released. Away from the guides and the tab strips the
-    /// tab opens in a window of its own (as in File Pilot).
+    /// the button is released. Elsewhere in the window the tab joins the
+    /// strip of the panel under the pointer (the nearest one over the
+    /// sidebar); only outside every window does it open in a window of its
+    /// own.
     fn tab_drop_targets(&mut self, ui: &mut Ui) {
         use crate::tab::TabZone;
         let ctx = ui.ctx().clone();
@@ -65,8 +67,11 @@ impl App {
         // Only the window under the pointer shows where the tab would land.
         let Some(pos) = self.tab_drag_local(&ctx) else { return };
         let p = self.pal;
-        let target = self.panel_rects.iter().find(|(_, r)| r.contains(pos)).copied();
+        let target = self.panel_rects.iter().find(|(_, r)| r.contains(pos)).copied().or_else(|| {
+            self.panel_rects.iter().copied().min_by(|(_, a), (_, b)| a.distance_sq_to_pos(pos).total_cmp(&b.distance_sq_to_pos(pos)))
+        });
         let mut zone_rect = None;
+        let mut strip_mark = None;
         let mut drop = None;
         let mut shown: Vec<Guide> = Vec::new();
         let mut hit = None;
@@ -96,9 +101,20 @@ impl App {
                     drop = Some((pid, g.zone));
                 }
             }
+            if drop.is_none() {
+                // Away from the guides: the whole panel is lit, and the tab
+                // goes at the end of its strip, or stays where it is in its
+                // own panel.
+                let (start, w, n) = self.strips.get(&pid).copied().unwrap_or((r.left(), 150.0, 0));
+                let i = if pid == drag.panel { drag.index } else { n };
+                let x = start + i as f32 * (w + 2.0) - 1.0;
+                strip_mark = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + TITLE_H)));
+                zone_rect = Some(Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max).shrink(4.0));
+                drop = Some((pid, TabZone::Strip(i)));
+            }
         }
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("tab_drop")));
-        if let Some(zr) = zone_rect {
+        for zr in [zone_rect, strip_mark].into_iter().flatten() {
             painter.rect_filled(zr, widgets::radius(self.opts.round_corners, 6), p.accent.gamma_multiply(0.35));
             painter.rect_stroke(zr, widgets::radius(self.opts.round_corners, 6), Stroke::new(1.5_f32, p.accent), egui::StrokeKind::Inside);
         }
@@ -106,8 +122,24 @@ impl App {
         // Over this window the dragged tab is drawn as a tab (a window that
         // followed the pointer turns see-through meanwhile).
         self.draw_dragged_tab(&ctx, drag, pos);
+        // A strip that leaves out the dragged tab counts its places without
+        // it; `drop_tab` counts them with it.
+        if let (Some((pid, TabZone::Strip(i))), Some((hp, hi))) = (drop, self.dragged_tab_hidden(&ctx)) {
+            if pid == hp && i > hi {
+                drop = Some((pid, TabZone::Strip(i + 1)));
+            }
+        }
         // Applied on release (see `tab_drag_tick`).
         self.tab_drop = drop;
+    }
+
+    /// The tab left out of its strip while it is dragged (panel, index):
+    /// the strip shows where it would go, as for a tab from another window.
+    /// Kept while it is copied, or while its window follows the pointer.
+    fn dragged_tab_hidden(&self, ctx: &egui::Context) -> Option<(u64, usize)> {
+        let td = self.tab_drag?;
+        let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
+        (td.floating.is_none() && !copy).then_some((td.drag.panel, td.drag.index))
     }
 
     /// The area all panels share.
@@ -140,8 +172,6 @@ impl App {
             // where the tab goes.
             let sizes: Vec<(f32, bool)> = if g.between {
                 vec![(0.25, false), (0.5, true), (0.25, false)]
-            } else if zone == TabZone::Center {
-                vec![(1.0, true)]
             } else {
                 let first = matches!(zone, TabZone::Left | TabZone::Top | TabZone::WindowLeft | TabZone::WindowTop);
                 vec![(0.5, first), (0.5, !first)]
@@ -199,7 +229,8 @@ impl App {
         }
         let right_reserved = if controls { CONTROL_W * 3.0 } else { 0.0 } + 34.0;
         let Some(panel) = self.panel(id) else { return };
-        let n = panel.tabs.len();
+        let hidden = self.dragged_tab_hidden(ui.ctx()).filter(|(pid, _)| *pid == id).map(|(_, i)| i);
+        let n = panel.tabs.len() - usize::from(hidden.is_some());
         let avail = (rect.right() - right_reserved - x - 40.0).max(60.0);
         let tab_w = (avail / n as f32).clamp(70.0, 190.0);
         let titles: Vec<(String, PathBuf)> = panel.tabs.iter().map(|t| (t.title(), t.path.clone())).collect();
@@ -210,6 +241,9 @@ impl App {
         self.strips.insert(id, (x, tab_w, n));
 
         for (i, (title, path)) in titles.iter().enumerate() {
+            if hidden == Some(i) {
+                continue;
+            }
             let tr_rect = Rect::from_min_size(Pos2::new(x, tab_top), Vec2::new(tab_w, rect.bottom() - tab_top));
             let resp = ui.interact(tr_rect, ui.id().with(("tab", id, i)), Sense::click_and_drag());
             let active = i == active_tab;
@@ -892,8 +926,9 @@ pub(crate) struct Guide {
 
 /// The guides of the panel `panel` inside `content` (all panels), as File
 /// Pilot places them:
-/// - in the middle, split / merge / split across the way its row or column
-///   runs (`parent_vertical`), side by side when it is alone;
+/// - in the middle, a split on either side across the way its row or column
+///   runs (`parent_vertical`), side by side when it is alone (anywhere else
+///   in the panel merges into it, so it needs no guide of its own);
 /// - on each side at the edge of the window, a guide for a new panel along
 ///   that whole side of the window;
 /// - on each side next to another panel, a slot on the border between them.
@@ -902,30 +937,25 @@ pub(crate) fn tab_guides(panel: Rect, content: Rect, parent_vertical: Option<boo
     let g = |zone, rect| Guide { zone, rect, between: false };
     let c = panel.center();
     let side = Vec2::new(70.0, 93.0);
-    let mid = Vec2::new(96.0, 93.0);
     let edge = Vec2::new(118.0, 70.0);
     let mut out = Vec::new();
     if alone {
-        let off = mid.x / 2.0 + 12.0 + side.x / 2.0;
+        let off = 6.0 + side.x / 2.0;
         out.push(g(TabZone::Left, Rect::from_center_size(Pos2::new(c.x - off, c.y), side)));
-        out.push(g(TabZone::Center, Rect::from_center_size(c, mid)));
         out.push(g(TabZone::Right, Rect::from_center_size(Pos2::new(c.x + off, c.y), side)));
         out.push(g(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top() + 26.0 + edge.y / 2.0), edge)));
         out.push(g(TabZone::Bottom, Rect::from_center_size(Pos2::new(c.x, panel.bottom() - 8.0 - edge.y / 2.0), edge)));
         return out;
     }
     if parent_vertical == Some(false) {
-        // In a row: stacked top / merge / bottom.
+        // In a row: stacked top / bottom.
         let tall = Vec2::new(96.0, 70.0);
-        let big = Vec2::new(96.0, 96.0);
-        let off = big.y / 2.0 + 12.0 + tall.y / 2.0;
+        let off = 6.0 + tall.y / 2.0;
         out.push(g(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, c.y - off), tall)));
-        out.push(g(TabZone::Center, Rect::from_center_size(c, big)));
         out.push(g(TabZone::Bottom, Rect::from_center_size(Pos2::new(c.x, c.y + off), tall)));
     } else {
-        let off = mid.x / 2.0 + 12.0 + side.x / 2.0;
+        let off = 6.0 + side.x / 2.0;
         out.push(g(TabZone::Left, Rect::from_center_size(Pos2::new(c.x - off, c.y), side)));
-        out.push(g(TabZone::Center, Rect::from_center_size(c, mid)));
         out.push(g(TabZone::Right, Rect::from_center_size(Pos2::new(c.x + off, c.y), side)));
     }
     let near = |a: f32, b: f32| (a - b).abs() < 3.0;

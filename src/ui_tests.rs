@@ -110,32 +110,58 @@ fn drag_tab_to_panel_edge_splits_and_back_merges() {
     h.drag(from, to);
     assert_eq!(h.layout(), vec![1, 1], "split right");
 
-    // Drag the new panel's tab back into the middle of the first panel: merge.
+    // Drag the new panel's tab back into the first panel, away from its
+    // guides: merge.
     let mut ids = Vec::new();
     h.app.root.leaves(&mut ids);
     let (left, right) = (ids[0], ids[1]);
     let from = h.tab_center(right, 0);
-    let to = h.guide(left, crate::tab::TabZone::Center);
+    let r = h.app.panel_rect(left);
+    let to = Pos2::new(r.left() + 120.0, r.center().y + 150.0);
+    assert!(h.app.tab_guides_of(left).iter().all(|g| !g.rect.contains(to)), "away from the guides");
     h.drag(from, to);
     assert_eq!(h.layout(), vec![2], "merged back");
 }
 
 #[test]
-fn drag_tab_off_the_guides_tears_it_off() {
+fn drag_tab_off_the_guides_stays_in_its_panel() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);
     h.step(Vec::new());
     let id = h.app.panels[0].id;
     let r = h.app.panel_rect(id);
     let from = h.tab_center(id, 1);
-    let path = h.app.panel(id).unwrap().tabs[1].path.clone();
-    // Near the right edge but not on a guide: a window of its own.
+    let before = tab_paths(&h, id);
+    // Near the right edge but not on a guide: it stays where it was.
     h.drag(from, Pos2::new(r.right() - 20.0, r.center().y + 120.0));
-    assert_eq!(h.layout(), vec![1], "left this window");
-    assert_eq!(h.app.wins.len(), 2, "a second window");
+    assert_eq!(h.layout(), vec![2], "still in this panel");
+    assert_eq!(h.app.wins.len(), 1, "no second window");
+    assert_eq!(tab_paths(&h, id), before, "order kept");
+}
+
+#[test]
+fn drag_tab_off_the_guides_of_another_panel_joins_its_strip() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    let from = h.tab_center(first, 0);
+    let to = h.guide(first, TabZone::Right);
+    h.drag(from, to);
+    assert_eq!(h.layout(), vec![2, 1]);
     let mut ids = Vec::new();
-    h.app.wins[1].st.root.leaves(&mut ids);
-    assert_eq!(h.app.panel(ids[0]).unwrap().tabs[0].path, path);
+    h.app.root.leaves(&mut ids);
+    let (left, right) = (ids[0], ids[1]);
+    let moved = h.app.panel(left).unwrap().tabs[1].path.clone();
+    // Low in the right panel, away from its guides: last in its strip.
+    let r = h.app.panel_rect(right);
+    let from = h.tab_center(left, 1);
+    h.drag(from, Pos2::new(r.center().x, r.bottom() - 10.0));
+    assert_eq!(h.layout(), vec![1, 2]);
+    assert_eq!(h.app.panel(right).unwrap().tabs[1].path, moved);
+    assert_eq!(h.app.wins.len(), 1, "no second window");
 }
 
 #[test]
@@ -154,9 +180,9 @@ fn guides_of_two_panels_split_the_window_or_slot_between() {
     let mut ids = Vec::new();
     h.app.root.leaves(&mut ids);
     let zones: Vec<TabZone> = h.app.tab_guides_of(ids[0]).iter().map(|g| g.zone).collect();
-    // In a row: stacked split/merge in the middle; window edges on three
-    // sides; a slot towards the right neighbour.
-    for z in [TabZone::Top, TabZone::Center, TabZone::Bottom, TabZone::WindowLeft, TabZone::WindowTop, TabZone::WindowBottom, TabZone::Right] {
+    // In a row: stacked splits in the middle; window edges on three sides;
+    // a slot towards the right neighbour.
+    for z in [TabZone::Top, TabZone::Bottom, TabZone::WindowLeft, TabZone::WindowTop, TabZone::WindowBottom, TabZone::Right] {
         assert!(zones.contains(&z), "{z:?} in {zones:?}");
     }
     assert!(!zones.contains(&TabZone::WindowRight));
@@ -184,6 +210,41 @@ fn drag_tab_within_strip_reorders() {
     h.drag(from, Pos2::new(x + 4.0, from.y));
     let after = tab_paths(&h, id);
     assert_eq!(after, vec![before[1].clone(), before[0].clone()], "reordered");
+}
+
+#[test]
+fn dragged_tab_leaves_its_strip_until_dropped() {
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let id = h.app.panels[0].id;
+    let sys = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()));
+    h.app.panel_mut(id).unwrap().tabs[1].navigate(sys.clone());
+    h.app.panel_mut(id).unwrap().tabs[2].navigate(sys.join("System32"));
+    h.step(Vec::new());
+    let before = tab_paths(&h, id);
+    let from = h.tab_center(id, 0);
+    let end = h.tab_center(id, 2) + Vec2::new(60.0, 0.0);
+    h.move_to(from);
+    h.button(true);
+    for k in 1..=12 {
+        let t = k as f32 / 12.0;
+        let dragging = h.app.tab_drag.is_some();
+        h.move_to(from + (end - from) * t);
+        if dragging {
+            assert_eq!(h.app.strips[&id].2, 2, "only the other two tabs are shown");
+        }
+    }
+    assert!(h.app.tab_drag.is_some(), "still dragging");
+    // After the last of the two shown: last of all.
+    let (x, w, _) = h.app.strips[&id];
+    h.move_to(Pos2::new(x + 2.0 * (w + 2.0) + 4.0, from.y));
+    h.button(false);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert_eq!(tab_paths(&h, id), vec![before[1].clone(), before[2].clone(), before[0].clone()]);
+    assert_eq!(h.app.strips[&id].2, 3, "all three shown again");
 }
 
 #[test]

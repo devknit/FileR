@@ -1528,7 +1528,7 @@ impl App {
             return;
         }
         let Some(tw) = self.window_of(to) else { return };
-        let splitting = !matches!(zone, TabZone::Strip(_) | TabZone::Center);
+        let splitting = !matches!(zone, TabZone::Strip(_));
         let only_tab = src.tabs.len() == 1;
         let window_side = matches!(zone, TabZone::WindowLeft | TabZone::WindowRight | TabZone::WindowTop | TabZone::WindowBottom);
         let panels_there = {
@@ -1538,9 +1538,6 @@ impl App {
         };
         if from == to && only_tab && !copy && !(window_side && panels_there > 1) {
             return; // nothing would change (or the panel would split with itself)
-        }
-        if from == to && zone == TabZone::Center && !copy {
-            return;
         }
         let Some(tab) = self.take_tab(from, index, copy) else { return };
         self.in_window(tw, |s| {
