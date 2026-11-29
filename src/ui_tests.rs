@@ -353,3 +353,18 @@ fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     assert_eq!(again, under, "the list did not scroll");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_saved_session_stays_in_the_state_while_running() {
+    let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+    crate::i18n::init(None);
+    let dir = std::env::temp_dir();
+    let tab = crate::settings::SavedTab { path: dir.clone(), view: crate::settings::ViewMode::Details, zoom: 0 };
+    let saved = crate::settings::SavedNode::Panel { tabs: vec![tab], active: 0 };
+    let state = State { session: Some(saved), ..Default::default() };
+    let app = App::with_context(egui::Context::default(), 0, Options::default(), state, None);
+    assert_eq!(app.tab().path, dir, "the session was restored");
+    // Saved again before this one exits (bookmarks, options), the state
+    // must still hold a session for FileR started meanwhile.
+    assert!(app.state.session.is_some(), "the session is kept in the state");
+}
