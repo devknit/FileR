@@ -106,6 +106,13 @@ pub enum NewTabShow {
     ThisPc,
 }
 
+/// Where a window opened from the taskbar starts.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum NewWindowShow {
+    ThisPc,
+    Home,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum Startup {
     LastSession,
@@ -143,6 +150,7 @@ pub struct Options {
     pub double_click_parent: bool,
     pub char_key_action: CharKeyAction,
     pub new_tab_show: NewTabShow,
+    pub new_window_show: NewWindowShow,
     pub startup: Startup,
     pub confirm_delete: bool,
     /// Look for a newer release on GitHub at startup.
@@ -182,6 +190,7 @@ impl Default for Options {
             double_click_parent: false,
             char_key_action: CharKeyAction::TypeInFilter,
             new_tab_show: NewTabShow::Current,
+            new_window_show: NewWindowShow::ThisPc,
             startup: Startup::LastSession,
             confirm_delete: true,
             check_updates: true,
@@ -294,6 +303,9 @@ pub struct State {
     pub session: Option<SavedNode>,
     /// Windows other than the main one, open at exit.
     pub windows: Vec<SavedWindow>,
+    /// The windows from the front to the back at exit: 0 is the main one,
+    /// `k` is `windows[k - 1]`.
+    pub window_order: Vec<usize>,
     /// Where the main window was and how large (points), when last closed.
     pub window: Option<WindowGeometry>,
     pub sidebar_visible: Option<bool>,

@@ -11,7 +11,7 @@ use crate::layout::Node;
 use crate::ops::{self, Job, OpKind};
 use crate::palette::PaletteState;
 use crate::platform::{self, DriveInfo};
-use crate::settings::{NewTabShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
+use crate::settings::{NewTabShow, NewWindowShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
 use crate::widgets;
 use crate::shell_menu::{MenuService, Reply, Target};
 use crate::tab::{ListOptions, SortKey, Tab};
@@ -211,7 +211,9 @@ pub struct App {
     /// Name of the item whose context menu the items were taken from.
     pub ext_sample: Option<String>,
     /// Menu being built: token, anchor, target paths, request time.
-    pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant)>,
+    /// A shell menu being built: token, anchor, items, when asked, and the
+    /// window it opens in.
+    pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
     /// The "still waiting for the shell" notice was shown for this token.
     menu_wait_noted: u64,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
@@ -251,6 +253,15 @@ pub struct App {
     pub applied_corners: Option<bool>,
     /// A drag handed to Windows ate the button release; send egui one.
     inject_release: bool,
+    /// Requests of FileRs started later (bring forward, new window, open).
+    instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Request>>,
+    /// The window last in the foreground: the one a request goes to.
+    pub last_focused: egui::ViewportId,
+    /// The window being drawn.
+    drawing: Option<egui::ViewportId>,
+    /// Restored windows to stack as they were at exit (front first), once
+    /// they all have their handles.
+    restack: Option<Vec<usize>>,
     /// The pointer left the window during a drag: one frame without the
     /// drag card is shown first, since the window is not repainted while
     /// Windows runs the drag.
@@ -316,6 +327,13 @@ pub struct App {
     /// A window to close on the next frame, and whether its locked tabs go
     /// to another window.
     pub close_request: Option<(egui::ViewportId, bool)>,
+    /// Windows asked to close, and when the first asked: a request for
+    /// every window at once (the taskbar's "Close all windows") quits,
+    /// saving them all, instead of closing them one by one.
+    pending_closes: Vec<egui::ViewportId>,
+    pending_since: Option<Instant>,
+    /// Saved and closing: the main window's close goes through.
+    quitting: bool,
     /// The tab clicked last and when (egui time), to tell double clicks:
     /// egui counts the clicks of two quick double clicks as triple ones.
     pub tab_last_click: Option<(u64, f64)>,
@@ -344,8 +362,14 @@ pub enum GdrivePrompt {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>, server: Option<crate::instance::Server>) -> Self {
         let mut app = Self::with_context(cc.egui_ctx.clone(), window_handle(cc), opts, state, start);
+        if let Some(server) = server {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            server.serve(tx, move || ctx.request_repaint());
+            app.instance_rx = Some(rx);
+        }
         if app.opts.check_updates {
             app.check_for_update(false);
         }
@@ -362,6 +386,7 @@ impl App {
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
         let more_windows = if start.is_none() && opts.startup == Startup::LastSession { state.windows.clone() } else { Vec::new() };
+        let saved_order = if more_windows.is_empty() { Vec::new() } else { state.window_order.clone() };
         let mut panels = Vec::new();
         let root = match (&start, opts.startup, state.session.clone()) {
             (None, Startup::LastSession, Some(saved)) => restore(&ctx, &saved, &mut panels),
@@ -385,12 +410,16 @@ impl App {
         } else {
             Self::finish(ctx, hwnd, opts, state, pal, (scheme, dark), panels, root, lang)
         };
+        // Saved window k is restored as window restored[k] (0 the main one).
+        let mut restored = vec![Some(0)];
         for w in more_windows {
             let mut panels = Vec::new();
             let root = restore(&app.ctx, &w.session, &mut panels);
             if panels.is_empty() {
+                restored.push(None);
                 continue;
             }
+            restored.push(Some(app.wins.len()));
             let active = panels[0].id;
             app.panels.extend(panels);
             app.next_window += 1;
@@ -400,7 +429,13 @@ impl App {
                 st: crate::wins::WinState { root, active_panel: active, ..Default::default() },
                 builder: crate::wins::window_builder(w.pos.map(|p| Pos2::new(p[0], p[1])), size),
                 closing: false,
+                hidden_frames: Some(0),
+                focus_on_show: false,
             });
+        }
+        let order: Vec<usize> = saved_order.iter().filter_map(|k| restored.get(*k).copied().flatten()).collect();
+        if order.len() > 1 {
+            app.restack = Some(order);
         }
         app
     }
@@ -494,6 +529,10 @@ impl App {
             applied_misc: None,
             applied_corners: None,
             inject_release: false,
+            instance_rx: None,
+            last_focused: egui::ViewportId::ROOT,
+            drawing: None,
+            restack: None,
             handoff_pending: false,
             drag_returned: false,
             file_cross: None,
@@ -524,6 +563,9 @@ impl App {
             gdrive_prompt: None,
             close_prompt: None,
             close_request: None,
+            pending_closes: Vec::new(),
+            pending_since: None,
+            quitting: false,
             tab_last_click: None,
             opts_saved_at: Instant::now(),
         }
@@ -566,6 +608,24 @@ impl App {
 
     pub fn toast(&mut self, msg: String, error: bool) {
         self.toast = Some((msg, error, Instant::now()));
+        self.toast_vid = Some(self.here());
+    }
+
+    /// The window a popup, a dialog or a message opened now belongs in: the
+    /// one being drawn, or (for what comes from work done in the
+    /// background) the one last in the foreground.
+    pub fn here(&self) -> egui::ViewportId {
+        self.drawing.unwrap_or(self.last_focused)
+    }
+
+    pub fn open_popup(&mut self, popup: Popup) {
+        self.popup = Some(popup);
+        self.popup_vid = Some(self.here());
+    }
+
+    fn open_confirm(&mut self, confirm: Confirm) {
+        self.confirm = Some(confirm);
+        self.confirm_vid = Some(self.here());
     }
 
     pub fn font_px(&self) -> f32 {
@@ -675,7 +735,7 @@ impl App {
                 let why = why.clone();
                 let paths: Vec<PathBuf> = not_trashed.into_iter().map(|(p, _)| p).collect();
                 if self.confirm.is_none() {
-                    self.confirm = Some(Confirm { paths, permanent: true, bookmark: None, not_trashed: Some(why) });
+                    self.open_confirm(Confirm { paths, permanent: true, bookmark: None, not_trashed: Some(why) });
                     continue;
                 }
                 let first = format!("{}: {why}", paths[0].display());
@@ -794,12 +854,34 @@ impl App {
         rx
     }
 
+    /// Where a new window starts (the option).
+    pub fn new_window_path(&self) -> PathBuf {
+        match self.opts.new_window_show {
+            NewWindowShow::ThisPc => PathBuf::new(),
+            NewWindowShow::Home => dirs::home_dir().unwrap_or_default(),
+        }
+    }
+
+    /// Handles what FileRs started later asked of this one.
+    fn take_instance_requests(&mut self) {
+        use crate::instance::Request;
+        let Some(rx) = &self.instance_rx else { return };
+        let reqs: Vec<Request> = rx.try_iter().collect();
+        for req in reqs {
+            let path = match req {
+                Request::NewWindow => self.new_window_path(),
+                Request::Open(path) => path,
+            };
+            self.open_window(path);
+        }
+    }
+
     fn poll_update(&mut self) {
         use crate::update::{Checked, Error, Msg};
         if self.update_restart.is_some() && self.jobs.is_empty() {
             let exe = self.update_restart.take().unwrap();
             self.save_all();
-            match std::process::Command::new(&exe).spawn() {
+            match std::process::Command::new(&exe).arg(crate::instance::WAIT_PID_ARG).arg(std::process::id().to_string()).spawn() {
                 Ok(_) => std::process::exit(0),
                 Err(e) => self.toast(trf("update.restart_failed", &[("error", &e)]), true),
             }
@@ -887,7 +969,7 @@ impl App {
             st.select_all = true;
         }
         self.goto_list = None;
-        self.popup = Some(Popup::GoTo { st, collapsed: HashSet::new(), nav: GoNav::default() });
+        self.open_popup(Popup::GoTo { st, collapsed: HashSet::new(), nav: GoNav::default() });
     }
 
     /// While files are dragged: the dragged item under the pointer with what
@@ -1012,6 +1094,8 @@ impl App {
             let prev = self.cur;
             self.activate(0);
             self.state.session = Some(save_node(&self.root, &self.panels));
+            let handles: Vec<isize> = (0..self.wins.len()).map(|i| self.hwnd_of(i)).collect();
+            self.state.window_order = platform::front_to_back(&handles);
             self.state.windows = (1..self.wins.len())
                 .map(|i| {
                     let ppp = self.ctx.pixels_per_point();
@@ -1200,7 +1284,7 @@ impl App {
         }
         if key == Key::F10 && plain {
             let pos = Pos2::new(8.0, TITLE_H);
-            self.popup = Some(Popup::Hamburger { pos, sel: 0, sub: None });
+            self.open_popup(Popup::Hamburger { pos, sel: 0, sub: None });
             return None;
         }
         if key == Key::Escape && plain {
@@ -1295,7 +1379,7 @@ impl App {
                 let (id, i) = (self.active_panel, self.active().active);
                 self.close_tab(id, i);
             }
-            Cmd::Options => self.popup = Some(Popup::Options { st: PaletteState::default(), choice: None }),
+            Cmd::Options => self.open_popup(Popup::Options { st: PaletteState::default(), choice: None }),
             Cmd::OpenFileExplorer => {
                 let p = self.tab().path.clone();
                 platform::open_in_explorer(&p);
@@ -1331,7 +1415,7 @@ impl App {
             Cmd::OpenInNewWindow => {
                 for e in self.tab().target_entries() {
                     let dir = if e.is_dir { e.path } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
-                    platform::spawn_new_window(&dir);
+                    self.open_window(dir);
                 }
             }
             Cmd::TreeOpen | Cmd::TreeOpenAll => {
@@ -1369,7 +1453,7 @@ impl App {
             Cmd::TypesDropdown => {
                 let rect = self.panel_rect(self.active_panel);
                 let pos = Pos2::new(rect.center().x, rect.top() + TITLE_H + TOOLBAR_H + HEADER_H);
-                self.popup = Some(Popup::Types { panel: self.active_panel, pos, sel: 0 });
+                self.open_popup(Popup::Types { panel: self.active_panel, pos, sel: 0 });
             }
             Cmd::Back => self.tab_mut().go_back(),
             Cmd::Forward => self.tab_mut().go_forward(),
@@ -1406,7 +1490,7 @@ impl App {
                     return;
                 }
                 if permanent || self.opts.confirm_delete {
-                    self.confirm = Some(Confirm { paths, permanent, bookmark: None, not_trashed: None });
+                    self.open_confirm(Confirm { paths, permanent, bookmark: None, not_trashed: None });
                 } else {
                     self.start_job(OpKind::Trash, paths, None);
                 }
@@ -1544,7 +1628,7 @@ impl App {
             Cmd::TabMenu => {
                 let rect = self.panel_rect(self.active_panel);
                 let pos = rect.left_top() + egui::vec2(20.0 + 180.0 * self.active().active as f32, TITLE_H);
-                self.popup = Some(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0 });
+                self.open_popup(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0 });
             }
             Cmd::DuplicateTab => {
                 let p = self.active_mut();
@@ -1552,9 +1636,13 @@ impl App {
                 p.tabs.insert(p.active + 1, dup);
                 p.active += 1;
             }
+            Cmd::NewWindow => {
+                let path = self.new_window_path();
+                self.open_window(path);
+            }
             Cmd::DuplicateTabNewWindow => {
                 let path = self.tab().path.clone();
-                platform::spawn_new_window(&path);
+                self.open_window(path);
             }
             Cmd::CloseOtherTabs | Cmd::CloseLeftTabs | Cmd::CloseRightTabs | Cmd::CloseAllTabs => {
                 let (id, i) = (self.active_panel, self.active().active);
@@ -1578,10 +1666,10 @@ impl App {
             }
             Cmd::GoTo => {
                 self.goto_list = None;
-                self.popup = Some(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new(), nav: GoNav::default() })
+                self.open_popup(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new(), nav: GoNav::default() })
             }
             Cmd::Commands => {
-                self.popup = Some(Popup::Commands { st: PaletteState::default(), open_cat: Some(commands::Cat::Quick) })
+                self.open_popup(Popup::Commands { st: PaletteState::default(), open_cat: Some(commands::Cat::Quick) })
             }
             Cmd::CloseWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Cmd::MinimizeWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
@@ -1878,7 +1966,7 @@ impl App {
     /// Asks before removing a bookmark or a bookmark folder.
     pub fn ask_remove_bookmark(&mut self, at: crate::bookmarks::BmPath) {
         if crate::bookmarks::get(self.bm_tree(), &at).is_some() {
-            self.confirm = Some(Confirm { paths: Vec::new(), permanent: false, bookmark: Some(at), not_trashed: None });
+            self.open_confirm(Confirm { paths: Vec::new(), permanent: false, bookmark: Some(at), not_trashed: None });
         }
     }
 
@@ -1968,7 +2056,7 @@ impl App {
         } else {
             fsutil::list_subdirs(&dir, self.opts.show_hidden)
         };
-        self.popup = Some(Popup::Folder { panel, dir, pos, sel: 0, items });
+        self.open_popup(Popup::Folder { panel, dir, pos, sel: 0, items });
     }
 
     // ------------------------------------------------------------ file ops
@@ -2091,11 +2179,11 @@ impl App {
             .input(|i| i.pointer.hover_pos())
             .filter(|p| rect.contains(*p))
             .unwrap_or(Pos2::new(rect.left() + 160.0, TITLE_H));
-        if let Some((old, _, _, _)) = self.pending_menu.take() {
+        if let Some((old, _, _, _, _)) = self.pending_menu.take() {
             self.menus.close(old);
         }
         let token = self.menus.request(self.hwnd, target);
-        self.pending_menu = Some((token, anchor, paths, Instant::now()));
+        self.pending_menu = Some((token, anchor, paths, Instant::now(), self.wins[self.cur].vid));
     }
 
     /// Opens menus the shell worker has finished building.
@@ -2108,7 +2196,7 @@ impl App {
         }
         // A shell extension that never answers would otherwise look like a
         // right click that did nothing.
-        if let Some((token, _, _, at)) = &self.pending_menu {
+        if let Some((token, _, _, at, _)) = &self.pending_menu {
             let token = *token;
             if at.elapsed() > Duration::from_secs(3) && self.menu_wait_noted != token {
                 self.menu_wait_noted = token;
@@ -2119,7 +2207,7 @@ impl App {
         for reply in self.menus.poll() {
             match reply {
                 Reply::Ready { token, items } => {
-                    let Some((_, anchor, paths, _)) = self.pending_menu.take_if(|(t, _, _, _)| *t == token) else {
+                    let Some((_, anchor, paths, _, vid)) = self.pending_menu.take_if(|(t, _, _, _, _)| *t == token) else {
                         self.menus.close(token);
                         continue;
                     };
@@ -2135,10 +2223,13 @@ impl App {
                     }
                 }
                     walk(&self.ctx, &items, &mut Vec::new(), &mut icons);
-                    self.popup = Some(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons });
+                    self.open_popup(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons });
+                    // In the window right-clicked, not the one handling the reply.
+                    self.popup_vid = Some(vid);
+                    self.ctx.request_repaint_of(vid);
                 }
                 Reply::Failed { token, error } => {
-                    if self.pending_menu.take_if(|(t, _, _, _)| *t == token).is_some() || !error.is_empty() {
+                    if self.pending_menu.take_if(|(t, _, _, _, _)| *t == token).is_some() || !error.is_empty() {
                         self.toast(error, true);
                     }
                 }
@@ -2282,7 +2373,7 @@ impl App {
                 }
                 Act::Drop(paths, dest, mods) => self.drop_paths(paths, dest, mods),
                 Act::Rename(id, old, name) => self.rename(id, old, name),
-                Act::Popup(p) => self.popup = Some(p),
+                Act::Popup(p) => self.open_popup(p),
                 Act::StartDrag => self.ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
                 Act::ToggleMaximize => {
                     let max = self.ctx.input(|i| i.viewport().maximized.unwrap_or(false));
@@ -2377,8 +2468,11 @@ impl App {
         if let Some((vid, carry)) = self.close_request.take() {
             self.close_window(ctx, vid, carry);
         }
+        self.take_close_requests(ctx);
+        self.restack_windows();
         self.apply_appearance();
         self.poll();
+        self.take_instance_requests();
         ctx.request_repaint_after(Duration::from_millis(1000));
         self.tab_drag_tick(ctx);
         self.file_cross_tick(ctx);
@@ -2424,6 +2518,10 @@ impl App {
     }
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
+        self.drawing = Some(vid);
+        if ctx.input(|i| i.focused) {
+            self.last_focused = vid;
+        }
         if self.hwnd != 0 && self.applied_corners != Some(self.opts.round_corners) {
             self.applied_corners = Some(self.opts.round_corners);
             platform::set_window_corners(self.hwnd, self.opts.round_corners);
@@ -2466,24 +2564,81 @@ impl App {
             self.draw_close_prompt(ctx);
         }
 
-        if ctx.input(|i| i.viewport().close_requested()) {
-            if self.wins.len() > 1 && self.window_locked() {
-                // Its locked tabs would be lost: ask first.
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.close_prompt = Some(vid);
-            } else if self.cur != 0 {
-                let cur = self.cur;
-                self.wins[cur].closing = true;
-            } else if self.wins.len() > 1 {
-                // Another window lives on: the main window takes it over.
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.adopt_window(ctx, self.wins.len() - 1);
-            } else {
-                self.save_all();
+        if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {
+            // Decided a moment later, once the requests sent with this one
+            // (to the other windows) have come too.
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            if !self.pending_closes.contains(&vid) {
+                self.pending_closes.push(vid);
             }
+            self.pending_since.get_or_insert_with(Instant::now);
+            ctx.request_repaint_after_for(CLOSE_GATHER, egui::ViewportId::ROOT);
+        }
+        self.drawing = None;
+    }
+
+    /// Closes the windows asked to close: all of them at once quits, saving
+    /// every window for the next start; otherwise each closes on its own.
+    fn take_close_requests(&mut self, ctx: &Context) {
+        let Some(since) = self.pending_since else { return };
+        if since.elapsed() < CLOSE_GATHER {
+            ctx.request_repaint_after(CLOSE_GATHER.saturating_sub(since.elapsed()));
+            return;
+        }
+        self.pending_since = None;
+        let asked = std::mem::take(&mut self.pending_closes);
+        let open: Vec<egui::ViewportId> = self.wins.iter().filter(|w| !w.closing).map(|w| w.vid).collect();
+        if open.len() > 1 && open.iter().all(|v| asked.contains(v)) {
+            self.close_prompt = None;
+            self.quit(ctx);
+            return;
+        }
+        for vid in asked {
+            self.close_one(ctx, vid);
         }
     }
+
+    /// Closes one window as asked by its close button.
+    fn close_one(&mut self, ctx: &Context, vid: egui::ViewportId) {
+        self.activate(0);
+        let Some(i) = self.wins.iter().position(|w| w.vid == vid && !w.closing) else { return };
+        if self.wins.len() > 1 && self.in_window(i, |a| a.window_locked()) {
+            // Its locked tabs would be lost: ask first.
+            if self.close_prompt.is_none() {
+                self.close_prompt = Some(vid);
+                ctx.request_repaint_of(vid);
+            }
+        } else if i != 0 {
+            self.wins[i].closing = true;
+        } else if self.wins.len() > 1 {
+            // Another window lives on: the main window takes it over.
+            self.adopt_window(ctx, self.wins.len() - 1);
+        } else {
+            self.quit(ctx);
+        }
+    }
+
+    /// Stacks the restored windows as they were at exit.
+    fn restack_windows(&mut self) {
+        let Some(order) = &self.restack else { return };
+        let handles: Vec<isize> = order.iter().filter(|i| **i < self.wins.len()).map(|i| self.hwnd_of(*i)).collect();
+        if handles.contains(&0) {
+            return;
+        }
+        platform::stack_windows(&handles);
+        self.restack = None;
+    }
+
+    /// Saves every window and ends FileR.
+    fn quit(&mut self, ctx: &Context) {
+        self.save_all();
+        self.quitting = true;
+        ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
+    }
 }
+
+/// How long close requests sent together are gathered.
+const CLOSE_GATHER: Duration = Duration::from_millis(200);
 
 impl App {
     fn handle_os_drop(&mut self, ctx: &Context) {

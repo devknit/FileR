@@ -282,9 +282,47 @@ pub fn on_local_disk(path: &Path) -> bool {
 }
 
 /// Opens another FileR window (a new process) at `path`.
-pub fn spawn_new_window(path: &Path) {
-    if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe).arg(path).spawn();
+/// Indexes of `handles` from the front-most window to the back-most
+/// (windows without a handle left out).
+pub fn front_to_back(handles: &[isize]) -> Vec<usize> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindow, GetTopWindow, GW_HWNDNEXT};
+    let mut out = Vec::new();
+    unsafe {
+        let mut h = GetTopWindow(std::ptr::null_mut());
+        while !h.is_null() && out.len() < handles.len() {
+            if let Some(i) = handles.iter().position(|x| *x != 0 && *x == h as isize) {
+                out.push(i);
+            }
+            h = GetWindow(h, GW_HWNDNEXT);
+        }
+    }
+    out
+}
+
+/// Stacks `handles` front first, the front one in the foreground.
+pub fn stack_windows(handles: &[isize]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, HWND_TOP, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE};
+    for h in handles.iter().rev() {
+        unsafe {
+            SetWindowPos(*h as _, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        }
+    }
+    if let Some(front) = handles.first() {
+        bring_to_front(*front);
+    }
+}
+
+/// Brings `hwnd` to the foreground, restoring it when minimized.
+pub fn bring_to_front(hwnd: isize) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE};
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        if IsIconic(hwnd as _) != 0 {
+            ShowWindow(hwnd as _, SW_RESTORE);
+        }
+        SetForegroundWindow(hwnd as _);
     }
 }
 

@@ -7,7 +7,7 @@ use crate::fsutil;
 use crate::i18n::{self, tr, trf};
 use crate::ops::OpKind;
 use crate::palette::{self, PEvent, PRow, RowIcon, RowRight, Spec};
-use crate::settings::{CharKeyAction, NewTabShow, Startup, ViewMode};
+use crate::settings::{CharKeyAction, NewTabShow, NewWindowShow, Startup, ViewMode};
 use crate::shell::MenuItem;
 use crate::tab::match_name;
 use crate::theme::glyph;
@@ -215,6 +215,7 @@ enum Opt {
     ReverseScroll,
     CharKey,
     NewTab,
+    NewWindow,
     Startup,
     ConfirmDelete,
     CheckUpdates,
@@ -224,7 +225,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language, Check Updates and the last three are FileR's own.
-const OPTS: [Opt; 32] = [
+const OPTS: [Opt; 33] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -252,6 +253,7 @@ const OPTS: [Opt; 32] = [
     Opt::CharKey,
     Opt::Startup,
     Opt::NewTab,
+    Opt::NewWindow,
     Opt::ConfirmDelete,
     Opt::CheckUpdates,
     Opt::IgnoredExtensions,
@@ -278,6 +280,15 @@ fn recents_key(t: crate::settings::StoreRecents) -> &'static str {
         crate::settings::StoreRecents::Persistent => "opt.store_recents.persistent",
         crate::settings::StoreRecents::Session => "opt.store_recents.session",
         crate::settings::StoreRecents::Off => "opt.store_recents.off",
+    }
+}
+
+const NEW_WINDOW: [NewWindowShow; 2] = [NewWindowShow::ThisPc, NewWindowShow::Home];
+
+fn new_window_key(t: NewWindowShow) -> &'static str {
+    match t {
+        NewWindowShow::ThisPc => "place.this_pc",
+        NewWindowShow::Home => "opt.location.home",
     }
 }
 
@@ -309,6 +320,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::DoubleClickParent => "opt.double_click_parent",
         Opt::CharKey => "opt.char_key",
         Opt::NewTab => "opt.new_tab",
+        Opt::NewWindow => "opt.new_window",
         Opt::Startup => "opt.startup",
         Opt::ConfirmDelete => "opt.confirm_delete",
         Opt::CheckUpdates => "opt.check_updates",
@@ -738,6 +750,7 @@ impl App {
                 NewTabShow::Home => "opt.location.home",
                 NewTabShow::ThisPc => "place.this_pc",
             })),
+            Opt::NewWindow => RowRight::Choice(tr(new_window_key(o_.new_window_show))),
             Opt::Startup => RowRight::Choice(tr(match o_.startup {
                 Startup::LastSession => "opt.location.last_session",
                 Startup::Home => "opt.location.home",
@@ -821,6 +834,10 @@ impl App {
                 let i = all.iter().position(|a| *a == o_.new_tab_show).unwrap_or(0) as i32;
                 o_.new_tab_show = all[((i + d).rem_euclid(3)) as usize];
             }
+            Opt::NewWindow => {
+                let i = NEW_WINDOW.iter().position(|a| *a == o_.new_window_show).unwrap_or(0) as i32;
+                o_.new_window_show = NEW_WINDOW[((i + d).rem_euclid(NEW_WINDOW.len() as i32)) as usize];
+            }
             Opt::Startup => {
                 let all = [Startup::LastSession, Startup::Home, Startup::ThisPc];
                 let i = all.iter().position(|a| *a == o_.startup).unwrap_or(0) as i32;
@@ -871,6 +888,7 @@ impl App {
             .into_iter()
             .map(|(a, k)| (tr(k), a == o_.new_tab_show, None))
             .collect(),
+            Opt::NewWindow => NEW_WINDOW.iter().map(|a| (tr(new_window_key(*a)), *a == o_.new_window_show, None)).collect(),
             Opt::Startup => [
                 (Startup::LastSession, "opt.location.last_session"),
                 (Startup::Home, "opt.location.home"),
@@ -905,6 +923,7 @@ impl App {
             Opt::NewTab => o_.new_tab_show = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc][i.min(2)],
             Opt::Thumbnails => o_.thumbnails = THUMBS[i.min(2)],
             Opt::StoreRecents => o_.store_recents = RECENTS[i.min(2)],
+            Opt::NewWindow => o_.new_window_show = NEW_WINDOW[i.min(NEW_WINDOW.len() - 1)],
             Opt::Startup => o_.startup = [Startup::LastSession, Startup::Home, Startup::ThisPc][i.min(2)],
             _ => {}
         }
@@ -941,6 +960,7 @@ impl App {
             Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
             Opt::CharKey => o_.char_key_action == d.char_key_action,
             Opt::NewTab => o_.new_tab_show == d.new_tab_show,
+            Opt::NewWindow => o_.new_window_show == d.new_window_show,
             Opt::Startup => o_.startup == d.startup,
             Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
             Opt::CheckUpdates => o_.check_updates == d.check_updates,
@@ -985,6 +1005,7 @@ impl App {
             Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
             Opt::CharKey => o_.char_key_action = d.char_key_action,
             Opt::NewTab => o_.new_tab_show = d.new_tab_show,
+            Opt::NewWindow => o_.new_window_show = d.new_window_show,
             Opt::Startup => o_.startup = d.startup,
             Opt::ConfirmDelete => o_.confirm_delete = d.confirm_delete,
             Opt::CheckUpdates => o_.check_updates = d.check_updates,

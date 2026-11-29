@@ -19,6 +19,7 @@ t("type.file", "File", "ファイル")
 t("type.ext_file", "{ext} File", "{ext} ファイル")
 t("type.drive", "Drive", "ドライブ")
 t("place.this_pc", "This PC", "PC")
+t("taskbar.new_window", "New Window", "新しいウィンドウ")
 t("place.desktop", "Desktop", "デスクトップ")
 t("place.documents", "Documents", "ドキュメント")
 t("place.downloads", "Downloads", "ダウンロード")
@@ -249,6 +250,7 @@ opts = {
     "double_click_parent": ("Double-click To Parent", "ダブルクリックで上へ", "Go to the parent folder by double clicking the background.", "何もない所をダブルクリックすると上のフォルダーへ移動します。"),
     "char_key": ("Character Key Action", "文字キーの動作", "Determines the action when you press character keys without modifiers.", "修飾キーなしで文字キーを押したときの動作。"),
     "new_tab": ("New Tab Show", "新しいタブの場所", "Location to open in a new tab.", "新しいタブで開く場所。"),
+    "new_window": ("New Window Show", "新しいウィンドウの場所", "Location to open in a new window (Ctrl+N, the taskbar, starting FileR again).", "新しいウィンドウ (Ctrl+N、タスクバー、FileR をもう一度起動) で開く場所。"),
     "startup": ("Load On Startup", "起動時に開く場所", "Previous session or a location to load on startup.", "起動時に前回のセッションを復元するか、指定の場所を開きます。"),
     "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
     "check_updates": ("Check For Updates At Startup", "起動時に更新を確認", "Look for a newer release on GitHub when FileR starts.", "FileR の起動時に、GitHub で新しいリリースがあるか確認します。"),
@@ -414,6 +416,7 @@ C = {
     "close_all_tabs": ("Close All Tabs", "すべてのタブを閉じる", "Close every tab in the panel.", "パネル内のすべてのタブを閉じます。"),
     "goto": ("GoTo", "移動", "Open or expand a folder by name or path.", "名前やパスでフォルダーを開きます。"),
     "commands": ("Commands", "コマンド", "Search and run commands.", "コマンドを検索して実行します。"),
+    "new_window": ("New Window", "新しいウィンドウ", "Open a new window at the New Window Show location.", "「新しいウィンドウの場所」の設定に従って新しいウィンドウを開きます。"),
     "close_window": ("Close Window", "ウィンドウを閉じる", "Close the currently opened window.", "現在のウィンドウを閉じます。"),
     "reset_view": ("Reset View To Default", "表示を既定に戻す", "Show this folder with the default view settings (sort, folders first, view, columns).", "このフォルダーの表示（並べ替え、フォルダーを先に、表示の形式、列）を既定に戻します。"),
     "set_default_view": ("Set View As Default", "現在の表示を既定に設定", "Make how this folder is shown the default for folders shown no other way.", "このフォルダーの今の表示を、ほかに表示を変えていないフォルダーの既定にします。"),

@@ -40,6 +40,10 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_Registry",
     "Win32_NetworkManagement_WNet",
+    "Win32_Security",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_RemoteDesktop",
 ] }
 windows-core = "0.58"
 windows = { version = "0.58", features = [

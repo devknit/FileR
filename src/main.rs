@@ -10,6 +10,7 @@ mod fsutil;
 mod i18n;
 mod icons;
 mod inspector;
+mod instance;
 mod layout;
 mod ops;
 mod palette;
@@ -121,6 +122,24 @@ pub fn app_icon() -> std::sync::Arc<egui::IconData> {
 
 fn main() -> eframe::Result {
     platform::init_process();
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let (request, wait) = instance::parse_args(&args, fsutil::is_folder);
+    if let Some(pid) = wait {
+        instance::wait_for_exit(pid, 15_000);
+    }
+    // A FileR already running takes the request (brings its window forward,
+    // opens a new window) instead of a second one opening the same session.
+    let mut server = None;
+    for _ in 0..5 {
+        server = instance::claim();
+        if server.is_some() {
+            break;
+        }
+        if instance::forward(&request) {
+            return Ok(());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
     update::remove_leftovers();
 
     let opts = settings::Options::load();
@@ -135,8 +154,11 @@ fn main() -> eframe::Result {
     scheme::init(settings::config_dir().map(|d| d.join("themes")));
     i18n::set_language(&opts.language);
 
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let start = args.get(1).map(PathBuf::from).filter(|p| fsutil::is_folder(p));
+    let start = match request {
+        instance::Request::Open(p) => Some(p),
+        _ => None,
+    };
+    instance::set_jump_list(i18n::tr("taskbar.new_window"));
 
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -159,6 +181,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "FileR",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts, state, start)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts, state, start, server)))),
     )
 }

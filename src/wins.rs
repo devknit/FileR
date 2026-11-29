@@ -30,11 +30,17 @@ pub struct Win {
     pub builder: ViewportBuilder,
     /// Closed by the user: removed after this frame.
     pub closing: bool,
+    /// Frames drawn while still hidden: a window shows once it has been
+    /// drawn (shown at once, it would flash white as Windows animates it
+    /// open). None once shown.
+    pub hidden_frames: Option<u8>,
+    /// Brought to the foreground when it shows (one the user opened).
+    pub focus_on_show: bool,
 }
 
 impl Win {
     pub fn main() -> Self {
-        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false }
+        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false }
     }
 }
 
@@ -70,6 +76,7 @@ pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
         .with_decorations(false)
         .with_resizable(true)
         .with_drag_and_drop(true)
+        .with_visible(false)
         .with_icon(crate::app_icon());
     match at {
         Some(p) => b.with_position(p),
@@ -145,8 +152,49 @@ impl App {
             st: WinState { root: Node::Leaf(id), active_panel: id, ..Default::default() },
             builder: window_builder(Some(at), WINDOW_SIZE),
             closing: false,
+            hidden_frames: Some(0),
+            focus_on_show: true,
         });
         vid
+    }
+
+    /// Opens a window on `path`, a little below and right of the window
+    /// last in the foreground.
+    pub fn open_window(&mut self, path: std::path::PathBuf) -> ViewportId {
+        let ppp = self.ctx.pixels_per_point();
+        let i = self.focused_window();
+        let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp));
+        let corners: Vec<Pos2> = (0..self.wins.len()).filter_map(corner).collect();
+        let mut at = corner(i).unwrap_or(Pos2::new(48.0, 48.0)) + Vec2::splat(32.0);
+        // Not right over another window (two opened in a row).
+        while corners.iter().any(|c| (*c - at).length() < 8.0) {
+            at += Vec2::splat(32.0);
+        }
+        let view = self.tab().view;
+        let tab = Tab::new(&self.ctx, path, view);
+        self.new_window(tab, at)
+    }
+
+    /// Shows window `i` once it has been drawn (the second frame: egui
+    /// lays out on the first).
+    fn show_when_drawn(&mut self, ctx: &Context, i: usize) {
+        let w = &mut self.wins[i];
+        let Some(n) = w.hidden_frames else { return };
+        if n < 2 {
+            w.hidden_frames = Some(n + 1);
+            ctx.request_repaint();
+            return;
+        }
+        w.hidden_frames = None;
+        ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        if w.focus_on_show {
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    /// The window last in the foreground (the main one if it is gone).
+    pub fn focused_window(&self) -> usize {
+        self.wins.iter().position(|w| w.vid == self.last_focused && !w.closing).unwrap_or(0)
     }
 
     /// Draws the windows other than the main one (each in its own native
@@ -161,10 +209,11 @@ impl App {
             ctx.show_viewport_immediate(vid, builder, |ctx, _| {
                 self.activate(i);
                 if self.hwnd == 0 {
-                    self.hwnd = self.unclaimed_window();
+                    self.hwnd = self.unclaimed_window(ctx);
                 }
                 self.window_ui(ctx);
                 self.activate(0);
+                self.show_when_drawn(ctx, i);
             });
         }
         for i in (1..self.wins.len()).rev() {
@@ -174,11 +223,19 @@ impl App {
         }
     }
 
-    /// A top-level window of this thread that no window claims yet (a new
-    /// viewport's handle).
-    fn unclaimed_window(&self) -> isize {
+    /// The handle of the viewport `ctx` draws: of the top-level windows of
+    /// this thread no window claims yet, the one where the viewport is
+    /// (several windows restored at once appear together, in any order).
+    fn unclaimed_window(&self, ctx: &Context) -> isize {
         let known: Vec<isize> = (0..self.wins.len()).map(|i| self.hwnd_of(i)).collect();
-        crate::platform::thread_windows().into_iter().find(|h| !known.contains(h)).unwrap_or(0)
+        let free = crate::platform::thread_windows().into_iter().filter(|h| !known.contains(h));
+        let Some(rect) = ctx.input(|i| i.viewport().outer_rect) else { return 0 };
+        let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or_else(|| ctx.pixels_per_point());
+        let at = rect.min.to_vec2() * ppp;
+        free.filter_map(|h| crate::platform::window_rect(h).map(|(l, t, _, _)| (h, (Vec2::new(l as f32, t as f32) - at).length())))
+            .filter(|(_, d)| *d < 64.0)
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map_or(0, |(h, _)| h)
     }
 
     /// Removes window `i` (not the main one) and its panels.
