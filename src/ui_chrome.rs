@@ -218,7 +218,8 @@ impl App {
     }
 
     /// Tab strip of a panel (in the title row when the panel touches the top).
-    pub fn draw_tab_strip(&mut self, ui: &mut Ui, id: u64, rect: Rect, left_reserve: bool, controls: bool) {
+    /// Returns the active tab's rectangle when it is drawn.
+    pub fn draw_tab_strip(&mut self, ui: &mut Ui, id: u64, rect: Rect, left_reserve: bool, controls: bool) -> Option<Rect> {
         let p = self.pal;
         let round = self.opts.round_corners;
         ui.painter().rect_filled(rect, 0.0, p.chrome);
@@ -228,7 +229,7 @@ impl App {
             x += 70.0;
         }
         let right_reserved = if controls { CONTROL_W * 3.0 } else { 0.0 } + 34.0;
-        let Some(panel) = self.panel(id) else { return };
+        let Some(panel) = self.panel(id) else { return None };
         let hidden = self.dragged_tab_hidden(ui.ctx()).filter(|(pid, _)| *pid == id).map(|(_, i)| i);
         let n = panel.tabs.len() - usize::from(hidden.is_some());
         let avail = (rect.right() - right_reserved - x - 40.0).max(60.0);
@@ -239,6 +240,7 @@ impl App {
         let mods = ui.input(|i| i.modifiers);
         let tab_top = rect.top() + 6.0;
         self.strips.insert(id, (x, tab_w, n));
+        let mut active_rect = None;
 
         for (i, (title, path)) in titles.iter().enumerate() {
             if hidden == Some(i) {
@@ -248,6 +250,7 @@ impl App {
             let resp = ui.interact(tr_rect, ui.id().with(("tab", id, i)), Sense::click_and_drag());
             let active = i == active_tab;
             if active {
+                active_rect = Some(tr_rect);
                 let r = if round { CornerRadius { nw: 7, ne: 7, sw: 0, se: 0 } } else { CornerRadius::ZERO };
                 ui.painter().rect_filled(tr_rect, r, p.bg);
             } else if resp.hovered() {
@@ -330,6 +333,7 @@ impl App {
                 self.acts.push(Act::ToggleMaximize);
             }
         }
+        active_rect
     }
 
     /// ≡ and sidebar toggle buttons.

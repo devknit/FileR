@@ -57,7 +57,7 @@ impl App {
             self.acts.push(Act::ActivatePanel(id));
         }
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TITLE_H));
-        self.draw_tab_strip(ui, id, header, left_reserve, controls);
+        let tab_rect = self.draw_tab_strip(ui, id, header, left_reserve, controls);
 
         let below = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), rect.max);
         ui.painter().rect_filled(below, 0.0, self.pal.bg);
@@ -112,6 +112,13 @@ impl App {
                 crate::inspector::Event::Close => panels[pi].inspector = None,
                 crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
                 crate::inspector::Event::None => {}
+            }
+        }
+        if active {
+            let mut ids = Vec::new();
+            self.root.leaves(&mut ids);
+            if ids.len() > 1 {
+                focus_outline(ui, self.pal.accent, below, tab_rect, self.opts.round_corners);
             }
         }
     }
@@ -1820,6 +1827,31 @@ fn busy_bar(ui: &Ui, cx: &mut Ctx, r: Rect, (fraction, role): (f32, crate::ops::
     }
     ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     room
+}
+
+/// The outline of the focused panel when there are several: around its
+/// active tab and the body below it, as one shape.
+fn focus_outline(ui: &Ui, color: Color32, body: Rect, tab: Option<Rect>, round: bool) {
+    let w = 1.5_f32;
+    let h = w / 2.0;
+    let (l, r, top, bottom) = (body.left() + h, body.right() - h, body.top() + h, body.bottom() - h);
+    let mut pts = vec![Pos2::new(l, bottom), Pos2::new(l, top)];
+    if let Some(t) = tab.filter(|t| t.left() >= body.left() && t.right() <= body.right()) {
+        let (tl, tr, tt) = (t.left() + h, t.right() - h, t.top() + h);
+        let rad = if round { 7.0_f32.min((tr - tl) / 2.0) } else { 0.0 };
+        pts.push(Pos2::new(tl, top));
+        let steps = 6;
+        for (cx, from, to) in [(tl + rad, std::f32::consts::PI, std::f32::consts::FRAC_PI_2 * 3.0), (tr - rad, std::f32::consts::FRAC_PI_2 * 3.0, std::f32::consts::TAU)] {
+            for k in 0..=steps {
+                let a = from + (to - from) * k as f32 / steps as f32;
+                pts.push(Pos2::new(cx + rad * a.cos(), tt + rad + rad * a.sin()));
+            }
+        }
+        pts.push(Pos2::new(tr, top));
+    }
+    pts.push(Pos2::new(r, top));
+    pts.push(Pos2::new(r, bottom));
+    ui.painter().add(egui::Shape::closed_line(pts, Stroke::new(w, color)));
 }
 
 /// A row under the pointer (File Pilot's look): a light accent tint with a
