@@ -2326,7 +2326,7 @@ impl App {
                         ui.label(egui::RichText::new(tr("update.title")).strong().size(self.font_px() * 1.15));
                         ui.add_space(6.0);
                         ui.label(&msg);
-                        if ui.link(tr("update.notes")).clicked() {
+                        if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
                             crate::update::open_page(&page);
                         }
                         ui.add_space(10.0);
