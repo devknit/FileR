@@ -140,6 +140,8 @@ pub enum BmOp {
 /// Deferred UI requests, applied after drawing.
 pub enum Act {
     Cmd(Cmd),
+    /// Call off one item of a copy, move or delete.
+    CancelBusy(PathBuf),
     ActivatePanel(u64),
     ActivateTab(u64, usize),
     CloseTab(u64, usize),
@@ -275,6 +277,8 @@ pub struct App {
     pub side_focus: bool,
     /// The folder the GoTo palette lists (read again each time it opens).
     pub goto_list: Option<GoList>,
+    /// The job whose items are listed above its bar in the status bar.
+    pub job_list: Option<u64>,
     /// Where the main window is and how large, last seen not maximized or
     /// minimized (saved at exit).
     pub geometry: Option<crate::settings::WindowGeometry>,
@@ -443,6 +447,7 @@ impl App {
             bm_last_click: None,
             side_focus: false,
             goto_list: None,
+            job_list: None,
             geometry: None,
             floating_hidden: false,
             popup_vid: None,
@@ -530,6 +535,8 @@ impl App {
     // ------------------------------------------------------------ frame
 
     fn poll(&mut self) {
+        // What the running jobs work on (shown and kept from other operations).
+        crate::ops::set_busy(self.jobs.iter().flat_map(|j| j.busy()).collect());
         let lo = self.list_opts();
         let active = self.active_panel;
         for p in &mut self.panels {
@@ -576,7 +583,9 @@ impl App {
         self.jobs.retain(|j| {
             let p = j.progress.lock().unwrap();
             if p.finished {
-                finished.push((j.kind, j.count, p.errors.clone(), p.not_trashed.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed)));
+                let mut seen = std::collections::HashSet::new();
+                let called_off = p.busy.iter().filter(|b| b.cancel && seen.insert(b.item)).count();
+                finished.push((j.kind, j.count, p.errors.clone(), p.not_trashed.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed), called_off));
                 false
             } else {
                 true
@@ -585,7 +594,7 @@ impl App {
         if finished.is_empty() {
             return;
         }
-        for (kind, count, errors, not_trashed, cancelled) in finished {
+        for (kind, count, errors, not_trashed, cancelled, called_off) in finished {
             // What the Recycle Bin refused: delete permanently instead? (as
             // Explorer asks)
             if let Some((_, why)) = not_trashed.first() {
@@ -601,16 +610,21 @@ impl App {
             }
             if let Some(first) = errors.first() {
                 self.toast(trf("job.errors", &[("count", &errors.len()), ("first", first)]), true);
-            } else if cancelled {
+            } else if cancelled || called_off >= count {
                 self.toast(tr("job.cancelled"), false);
             } else {
+                // Items called off one by one are not counted as done.
                 let key = match kind {
                     OpKind::Copy => "job.copied",
                     OpKind::Move => "job.moved",
                     OpKind::Trash => "job.trashed",
                     OpKind::Delete => "job.deleted",
                 };
-                self.toast(trf(key, &[("count", &count)]), false);
+                let mut msg = trf(key, &[("count", &(count - called_off))]);
+                if called_off > 0 {
+                    msg.push_str(&trf("job.and_cancelled", &[("count", &called_off)]));
+                }
+                self.toast(msg, false);
             }
         }
         for p in &mut self.panels {
@@ -1942,6 +1956,13 @@ impl App {
                     }
                 }
                 Act::ContextMenu(id, bg) => self.open_context_menu(id, bg),
+                Act::CancelBusy(p) => {
+                    for j in &self.jobs {
+                        if j.cancel_item(&p) {
+                            break;
+                        }
+                    }
+                }
                 Act::Drop(paths, dest, mods) => self.drop_paths(paths, dest, mods),
                 Act::Rename(id, old, name) => self.rename(id, old, name),
                 Act::Popup(p) => self.popup = Some(p),

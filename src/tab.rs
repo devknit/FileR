@@ -623,6 +623,10 @@ impl Tab {
 
     /// Integrates background results; `watch` enables change detection.
     pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
+        // Items a copy or move works on cannot stay chosen.
+        if !self.selected.is_empty() {
+            self.selected.retain(|p| crate::ops::busy_of(p).is_none());
+        }
         while let Some(rx) = &self.loading {
             match rx.try_recv() {
                 Ok(res) => {
@@ -846,14 +850,15 @@ impl Tab {
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
-        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &r.e)
+        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
+        // Items a copy or move is working on take no other operation.
         self.rows
             .iter()
             .map(|r| &r.e)
-            .filter(|e| self.selected.contains(&e.path))
+            .filter(|e| self.selected.contains(&e.path) && crate::ops::busy_of(&e.path).is_none())
             .collect()
     }
 
@@ -877,7 +882,7 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
-        self.selected = self.rows.iter().map(|r| r.e.path.clone()).collect();
+        self.selected = self.rows.iter().map(|r| r.e.path.clone()).filter(|p| crate::ops::busy_of(p).is_none()).collect();
     }
 
     pub fn clear_selection(&mut self) {

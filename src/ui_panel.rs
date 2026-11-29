@@ -541,13 +541,24 @@ impl App {
             ui.painter().text(Pos2::new(mx, mid.center().y), Align2::LEFT_CENTER, &sel_text, font.clone(), p.text_dim);
             mx += galley(&sel_text) + 12.0;
         }
+        let mut list_toggle = None;
+        let mut list_at = None;
         for job in &self.jobs {
             if mx + 120.0 > mid.right() {
                 break;
             }
             let jr = Rect::from_min_size(Pos2::new(mx, mid.center().y - 3.0), Vec2::new(90.0, 6.0));
-            ui.painter().rect_filled(jr, CornerRadius::same(3), p.control);
+            // The bar opens the list of the job's items (each can be called off).
+            let bresp = ui.interact(jr.expand2(Vec2::new(2.0, 8.0)), ui.id().with(("jobbar", job.id)), Sense::click());
+            let open = self.job_list == Some(job.id);
+            ui.painter().rect_filled(jr, CornerRadius::same(3), if bresp.hovered() || open { p.hover } else { p.control });
             ui.painter().rect_filled(Rect::from_min_size(jr.min, Vec2::new(90.0 * job.fraction(), 6.0)), CornerRadius::same(3), p.accent);
+            if bresp.on_hover_text(tr("job.items")).clicked() {
+                list_toggle = Some(job.id);
+            }
+            if open {
+                list_at = Some(jr.left_top());
+            }
             let xr = Rect::from_center_size(Pos2::new(jr.right() + 12.0, mid.center().y), Vec2::splat(18.0));
             let xresp = ui.interact(xr, ui.id().with(("jobx", mx as i32)), Sense::click());
             paint_glyph(ui, xr.center(), glyph::CLOSE, 9.0, if xresp.hovered() { p.text } else { p.text_dim });
@@ -556,6 +567,92 @@ impl App {
             }
             mx += 120.0;
         }
+        if let Some(id) = list_toggle {
+            self.job_list = if self.job_list == Some(id) { None } else { Some(id) };
+        }
+        if let (Some(id), Some(at)) = (self.job_list, list_at) {
+            self.draw_job_items(ui.ctx(), id, at, &font);
+        } else if self.job_list.is_some_and(|id| !self.jobs.iter().any(|j| j.id == id)) {
+            self.job_list = None;
+        }
+    }
+
+    /// The items of a running job above its bar in the status bar: name,
+    /// progress and × to call each one off.
+    fn draw_job_items(&mut self, ctx: &egui::Context, id: u64, at: Pos2, font: &FontId) {
+        let Some(job) = self.jobs.iter().find(|j| j.id == id) else {
+            self.job_list = None;
+            return;
+        };
+        let items = job.items();
+        let p = self.pal;
+        let row_h = (self.font_px() + 12.0).round();
+        let width = 340.0;
+        let shown = items.len().min(12);
+        let height = (shown.max(1) as f32) * row_h + 12.0;
+        let pos = Pos2::new(at.x - 8.0, at.y - height - 12.0);
+        let mut cancel = None;
+        let area = egui::Area::new(egui::Id::new(("job_items", id))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.popup)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                .shadow(ctx.style().visuals.popup_shadow)
+                .inner_margin(6.0)
+                .show(ui, |ui| {
+                    ui.set_width(width);
+                    if items.is_empty() {
+                        ui.label(egui::RichText::new(tr("job.items_none")).color(p.text_dim));
+                    }
+                    egui::ScrollArea::vertical().max_height(12.0 * row_h).show(ui, |ui| {
+                        for it in &items {
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
+                            let bar = Rect::from_min_max(Pos2::new(r.left() + 4.0, r.top() + 3.0), Pos2::new(r.right() - 30.0, r.bottom() - 3.0));
+                            // Finished items in gray, so their state reads clearly.
+                            let running = matches!(it.state, crate::ops::ItemState::Waiting | crate::ops::ItemState::Running);
+                            let tone = if running { p.accent } else { p.text_dim };
+                            ui.painter().rect(bar, CornerRadius::same(4), tone.gamma_multiply(0.18), Stroke::new(1.0_f32, tone.gamma_multiply(0.8)), StrokeKind::Inside);
+                            let done = Rect::from_min_max(bar.min, Pos2::new(bar.left() + bar.width() * it.fraction, bar.bottom()));
+                            if done.width() > 0.5 && running {
+                                ui.painter().rect_filled(done, CornerRadius::same(4), p.accent.gamma_multiply(0.7));
+                            }
+                            use crate::ops::ItemState;
+                            let pct = match it.state {
+                                ItemState::Done => tr("busy.done"),
+                                ItemState::Cancelled => tr("busy.cancelled"),
+                                ItemState::Failed => tr("busy.failed"),
+                                ItemState::Waiting | ItemState::Running => format!("{}%", (it.fraction * 100.0).floor() as u32),
+                            };
+                            let live = matches!(it.state, ItemState::Waiting | ItemState::Running);
+                            let text = p.text;
+                            let name_r = Rect::from_min_max(Pos2::new(bar.left() + 8.0, bar.top()), Pos2::new(bar.right() - 72.0, bar.bottom()));
+                            widgets::paint_truncated(ui, name_r, widgets::simple_job(&fsutil::display_name(&it.path), font.clone(), text), false);
+                            ui.painter().text(Pos2::new(bar.right() - 6.0, bar.center().y), Align2::RIGHT_CENTER, pct, font.clone(), text);
+                            // Finished items stay (rows do not move), without ×.
+                            if live {
+                                let xr = Rect::from_center_size(Pos2::new(r.right() - 14.0, r.center().y), Vec2::splat(20.0));
+                                let x = ui.interact(xr, ui.id().with(("job_item_x", &it.path)), Sense::click());
+                                if x.hovered() {
+                                    ui.painter().rect_filled(xr, CornerRadius::same(3), p.hover);
+                                }
+                                paint_glyph(ui, xr.center(), glyph::CLOSE, 9.0, p.text);
+                                if x.on_hover_text(tr("job.cancel_item")).clicked() {
+                                    cancel = Some(it.path.clone());
+                                }
+                            }
+                        }
+                    });
+                });
+        });
+        if let Some(path) = cancel {
+            self.acts.push(Act::CancelBusy(path));
+        }
+        // A press elsewhere closes the list (the bar itself toggles it).
+        let pressed_outside = ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|q| !area.response.rect.contains(q) && q.distance(at) > 60.0));
+        if pressed_outside {
+            self.job_list = None;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
@@ -1013,6 +1110,19 @@ fn display_name(e: &Entry, opts: &Options) -> String {
 /// double-clicked (or single-clicked with "single-click to open").
 fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response) {
     let e = tab.rows[i].e.clone();
+    // An item a copy or move is working on takes nothing: no click, menu,
+    // drag or drop until the job is done.
+    if crate::ops::busy_of(&e.path).is_some() {
+        if resp.hovered() || resp.dnd_hover_payload::<DragPaths>().is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        }
+        if resp.dnd_hover_payload::<DragPaths>().is_some() {
+            tab.drag_over_item = true;
+            crate::tab::set_drop_hint(ui.ctx(), None);
+        }
+        let _ = crate::tab::take_dropped_paths(resp);
+        return;
+    }
     let is_sel = tab.selected.contains(&e.path);
     if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
         if !cx.active {
@@ -1250,10 +1360,26 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             }
             let text_color = if selected { p.on_accent() } else { p.text };
             let dim = if selected { p.on_accent().gamma_multiply(0.85) } else { p.text_dim };
-            let faded = cx.cut.contains(&e.path) || e.hidden;
+            let busy = crate::ops::busy_info(&e.path);
+            let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
             let text_color = if faded { text_color.gamma_multiply(0.55) } else { text_color };
+            let mut busy_room = 0.0;
+            if let Some(info) = busy {
+                let bar = Rect::from_min_max(Pos2::new(cols.name().0, r.top() + 2.0), Pos2::new(cols.name().1 - 2.0, r.bottom() - 2.0));
+                // With a checkbox column, × takes the checkbox's place (an item
+                // being worked on cannot be chosen anyway).
+                // The pointer anywhere over the row (over × the row itself is
+                // not "hovered", and × would vanish under the pointer).
+                let over = ui.rect_contains_pointer(row);
+                let x_here = over && cols.check.is_none();
+                busy_room = busy_bar(ui, cx, bar, info, rad, &e.path, x_here, font.clone());
+                if let (Some(cr), true) = (cols.check, over) {
+                    let crr = Rect::from_center_size(Pos2::new(cr.center().x, r.center().y), Vec2::splat(18.0));
+                    busy_cancel_button(ui, cx, crr, &e.path);
+                }
+            }
 
-            if let Some(cr) = cols.check {
+            if let (Some(cr), None) = (cols.check, busy) {
                 let crr = Rect::from_center_size(Pos2::new(cr.center().x, r.center().y), cr.size());
                 if resp.hovered() || (selected && tab.selected.len() > 1) {
                     let cresp = ui.interact(crr.expand(3.0), ui.id().with(("check", i)), Sense::click());
@@ -1287,7 +1413,9 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
                 ui.painter().image(o, or, UV, Color32::WHITE);
             }
             x += icon + 8.0;
-            let name_r = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(cols.name().1 - 6.0, r.bottom()));
+            // Room for the percentage (or ×) at the end of a busy item's bar.
+            let name_end = cols.name().1 - if busy.is_some() { busy_room + 8.0 } else { 6.0 };
+            let name_r = Rect::from_min_max(Pos2::new(x, r.top()), Pos2::new(name_end, r.bottom()));
             if renaming.as_ref() == Some(&e.path) {
                 rename_rect = Some(Rect::from_min_max(Pos2::new(x - 4.0, r.top() + 2.0), Pos2::new(cols.name().1, r.bottom() - 2.0)));
             } else {
@@ -1403,11 +1531,17 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 if let Some((o, or)) = overlay_at(cx, &e, ir) {
                     ui.painter().image(o, or, UV, Color32::WHITE);
                 }
-                let nr = Rect::from_min_max(Pos2::new(r.left() + icon + 14.0, r.top()), r.max - Vec2::new(4.0, 0.0));
+                let busy = crate::ops::busy_info(&e.path);
+                let room = match busy {
+                    Some(info) => busy_bar(ui, cx, r.shrink2(Vec2::new(0.0, 2.0)), info, rad, &e.path, ui.rect_contains_pointer(r), font.clone()) + 8.0,
+                    None => 4.0,
+                };
+                let nr = Rect::from_min_max(Pos2::new(r.left() + icon + 14.0, r.top()), r.max - Vec2::new(room, 0.0));
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(nr);
                 } else {
                     let color = if selected { p.on_accent() } else { p.text };
+                    let color = if busy.is_some() { color.gamma_multiply(0.55) } else { color };
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
@@ -1491,10 +1625,17 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                     ui.painter().image(o, or, UV, Color32::WHITE);
                 }
                 let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + cx.font_px * 2.6));
+                let busy = crate::ops::busy_info(&e.path);
+                if let Some(info) = busy {
+                    // A bar along the bottom of the tile.
+                    let bar = Rect::from_min_max(Pos2::new(r.left() + 6.0, r.bottom() - 6.0 - cx.font_px - 6.0), Pos2::new(r.right() - 6.0, r.bottom() - 4.0));
+                    busy_bar(ui, cx, bar, info, CornerRadius::same(3), &e.path, ui.rect_contains_pointer(r), FontId::proportional(cx.font_px * 0.9));
+                }
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(Rect::from_min_size(nr.min, Vec2::new(nr.width(), cx.font_px + 8.0)));
                 } else {
                     let color = if selected { p.on_accent() } else { p.text };
+                    let color = if busy.is_some() { color.gamma_multiply(0.55) } else { color };
                     let mut job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     job.wrap = egui::text::TextWrapping { max_width: nr.width(), max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
                     job.halign = egui::Align::Center;
@@ -1578,6 +1719,66 @@ fn overscroll_rows(on: bool, n: usize, pitch: f32, view: f32) -> usize {
         return 0;
     }
     (view / 2.0 / pitch).floor() as usize
+}
+
+/// What the bar of a busy item says at its end: "42%" on the copy being
+/// made, "コピー元 42%" / "移動元 42%" on the source, "削除中" on an item
+/// being removed.
+fn busy_label(fraction: f32, role: crate::ops::Role) -> String {
+    use crate::ops::Role;
+    let pct = format!("{}%", (fraction.clamp(0.0, 1.0) * 100.0).floor() as u32);
+    match role {
+        Role::Target => pct,
+        Role::CopyFrom => format!("{}  {pct}", tr("busy.copy_from")),
+        Role::MoveFrom => format!("{}  {pct}", tr("busy.move_from")),
+        Role::Remove => tr("busy.removing"),
+    }
+}
+
+/// × that calls off the item `path`.
+fn busy_cancel_button(ui: &Ui, cx: &mut Ctx, r: Rect, path: &Path) {
+    let p = cx.pal;
+    let x = ui.interact(r, ui.id().with(("busy_x", path)), Sense::click());
+    ui.painter().rect_filled(r, CornerRadius::same(3), if x.hovered() { p.hover } else { p.control });
+    paint_glyph(ui, r.center(), glyph::CLOSE, 9.0, p.text);
+    if x.on_hover_text(tr("job.cancel_item")).clicked() {
+        cx.acts.push(Act::CancelBusy(path.to_path_buf()));
+    }
+}
+
+/// The progress of a copy, move or delete on its item: a track with the
+/// part done filled, and the label (percentage, source...) at its end, which
+/// stays visible. The copy being made is in the accent color, the source in
+/// a neutral gray. With `show_x` (the pointer over the item), × to call the
+/// item off sits left of the label. Returns how much of the bar's end the
+/// label (and ×) take.
+#[allow(clippy::too_many_arguments)]
+fn busy_bar(ui: &Ui, cx: &mut Ctx, r: Rect, (fraction, role): (f32, crate::ops::Role), rad: CornerRadius, path: &Path, show_x: bool, font: FontId) -> f32 {
+    let p = cx.pal;
+    let target = role == crate::ops::Role::Target;
+    let (track, edge, fill) = if target {
+        (p.accent.gamma_multiply(0.18), p.accent.gamma_multiply(0.8), p.accent.gamma_multiply(0.7))
+    } else {
+        (p.text_dim.gamma_multiply(0.12), p.text_dim.gamma_multiply(0.7), p.text_dim.gamma_multiply(0.45))
+    };
+    ui.painter().rect(r, rad, track, Stroke::new(1.0_f32, edge), StrokeKind::Inside);
+    let done = Rect::from_min_max(r.min, Pos2::new(r.left() + r.width() * fraction.clamp(0.0, 1.0), r.bottom()));
+    if done.width() > 0.5 {
+        ui.painter().rect_filled(done, rad, fill);
+    }
+    let label = busy_label(fraction, role);
+    let g = ui.painter().layout_no_wrap(label, font, p.text);
+    let lw = g.size().x;
+    ui.painter().galley(Pos2::new(r.right() - 6.0 - lw, r.center().y - g.size().y / 2.0), g, p.text);
+    let mut room = lw + 10.0;
+    if show_x {
+        let side = 18.0_f32.min(r.height());
+        let xr = Rect::from_center_size(Pos2::new(r.right() - room - 4.0 - side / 2.0, r.center().y), Vec2::splat(side));
+        busy_cancel_button(ui, cx, xr, path);
+        room += side + 6.0;
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+    room
 }
 
 /// A row under the pointer (File Pilot's look): a light accent tint with a
