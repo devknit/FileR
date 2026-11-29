@@ -326,6 +326,10 @@ pub struct App {
     /// When the options were last saved (changes are saved as they are
     /// made, not more often than this allows).
     opts_saved_at: Instant,
+    /// The state as this FileR last read or wrote it: only what changed
+    /// since goes over the file (another FileR may have saved its own
+    /// changes, a bookmark say, meanwhile).
+    state_base: State,
 }
 
 /// What the Google Drive dialog offers.
@@ -454,6 +458,7 @@ impl App {
             hwnd,
             opts_base: opts.clone(),
             opts,
+            state_base: state.clone(),
             state,
             pal,
             dark,
@@ -589,7 +594,7 @@ impl App {
     /// After the bookmarks changed: keeps the flat list in step and saves.
     pub fn bookmarks_changed(&mut self) {
         self.state.bookmarks = crate::bookmarks::flatten(self.bm_tree());
-        self.state.save();
+        self.save_state();
     }
 
     fn new_tab_path(&self) -> PathBuf {
@@ -630,7 +635,7 @@ impl App {
             if self.state.store_recents == crate::settings::StoreRecents::Off {
                 self.state.recents.clear();
             }
-            self.state.save();
+            self.save_state();
         }
         for (id, path) in visited {
             self.state.touch_recent(&path);
@@ -1024,7 +1029,7 @@ impl App {
         self.state.sidebar_visible = Some(self.sidebar_visible);
         self.state.sidebar_width = Some(self.sidebar_w);
         self.state.collapsed_sections = self.collapsed.iter().cloned().collect();
-        self.state.save();
+        self.save_state();
         self.save_options();
     }
 
@@ -1035,6 +1040,24 @@ impl App {
         self.opts = merged.clone();
         self.opts_base = merged;
         self.opts_saved_at = Instant::now();
+    }
+
+    /// Saves what changed in this FileR's state (the folder views
+    /// remembered so far too), keeping what another FileR saved meanwhile
+    /// and taking that on.
+    pub fn save_state(&mut self) {
+        self.store_views();
+        let mine = (self.state.saved_views.clone(), self.state.default_view.clone());
+        let merged = self.state.save_changes(&self.state_base);
+        // Views another FileR saved: into the views in use, or the next
+        // save would take them for removed here.
+        let views_v = |s: &(std::collections::BTreeMap<String, (PathBuf, crate::views::Saved)>, Option<crate::views::View>)| serde_json::to_value(s).ok();
+        let theirs = (merged.saved_views.clone(), merged.default_view.clone());
+        if views_v(&theirs) != views_v(&mine) {
+            crate::views::load(&merged.saved_views, merged.default_view.clone());
+        }
+        self.state = merged.clone();
+        self.state_base = merged;
     }
 
     // ------------------------------------------------------------ input
@@ -1456,13 +1479,13 @@ impl App {
                 let v = self.tab().current_view();
                 crate::views::set_default(v);
                 self.store_views();
-                self.state.save();
+                self.save_state();
                 self.toast(tr("view.default_set"), false);
             }
             Cmd::ClearFolderViews => {
                 crate::views::clear();
                 self.store_views();
-                self.state.save();
+                self.save_state();
                 self.toast(tr("fv.cleared"), false);
             }
             Cmd::SortName => self.sort_by(SortKey::Name),
@@ -2282,7 +2305,7 @@ impl App {
                         let j = order.iter().position(|x| *x == to).map_or(order.len(), |j| j + usize::from(after));
                         order.insert(j.min(order.len()), k);
                     }
-                    self.state.save();
+                    self.save_state();
                 }
                 Act::SidebarSectionMove { from, to, after } => {
                     let mut order: Vec<String> = self.state.sidebar.sections().iter().map(|s| s.to_string()).collect();
@@ -2292,7 +2315,7 @@ impl App {
                         order.insert(j.min(order.len()), k);
                     }
                     self.state.sidebar.order = order;
-                    self.state.save();
+                    self.save_state();
                 }
                 Act::ToggleExpand(id, path) => {
                     if let Some(p) = self.panel_mut(id) {
