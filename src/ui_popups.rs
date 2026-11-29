@@ -386,7 +386,7 @@ impl App {
             other => self.dropdown_popup(ctx, other),
         };
         if self.popup.is_none() {
-            self.opts.save();
+            self.save_options();
         }
     }
 
@@ -1188,13 +1188,13 @@ impl App {
             PEvent::Activate(i) => match targets.get(i) {
                 Some(Target::Add(name)) => {
                     self.opts.ignored_shell_extensions.push(name.clone());
-                    self.opts.save();
+                    self.save_options();
                     st.query.clear();
                     self.toast(tr("ignored.restart"), false);
                 }
                 Some(Target::Remove(name)) => {
                     self.opts.ignored_shell_extensions.retain(|l| l != name);
-                    self.opts.save();
+                    self.save_options();
                     self.toast(tr("ignored.restart"), false);
                 }
                 _ => {}
@@ -1252,7 +1252,7 @@ impl App {
                 if let (Some(Some(dll)), 0) = (&found, i) {
                     if !self.opts.ignored_shell_extensions.iter().any(|l| l.eq_ignore_ascii_case(dll)) {
                         self.opts.ignored_shell_extensions.push(dll.clone());
-                        self.opts.save();
+                        self.save_options();
                     }
                     self.toast(tr("ignored.restart"), false);
                 }

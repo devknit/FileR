@@ -113,7 +113,7 @@ pub enum Startup {
     ThisPc,
 }
 
-#[derive(Clone, Serialize, Deserialize, Debug)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Debug)]
 #[serde(default)]
 pub struct Options {
     pub language: String,
@@ -325,6 +325,10 @@ impl State {
 }
 
 pub fn config_dir() -> Option<PathBuf> {
+    // Tests save options and state too: never over the user's own.
+    if cfg!(test) {
+        return Some(std::env::temp_dir().join(format!("filer_test_config_{}", std::process::id())));
+    }
     dirs::config_dir().map(|d| d.join("FileR"))
 }
 
@@ -356,6 +360,30 @@ impl Options {
     pub fn save(&self) {
         save_json("options.json", self);
     }
+    /// Saves the options changed since `base` (what this FileR last read
+    /// or wrote) over the ones in the file, which another FileR may have
+    /// changed meanwhile, and returns what the file holds now.
+    pub fn save_changes(&self, base: &Options) -> Options {
+        let merged = merge_changes(&Self::load(), self, base);
+        merged.save();
+        merged
+    }
+}
+
+/// `disk` with the options that differ between `mine` and `base` taken
+/// from `mine`.
+pub fn merge_changes(disk: &Options, mine: &Options, base: &Options) -> Options {
+    let (Ok(mut disk_v), Ok(mine_v), Ok(base_v)) = (serde_json::to_value(disk), serde_json::to_value(mine), serde_json::to_value(base)) else {
+        return mine.clone();
+    };
+    if let (Some(d), Some(m), Some(b)) = (disk_v.as_object_mut(), mine_v.as_object(), base_v.as_object()) {
+        for (key, value) in m {
+            if b.get(key) != Some(value) {
+                d.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    serde_json::from_value(disk_v).unwrap_or_else(|_| mine.clone())
 }
 
 impl State {
@@ -370,5 +398,36 @@ impl State {
             s.recents.clear();
             save_json("state.json", &s);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_options_changed_here_go_over_the_file() {
+        let base = Options::default();
+        // Another FileR turned on hidden items meanwhile.
+        let disk = Options { show_hidden: true, ..Options::default() };
+        // This one went to the parent on a double click only.
+        let mine = Options { double_click_parent: true, ..Options::default() };
+        let merged = merge_changes(&disk, &mine, &base);
+        assert!(merged.show_hidden, "the other's change stays");
+        assert!(merged.double_click_parent, "this one's change is saved");
+        // Changed back here: saved as well.
+        let base = Options { show_hidden: true, ..Options::default() };
+        let mine = Options { show_hidden: false, ..base.clone() };
+        assert!(!merge_changes(&base, &mine, &base).show_hidden);
+        // Nothing changed here: the file stays as it is.
+        let disk = Options { font_size: 12.0, ..Options::default() };
+        assert_eq!(merge_changes(&disk, &Options::default(), &Options::default()), disk);
+    }
+
+    #[test]
+    fn tests_keep_away_from_the_users_settings() {
+        let dir = config_dir().unwrap();
+        assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
+        assert_ne!(Some(dir), dirs::config_dir().map(|d| d.join("FileR")));
     }
 }
