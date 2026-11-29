@@ -169,6 +169,8 @@
   "order.mixed": "Files and folders mixed",
   "scheme.dark": "Dark",
   "scheme.light": "Light",
+  "scheme.dark_soft": "Dark (Soft)",
+  "scheme.light_soft": "Light (Soft)",
   "cat.quick": "Quick",
   "cat.folder": "Folder",
   "cat.view": "View",

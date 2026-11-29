@@ -240,7 +240,7 @@ pub struct App {
     pub strips: HashMap<u64, (f32, f32, usize)>,
     pub popup_age: u8,
     last_paste: Instant,
-    applied: (String, f32, bool),
+    applied: (String, f32, ColorScheme),
     /// Round corners, animations, tooltips as last applied to the style.
     applied_misc: Option<(bool, bool, bool)>,
     /// Window corner rounding as last applied (needs the window handle).
@@ -305,8 +305,9 @@ impl App {
         crate::shell::com_init();
         let lang = i18n::current();
         theme::install_fonts(&ctx, &lang);
-        let dark = scheme_is_dark(&opts, &ctx);
-        let pal = if dark { Palette::dark() } else { Palette::light() };
+        let scheme = resolve_scheme(&opts, &ctx);
+        let dark = scheme.is_dark();
+        let pal = Palette::for_scheme(scheme);
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
@@ -330,9 +331,9 @@ impl App {
             let p = Panel::new(Tab::new(&ctx, home, ViewMode::Details));
             let id = p.id;
             panels.push(p);
-            Self::finish(ctx, hwnd, opts, state, pal, dark, panels, Node::Leaf(id), lang)
+            Self::finish(ctx, hwnd, opts, state, pal, scheme, panels, Node::Leaf(id), lang)
         } else {
-            Self::finish(ctx, hwnd, opts, state, pal, dark, panels, root, lang)
+            Self::finish(ctx, hwnd, opts, state, pal, scheme, panels, root, lang)
         };
         for w in more_windows {
             let mut panels = Vec::new();
@@ -361,7 +362,7 @@ impl App {
         opts: Options,
         state: State,
         pal: Palette,
-        dark: bool,
+        scheme: ColorScheme,
         panels: Vec<Panel>,
         root: Node,
         lang: String,
@@ -405,7 +406,7 @@ impl App {
             opts,
             state,
             pal,
-            dark,
+            dark: scheme.is_dark(),
             panels,
             root,
             active_panel,
@@ -433,7 +434,7 @@ impl App {
             strips: HashMap::new(),
             popup_age: 0,
             last_paste: Instant::now(),
-            applied: (lang, font, dark),
+            applied: (lang, font, scheme),
             applied_misc: None,
             applied_corners: None,
             inject_release: false,
@@ -643,15 +644,15 @@ impl App {
 
     fn apply_appearance(&mut self) {
         let lang = i18n::current();
-        let dark = scheme_is_dark(&self.opts, &self.ctx);
+        let scheme = resolve_scheme(&self.opts, &self.ctx);
         if lang != self.applied.0 {
             theme::install_fonts(&self.ctx, &lang);
         }
-        if lang != self.applied.0 || (self.opts.font_size - self.applied.1).abs() > 0.01 || dark != self.applied.2 {
-            self.pal = if dark { Palette::dark() } else { Palette::light() };
-            self.dark = dark;
-            theme::apply_style(&self.ctx, &self.pal, dark, self.opts.font_size);
-            self.applied = (lang, self.opts.font_size, dark);
+        if lang != self.applied.0 || (self.opts.font_size - self.applied.1).abs() > 0.01 || scheme != self.applied.2 {
+            self.pal = Palette::for_scheme(scheme);
+            self.dark = scheme.is_dark();
+            theme::apply_style(&self.ctx, &self.pal, self.dark, self.opts.font_size);
+            self.applied = (lang, self.opts.font_size, scheme);
             self.applied_misc = None;
         }
         let misc = (self.opts.round_corners, self.opts.animations, self.opts.show_tooltips);
@@ -2206,11 +2207,13 @@ impl App {
 
 // ---------------------------------------------------------------- helpers
 
-fn scheme_is_dark(opts: &Options, ctx: &Context) -> bool {
+/// The chosen scheme; when following the system, its side (dark or light)
+/// comes from Windows and the softness from the chosen scheme.
+fn resolve_scheme(opts: &Options, ctx: &Context) -> ColorScheme {
     if opts.follow_system_theme {
-        ctx.system_theme().map_or(true, |t| t == egui::Theme::Dark)
+        opts.color_scheme.with_dark(ctx.system_theme().map_or(true, |t| t == egui::Theme::Dark))
     } else {
-        opts.color_scheme == ColorScheme::Dark
+        opts.color_scheme
     }
 }
 

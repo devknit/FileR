@@ -169,6 +169,8 @@
   "order.mixed": "ファイルとフォルダーを混在",
   "scheme.dark": "ダーク",
   "scheme.light": "ライト",
+  "scheme.dark_soft": "ダーク（淡い）",
+  "scheme.light_soft": "ライト（淡い）",
   "cat.quick": "クイック",
   "cat.folder": "フォルダー",
   "cat.view": "表示",

@@ -174,6 +174,8 @@ t("order.files_first", "Files first, then folders", "ファイルが先、フォ
 t("order.mixed", "Files and folders mixed", "ファイルとフォルダーを混在")
 t("scheme.dark", "Dark", "ダーク")
 t("scheme.light", "Light", "ライト")
+t("scheme.dark_soft", "Dark (Soft)", "ダーク（淡い）")
+t("scheme.light_soft", "Light (Soft)", "ライト（淡い）")
 
 cats = {
     "quick": ("Quick", "クイック"),

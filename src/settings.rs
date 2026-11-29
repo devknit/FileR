@@ -117,6 +117,40 @@ pub enum Startup {
 pub enum ColorScheme {
     Dark,
     Light,
+    DarkSoft,
+    LightSoft,
+}
+
+impl ColorScheme {
+    /// In the order of the settings dropdown.
+    pub const ALL: [ColorScheme; 4] = [ColorScheme::Dark, ColorScheme::DarkSoft, ColorScheme::Light, ColorScheme::LightSoft];
+
+    pub fn is_dark(self) -> bool {
+        matches!(self, ColorScheme::Dark | ColorScheme::DarkSoft)
+    }
+
+    pub fn is_soft(self) -> bool {
+        matches!(self, ColorScheme::DarkSoft | ColorScheme::LightSoft)
+    }
+
+    /// The same softness on the given side (used when following the system).
+    pub fn with_dark(self, dark: bool) -> Self {
+        match (dark, self.is_soft()) {
+            (true, false) => ColorScheme::Dark,
+            (true, true) => ColorScheme::DarkSoft,
+            (false, false) => ColorScheme::Light,
+            (false, true) => ColorScheme::LightSoft,
+        }
+    }
+
+    pub fn locale_key(self) -> &'static str {
+        match self {
+            ColorScheme::Dark => "scheme.dark",
+            ColorScheme::DarkSoft => "scheme.dark_soft",
+            ColorScheme::Light => "scheme.light",
+            ColorScheme::LightSoft => "scheme.light_soft",
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]

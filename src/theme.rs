@@ -3,6 +3,7 @@
 //! Line icons come from the Windows system icon font (Segoe Fluent Icons on
 //! Windows 11, Segoe MDL2 Assets on Windows 10); no icon assets are bundled.
 
+use crate::settings::ColorScheme;
 use egui::{Color32, FontFamily, FontId};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -28,41 +29,90 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn for_scheme(scheme: ColorScheme) -> Self {
+        match scheme {
+            ColorScheme::Dark => Self::dark(),
+            ColorScheme::DarkSoft => Self::dark_soft(),
+            ColorScheme::Light => Self::light(),
+            ColorScheme::LightSoft => Self::light_soft(),
+        }
+    }
+
     pub fn dark() -> Self {
         Self {
-            bg: Color32::from_rgb(0x19, 0x1B, 0x1C),
-            chrome: Color32::from_rgb(0x1F, 0x22, 0x23),
-            alt_row: Color32::from_rgb(0x1F, 0x22, 0x24),
+            bg: Color32::from_rgb(0x16, 0x18, 0x19),
+            chrome: Color32::from_rgb(0x23, 0x26, 0x28),
+            alt_row: Color32::from_rgb(0x1E, 0x21, 0x23),
             accent: Color32::from_rgb(0x00, 0x79, 0xA6),
-            text: Color32::from_rgb(0xDD, 0xDE, 0xE0),
-            text_dim: Color32::from_rgb(0x6B, 0x70, 0x78),
-            section: Color32::from_rgb(0xA3, 0xA5, 0xA6),
-            icon_disabled: Color32::from_rgb(0x46, 0x48, 0x49),
-            control: Color32::from_rgb(0x38, 0x3C, 0x3D),
-            hover: Color32::from_rgb(0x2A, 0x2E, 0x30),
-            border: Color32::from_rgb(0x30, 0x34, 0x36),
+            text: Color32::from_rgb(0xE8, 0xE9, 0xEB),
+            text_dim: Color32::from_rgb(0x86, 0x8B, 0x93),
+            section: Color32::from_rgb(0xB4, 0xB6, 0xB8),
+            icon_disabled: Color32::from_rgb(0x4C, 0x50, 0x52),
+            control: Color32::from_rgb(0x41, 0x46, 0x48),
+            hover: Color32::from_rgb(0x2E, 0x33, 0x36),
+            border: Color32::from_rgb(0x3A, 0x3F, 0x42),
             danger: Color32::from_rgb(0xFF, 0x66, 0x66),
-            popup: Color32::from_rgb(0x1F, 0x22, 0x23),
-            highlight: Color32::from_rgb(0x3D, 0xB8, 0xE8),
+            popup: Color32::from_rgb(0x23, 0x26, 0x28),
+            highlight: Color32::from_rgb(0x4C, 0xC2, 0xF0),
+        }
+    }
+
+    /// A lighter, lower-contrast dark gray.
+    pub fn dark_soft() -> Self {
+        Self {
+            bg: Color32::from_rgb(0x2B, 0x2E, 0x32),
+            chrome: Color32::from_rgb(0x35, 0x39, 0x3E),
+            alt_row: Color32::from_rgb(0x30, 0x33, 0x37),
+            accent: Color32::from_rgb(0x2A, 0x84, 0xAE),
+            text: Color32::from_rgb(0xD6, 0xD8, 0xDB),
+            text_dim: Color32::from_rgb(0x8E, 0x93, 0x9A),
+            section: Color32::from_rgb(0xAA, 0xAE, 0xB2),
+            icon_disabled: Color32::from_rgb(0x5A, 0x5E, 0x63),
+            control: Color32::from_rgb(0x4C, 0x51, 0x57),
+            hover: Color32::from_rgb(0x3C, 0x41, 0x46),
+            border: Color32::from_rgb(0x46, 0x4B, 0x51),
+            danger: Color32::from_rgb(0xF0, 0x72, 0x72),
+            popup: Color32::from_rgb(0x35, 0x39, 0x3E),
+            highlight: Color32::from_rgb(0x62, 0xC4, 0xEA),
         }
     }
 
     pub fn light() -> Self {
         Self {
-            bg: Color32::from_rgb(0xFA, 0xFA, 0xFB),
-            chrome: Color32::from_rgb(0xEE, 0xF0, 0xF2),
+            bg: Color32::from_rgb(0xFF, 0xFF, 0xFF),
+            chrome: Color32::from_rgb(0xE8, 0xEB, 0xEE),
             alt_row: Color32::from_rgb(0xF2, 0xF4, 0xF6),
             accent: Color32::from_rgb(0x00, 0x79, 0xA6),
-            text: Color32::from_rgb(0x1F, 0x22, 0x24),
-            text_dim: Color32::from_rgb(0x70, 0x76, 0x7E),
-            section: Color32::from_rgb(0x55, 0x5A, 0x60),
-            icon_disabled: Color32::from_rgb(0xB8, 0xBC, 0xC0),
-            control: Color32::from_rgb(0xD6, 0xDA, 0xDE),
-            hover: Color32::from_rgb(0xE2, 0xE6, 0xEA),
-            border: Color32::from_rgb(0xD0, 0xD4, 0xD8),
-            danger: Color32::from_rgb(0xE0, 0x40, 0x40),
-            popup: Color32::from_rgb(0xF6, 0xF7, 0xF8),
-            highlight: Color32::from_rgb(0x00, 0x79, 0xA6),
+            text: Color32::from_rgb(0x14, 0x16, 0x18),
+            text_dim: Color32::from_rgb(0x5E, 0x64, 0x6B),
+            section: Color32::from_rgb(0x44, 0x49, 0x4F),
+            icon_disabled: Color32::from_rgb(0xAE, 0xB3, 0xB8),
+            control: Color32::from_rgb(0xCB, 0xD0, 0xD5),
+            hover: Color32::from_rgb(0xDC, 0xE1, 0xE6),
+            border: Color32::from_rgb(0xC4, 0xC9, 0xCE),
+            danger: Color32::from_rgb(0xD8, 0x36, 0x36),
+            popup: Color32::from_rgb(0xFB, 0xFB, 0xFC),
+            highlight: Color32::from_rgb(0x00, 0x6E, 0x99),
+        }
+    }
+
+    /// An off-white with softer text.
+    pub fn light_soft() -> Self {
+        Self {
+            bg: Color32::from_rgb(0xEE, 0xEF, 0xF1),
+            chrome: Color32::from_rgb(0xE0, 0xE3, 0xE6),
+            alt_row: Color32::from_rgb(0xE7, 0xE9, 0xEC),
+            accent: Color32::from_rgb(0x2A, 0x84, 0xAE),
+            text: Color32::from_rgb(0x33, 0x37, 0x3B),
+            text_dim: Color32::from_rgb(0x74, 0x7A, 0x81),
+            section: Color32::from_rgb(0x58, 0x5D, 0x63),
+            icon_disabled: Color32::from_rgb(0xB2, 0xB6, 0xBB),
+            control: Color32::from_rgb(0xCD, 0xD1, 0xD6),
+            hover: Color32::from_rgb(0xD7, 0xDB, 0xE0),
+            border: Color32::from_rgb(0xC8, 0xCC, 0xD1),
+            danger: Color32::from_rgb(0xCC, 0x46, 0x46),
+            popup: Color32::from_rgb(0xF3, 0xF4, 0xF6),
+            highlight: Color32::from_rgb(0x1A, 0x78, 0xA2),
         }
     }
 

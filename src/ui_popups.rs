@@ -696,7 +696,7 @@ impl App {
             Opt::ReverseScroll => onoff(o_.reverse_scroll),
             Opt::RoundCorners => onoff(o_.round_corners),
             Opt::FollowSystem => onoff(o_.follow_system_theme),
-            Opt::ColorScheme => RowRight::Choice(tr(if o_.color_scheme == ColorScheme::Dark { "scheme.dark" } else { "scheme.light" })),
+            Opt::ColorScheme => RowRight::Choice(tr(o_.color_scheme.locale_key())),
             Opt::AlternatingRows => onoff(o_.alternating_rows),
             Opt::InactiveDim => RowRight::Slider(o_.inactive_dim),
             Opt::ShowExtensions => onoff(o_.show_extensions),
@@ -763,7 +763,9 @@ impl App {
             Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
-                o_.color_scheme = if o_.color_scheme == ColorScheme::Dark { ColorScheme::Light } else { ColorScheme::Dark }
+                let all = ColorScheme::ALL;
+                let i = all.iter().position(|a| *a == o_.color_scheme).unwrap_or(0) as i32;
+                o_.color_scheme = all[((i + d).rem_euclid(all.len() as i32)) as usize];
             }
             Opt::AlternatingRows => o_.alternating_rows = !o_.alternating_rows,
             Opt::ShowExtensions => o_.show_extensions = !o_.show_extensions,
@@ -820,10 +822,10 @@ impl App {
                 v.extend(i18n::languages().into_iter().map(|(c, n)| (n, c == o_.language, None)));
                 v
             }
-            Opt::ColorScheme => vec![
-                (tr("scheme.dark"), o_.color_scheme == ColorScheme::Dark, Some(crate::theme::Palette::dark().bg)),
-                (tr("scheme.light"), o_.color_scheme == ColorScheme::Light, Some(crate::theme::Palette::light().bg)),
-            ],
+            Opt::ColorScheme => ColorScheme::ALL
+                .iter()
+                .map(|a| (tr(a.locale_key()), *a == o_.color_scheme, Some(crate::theme::Palette::for_scheme(*a).bg)))
+                .collect(),
             Opt::CharKey => [
                 (CharKeyAction::TypeInFilter, "opt.char_key.filter"),
                 (CharKeyAction::JumpToName, "opt.char_key.jump"),
@@ -865,7 +867,7 @@ impl App {
                     i18n::set_language(&o_.language);
                 }
             }
-            Opt::ColorScheme => o_.color_scheme = if i == 0 { ColorScheme::Dark } else { ColorScheme::Light },
+            Opt::ColorScheme => o_.color_scheme = ColorScheme::ALL[i.min(ColorScheme::ALL.len() - 1)],
             Opt::CharKey => {
                 o_.char_key_action = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore][i.min(2)]
             }
