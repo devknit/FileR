@@ -353,3 +353,41 @@ fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     assert_eq!(again, under, "the list did not scroll");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_outlined_item_alone_is_not_a_target() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_outline_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..3 {
+        std::fs::write(dir.join(format!("f{i}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 3 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    // A row clicked is selected and outlined; the empty part clears the
+    // selection and leaves the outline.
+    h.click(Pos2::new(r.left() + 120.0, top + 10.0));
+    assert_eq!(h.app.tab().targets().len(), 1, "the clicked row");
+    h.click(Pos2::new(r.left() + 120.0, top + 300.0));
+    let tab = h.app.tab();
+    assert!(tab.selected.is_empty(), "nothing selected");
+    assert!(tab.cursor.is_some(), "the outline stays");
+    assert!(tab.targets().is_empty(), "the outlined item is no target");
+    // Commands that work on items do nothing.
+    h.app.exec(Cmd::Rename);
+    h.app.exec(Cmd::Delete);
+    h.app.exec(Cmd::Copy);
+    assert!(h.app.tab().renaming.is_none(), "no rename");
+    assert!(h.app.confirm.is_none(), "no delete");
+    assert!(h.app.clipboard.is_none(), "nothing copied");
+    let _ = std::fs::remove_dir_all(&dir);
+}
