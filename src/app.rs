@@ -319,6 +319,13 @@ pub struct App {
     /// The tab clicked last and when (egui time), to tell double clicks:
     /// egui counts the clicks of two quick double clicks as triple ones.
     pub tab_last_click: Option<(u64, f64)>,
+    /// The options as this FileR last read or wrote them: only the ones
+    /// changed since go over the file (another FileR may have saved its
+    /// own changes meanwhile).
+    opts_base: Options,
+    /// When the options were last saved (changes are saved as they are
+    /// made, not more often than this allows).
+    opts_saved_at: Instant,
 }
 
 /// What the Google Drive dialog offers.
@@ -445,6 +452,7 @@ impl App {
             menu_wait_noted: 0,
             ctx,
             hwnd,
+            opts_base: opts.clone(),
             opts,
             state,
             pal,
@@ -512,6 +520,7 @@ impl App {
             close_prompt: None,
             close_request: None,
             tab_last_click: None,
+            opts_saved_at: Instant::now(),
         }
     }
 
@@ -1016,7 +1025,16 @@ impl App {
         self.state.sidebar_width = Some(self.sidebar_w);
         self.state.collapsed_sections = self.collapsed.iter().cloned().collect();
         self.state.save();
-        self.opts.save();
+        self.save_options();
+    }
+
+    /// Saves the options changed in this FileR, keeping the ones another
+    /// FileR saved meanwhile (and taking those on).
+    pub fn save_options(&mut self) {
+        let merged = self.opts.save_changes(&self.opts_base);
+        self.opts = merged.clone();
+        self.opts_base = merged;
+        self.opts_saved_at = Instant::now();
     }
 
     // ------------------------------------------------------------ input
@@ -2328,6 +2346,11 @@ impl App {
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
         self.activate(0);
+        // Options changed (a command, a menu) are saved at once, not at
+        // exit, where another FileR would have saved over them.
+        if self.opts != self.opts_base && self.opts_saved_at.elapsed() >= Duration::from_millis(300) {
+            self.save_options();
+        }
         if let Some((vid, carry)) = self.close_request.take() {
             self.close_window(ctx, vid, carry);
         }
