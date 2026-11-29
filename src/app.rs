@@ -239,6 +239,9 @@ pub struct App {
     pub popup_kind: Option<std::mem::Discriminant<Popup>>,
     /// Tab strip geometry of each panel from the last frame: (first tab x, tab width, count).
     pub strips: HashMap<u64, (f32, f32, usize)>,
+    /// A tab strip too long for its panel scrolls: how far, by panel, with
+    /// the active tab and the count it was last fitted to.
+    pub tab_scroll: HashMap<u64, (f32, usize, usize)>,
     pub popup_age: u8,
     last_paste: Instant,
     applied: (String, f32, String),
@@ -462,6 +465,7 @@ impl App {
             apps_key_down: false,
             popup_kind: None,
             strips: HashMap::new(),
+            tab_scroll: HashMap::new(),
             popup_age: 0,
             last_paste: Instant::now(),
             applied: (lang, font, scheme),
