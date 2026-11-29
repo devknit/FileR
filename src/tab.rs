@@ -881,23 +881,15 @@ impl Tab {
             .collect()
     }
 
-    /// The selection, or the cursor item when nothing is selected.
+    /// What commands work on: the selection. As in Explorer, the cursor
+    /// (the outlined item) alone is not a target; with nothing selected the
+    /// commands do nothing or work on the folder (properties).
     pub fn targets(&self) -> Vec<PathBuf> {
-        let sel: Vec<PathBuf> = self.selected_entries().iter().map(|e| e.path.clone()).collect();
-        if sel.is_empty() {
-            self.cursor_path().into_iter().collect()
-        } else {
-            sel
-        }
+        self.selected_entries().iter().map(|e| e.path.clone()).collect()
     }
 
     pub fn target_entries(&self) -> Vec<Entry> {
-        let sel: Vec<Entry> = self.selected_entries().into_iter().cloned().collect();
-        if sel.is_empty() {
-            self.cursor_entry().cloned().into_iter().collect()
-        } else {
-            sel
-        }
+        self.selected_entries().into_iter().cloned().collect()
     }
 
     pub fn select_all(&mut self) {
