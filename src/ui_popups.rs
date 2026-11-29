@@ -1780,9 +1780,11 @@ impl App {
                     DItem::sep(),
                     DItem::cmd(Cmd::GoogleDrive).g(glyph::CLOUD).keys("\u{203A}"),
                     DItem::sep(),
+                    DItem::cmd(Cmd::Quit).g(glyph::POWER),
+                    DItem::sep(),
                     DItem::new(format!("FILER v{}", env!("CARGO_PKG_VERSION"))).on(false),
                 ];
-                let cmds = [Some(Cmd::GoTo), Some(Cmd::Commands), Some(Cmd::Options), None, Some(Cmd::OpenConfigFolder), Some(Cmd::CheckUpdates)];
+                let cmds = [Some(Cmd::GoTo), Some(Cmd::Commands), Some(Cmd::Options), None, Some(Cmd::OpenConfigFolder), Some(Cmd::CheckUpdates), None, None, None, Some(Cmd::Quit)];
                 // Google Drive opens a menu of its own beside it (drawn first:
                 // its keys and clicks come before the main menu's).
                 let main_id = egui::Id::new(("dropdown", "hamburger"));

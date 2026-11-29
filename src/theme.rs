@@ -125,6 +125,7 @@ pub mod glyph {
     pub const CHEVRON_DOWN_SMALL: char = '\u{E96E}';
     pub const ADD: char = '\u{E710}';
     pub const CLOSE: char = '\u{E711}';
+    pub const POWER: char = '\u{E7E8}';
     pub const MINIMIZE: char = '\u{E921}';
     pub const MAXIMIZE: char = '\u{E922}';
     pub const RESTORE: char = '\u{E923}';

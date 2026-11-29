@@ -642,3 +642,12 @@ fn double_clicking_a_tab_toggles_its_lock() {
     h.step(Vec::new());
     assert!(!h.app.panel(id).unwrap().tab().locked, "unlocked by another");
 }
+
+#[test]
+fn quit_saves_the_session_as_closing_all_windows_does() {
+    let mut h = Harness::new();
+    h.step(Vec::new());
+    h.app.state.session = None;
+    h.app.exec(crate::commands::Cmd::Quit);
+    assert!(h.app.state.session.is_some(), "the windows are saved for the next start");
+}
