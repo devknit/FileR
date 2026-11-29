@@ -95,6 +95,18 @@ impl DItem {
     }
 }
 
+/// What an item of the menu's Google Drive submenu does.
+#[derive(Clone, Copy, Debug)]
+enum GdriveAct {
+    /// Installs with winget.
+    Install,
+    DownloadPage,
+    /// Opens the running app, or starts it.
+    Open,
+    Quit,
+    Uninstall,
+}
+
 enum DResult {
     None,
     Close,
@@ -1728,7 +1740,8 @@ impl App {
 
     fn dropdown_popup(&mut self, ctx: &Context, popup: Popup) -> Option<Popup> {
         match popup {
-            Popup::Hamburger { pos, mut sel } => {
+            Popup::Hamburger { pos, mut sel, mut sub } => {
+                const GDRIVE: usize = 7;
                 let items = vec![
                     DItem::cmd(Cmd::GoTo).g(glyph::GOTO).keys("Ctrl+P  F4"),
                     DItem::cmd(Cmd::Commands).g(glyph::COMMAND),
@@ -1737,23 +1750,49 @@ impl App {
                     DItem::cmd(Cmd::OpenConfigFolder).g(glyph::FOLDER),
                     DItem::cmd(Cmd::CheckUpdates).g(glyph::DOWNLOAD),
                     DItem::sep(),
+                    DItem::cmd(Cmd::GoogleDrive).g(glyph::CLOUD).keys("\u{203A}"),
+                    DItem::sep(),
                     DItem::new(format!("FILER v{}", env!("CARGO_PKG_VERSION"))).on(false),
                 ];
+                let cmds = [Some(Cmd::GoTo), Some(Cmd::Commands), Some(Cmd::Options), None, Some(Cmd::OpenConfigFolder), Some(Cmd::CheckUpdates)];
+                // Google Drive opens a menu of its own beside it (drawn first:
+                // its keys and clicks come before the main menu's).
+                let main_id = egui::Id::new(("dropdown", "hamburger"));
+                let sub_id = egui::Id::new(("dropdown", "hamburger_gdrive"));
+                if let (Some(mut ssel), Some(main_r)) = (sub, ctx.memory(|m| m.area_rect(main_id))) {
+                    let row_h = (self.font_px() + 14.0).round();
+                    let at = Pos2::new(main_r.right() - 4.0, main_r.top() + 6.0 + 5.0 * row_h + 2.0 * 9.0);
+                    let (sub_items, acts) = self.gdrive_menu();
+                    let left = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
+                    match self.dropdown(ctx, "hamburger_gdrive", at, &mut ssel, &sub_items) {
+                        DResult::Chose(i) => {
+                            if let Some(act) = acts.get(i).copied().flatten() {
+                                self.gdrive_menu_act(act);
+                            }
+                            return self.popup.take();
+                        }
+                        DResult::Close => sub = None,
+                        _ => sub = (!left).then_some(ssel),
+                    }
+                }
+                if sub.is_none() && sel == GDRIVE && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                    sub = Some(0);
+                }
+                // Read apart: egui's context is locked inside `input`.
+                let sub_rect = sub.and_then(|_| ctx.memory(|m| m.area_rect(sub_id)));
+                let press = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+                let pressed_in_sub = matches!((press, sub_rect), (Some(p), Some(r)) if r.contains(p));
                 match self.dropdown(ctx, "hamburger", pos, &mut sel, &items) {
+                    // A click in the Google Drive menu is outside this one.
+                    DResult::Close if pressed_in_sub => Some(Popup::Hamburger { pos, sel, sub }),
                     DResult::Close => None,
+                    DResult::Chose(GDRIVE) => Some(Popup::Hamburger { pos, sel: GDRIVE, sub: Some(sub.unwrap_or(0)) }),
                     DResult::Chose(i) => {
-                        let cmd = match i {
-                            0 => Cmd::GoTo,
-                            1 => Cmd::Commands,
-                            2 => Cmd::Options,
-                            4 => Cmd::OpenConfigFolder,
-                            5 => Cmd::CheckUpdates,
-                            _ => return None,
-                        };
+                        let Some(Some(cmd)) = cmds.get(i).copied() else { return None };
                         self.exec(cmd);
                         self.popup.take()
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Hamburger { pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Hamburger { pos, sel, sub }),
                 }
             }
             Popup::ColumnMenu { panel, col, pos, sel } => {
@@ -2351,6 +2390,122 @@ impl App {
             if ok {
                 self.start_update(rel);
             }
+        }
+    }
+
+    /// Google Drive needs Google Drive for desktop: install it (winget or
+    /// the download page) or start it.
+    pub fn draw_gdrive_prompt(&mut self, ctx: &Context) {
+        use crate::app::GdrivePrompt;
+        let Some((prompt, _)) = self.gdrive_prompt.clone() else { return };
+        let p = self.pal;
+        let (msg, buttons): (String, Vec<String>) = match &prompt {
+            GdrivePrompt::NotInstalled => (tr("gdrive.not_installed"), vec![tr("gdrive.install_winget"), tr("gdrive.download_page"), tr("gdrive.close")]),
+            GdrivePrompt::NotRunning(_) => (tr("gdrive.not_running"), vec![tr("gdrive.launch"), tr("gdrive.close")]),
+            GdrivePrompt::Uninstall => (tr("gdrive.uninstall_confirm"), vec![tr("gdrive.uninstall"), tr("common.cancel")]),
+        };
+        let mut chosen = None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("gdrive_prompt"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 80.0).min(460.0));
+                        ui.label(egui::RichText::new(tr("place.gdrive")).color(p.text).size(self.font_px() * 1.15));
+                        ui.add_space(6.0);
+                        ui.label(&msg);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            for (i, b) in buttons.iter().enumerate() {
+                                let button = if i == 0 {
+                                    let fill = if prompt == GdrivePrompt::Uninstall { p.danger } else { p.accent };
+                                    egui::Button::new(egui::RichText::new(b).color(Color32::WHITE)).fill(fill)
+                                } else {
+                                    egui::Button::new(b.as_str())
+                                };
+                                if ui.add(button.min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                    chosen = Some(i);
+                                }
+                            }
+                        });
+                    });
+            });
+        // Uninstalling cannot be undone: only its button does it.
+        if prompt != GdrivePrompt::Uninstall && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            chosen = Some(0);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            chosen = Some(buttons.len() - 1);
+        }
+        let Some(i) = chosen else { return };
+        self.gdrive_prompt = None;
+        match (&prompt, i) {
+            (GdrivePrompt::NotInstalled, 0) => match crate::gdrive_desktop::install() {
+                Ok(()) => self.toast(tr("gdrive.installing"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            (GdrivePrompt::NotInstalled, 1) => crate::update::open_page(crate::gdrive_desktop::DOWNLOAD_PAGE),
+            (GdrivePrompt::Uninstall, 0) => match crate::gdrive_desktop::uninstall() {
+                Ok(()) => self.toast(tr("gdrive.uninstalling"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            (GdrivePrompt::NotRunning(exe), 0) => match crate::gdrive_desktop::launch(exe) {
+                Ok(()) => self.toast(tr("gdrive.launched"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            _ => {}
+        }
+    }
+
+    /// The items of the menu's Google Drive submenu, by the state of Google
+    /// Drive for desktop, with what each does.
+    fn gdrive_menu(&self) -> (Vec<DItem>, Vec<Option<GdriveAct>>) {
+        let status = self.gdrive_status.lock().unwrap().clone();
+        let mut items = Vec::new();
+        let mut acts = Vec::new();
+        match (status.exe.is_some(), status.running) {
+            (false, _) => {
+                items.push(DItem::new(tr("gdrive.menu_install")).g(glyph::DOWNLOAD));
+                acts.push(Some(GdriveAct::Install));
+                items.push(DItem::new(tr("gdrive.menu_download_page")).g(glyph::EXPLORER));
+                acts.push(Some(GdriveAct::DownloadPage));
+            }
+            (true, running) => {
+                if running {
+                    items.push(DItem::new(tr("gdrive.menu_open")).g(glyph::CLOUD));
+                    acts.push(Some(GdriveAct::Open));
+                    items.push(DItem::new(tr("gdrive.menu_quit")).g(glyph::MINIMIZE));
+                    acts.push(Some(GdriveAct::Quit));
+                } else {
+                    items.push(DItem::new(tr("gdrive.menu_start")).g(glyph::CLOUD));
+                    acts.push(Some(GdriveAct::Open));
+                }
+                items.push(DItem::sep());
+                acts.push(None);
+                items.push(DItem::new(tr("gdrive.menu_uninstall")).g(glyph::CLOSE));
+                acts.push(Some(GdriveAct::Uninstall));
+            }
+        }
+        (items, acts)
+    }
+
+    fn gdrive_menu_act(&mut self, act: GdriveAct) {
+        match act {
+            GdriveAct::Install => match crate::gdrive_desktop::install() {
+                Ok(()) => self.toast(tr("gdrive.installing"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            GdriveAct::DownloadPage => crate::update::open_page(crate::gdrive_desktop::DOWNLOAD_PAGE),
+            GdriveAct::Open => self.google_drive(),
+            GdriveAct::Quit => self.quit_google_drive(),
+            GdriveAct::Uninstall => self.exec(Cmd::UninstallGoogleDrive),
         }
     }
 

@@ -79,7 +79,8 @@ pub enum Popup {
         anchor: Pos2,
         icons: HashMap<Vec<usize>, egui::TextureHandle>,
     },
-    Hamburger { pos: Pos2, sel: usize },
+    /// `sub`: the Google Drive menu beside it is open (its chosen item).
+    Hamburger { pos: Pos2, sel: usize, sub: Option<usize> },
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
     /// The sidebar's menu: what a section shows, and which sections show.
     SidebarMenu { section: Option<&'static str>, pos: Pos2, sel: usize },
@@ -301,6 +302,22 @@ pub struct App {
     pub update_offer: Option<crate::update::Release>,
     /// The new executable is in place: FileR restarts once no job runs.
     update_restart: Option<PathBuf>,
+    /// Google Drive for desktop: installed, running (looked at with the
+    /// drives).
+    pub gdrive_status: Arc<Mutex<crate::gdrive_desktop::Status>>,
+    /// The dialog about Google Drive for desktop, in the window it opened in.
+    pub gdrive_prompt: Option<(GdrivePrompt, egui::ViewportId)>,
+}
+
+/// What the Google Drive dialog offers.
+#[derive(Clone, Debug, PartialEq)]
+pub enum GdrivePrompt {
+    /// Install the app (winget, or the download page).
+    NotInstalled,
+    /// Start the installed app.
+    NotRunning(PathBuf),
+    /// Uninstall the app (asked first: it cannot be undone).
+    Uninstall,
 }
 
 impl App {
@@ -385,12 +402,15 @@ impl App {
             .filter(|o| crate::columns::valid_order(o))
             .unwrap_or_else(|| crate::columns::FACTORY.to_vec());
         let drives = Arc::new(Mutex::new(Vec::new()));
+        let gdrive_status = Arc::new(Mutex::new(crate::gdrive_desktop::Status::default()));
         {
             let drives = drives.clone();
+            let gdrive_status = gdrive_status.clone();
             let ctx = ctx.clone();
             std::thread::spawn(move || loop {
                 let list = platform::list_drives();
                 *drives.lock().unwrap() = list;
+                *gdrive_status.lock().unwrap() = crate::gdrive_desktop::status();
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_secs(5));
             });
@@ -474,6 +494,8 @@ impl App {
             update_manual: false,
             update_offer: None,
             update_restart: None,
+            gdrive_status,
+            gdrive_prompt: None,
         }
     }
 
@@ -680,6 +702,55 @@ impl App {
         }
         self.toast(trf("update.downloading", &[("version", &rel.version)]), false);
         self.update_rx = Some(self.in_background(move || crate::update::Msg::Installed(crate::update::install(&rel))));
+    }
+
+    /// The Google Drive item clicked while it has no drive: offers to
+    /// install or start the app (or tells it is still getting ready).
+    pub fn open_gdrive_prompt(&mut self) {
+        let status = self.gdrive_status_now();
+        let prompt = match (status.exe, status.running) {
+            (None, _) => GdrivePrompt::NotInstalled,
+            (Some(exe), false) => GdrivePrompt::NotRunning(exe),
+            (Some(_), true) => {
+                self.toast(tr("gdrive.no_drive"), false);
+                return;
+            }
+        };
+        self.gdrive_prompt = Some((prompt, self.ctx.viewport_id()));
+    }
+
+    /// The menu's Google Drive: opens Google Drive for desktop, or offers to
+    /// install it.
+    pub fn google_drive(&mut self) {
+        match self.gdrive_status_now().exe {
+            None => self.gdrive_prompt = Some((GdrivePrompt::NotInstalled, self.ctx.viewport_id())),
+            Some(exe) => match crate::gdrive_desktop::launch(&exe) {
+                Ok(()) => self.toast(tr("gdrive.opened"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+        }
+    }
+
+    /// Asks Google Drive for desktop to quit (when it runs).
+    pub fn quit_google_drive(&mut self) {
+        let status = self.gdrive_status_now();
+        match (status.exe, status.running) {
+            (Some(exe), true) => match crate::gdrive_desktop::quit(&exe) {
+                Ok(()) => self.toast(tr("gdrive.quitting"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            (None, _) => self.toast(tr("gdrive.not_installed_short"), false),
+            (Some(_), false) => self.toast(tr("gdrive.not_running_short"), false),
+        }
+    }
+
+    /// The state of Google Drive for desktop looked at now (the one kept is
+    /// up to five seconds old: just after the app quits it can still look
+    /// running).
+    fn gdrive_status_now(&mut self) -> crate::gdrive_desktop::Status {
+        let status = crate::gdrive_desktop::status();
+        *self.gdrive_status.lock().unwrap() = status.clone();
+        status
     }
 
     fn in_background(&self, work: impl FnOnce() -> crate::update::Msg + Send + 'static) -> std::sync::mpsc::Receiver<crate::update::Msg> {
@@ -945,7 +1016,8 @@ impl App {
         let apps_edge = apps && !self.apps_key_down;
         self.apps_key_down = apps;
 
-        if self.popup.is_some() || self.confirm.is_some() {
+        // Keys go to an open dialog (Enter, Escape), not to the listing.
+        if self.popup.is_some() || self.confirm.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() {
             return;
         }
 
@@ -1070,7 +1142,7 @@ impl App {
         }
         if key == Key::F10 && plain {
             let pos = Pos2::new(8.0, TITLE_H);
-            self.popup = Some(Popup::Hamburger { pos, sel: 0 });
+            self.popup = Some(Popup::Hamburger { pos, sel: 0, sub: None });
             return None;
         }
         if key == Key::Escape && plain {
@@ -1475,6 +1547,15 @@ impl App {
                 }
             }
             Cmd::CheckUpdates => self.check_for_update(true),
+            Cmd::GoogleDrive => self.google_drive(),
+            Cmd::QuitGoogleDrive => self.quit_google_drive(),
+            Cmd::UninstallGoogleDrive => {
+                if self.gdrive_status_now().exe.is_some() {
+                    self.gdrive_prompt = Some((GdrivePrompt::Uninstall, self.ctx.viewport_id()));
+                } else {
+                    self.toast(tr("gdrive.not_installed_short"), false);
+                }
+            }
             Cmd::ResetFontSize => self.opts.font_size = 9.0,
             Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(20.0),
             Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(7.0),
@@ -2256,6 +2337,9 @@ impl App {
         }
         if self.cur == 0 && self.popup.is_none() && self.confirm.is_none() {
             self.draw_update(ctx);
+        }
+        if self.popup.is_none() && self.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
+            self.draw_gdrive_prompt(ctx);
         }
         if self.toast_vid.is_none_or(|v| v == vid) {
             self.draw_toast(ctx);

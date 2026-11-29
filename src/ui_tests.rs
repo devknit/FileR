@@ -516,3 +516,27 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
     assert!(tab.renaming.is_none(), "and does not rename");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_google_drive_submenu_opens_and_takes_clicks() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    h.app.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 0, sub: None });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // Choosing Google Drive opens its menu beside the main one.
+    h.app.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 7, sub: Some(0) });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(matches!(h.app.popup, Some(Popup::Hamburger { sub: Some(_), .. })), "the submenu is open");
+    // A press while it is open (this froze FileR once: a lock taken twice).
+    h.move_to(Pos2::new(900.0, 600.0));
+    h.button(true);
+    h.button(false);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.popup.is_none(), "a click outside closes the menus");
+}

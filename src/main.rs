@@ -5,6 +5,7 @@ mod bookmarks;
 mod columns;
 mod commands;
 mod folder_stats;
+mod gdrive_desktop;
 mod fsutil;
 mod i18n;
 mod icons;
