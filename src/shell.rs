@@ -959,4 +959,112 @@ pub fn open_item(parsing: &Path) -> Result<(), String> {
     r.map_err(|e| e.message())
 }
 
+// ---------------------------------------------------------------- drop handlers
 
+/// Files of this kind take drops (a drop handler is registered for them, as
+/// for programs, scripts and shortcuts), as Explorer decides. By the kind's
+/// effective class (the user's choice of program included); remembered per
+/// extension.
+pub fn has_drop_handler(ext: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ};
+    use windows::Win32::UI::Shell::{AssocQueryKeyW, ASSOCF_NONE, ASSOCKEY_CLASS};
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let ext = ext.to_lowercase();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(&ext).copied()) {
+        return v;
+    }
+    let sub = wide(OsStr::new("shellex\\DropHandler"));
+    let has = |root: HKEY| unsafe {
+        let mut k = HKEY::default();
+        let ok = RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut k) == ERROR_SUCCESS;
+        if ok {
+            let _ = RegCloseKey(k);
+        }
+        ok
+    };
+    let dotted = wide(OsStr::new(&format!(".{ext}")));
+    let v = !ext.is_empty()
+        && unsafe {
+            // The kind's class, then the extension's own key and the
+            // association shared by every program for it.
+            let class = AssocQueryKeyW(ASSOCF_NONE, ASSOCKEY_CLASS, PCWSTR(dotted.as_ptr()), PCWSTR::null()).ok();
+            let by_class = class.is_some_and(|k| {
+                let r = has(k);
+                let _ = RegCloseKey(k);
+                r
+            });
+            let open = |path: String| {
+                let w = wide(OsStr::new(&path));
+                let mut k = HKEY::default();
+                (RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(w.as_ptr()), 0, KEY_READ, &mut k) == ERROR_SUCCESS).then_some(k)
+            };
+            by_class
+                || [format!(".{ext}"), format!("SystemFileAssociations\\.{ext}")].into_iter().any(|p| {
+                    open(p).is_some_and(|k| {
+                        let r = has(k);
+                        let _ = RegCloseKey(k);
+                        r
+                    })
+                })
+        };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(ext, v);
+    }
+    v
+}
+
+/// Drops `paths` on the file `target` through its own drop handler (a
+/// program runs with them, a script gets them...), as Explorer does. The
+/// modifier keys pick copy (Ctrl), move (Shift) or link (Alt). Returns the
+/// effect the handler took (0: refused).
+pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<u32> {
+    use windows::Win32::Foundation::POINTL;
+    use windows::Win32::System::Com::IDataObject;
+    use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_CONTROL, MK_LBUTTON, MK_SHIFT};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        // What is dropped: the items of the first one's folder (as a drag
+        // from Explorer carries them).
+        let parent_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
+        let same: Vec<&PathBuf> = paths.iter().filter(|p| p.parent().map(Path::to_path_buf) == parent_dir).collect();
+        let pidls = Pidls(same.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+        let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+        let source: IShellFolder = SHBindToParent(first, None)?;
+        let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+        let data: IDataObject = source.GetUIObjectOf(HWND::default(), &children, None)?;
+        // Where it is dropped: the file's drop handler.
+        let tp = Pidls(vec![parse(target)?]);
+        let tparent: IShellFolder = SHBindToParent(tp.0[0], None)?;
+        let tchild = [ILFindLastID(tp.0[0]) as *const ITEMIDLIST];
+        let drop_target: IDropTarget = tparent.GetUIObjectOf(HWND::default(), &tchild, None)?;
+        let mut keys = 0u32;
+        if ctrl {
+            keys |= MK_CONTROL.0;
+        }
+        if shift {
+            keys |= MK_SHIFT.0;
+        }
+        if alt {
+            keys |= 0x20;
+        }
+        let mut cur = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut cur);
+        let pt = POINTL { x: cur.x, y: cur.y };
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let mut effect: DROPEFFECT = all;
+        drop_target.DragEnter(&data, MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
+        if effect.0 == 0 {
+            let _ = drop_target.DragLeave();
+            return Ok(0);
+        }
+        let mut effect = all;
+        drop_target.DragOver(MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
+        let mut effect = all;
+        drop_target.Drop(&data, MODIFIERKEYS_FLAGS(keys), pt, &mut effect)?;
+        Ok(effect.0)
+    }
+}

@@ -94,11 +94,17 @@ pub struct DragPaths(pub Vec<PathBuf>);
 
 /// What dropping the dragged items here would do, set by the widget under
 /// the pointer each frame: `Some(folder)` drops into it, `None` cannot drop.
+/// With `launch`, the path is a program the items are opened with.
 #[derive(Clone, Default)]
-pub struct DropHint(pub Option<PathBuf>);
+pub struct DropHint(pub Option<PathBuf>, pub bool);
 
 pub fn set_drop_hint(ctx: &egui::Context, dest: Option<PathBuf>) {
-    ctx.data_mut(|d| d.insert_temp(egui::Id::new("drop_hint"), DropHint(dest)));
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("drop_hint"), DropHint(dest, false)));
+}
+
+/// Dropping here opens the items with the program `exe`.
+pub fn set_launch_hint(ctx: &egui::Context, exe: PathBuf) {
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("drop_hint"), DropHint(Some(exe), true)));
 }
 
 pub fn take_drop_hint(ctx: &egui::Context) -> Option<DropHint> {
@@ -240,6 +246,9 @@ pub struct Tab {
     /// This frame, dragged files are over one of the items (so the empty
     /// part of the listing must not take the drop).
     pub drag_over_item: bool,
+    /// Items are dragged over a file that takes no drop: they go into the
+    /// listing's folder, as over its empty part (as in Explorer).
+    pub drag_over_file: bool,
     /// A rubber band asked for by a row (a drag outside the name column):
     /// the screen position where the drag started.
     pub band_pending: Option<egui::Pos2>,
@@ -294,6 +303,7 @@ impl Tab {
             renaming: None,
             band: None,
             drag_over_item: false,
+            drag_over_file: false,
             band_pending: None,
             columns: crate::columns::FACTORY.to_vec(),
             col_widths: crate::columns::FACTORY_WIDTHS,

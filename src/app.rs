@@ -142,6 +142,9 @@ pub enum Act {
     Cmd(Cmd),
     /// Call off one item of a copy, move or delete.
     CancelBusy(PathBuf),
+    /// Files dropped on a file with a drop handler (a program...): hand them
+    /// to it.
+    DropOnFile(PathBuf, Vec<PathBuf>, egui::Modifiers),
     ActivatePanel(u64),
     ActivateTab(u64, usize),
     CloseTab(u64, usize),
@@ -759,7 +762,9 @@ impl App {
         }
         let p = self.pal;
         let mods = ctx.input(|i| i.modifiers);
+        let launch = hint.as_ref().is_some_and(|h| h.1);
         let label = match hint.and_then(|h| h.0) {
+            Some(program) if launch => Some(trf("drag.open_with", &[("name", &fsutil::display_name(&program))])),
             Some(dest) => {
                 let name = fsutil::display_name(&dest);
                 Some(match crate::tab::drop_op(&paths, &dest, mods) {
@@ -1970,6 +1975,23 @@ impl App {
                     }
                 }
                 Act::ContextMenu(id, bg) => self.open_context_menu(id, bg),
+                Act::DropOnFile(target, files, mods) => {
+                    // On a thread of its own (a shell extension does the
+                    // work and can take a while), kept a little for handlers
+                    // that finish their work through messages.
+                    let (tx, ctx) = (self.opened.0.clone(), self.ctx.clone());
+                    let _ = std::thread::Builder::new().name("drop-on-file".into()).spawn(move || {
+                        crate::shell::com_init();
+                        let r = crate::shell::drop_on(&target, &files, mods.ctrl || mods.command, mods.shift, mods.alt).map(|_| ()).map_err(|e| e.message());
+                        let _ = tx.send((target, r));
+                        ctx.request_repaint();
+                        let until = std::time::Instant::now() + Duration::from_secs(10);
+                        while std::time::Instant::now() < until {
+                            crate::shell::pump_messages();
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                    });
+                }
                 Act::CancelBusy(p) => {
                     for j in &self.jobs {
                         if j.cancel_item(&p) {

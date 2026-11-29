@@ -1114,7 +1114,9 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
     // An item a copy or move is working on takes nothing: no click, menu,
     // drag or drop until the job is done.
     if crate::ops::busy_of(&e.path).is_some() {
-        if resp.hovered() || resp.dnd_hover_payload::<DragPaths>().is_some() {
+        // Not-allowed over the item, but not over its × (which cancels).
+        let over_x = ui.ctx().data(|d| d.get_temp::<u64>(egui::Id::new("busy_x_hover"))) == Some(ui.ctx().cumulative_pass_nr());
+        if (resp.hovered() && !over_x) || resp.dnd_hover_payload::<DragPaths>().is_some() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
         }
         if resp.dnd_hover_payload::<DragPaths>().is_some() {
@@ -1146,25 +1148,51 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
-    if let Some(payload) = resp.dnd_hover_payload::<DragPaths>() {
-        tab.drag_over_item = true;
-        // A folder takes the drop; a file (or an item being dragged) cannot.
-        let into = e.is_dir && !payload.0.contains(&e.path);
-        crate::tab::set_drop_hint(ui.ctx(), into.then(|| e.path.clone()));
-        if !into {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
-        }
+    // As in Explorer: a folder takes a drop into it, a program (or a
+    // shortcut to one) opens the items, any other file passes the drop on
+    // to the listing's folder. An item being dragged takes nothing.
+    let hovering = resp.dnd_hover_payload::<DragPaths>();
+    let dropped = crate::tab::take_dropped_paths(&resp);
+    let payload = hovering.clone().or_else(|| dropped.clone());
+    let own = payload.as_ref().is_some_and(|pl| pl.0.contains(&e.path));
+    // Asked of the shell (the kind's drop handler; where a shortcut leads).
+    let on_file = if payload.is_some() && !own && !e.is_dir { fsutil::file_drop(&e) } else { None };
+    let into = match &on_file {
+        Some(fsutil::FileDrop::Folder(f)) => Some(f.clone()),
+        _ if e.is_dir => Some(e.path.clone()),
+        _ => None,
+    };
+    let handler = matches!(on_file, Some(fsutil::FileDrop::Handler));
+    if hovering.is_some() {
         let rad = widgets::radius(cx.opts.round_corners, 4);
-        ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+        if own {
+            tab.drag_over_item = true;
+            crate::tab::set_drop_hint(ui.ctx(), None);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        } else if let Some(f) = &into {
+            tab.drag_over_item = true;
+            crate::tab::set_drop_hint(ui.ctx(), Some(f.clone()));
+            ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+        } else if handler {
+            tab.drag_over_item = true;
+            crate::tab::set_launch_hint(ui.ctx(), e.path.clone());
+            ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+        } else {
+            tab.drag_over_file = true;
+        }
     }
-    if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
-        // Only a folder takes a drop; on a file (or on itself) nothing
-        // happens, as the not-allowed cursor said.
-        if e.is_dir && !payload.0.contains(&e.path) {
-            // The panel dropped on becomes active (its status bar shows the
-            // progress).
+    if let Some(payload) = dropped {
+        // The panel dropped on becomes active (its status bar shows the
+        // progress).
+        if own {
+        } else if let Some(f) = into {
             cx.acts.push(Act::ActivatePanel(cx.panel));
-            cx.acts.push(Act::Drop(payload.0.clone(), e.path.clone(), cx.mods));
+            cx.acts.push(Act::Drop(payload.0.clone(), f, cx.mods));
+        } else if handler {
+            cx.acts.push(Act::DropOnFile(e.path.clone(), payload.0.clone(), cx.mods));
+        } else if !fsutil::is_this_pc(&tab.path) {
+            cx.acts.push(Act::ActivatePanel(cx.panel));
+            cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
         }
     }
     let _ = ui;
@@ -1201,8 +1229,9 @@ fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Respon
 fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: Rect, scroll_id: egui::Id, content: Vec2, item: &dyn Fn(usize) -> Rect) {
     let scroll = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(Vec2::ZERO, |s| s.offset);
     let to_content = |p: Pos2| (p - view.min + scroll).to_pos2();
+    let over_file = std::mem::take(&mut tab.drag_over_file);
     if !tab.drag_over_item {
-        if bg.dnd_hover_payload::<DragPaths>().is_some() {
+        if bg.dnd_hover_payload::<DragPaths>().is_some() || over_file {
             // Over the empty part of a listing: drop into its folder (File
             // Pilot tints the whole listing).
             crate::tab::set_drop_hint(ui.ctx(), Some(tab.path.clone()));
@@ -1744,6 +1773,13 @@ fn busy_label(fraction: f32, role: crate::ops::Role) -> String {
 fn busy_cancel_button(ui: &Ui, cx: &mut Ctx, r: Rect, path: &Path) {
     let p = cx.pal;
     let x = ui.interact(r, ui.id().with(("busy_x", path)), Sense::click());
+    if x.hovered() {
+        // The row would show "not allowed" here; × can be pressed, so the
+        // ordinary pointer, as over the other buttons.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Default);
+        let pass = ui.ctx().cumulative_pass_nr();
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("busy_x_hover"), pass));
+    }
     ui.painter().rect_filled(r, CornerRadius::same(3), if x.hovered() { p.hover } else { p.control });
     paint_glyph(ui, r.center(), glyph::CLOSE, 9.0, p.text);
     if x.on_hover_text(tr("job.cancel_item")).clicked() {

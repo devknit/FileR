@@ -158,6 +158,56 @@ pub fn unc_share_server(path: &Path) -> Option<String> {
     (!server.is_empty() && !share.is_empty() && parts.next().is_none()).then(|| format!(r"\\{server}"))
 }
 
+/// Where dropping on the file `e` goes, as Explorer decides it.
+#[derive(Clone)]
+pub enum FileDrop {
+    /// Into a folder (a shortcut to one).
+    Folder(PathBuf),
+    /// To the file's own drop handler (a program, a script...).
+    Handler,
+}
+
+/// What a drop on the file `e` does: a file whose kind has a drop handler
+/// (programs, scripts, shortcuts to them) takes it, a shortcut to a folder
+/// passes it into the folder; `None` for the others (the drop goes to the
+/// listing's folder).
+pub fn file_drop(e: &Entry) -> Option<FileDrop> {
+    if e.is_dir || e.drive.is_some() || e.kind.is_some() {
+        return None;
+    }
+    if e.ext == "lnk" {
+        // By where the shortcut leads (its own handler passes the drop on);
+        // read once per shortcut while dragging over it.
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock};
+        static LINKS: OnceLock<Mutex<HashMap<PathBuf, Option<FileDrop>>>> = OnceLock::new();
+        let links = LINKS.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Some(v) = links.lock().ok().and_then(|m| m.get(&e.path).cloned()) {
+            return v;
+        }
+        let v = link_drop(&e.path);
+        if let Ok(mut m) = links.lock() {
+            if m.len() > 256 {
+                m.clear();
+            }
+            m.insert(e.path.clone(), v.clone());
+        }
+        return v;
+    }
+    crate::shell::has_drop_handler(&e.ext).then_some(FileDrop::Handler)
+}
+
+fn link_drop(lnk: &Path) -> Option<FileDrop> {
+    {
+        let l = crate::shell::read_shortcut(lnk)?;
+        if l.target.is_dir() {
+            return Some(FileDrop::Folder(l.target));
+        }
+        let ext = l.target.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+        (ext != "lnk" && crate::shell::has_drop_handler(&ext)).then_some(FileDrop::Handler)
+    }
+}
+
 /// Explorer's Network folder.
 pub fn is_network(path: &Path) -> bool {
     path.as_os_str().eq_ignore_ascii_case(crate::shell::NETWORK)

@@ -271,6 +271,7 @@
   "drag.copy_to": "+ Copy to {name}",
   "drag.move_to": "→ Move to {name}",
   "drag.link_to": "↗ Create link in {name}",
+  "drag.open_with": "→ Open with {name}",
   "drag.copy": "Copy",
   "drag.move": "Move",
   "drag.link": "Create link",

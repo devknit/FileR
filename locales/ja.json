@@ -271,6 +271,7 @@
   "drag.copy_to": "＋ {name} へコピー",
   "drag.move_to": "→ {name} へ移動",
   "drag.link_to": "↗ {name} にリンクを作成",
+  "drag.open_with": "→ {name} で開く",
   "drag.copy": "コピー",
   "drag.move": "移動",
   "drag.link": "リンクの作成",
