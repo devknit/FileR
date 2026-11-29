@@ -540,3 +540,33 @@ fn the_google_drive_submenu_opens_and_takes_clicks() {
     }
     assert!(h.app.popup.is_none(), "a click outside closes the menus");
 }
+
+#[test]
+fn many_tabs_stay_clear_of_the_window_buttons() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    // Room for the tabs: up to the new-tab button, before the tab list and
+    // the window buttons (46 each) at the right of the 1100-wide window.
+    let end = 1100.0 - 46.0 * 3.0 - 34.0 - 40.0;
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    assert_eq!(h.app.strips[&id].1, 190.0, "a few tabs keep their full width");
+    for _ in 0..42 {
+        h.app.exec(Cmd::NewTab);
+    }
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let (x, w, n) = h.app.strips[&id];
+    assert_eq!(n, 44);
+    assert_eq!(w, 36.0, "narrowed down to an icon");
+    let active = h.app.panel(id).unwrap().active as f32;
+    let right = x + active * (w + 2.0) + w;
+    assert!(right <= end + 0.5, "the active tab ({right}) is shown before {end}");
+    assert!(right > end - w, "scrolled to the active tab");
+    // Back to the first tab: the strip scrolls to it.
+    h.app.panel_mut(id).unwrap().active = 0;
+    h.step(Vec::new());
+    let (x0, _, _) = h.app.strips[&id];
+    assert!(x0 > x, "scrolled back");
+    assert!(x0 >= 0.0);
+}

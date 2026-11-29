@@ -14,6 +14,12 @@ use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, Resize
 use std::path::{Path, PathBuf};
 
 const CONTROL_W: f32 = 46.0;
+/// Tab widths: tabs narrow to fit their strip, down to an icon alone.
+const TAB_MAX_W: f32 = 190.0;
+const TAB_MIN_W: f32 = 36.0;
+/// Narrower than this, a tab shows its icon only (its name as a tooltip).
+const TAB_NARROW_W: f32 = 64.0;
+const TAB_GAP: f32 = 2.0;
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
 
 fn image(ui: &Ui, tex: Option<TextureId>, center: Pos2, side: f32) {
@@ -232,21 +238,54 @@ impl App {
         let Some(panel) = self.panel(id) else { return None };
         let hidden = self.dragged_tab_hidden(ui.ctx()).filter(|(pid, _)| *pid == id).map(|(_, i)| i);
         let n = panel.tabs.len() - usize::from(hidden.is_some());
-        let avail = (rect.right() - right_reserved - x - 40.0).max(60.0);
-        let tab_w = (avail / n as f32).clamp(70.0, 190.0);
+        // The tabs keep clear of the new-tab button, the tab list and the
+        // window buttons: too many to fit, they scroll (the wheel over them,
+        // or to the active tab when it changes).
+        let strip_left = x;
+        let avail = (rect.right() - right_reserved - x - 40.0).max(TAB_MIN_W);
+        let tab_w = ((avail + TAB_GAP) / n.max(1) as f32 - TAB_GAP).clamp(TAB_MIN_W, TAB_MAX_W);
+        let step = tab_w + TAB_GAP;
+        let overflow = (n as f32 * step - TAB_GAP - avail).max(0.0);
         let titles: Vec<(String, PathBuf)> = panel.tabs.iter().map(|t| (t.title(), t.path.clone())).collect();
         let active_tab = panel.active;
+        // Where the active tab sits among the tabs shown.
+        let active_place = active_tab - usize::from(hidden.is_some_and(|h| h < active_tab));
+        let clip = Rect::from_min_max(Pos2::new(strip_left, rect.top()), Pos2::new(strip_left + avail, rect.bottom()));
+        let (mut scroll, last_active, last_n) = self.tab_scroll.get(&id).copied().unwrap_or((0.0, usize::MAX, 0));
+        if overflow > 0.0 {
+            if ui.rect_contains_pointer(clip) {
+                let d = ui.input(|i| i.smooth_scroll_delta);
+                scroll -= if d.x != 0.0 { d.x } else { d.y };
+            }
+            if active_tab != last_active || n != last_n {
+                let at = active_place as f32 * step;
+                scroll = scroll.min(at).max(at + tab_w - avail);
+            }
+        }
+        let scroll = scroll.clamp(0.0, overflow);
+        self.tab_scroll.insert(id, (scroll, active_tab, n));
+        x -= scroll;
         let is_active_panel = id == self.active_panel;
         let mods = ui.input(|i| i.modifiers);
         let tab_top = rect.top() + 6.0;
         self.strips.insert(id, (x, tab_w, n));
         let mut active_rect = None;
+        let narrow = tab_w < TAB_NARROW_W;
+        // Tabs scrolled partly out of sight are cut at the strip's ends.
+        let outer = ui;
+        let mut sui = outer.new_child(egui::UiBuilder::new().max_rect(clip).id_salt(("tabs", id)));
+        sui.set_clip_rect(clip.intersect(outer.clip_rect()));
+        let ui = &mut sui;
 
         for (i, (title, path)) in titles.iter().enumerate() {
             if hidden == Some(i) {
                 continue;
             }
             let tr_rect = Rect::from_min_size(Pos2::new(x, tab_top), Vec2::new(tab_w, rect.bottom() - tab_top));
+            if !clip.intersects(tr_rect) {
+                x += step;
+                continue;
+            }
             let resp = ui.interact(tr_rect, ui.id().with(("tab", id, i)), Sense::click_and_drag());
             let active = i == active_tab;
             if active {
@@ -257,25 +296,34 @@ impl App {
                 ui.painter().rect_filled(tr_rect.shrink2(Vec2::new(1.0, 3.0)), widgets::radius(round, 6), p.hover);
             }
             let tex = self.icons.item_icon(&icon_source(path), 32);
-            image(ui, tex, Pos2::new(tr_rect.left() + 18.0, tr_rect.center().y), 16.0);
-            let close_rect = Rect::from_center_size(Pos2::new(tr_rect.right() - 16.0, tr_rect.center().y), Vec2::splat(20.0));
-            let text_rect = Rect::from_min_max(Pos2::new(tr_rect.left() + 32.0, tr_rect.top()), Pos2::new(close_rect.left() - 4.0, tr_rect.bottom()));
-            let color = if active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.75) };
-            widgets::paint_truncated(ui, text_rect, widgets::simple_job(title, FontId::proportional(self.font_px()), color), false);
-            let close_resp = ui.interact(close_rect, ui.id().with(("tabclose", id, i)), Sense::click());
-            if active || resp.hovered() || close_resp.hovered() {
-                if close_resp.hovered() {
-                    ui.painter().rect_filled(close_rect, widgets::radius(round, 4), p.hover);
+            let icon_x = if narrow { tr_rect.center().x } else { tr_rect.left() + 18.0 };
+            image(ui, tex, Pos2::new(icon_x, tr_rect.center().y), 16.0);
+            // A narrow tab has no room for its name or close button (Ctrl+W
+            // or the middle button closes it).
+            let close_resp = if narrow {
+                None
+            } else {
+                let close_rect = Rect::from_center_size(Pos2::new(tr_rect.right() - 16.0, tr_rect.center().y), Vec2::splat(20.0));
+                let text_rect = Rect::from_min_max(Pos2::new(tr_rect.left() + 32.0, tr_rect.top()), Pos2::new(close_rect.left() - 4.0, tr_rect.bottom()));
+                let color = if active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.75) };
+                widgets::paint_truncated(ui, text_rect, widgets::simple_job(title, FontId::proportional(self.font_px()), color), false);
+                let close_resp = ui.interact(close_rect, ui.id().with(("tabclose", id, i)), Sense::click());
+                if active || resp.hovered() || close_resp.hovered() {
+                    if close_resp.hovered() {
+                        ui.painter().rect_filled(close_rect, widgets::radius(round, 4), p.hover);
+                    }
+                    paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
                 }
-                paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
-            }
+                Some(close_resp)
+            };
+            let resp = if narrow { resp.on_hover_text(title) } else { resp };
             if resp.drag_started() && self.tab_drag.is_none() {
                 // From the window's top-left corner, for a window that follows the pointer.
                 let grab = resp.interact_pointer_pos().map_or(Vec2::new(120.0, 20.0), |p| p.to_vec2());
                 let in_tab = resp.interact_pointer_pos().map_or(Vec2::new(40.0, 14.0), |p| p - tr_rect.min);
                 self.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None, in_tab });
             }
-            if close_resp.clicked() || resp.middle_clicked() {
+            if close_resp.is_some_and(|c| c.clicked()) || resp.middle_clicked() {
                 self.acts.push(Act::CloseTab(id, i));
             } else if resp.clicked() {
                 self.acts.push(Act::ActivateTab(id, i));
@@ -298,10 +346,11 @@ impl App {
             if active && is_active_panel {
                 ui.painter().hline(tr_rect.x_range().shrink(8.0), tr_rect.top() + 0.5, Stroke::new(1.5_f32, p.accent.gamma_multiply(0.0)));
             }
-            x += tab_w + 2.0;
+            x += step;
         }
-        // New tab
-        let plus = Rect::from_min_size(Pos2::new(x + 4.0, tab_top + 2.0), Vec2::new(28.0, 26.0));
+        let ui = outer;
+        // New tab: after the last tab, or at the strip's end while it scrolls.
+        let plus = Rect::from_min_size(Pos2::new(x.min(strip_left + avail + TAB_GAP) + 4.0, tab_top + 2.0), Vec2::new(28.0, 26.0));
         let plus_resp = ui.interact(plus, ui.id().with(("plus", id)), Sense::click());
         paint_icon_button(ui, &p, plus, &plus_resp, glyph::ADD, true, false, round);
         if plus_resp.on_hover_text(tr("cmd.new_tab")).clicked() {
