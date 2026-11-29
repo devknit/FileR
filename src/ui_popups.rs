@@ -2265,7 +2265,7 @@ impl App {
                     .inner_margin(16.0)
                     .show(ui, |ui| {
                         ui.set_max_width((screen.width() - 80.0).min(460.0));
-                        ui.label(egui::RichText::new(tr("confirm.title")).strong().size(self.font_px() * 1.15));
+                        ui.label(egui::RichText::new(tr("confirm.title")).color(p.text).size(self.font_px() * 1.15));
                         ui.add_space(6.0);
                         ui.label(&msg);
                         if let Some(why) = &why {
@@ -2323,7 +2323,7 @@ impl App {
                     .inner_margin(16.0)
                     .show(ui, |ui| {
                         ui.set_max_width((screen.width() - 80.0).min(460.0));
-                        ui.label(egui::RichText::new(tr("update.title")).strong().size(self.font_px() * 1.15));
+                        ui.label(egui::RichText::new(tr("update.title")).color(p.text).size(self.font_px() * 1.15));
                         ui.add_space(6.0);
                         ui.label(&msg);
                         if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
