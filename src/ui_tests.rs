@@ -451,3 +451,61 @@ fn quick_clicks_on_two_items_do_not_open_the_second() {
     assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("b"), "double click opens");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn a_slow_second_click_on_the_selected_item_starts_renaming() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_slowclick_{}", std::process::id()));
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let first = Pos2::new(r.left() + 120.0, top + row_h * 0.5);
+    let second = Pos2::new(r.left() + 120.0, top + row_h * 1.5);
+    let wait = |h: &mut Harness| {
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+    };
+    // Selected by a click, clicked again after a while: renaming starts
+    // once the double-click time has passed.
+    h.click(first);
+    wait(&mut h);
+    h.click(first);
+    assert!(h.app.tab().renaming.is_none(), "not at once");
+    wait(&mut h);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("a")), "renaming the clicked item");
+    h.app.tab_mut().renaming = None;
+    // The first click on an item that was not selected only selects it.
+    h.click(second);
+    wait(&mut h);
+    assert!(h.app.tab().renaming.is_none(), "a first click does not rename");
+    // A slow click followed by a click elsewhere: no renaming.
+    h.click(second);
+    h.click(first);
+    wait(&mut h);
+    assert!(h.app.tab().renaming.is_none(), "another click cancels it");
+    // A double click on the selected item opens it instead.
+    wait(&mut h);
+    h.move_to(first);
+    h.button(true);
+    h.button(false);
+    h.button(true);
+    h.button(false);
+    wait(&mut h);
+    let tab = h.app.panel(id).unwrap().tab();
+    assert_eq!(tab.path, dir.join("a"), "double click opens");
+    assert!(tab.renaming.is_none(), "and does not rename");
+    let _ = std::fs::remove_dir_all(&dir);
+}

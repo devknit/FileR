@@ -1135,6 +1135,9 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         return;
     }
     let is_sel = tab.selected.contains(&e.path);
+    // The only item selected before this click (a slow second click on it
+    // starts renaming, as in Explorer).
+    let only_selected = is_sel && tab.selected.len() == 1;
     if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
@@ -1154,6 +1157,7 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
     if open {
         cx.acts.push(Act::OpenEntryAt(cx.panel, i));
     }
+    slow_click_rename(ui, cx, tab, &e.path, resp.clicked() && only_selected && !double);
     if resp.secondary_clicked() {
         cx.acts.push(Act::ContextMenu(cx.panel, false));
     }
@@ -1213,6 +1217,34 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         }
     }
     let _ = ui;
+}
+
+/// A click on the item that alone was selected, in the active panel and
+/// without modifiers, starts renaming it once the double-click time has
+/// passed with no other press or key (which would make it a double click or
+/// another action). An item scrolled away meanwhile is not renamed.
+fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Path, clicked_again: bool) {
+    let now = ui.input(|i| i.time);
+    let wait = crate::platform::double_click_time();
+    if clicked_again && cx.active && cx.mods.is_none() && !cx.opts.single_click_open && tab.renaming.is_none() {
+        tab.pending_rename = Some((path.to_path_buf(), now + wait));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        return;
+    }
+    let Some((p, due)) = &tab.pending_rename else { return };
+    if p != path {
+        return;
+    }
+    let interrupted = ui.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+    let still_alone = tab.selected.len() == 1 && tab.selected.contains(path);
+    if interrupted || !still_alone || tab.renaming.is_some() || now > due + 1.0 {
+        tab.pending_rename = None;
+    } else if now >= *due {
+        tab.pending_rename = None;
+        tab.start_rename();
+    } else {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+    }
 }
 
 fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
