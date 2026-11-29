@@ -197,6 +197,8 @@ pub struct SavedTab {
     pub path: PathBuf,
     pub view: ViewMode,
     pub zoom: u32,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub locked: bool,
 }
 
 #[derive(Clone, Serialize, Deserialize, Debug)]

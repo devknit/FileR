@@ -168,6 +168,11 @@ t("job.deleted", "Deleted {count} items", "{count} 項目を削除しました")
 t("job.cancel", "Cancel", "キャンセル")
 t("job.cancelled", "Operation cancelled", "操作をキャンセルしました")
 t("job.errors", "{count} errors occurred: {first}", "{count} 件のエラーが発生しました: {first}")
+t("tab.locked", "This tab is locked. Unlock it to close it.", "このタブはロックされています。閉じるには、ロックを解除してください。")
+t("close_locked.title", "Locked tabs", "ロックしたタブ")
+t("close_locked.message", "This window has {count} locked tab(s). Move them to another window before closing?", "このウィンドウには、ロックしたタブが {count} 個あります。ほかのウィンドウへ移してから閉じますか？")
+t("close_locked.carry", "Move and Close", "移して閉じる")
+t("close_locked.discard", "Close Without Moving", "移さずに閉じる")
 t("confirm.title", "Delete", "削除の確認")
 t("confirm.trash_one", 'Move "{name}" to the Recycle Bin?', "「{name}」をごみ箱に移動しますか?")
 t("confirm.trash_many", "Move {count} items to the Recycle Bin?", "{count} 個の項目をごみ箱に移動しますか?")
@@ -327,6 +332,7 @@ t("update.failed", "Update failed: {error}", "更新に失敗しました: {erro
 t("update.restart_failed", "The update is installed, but FileR could not restart: {error}", "更新は完了しましたが、FileR を再起動できませんでした: {error}")
 t("ignored.restart", "Restart FileR to apply the ignored shell extensions.", "無視するシェル拡張は、FileR の再起動後に反映されます。")
 t("key.mouse_middle", "MouseMiddle", "中ボタン")
+t("key.double_click", "DoubleClick", "ダブルクリック")
 t("toast.menu_waiting", "Waiting for a shell extension to build the menu...", "シェル拡張がメニューを返すのを待っています…")
 
 C = {
@@ -401,6 +407,7 @@ C = {
     "tab_menu": ("Tab Menu", "タブ メニュー", "Open the menu for the selected tab.", "選択中のタブのメニューを開きます。"),
     "duplicate_tab": ("Duplicate Tab", "タブを複製", "Duplicate the current tab in the same folder.", "現在のタブを同じフォルダーで複製します。"),
     "duplicate_tab_new_window": ("Duplicate Tab To New Window", "タブを新しいウィンドウに複製", "Open the current folder in a new window.", "現在のフォルダーを新しいウィンドウで開きます。"),
+    "toggle_tab_lock": ("Lock Tab", "タブをロック", "Lock or unlock the current tab (or double-click the tab). A locked tab does not close, and opens other folders in a new tab.", "現在のタブをロック、またはロック解除します（タブのダブルクリックでも切り替えられます）。ロックしたタブは閉じず、ほかのフォルダーは新しいタブで開きます。"),
     "close_other_tabs": ("Close Other Tabs", "他のタブを閉じる", "Close every other tab in the panel.", "パネル内の他のタブをすべて閉じます。"),
     "close_left_tabs": ("Close Left Tabs", "左のタブを閉じる", "Close tabs to the left of the current one.", "現在のタブより左のタブを閉じます。"),
     "close_right_tabs": ("Close Right Tabs", "右のタブを閉じる", "Close tabs to the right of the current one.", "現在のタブより右のタブを閉じます。"),

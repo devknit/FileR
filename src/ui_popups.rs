@@ -1895,25 +1895,39 @@ impl App {
                     Some(Cmd::DuplicateTab),
                     Some(Cmd::DuplicateTabNewWindow),
                     None,
+                    Some(Cmd::ToggleTabLock),
+                    None,
                     Some(Cmd::CloseTab),
                     Some(Cmd::CloseOtherTabs),
                     Some(Cmd::CloseLeftTabs),
                     Some(Cmd::CloseRightTabs),
                     Some(Cmd::CloseAllTabs),
                 ];
-                let n = self.panel(panel).map_or(0, |p| p.tabs.len());
+                let locks: Vec<bool> = self.panel(panel).map(|p| p.tabs.iter().map(|t| t.locked).collect()).unwrap_or_default();
+                let n = locks.len();
+                let locked = locks.get(tab).copied().unwrap_or(false);
+                let any_open = |pick: &dyn Fn(usize) -> bool| locks.iter().enumerate().any(|(k, l)| !*l && pick(k));
                 let items: Vec<DItem> = cmds
                     .iter()
                     .map(|c| match c {
                         None => DItem::sep(),
                         Some(c) => {
                             let enabled = match c {
-                                Cmd::ShiftTabLeft | Cmd::CloseLeftTabs => tab > 0,
-                                Cmd::ShiftTabRight | Cmd::CloseRightTabs => tab + 1 < n,
-                                Cmd::CloseOtherTabs => n > 1,
+                                Cmd::ShiftTabLeft => tab > 0,
+                                Cmd::ShiftTabRight => tab + 1 < n,
+                                Cmd::CloseTab => !locked,
+                                Cmd::CloseLeftTabs => any_open(&|k| k < tab),
+                                Cmd::CloseRightTabs => any_open(&|k| k > tab),
+                                Cmd::CloseOtherTabs => any_open(&|k| k != tab),
+                                Cmd::CloseAllTabs => any_open(&|_| true),
                                 _ => true,
                             };
-                            DItem::cmd(*c).on(enabled)
+                            let d = DItem::cmd(*c).on(enabled);
+                            if *c == Cmd::ToggleTabLock {
+                                d.keys(&tr("key.double_click")).checkbox(locked)
+                            } else {
+                                d
+                            }
                         }
                     })
                     .collect();
@@ -2462,6 +2476,62 @@ impl App {
             },
             _ => {}
         }
+    }
+
+    /// A window with locked tabs is closing while other windows stay: move
+    /// the tabs to another window, close without them, or keep the window.
+    pub fn draw_close_prompt(&mut self, ctx: &Context) {
+        let Some(vid) = self.close_prompt else { return };
+        let p = self.pal;
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        let count: usize = ids.iter().filter_map(|id| self.panel(*id)).map(|pn| pn.tabs.iter().filter(|t| t.locked).count()).sum();
+        let msg = trf("close_locked.message", &[("count", &count)]);
+        let buttons = [tr("close_locked.carry"), tr("close_locked.discard"), tr("common.cancel")];
+        let mut chosen = None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("close_prompt"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 80.0).min(460.0));
+                        ui.label(egui::RichText::new(tr("close_locked.title")).color(p.text).size(self.font_px() * 1.15));
+                        ui.add_space(6.0);
+                        ui.label(&msg);
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            for (i, b) in buttons.iter().enumerate() {
+                                let button = if i == 0 {
+                                    egui::Button::new(egui::RichText::new(b).color(Color32::WHITE)).fill(p.accent)
+                                } else {
+                                    egui::Button::new(b.as_str())
+                                };
+                                if ui.add(button.min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                    chosen = Some(i);
+                                }
+                            }
+                        });
+                    });
+            });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            chosen = Some(0);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            chosen = Some(2);
+        }
+        let Some(i) = chosen else { return };
+        self.close_prompt = None;
+        if i < 2 {
+            self.close_request = Some((vid, i == 0));
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     /// The items of the menu's Google Drive submenu, by the state of Google

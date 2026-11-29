@@ -310,6 +310,15 @@ pub struct App {
     pub gdrive_status: Arc<Mutex<crate::gdrive_desktop::Status>>,
     /// The dialog about Google Drive for desktop, in the window it opened in.
     pub gdrive_prompt: Option<(GdrivePrompt, egui::ViewportId)>,
+    /// A window with locked tabs asked to close while other windows are
+    /// open: asks whether to carry the tabs over.
+    pub close_prompt: Option<egui::ViewportId>,
+    /// A window to close on the next frame, and whether its locked tabs go
+    /// to another window.
+    pub close_request: Option<(egui::ViewportId, bool)>,
+    /// The tab clicked last and when (egui time), to tell double clicks:
+    /// egui counts the clicks of two quick double clicks as triple ones.
+    pub tab_last_click: Option<(u64, f64)>,
 }
 
 /// What the Google Drive dialog offers.
@@ -500,6 +509,9 @@ impl App {
             update_restart: None,
             gdrive_status,
             gdrive_prompt: None,
+            close_prompt: None,
+            close_request: None,
+            tab_last_click: None,
         }
     }
 
@@ -1022,7 +1034,7 @@ impl App {
         self.apps_key_down = apps;
 
         // Keys go to an open dialog (Enter, Escape), not to the listing.
-        if self.popup.is_some() || self.confirm.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() {
+        if self.popup.is_some() || self.confirm.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some() {
             return;
         }
 
@@ -1466,7 +1478,12 @@ impl App {
             }
             Cmd::ClosePanel => {
                 let id = self.active_panel;
-                self.close_panel(id);
+                if self.panel_locked(id) {
+                    self.close_tabs(id, |_| true);
+                    self.toast(tr("tab.locked"), false);
+                } else {
+                    self.close_panel(id);
+                }
             }
             Cmd::NextTab | Cmd::PrevTab => {
                 let p = self.active_mut();
@@ -1499,29 +1516,17 @@ impl App {
                 platform::spawn_new_window(&path);
             }
             Cmd::CloseOtherTabs | Cmd::CloseLeftTabs | Cmd::CloseRightTabs | Cmd::CloseAllTabs => {
-                let p = self.active_mut();
-                let i = p.active;
+                let (id, i) = (self.active_panel, self.active().active);
                 match cmd {
-                    Cmd::CloseOtherTabs => {
-                        let keep = p.tabs.remove(i);
-                        p.tabs = vec![keep];
-                        p.active = 0;
-                    }
-                    Cmd::CloseLeftTabs => {
-                        p.tabs.drain(..i);
-                        p.active = 0;
-                    }
-                    Cmd::CloseRightTabs => {
-                        p.tabs.truncate(i + 1);
-                    }
-                    _ => {
-                        let id = p.id;
-                        let n = p.tabs.len();
-                        for _ in 0..n {
-                            self.close_tab(id, 0);
-                        }
-                    }
+                    Cmd::CloseOtherTabs => self.close_tabs(id, |k| k != i),
+                    Cmd::CloseLeftTabs => self.close_tabs(id, |k| k < i),
+                    Cmd::CloseRightTabs => self.close_tabs(id, |k| k > i),
+                    _ => self.close_tabs(id, |_| true),
                 }
+            }
+            Cmd::ToggleTabLock => {
+                let t = self.tab_mut();
+                t.locked = !t.locked;
             }
             Cmd::SelectTab(n) => {
                 let p = self.active_mut();
@@ -1667,6 +1672,10 @@ impl App {
         if i >= p.tabs.len() {
             return;
         }
+        if p.tabs[i].locked {
+            self.toast(tr("tab.locked"), false);
+            return;
+        }
         if p.tabs.len() == 1 {
             if only_panel {
                 let home = dirs::home_dir().unwrap_or_default();
@@ -1680,6 +1689,52 @@ impl App {
         p.tabs.remove(i);
         if p.active >= p.tabs.len() || p.active > i {
             p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
+        }
+    }
+
+    /// Closes the tabs of a panel that `pick` chooses (by place), leaving the
+    /// locked ones. The active tab stays active while it is left.
+    pub fn close_tabs(&mut self, panel: u64, pick: impl Fn(usize) -> bool) {
+        let Some(p) = self.panel_mut(panel) else { return };
+        let keep: Vec<bool> = p.tabs.iter().enumerate().map(|(i, t)| t.locked || !pick(i)).collect();
+        if !keep.contains(&true) {
+            // Every tab goes: as closing them one by one (the panel closes,
+            // or the last one shows the home folder).
+            for _ in 0..keep.len() {
+                self.close_tab(panel, 0);
+            }
+            return;
+        }
+        let before = keep[..p.active.min(keep.len())].iter().filter(|k| **k).count();
+        let mut it = keep.iter();
+        p.tabs.retain(|_| *it.next().unwrap());
+        p.active = before.min(p.tabs.len() - 1);
+    }
+
+    /// Locked tabs a panel holds.
+    pub fn panel_locked(&self, panel: u64) -> bool {
+        self.panel(panel).is_some_and(|p| p.tabs.iter().any(|t| t.locked))
+    }
+
+    /// Opens, next to each locked tab, a new tab making the moves asked of
+    /// it.
+    pub fn open_redirects(&mut self) {
+        for p in &mut self.panels {
+            let mut i = 0;
+            while i < p.tabs.len() {
+                if p.tabs[i].redirect.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let navs = std::mem::take(&mut p.tabs[i].redirect);
+                let mut t = p.tabs[i].duplicate();
+                for n in navs {
+                    t.apply_nav(n);
+                }
+                p.tabs.insert(i + 1, t);
+                p.active = i + 1;
+                i += 2;
+            }
         }
     }
 
@@ -2273,6 +2328,9 @@ impl App {
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
         self.activate(0);
+        if let Some((vid, carry)) = self.close_request.take() {
+            self.close_window(ctx, vid, carry);
+        }
         self.apply_appearance();
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(1000));
@@ -2357,8 +2415,17 @@ impl App {
         self.confirm_vid = self.confirm.as_ref().map(|_| self.confirm_vid.unwrap_or(vid));
         self.toast_vid = self.toast.as_ref().map(|_| self.toast_vid.unwrap_or(vid));
 
+        self.open_redirects();
+        if self.close_prompt == Some(vid) {
+            self.draw_close_prompt(ctx);
+        }
+
         if ctx.input(|i| i.viewport().close_requested()) {
-            if self.cur != 0 {
+            if self.wins.len() > 1 && self.window_locked() {
+                // Its locked tabs would be lost: ask first.
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.close_prompt = Some(vid);
+            } else if self.cur != 0 {
                 let cur = self.cur;
                 self.wins[cur].closing = true;
             } else if self.wins.len() > 1 {
@@ -2430,6 +2497,7 @@ fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node {
                     let mut tab = Tab::new(ctx, t.path.clone(), t.view);
                     tab.view = t.view;
                     tab.zoom = t.zoom;
+                    tab.locked = t.locked;
                     tab
                 })
                 .collect();
@@ -2464,7 +2532,7 @@ fn save_node(node: &Node, panels: &[Panel]) -> SavedNode {
                     .map(|p| {
                         p.tabs
                             .iter()
-                            .map(|t| SavedTab { path: t.path.clone(), view: t.view, zoom: t.zoom })
+                            .map(|t| SavedTab { path: t.path.clone(), view: t.view, zoom: t.zoom, locked: t.locked })
                             .collect()
                     })
                     .unwrap_or_default(),

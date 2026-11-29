@@ -196,6 +196,15 @@ impl Drop for Walk {
     }
 }
 
+/// A move asked of a locked tab: it is made in a new tab instead.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Nav {
+    To(PathBuf),
+    Back,
+    Forward,
+    Up,
+}
+
 pub struct ListOptions {
     pub show_hidden: bool,
     pub show_system: bool,
@@ -263,6 +272,10 @@ pub struct Tab {
     /// A slow second click on the selected item: renaming it starts at this
     /// time (egui time) unless something else happens first.
     pub pending_rename: Option<(PathBuf, f64)>,
+    /// Locked: the tab neither closes nor leaves its folder.
+    pub locked: bool,
+    /// Moves asked of the tab while locked, to make in a new tab.
+    pub redirect: Vec<Nav>,
 }
 
 /// A rubber-band selection: where it started (in the listing's content
@@ -318,6 +331,8 @@ impl Tab {
             band_pending: None,
             last_click: None,
             pending_rename: None,
+            locked: false,
+            redirect: Vec::new(),
             columns: crate::columns::FACTORY.to_vec(),
             col_widths: crate::columns::FACTORY_WIDTHS,
             remembered: None,
@@ -459,9 +474,31 @@ impl Tab {
         }
     }
 
+    /// A locked tab keeps its folder: the move is left for a new tab.
+    fn held(&mut self, nav: Nav) -> bool {
+        if self.locked {
+            self.redirect.push(nav);
+            self.ctx.request_repaint();
+        }
+        self.locked
+    }
+
+    /// Makes a move (one a locked tab left for a new tab).
+    pub fn apply_nav(&mut self, nav: Nav) {
+        match nav {
+            Nav::To(p) => self.navigate(p),
+            Nav::Back => self.go_back(),
+            Nav::Forward => self.go_forward(),
+            Nav::Up => self.go_up(),
+        }
+    }
+
     pub fn navigate(&mut self, path: PathBuf) {
         if path == self.path {
             self.refresh();
+            return;
+        }
+        if self.held(Nav::To(path.clone())) {
             return;
         }
         let old = std::mem::replace(&mut self.path, path.clone());
@@ -472,6 +509,9 @@ impl Tab {
     }
 
     pub fn go_back(&mut self) {
+        if self.back.is_empty() || self.held(Nav::Back) {
+            return;
+        }
         if let Some(p) = self.back.pop() {
             let old = std::mem::replace(&mut self.path, p.clone());
             self.forward.push(old.clone());
@@ -481,6 +521,9 @@ impl Tab {
     }
 
     pub fn go_forward(&mut self) {
+        if self.forward.is_empty() || self.held(Nav::Forward) {
+            return;
+        }
         if let Some(p) = self.forward.pop() {
             let old = std::mem::replace(&mut self.path, p.clone());
             self.back.push(old.clone());
@@ -490,7 +533,7 @@ impl Tab {
     }
 
     pub fn go_up(&mut self) {
-        let parent = if fsutil::is_this_pc(&self.path) {
+        let parent = if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
             return;
         } else {
             fsutil::parent_dir(&self.path)
@@ -1140,6 +1183,34 @@ mod tests {
         assert_eq!(t.path, base.join("a"));
         t.go_forward();
         assert_eq!(t.path, base);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn locked_tab_keeps_its_folder() {
+        let base = std::env::temp_dir().join(format!("filer_lock_{}", std::process::id()));
+        let a = base.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let ctx = egui::Context::default();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        t.navigate(a.clone());
+        t.locked = true;
+        t.go_back();
+        t.go_up();
+        t.go_forward();
+        t.navigate(base.clone());
+        // Refreshing the folder itself is no move.
+        t.navigate(a.clone());
+        assert_eq!(t.path, a);
+        assert_eq!(t.back, vec![base.clone()]);
+        assert_eq!(t.redirect, vec![Nav::Back, Nav::Up, Nav::To(base.clone())]);
+        // A copy is not locked, and makes the moves.
+        let mut d = t.duplicate();
+        assert!(!d.locked);
+        for n in std::mem::take(&mut t.redirect) {
+            d.apply_nav(n);
+        }
+        assert_eq!(d.path, base);
         std::fs::remove_dir_all(&base).unwrap();
     }
 }
