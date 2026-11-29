@@ -205,13 +205,14 @@ enum Opt {
     NewTab,
     Startup,
     ConfirmDelete,
+    CheckUpdates,
     IgnoredExtensions,
     LocaleFolder,
     ThemeFolder,
 }
 
-/// In File Pilot's order; Language and the last three are FileR's own.
-const OPTS: [Opt; 31] = [
+/// In File Pilot's order; Language, Check Updates and the last three are FileR's own.
+const OPTS: [Opt; 32] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -240,6 +241,7 @@ const OPTS: [Opt; 31] = [
     Opt::Startup,
     Opt::NewTab,
     Opt::ConfirmDelete,
+    Opt::CheckUpdates,
     Opt::IgnoredExtensions,
     Opt::LocaleFolder,
     Opt::ThemeFolder,
@@ -297,6 +299,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::NewTab => "opt.new_tab",
         Opt::Startup => "opt.startup",
         Opt::ConfirmDelete => "opt.confirm_delete",
+        Opt::CheckUpdates => "opt.check_updates",
         Opt::IgnoredExtensions => "opt.ignored_extensions",
         Opt::LocaleFolder => "opt.locale_folder",
         Opt::ThemeFolder => "opt.theme_folder",
@@ -729,6 +732,7 @@ impl App {
                 Startup::ThisPc => "place.this_pc",
             })),
             Opt::ConfirmDelete => onoff(o_.confirm_delete),
+            Opt::CheckUpdates => onoff(o_.check_updates),
             Opt::IgnoredExtensions => RowRight::Choice(match o_.ignored_shell_extensions.len() {
                 0 => tr("ignored.none"),
                 n => trf("ignored.count", &[("count", &n)]),
@@ -811,6 +815,7 @@ impl App {
                 o_.startup = all[((i + d).rem_euclid(3)) as usize];
             }
             Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
+            Opt::CheckUpdates => o_.check_updates = !o_.check_updates,
             Opt::IgnoredExtensions => {}
             Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
             Opt::ThemeFolder => {
@@ -926,6 +931,7 @@ impl App {
             Opt::NewTab => o_.new_tab_show == d.new_tab_show,
             Opt::Startup => o_.startup == d.startup,
             Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
+            Opt::CheckUpdates => o_.check_updates == d.check_updates,
             Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty(),
             Opt::LocaleFolder | Opt::ThemeFolder => true,
         }
@@ -969,6 +975,7 @@ impl App {
             Opt::NewTab => o_.new_tab_show = d.new_tab_show,
             Opt::Startup => o_.startup = d.startup,
             Opt::ConfirmDelete => o_.confirm_delete = d.confirm_delete,
+            Opt::CheckUpdates => o_.check_updates = d.check_updates,
             Opt::IgnoredExtensions => {
                 if !o_.ignored_shell_extensions.is_empty() {
                     o_.ignored_shell_extensions.clear();
@@ -1728,6 +1735,7 @@ impl App {
                     DItem::cmd(Cmd::Options).g(glyph::SETTINGS),
                     DItem::sep(),
                     DItem::cmd(Cmd::OpenConfigFolder).g(glyph::FOLDER),
+                    DItem::cmd(Cmd::CheckUpdates).g(glyph::DOWNLOAD),
                     DItem::sep(),
                     DItem::new(format!("FILER v{}", env!("CARGO_PKG_VERSION"))).on(false),
                 ];
@@ -1739,6 +1747,7 @@ impl App {
                             1 => Cmd::Commands,
                             2 => Cmd::Options,
                             4 => Cmd::OpenConfigFolder,
+                            5 => Cmd::CheckUpdates,
                             _ => return None,
                         };
                         self.exec(cmd);
@@ -2290,6 +2299,57 @@ impl App {
                 }
             } else if ok {
                 self.start_job(if c.permanent { OpKind::Delete } else { OpKind::Trash }, c.paths, None);
+            }
+        }
+    }
+
+    /// Offers a newer release: update and restart, or later.
+    pub fn draw_update(&mut self, ctx: &Context) {
+        let Some(rel) = &self.update_offer else { return };
+        let p = self.pal;
+        let msg = trf("update.offer", &[("version", &rel.version), ("current", &crate::update::current())]);
+        let page = rel.page.clone();
+        let mut result = None;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("update_offer"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 80.0).min(460.0));
+                        ui.label(egui::RichText::new(tr("update.title")).strong().size(self.font_px() * 1.15));
+                        ui.add_space(6.0);
+                        ui.label(&msg);
+                        if ui.link(tr("update.notes")).clicked() {
+                            crate::update::open_page(&page);
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new(tr("update.now")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                result = Some(true);
+                            }
+                            if ui.add(egui::Button::new(tr("update.later")).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                result = Some(false);
+                            }
+                        });
+                    });
+            });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            result = Some(true);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(false);
+        }
+        if let Some(ok) = result {
+            let rel = self.update_offer.take().unwrap();
+            if ok {
+                self.start_update(rel);
             }
         }
     }

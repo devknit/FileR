@@ -293,11 +293,23 @@ pub struct App {
     popup_vid: Option<egui::ViewportId>,
     confirm_vid: Option<egui::ViewportId>,
     toast_vid: Option<egui::ViewportId>,
+    /// The update check or download running in the background.
+    update_rx: Option<std::sync::mpsc::Receiver<crate::update::Msg>>,
+    /// The running check was asked for (its outcome is always told).
+    update_manual: bool,
+    /// A newer release offered in a dialog.
+    pub update_offer: Option<crate::update::Release>,
+    /// The new executable is in place: FileR restarts once no job runs.
+    update_restart: Option<PathBuf>,
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>) -> Self {
-        Self::with_context(cc.egui_ctx.clone(), window_handle(cc), opts, state, start)
+        let mut app = Self::with_context(cc.egui_ctx.clone(), window_handle(cc), opts, state, start);
+        if app.opts.check_updates {
+            app.check_for_update(false);
+        }
+        app
     }
 
     /// Builds the app on any egui context (used by tests to drive the UI).
@@ -458,6 +470,10 @@ impl App {
             popup_vid: None,
             confirm_vid: None,
             toast_vid: None,
+            update_rx: None,
+            update_manual: false,
+            update_offer: None,
+            update_restart: None,
         }
     }
 
@@ -578,6 +594,7 @@ impl App {
         self.stats.poll();
         self.poll_menus();
         self.poll_jobs();
+        self.poll_update();
         if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(6)) {
             self.toast = None;
         }
@@ -638,6 +655,86 @@ impl App {
             }
         }
         self.stats.clear();
+    }
+
+    /// Looks for a newer release in the background. A check asked for tells
+    /// its outcome; the one at startup speaks only of a newer release.
+    pub fn check_for_update(&mut self, manual: bool) {
+        if self.update_rx.is_some() || self.update_restart.is_some() {
+            if manual {
+                self.toast(tr("update.busy"), false);
+            }
+            return;
+        }
+        self.update_manual = manual;
+        self.update_rx = Some(self.in_background(|| crate::update::Msg::Checked(crate::update::check())));
+        if manual {
+            self.toast(tr("update.checking"), false);
+        }
+    }
+
+    /// Downloads the offered release and puts it in place.
+    pub fn start_update(&mut self, rel: crate::update::Release) {
+        if self.update_rx.is_some() {
+            return;
+        }
+        self.toast(trf("update.downloading", &[("version", &rel.version)]), false);
+        self.update_rx = Some(self.in_background(move || crate::update::Msg::Installed(crate::update::install(&rel))));
+    }
+
+    fn in_background(&self, work: impl FnOnce() -> crate::update::Msg + Send + 'static) -> std::sync::mpsc::Receiver<crate::update::Msg> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = self.ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+            ctx.request_repaint();
+        });
+        rx
+    }
+
+    fn poll_update(&mut self) {
+        use crate::update::{Checked, Error, Msg};
+        if self.update_restart.is_some() && self.jobs.is_empty() {
+            let exe = self.update_restart.take().unwrap();
+            self.save_all();
+            match std::process::Command::new(&exe).spawn() {
+                Ok(_) => std::process::exit(0),
+                Err(e) => self.toast(trf("update.restart_failed", &[("error", &e)]), true),
+            }
+        }
+        let Some(rx) = &self.update_rx else { return };
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(std::sync::mpsc::TryRecvError::Empty) => return,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => Msg::Checked(Err(Error::Failed(String::new()))),
+        };
+        self.update_rx = None;
+        let manual = self.update_manual;
+        let error = |e: Error| match e {
+            Error::NoAccess => tr("update.no_access"),
+            Error::NoAsset => tr("update.no_asset"),
+            Error::Mismatch => tr("update.mismatch"),
+            Error::ReadOnly(_) => tr("update.read_only"),
+            Error::Failed(s) => trf("update.failed", &[("error", &s)]),
+        };
+        match msg {
+            Msg::Checked(Ok(Checked::Newer(rel))) => self.update_offer = Some(rel),
+            Msg::Checked(Ok(Checked::Latest)) if manual => self.toast(trf("update.latest", &[("version", &crate::update::current())]), false),
+            Msg::Checked(Ok(Checked::NoRelease)) if manual => self.toast(tr("update.no_release"), false),
+            Msg::Checked(Err(e)) if manual => self.toast(error(e), true),
+            Msg::Checked(_) => {}
+            Msg::Installed(Ok(exe)) => {
+                if !self.jobs.is_empty() {
+                    self.toast(tr("update.after_jobs"), false);
+                }
+                self.update_restart = Some(exe);
+            }
+            Msg::Installed(Err(Error::ReadOnly(page))) => {
+                crate::update::open_page(&page);
+                self.toast(tr("update.read_only"), true);
+            }
+            Msg::Installed(Err(e)) => self.toast(error(e), true),
+        }
     }
 
     fn apply_appearance(&mut self) {
@@ -1377,6 +1474,7 @@ impl App {
                     platform::open_in_explorer(&d);
                 }
             }
+            Cmd::CheckUpdates => self.check_for_update(true),
             Cmd::ResetFontSize => self.opts.font_size = 9.0,
             Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(20.0),
             Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(7.0),
@@ -2155,6 +2253,9 @@ impl App {
         }
         if self.confirm_vid.is_none_or(|v| v == vid) {
             self.draw_confirm(ctx);
+        }
+        if self.cur == 0 && self.popup.is_none() && self.confirm.is_none() {
+            self.draw_update(ctx);
         }
         if self.toast_vid.is_none_or(|v| v == vid) {
             self.draw_toast(ctx);

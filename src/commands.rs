@@ -166,6 +166,7 @@ pub enum Cmd {
     ToggleFullscreen,
     ToggleQuickAccess,
     OpenConfigFolder,
+    CheckUpdates,
     // Options
     ResetFontSize,
     FontSizeUp,
@@ -285,6 +286,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::ToggleFullscreen, "toggle_fullscreen", Misc, ["F11"]),
     c!(Cmd::ToggleQuickAccess, "toggle_quick_access", Misc, ["Ctrl+B"]),
     c!(Cmd::OpenConfigFolder, "open_config_folder", Misc, []),
+    c!(Cmd::CheckUpdates, "check_updates", Misc, []),
     c!(Cmd::ResetFontSize, "reset_font_size", Options, ["Ctrl+0"]),
     c!(Cmd::FontSizeUp, "font_size_up", Options, ["Ctrl+Plus"]),
     c!(Cmd::FontSizeDown, "font_size_down", Options, ["Ctrl+Minus"]),

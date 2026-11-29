@@ -77,6 +77,7 @@ mod theme;
 mod ui_chrome;
 mod ui_panel;
 mod ui_popups;
+mod update;
 mod views;
 mod widgets;
 mod wins;
@@ -119,6 +120,7 @@ pub fn app_icon() -> std::sync::Arc<egui::IconData> {
 
 fn main() -> eframe::Result {
     platform::init_process();
+    update::remove_leftovers();
 
     let opts = settings::Options::load();
     shell_block::configure(&opts.ignored_shell_extensions);

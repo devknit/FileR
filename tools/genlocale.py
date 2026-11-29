@@ -222,6 +222,7 @@ opts = {
     "new_tab": ("New Tab Show", "新しいタブの場所", "Location to open in a new tab.", "新しいタブで開く場所。"),
     "startup": ("Load On Startup", "起動時に開く場所", "Previous session or a location to load on startup.", "起動時に前回のセッションを復元するか、指定の場所を開きます。"),
     "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
+    "check_updates": ("Check For Updates At Startup", "起動時に更新を確認", "Look for a newer release on GitHub when FileR starts.", "FileR の起動時に、GitHub で新しいリリースがあるか確認します。"),
     "ignored_extensions": ("Ignored Shell Extensions", "無視するシェル拡張", "Shell extensions (DLL names) never loaded into FileR, for ones that hang or crash. Takes effect after a restart.", "FileR に読み込ませないシェル拡張 (DLL 名)。止まる・落ちる拡張を外すときに使います。再起動後に反映されます。"),
     "locale_folder": ("Language Files Folder", "言語ファイルのフォルダー", "Open the folder where additional <language-code>.json files can be placed.", "追加の言語ファイル (<言語コード>.json) を置くフォルダーを開きます。"),
     "theme_folder": ("Color Scheme Files Folder", "配色ファイルのフォルダー", "Open the folder for additional <id>.json color schemes (sepia.json is an example).", "追加の配色ファイル (<ID>.json) のフォルダーを開きます。sepia.json が見本です。"),
@@ -283,6 +284,23 @@ t("ignored.remove_hint", "Select to stop ignoring it.", "選ぶと一覧から�
 t("ignored.count", "{count}", "{count} 件")
 t("ignored.none", "None", "なし")
 t("ignored.status", "{count} COM classes kept out now. Changes apply after a restart.", "現在 {count} 個の COM クラスを読み込ませていません。変更は再起動後に反映されます。")
+t("update.title", "Update Available", "更新があります")
+t("update.offer", "FileR {version} is available (you have {current}). Update and restart FileR now?", "FileR {version} が公開されています（現在は {current}）。今すぐ更新して再起動しますか？")
+t("update.notes", "View release notes", "リリースノートを見る")
+t("update.now", "Update and Restart", "更新して再起動")
+t("update.later", "Later", "後で")
+t("update.checking", "Checking for updates...", "更新を確認しています...")
+t("update.busy", "An update check or download is already running.", "更新の確認またはダウンロードを実行中です。")
+t("update.latest", "FileR {version} is the latest version.", "FileR {version} は最新版です。")
+t("update.no_release", "No release has been published yet.", "公開されたリリースはまだありません。")
+t("update.downloading", "Downloading FileR {version}...", "FileR {version} をダウンロードしています...")
+t("update.after_jobs", "The update is ready. FileR restarts when the running operations finish.", "更新の準備ができました。実行中の操作が終わると FileR を再起動します。")
+t("update.no_access", "Could not read the releases. While the repository is private, sign in with the GitHub CLI (gh auth login).", "リリースを読み取れませんでした。リポジトリが非公開の間は、GitHub CLI でサインインしてください (gh auth login)。")
+t("update.no_asset", "The release has no FileR.exe or checksum file.", "リリースに FileR.exe またはチェックサムのファイルがありません。")
+t("update.mismatch", "The download did not match its checksum and was discarded.", "ダウンロードしたファイルがチェックサムと一致しないため、破棄しました。")
+t("update.read_only", "FileR's folder cannot be written. Download the new version from the release page.", "FileR のフォルダーに書き込めません。リリースのページから新しい版をダウンロードしてください。")
+t("update.failed", "Update failed: {error}", "更新に失敗しました: {error}")
+t("update.restart_failed", "The update is installed, but FileR could not restart: {error}", "更新は完了しましたが、FileR を再起動できませんでした: {error}")
 t("ignored.restart", "Restart FileR to apply the ignored shell extensions.", "無視するシェル拡張は、FileR の再起動後に反映されます。")
 t("key.mouse_middle", "MouseMiddle", "中ボタン")
 t("toast.menu_waiting", "Waiting for a shell extension to build the menu...", "シェル拡張がメニューを返すのを待っています…")
@@ -374,6 +392,7 @@ C = {
     "toggle_fullscreen": ("Toggle Fullscreen", "全画面表示の切り替え", "Toggle fullscreen mode.", "全画面表示を切り替えます。"),
     "toggle_quick_access": ("Toggle Quick Access", "クイック アクセスの切り替え", "Toggle the Quick Access sidebar.", "クイック アクセスのサイドバーを開閉します。"),
     "open_config_folder": ("Open Config Folder", "設定フォルダーを開く", "Open the folder with options and language files.", "設定と言語ファイルのフォルダーを開きます。"),
+    "check_updates": ("Check For Updates", "更新を確認", "Look for a newer release on GitHub and install it.", "GitHub で新しいリリースを確認し、あれば更新します。"),
     "reset_font_size": ("Reset Font Size", "フォント サイズをリセット", "Reset the main font size and restore the original UI scale.", "フォント サイズを既定に戻します。"),
     "font_size_up": ("Increase Font Size", "フォントを大きく", "Increase the main font size.", "フォント サイズを大きくします。"),
     "font_size_down": ("Decrease Font Size", "フォントを小さく", "Decrease the main font size.", "フォント サイズを小さくします。"),

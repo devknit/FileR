@@ -145,6 +145,8 @@ pub struct Options {
     pub new_tab_show: NewTabShow,
     pub startup: Startup,
     pub confirm_delete: bool,
+    /// Look for a newer release on GitHub at startup.
+    pub check_updates: bool,
     /// The listings scroll on past the last item, up to half a view of
     /// empty space (File Pilot's Overscroll).
     pub overscroll: bool,
@@ -182,6 +184,7 @@ impl Default for Options {
             new_tab_show: NewTabShow::Current,
             startup: Startup::LastSession,
             confirm_delete: true,
+            check_updates: true,
             overscroll: true,
             reverse_scroll: false,
             ignored_shell_extensions: Vec::new(),
