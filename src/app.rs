@@ -257,6 +257,9 @@ pub struct App {
     instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Request>>,
     /// The window last in the foreground: the one a request goes to.
     pub last_focused: egui::ViewportId,
+    /// "Open in FileR" in Explorer's menus as last registered (and the
+    /// language of its title); None until checked at start.
+    explorer_menu_applied: Option<(bool, String)>,
     /// The window being drawn.
     drawing: Option<egui::ViewportId>,
     /// Restored windows to stack as they were at exit (front first), once
@@ -531,6 +534,7 @@ impl App {
             inject_release: false,
             instance_rx: None,
             last_focused: egui::ViewportId::ROOT,
+            explorer_menu_applied: None,
             drawing: None,
             restack: None,
             handoff_pending: false,
@@ -852,6 +856,22 @@ impl App {
             ctx.request_repaint();
         });
         rx
+    }
+
+    /// Registers "Open in FileR" in Explorer's menus, or removes it, as
+    /// the option says (at start too: the executable may have moved).
+    fn apply_explorer_menu(&mut self) {
+        let want = (self.opts.explorer_menu, i18n::current());
+        if self.explorer_menu_applied.as_ref() == Some(&want) {
+            return;
+        }
+        let first = self.explorer_menu_applied.is_none();
+        self.explorer_menu_applied = Some(want.clone());
+        if let Err(e) = crate::explorer_menu::apply(want.0, &tr("explorer_menu.label")) {
+            self.toast(trf("explorer_menu.failed", &[("error", &e)]), true);
+        } else if !first {
+            self.toast(tr(if want.0 { "explorer_menu.added" } else { "explorer_menu.removed" }), false);
+        }
     }
 
     /// Where a new window starts (the option).
@@ -2473,6 +2493,7 @@ impl App {
         self.apply_appearance();
         self.poll();
         self.take_instance_requests();
+        self.apply_explorer_menu();
         ctx.request_repaint_after(Duration::from_millis(1000));
         self.tab_drag_tick(ctx);
         self.file_cross_tick(ctx);

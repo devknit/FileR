@@ -9,6 +9,7 @@ mod gdrive_desktop;
 mod fsutil;
 mod i18n;
 mod icons;
+mod explorer_menu;
 mod inspector;
 mod instance;
 mod layout;
