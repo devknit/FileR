@@ -313,7 +313,7 @@ impl App {
     }
 
     /// Builds the app on any egui context (used by tests to drive the UI).
-    pub fn with_context(ctx: Context, hwnd: isize, opts: Options, mut state: State, start: Option<PathBuf>) -> Self {
+    pub fn with_context(ctx: Context, hwnd: isize, opts: Options, state: State, start: Option<PathBuf>) -> Self {
         crate::shell::com_init();
         let lang = i18n::current();
         theme::install_fonts(&ctx, &lang);
@@ -321,9 +321,9 @@ impl App {
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 
         let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("C:\\"));
-        let more_windows = if start.is_none() && opts.startup == Startup::LastSession { std::mem::take(&mut state.windows) } else { Vec::new() };
+        let more_windows = if start.is_none() && opts.startup == Startup::LastSession { state.windows.clone() } else { Vec::new() };
         let mut panels = Vec::new();
-        let root = match (&start, opts.startup, state.session.take()) {
+        let root = match (&start, opts.startup, state.session.clone()) {
             (None, Startup::LastSession, Some(saved)) => restore(&ctx, &saved, &mut panels),
             _ => {
                 let path = match (start, opts.startup) {
