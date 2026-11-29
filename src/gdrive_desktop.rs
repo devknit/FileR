@@ -13,27 +13,38 @@ pub const NO_DRIVE: &str = "<google-drive>";
 pub const WINGET_ID: &str = "Google.GoogleDrive";
 pub const DOWNLOAD_PAGE: &str = "https://www.google.com/drive/download/";
 const EXE: &str = "GoogleDriveFS.exe";
-/// The volume label of the app's drive.
-const LABEL: &str = "Google Drive";
+/// A hidden folder the app keeps at the top of each of its drives (one per
+/// account). The volume label cannot tell them: with several accounts it is
+/// "<account> - Google Drive", cut at 32 characters.
+const MARKER: &str = ".shortcut-targets-by-id";
 
-/// Whether the app is installed (its executable) and running.
+/// Whether the app is installed (its executable) and running, and its
+/// drives (roots).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Status {
     pub exe: Option<PathBuf>,
     pub running: bool,
+    pub drives: Vec<PathBuf>,
 }
 
-/// Looks at the installation and the processes (a directory listing and a
-/// process snapshot: run off the UI thread).
-pub fn status() -> Status {
+/// Looks at the installation, the processes and the drives (a directory
+/// listing, a process snapshot and a folder looked up per local drive: run
+/// off the UI thread).
+pub fn status(drives: &[DriveInfo]) -> Status {
     let exe = find_exe(&program_files());
     let running = exe.is_some() && process_running(EXE);
-    Status { exe, running }
+    let drives = if running { drives_of(drives) } else { Vec::new() };
+    Status { exe, running, drives }
 }
 
-/// The app's drive among the drives (by its volume label).
-pub fn drive_of(drives: &[DriveInfo]) -> Option<&DriveInfo> {
-    drives.iter().find(|d| d.label.eq_ignore_ascii_case(LABEL))
+/// The app's drives among the drives: local ones with its folder at the
+/// top (only a name looked up: nothing is downloaded).
+fn drives_of(drives: &[DriveInfo]) -> Vec<PathBuf> {
+    drives
+        .iter()
+        .filter(|d| d.kind == crate::platform::DriveKind::Fixed && d.root.join(MARKER).is_dir())
+        .map(|d| d.root.clone())
+        .collect()
 }
 
 pub fn is_no_drive(path: &Path) -> bool {
@@ -155,9 +166,22 @@ mod tests {
         assert_eq!(parse_version("12"), None);
         assert!(is_no_drive(Path::new(NO_DRIVE)));
         assert!(!is_no_drive(Path::new("G:\\")));
-        let drive = |letter: char, label: &str| DriveInfo { root: PathBuf::from(format!("{letter}:\\")), letter, label: label.into(), kind: crate::platform::DriveKind::Fixed, total: 0, free: 0 };
-        let drives = [drive('D', "Data"), drive('G', "Google Drive")];
-        assert_eq!(drive_of(&drives).map(|d| d.letter), Some('G'));
-        assert!(drive_of(&drives[..1]).is_none());
+    }
+
+    #[test]
+    fn drives_are_told_by_the_apps_folder_not_their_label() {
+        let root = std::env::temp_dir().join(format!("filer-gdd-drives-{}", std::process::id()));
+        let (a, b, c) = (root.join("a"), root.join("b"), root.join("c"));
+        std::fs::create_dir_all(a.join(MARKER)).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(c.join(MARKER)).unwrap();
+        let drive = |r: &PathBuf, label: &str, kind| DriveInfo { root: r.clone(), letter: 'X', label: label.into(), kind, total: 0, free: 0 };
+        let drives = [
+            drive(&a, "someone@example.com - Google...", crate::platform::DriveKind::Fixed),
+            drive(&b, "Google Drive", crate::platform::DriveKind::Fixed),
+            drive(&c, "share", crate::platform::DriveKind::Network),
+        ];
+        assert_eq!(drives_of(&drives), vec![a.clone()], "the folder, on a local drive, tells it");
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

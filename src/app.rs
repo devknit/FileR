@@ -409,8 +409,8 @@ impl App {
             let ctx = ctx.clone();
             std::thread::spawn(move || loop {
                 let list = platform::list_drives();
+                *gdrive_status.lock().unwrap() = crate::gdrive_desktop::status(&list);
                 *drives.lock().unwrap() = list;
-                *gdrive_status.lock().unwrap() = crate::gdrive_desktop::status();
                 ctx.request_repaint();
                 std::thread::sleep(Duration::from_secs(5));
             });
@@ -748,7 +748,8 @@ impl App {
     /// up to five seconds old: just after the app quits it can still look
     /// running).
     fn gdrive_status_now(&mut self) -> crate::gdrive_desktop::Status {
-        let status = crate::gdrive_desktop::status();
+        let drives = self.drives.lock().unwrap().clone();
+        let status = crate::gdrive_desktop::status(&drives);
         *self.gdrive_status.lock().unwrap() = status.clone();
         status
     }

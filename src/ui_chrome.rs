@@ -625,7 +625,7 @@ impl App {
             // Without the drive of Google Drive for desktop (which is listed
             // above once the app runs): an item that offers to install or
             // start the app.
-            if crate::gdrive_desktop::drive_of(&self.drives.lock().unwrap()).is_none() {
+            if self.gdrive_status.lock().unwrap().drives.is_empty() {
                 let exe = self.gdrive_status.lock().unwrap().exe.clone();
                 let icon = exe.map_or_else(|| crate::shell::NETWORK.to_string(), |e| e.to_string_lossy().into_owned());
                 all.push(SideEntry {
