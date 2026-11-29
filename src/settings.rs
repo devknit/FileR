@@ -151,6 +151,8 @@ pub struct Options {
     pub char_key_action: CharKeyAction,
     pub new_tab_show: NewTabShow,
     pub new_window_show: NewWindowShow,
+    /// "Open in FileR" in the menus of Explorer and the desktop.
+    pub explorer_menu: bool,
     pub startup: Startup,
     pub confirm_delete: bool,
     /// Look for a newer release on GitHub at startup.
@@ -191,6 +193,7 @@ impl Default for Options {
             char_key_action: CharKeyAction::TypeInFilter,
             new_tab_show: NewTabShow::Current,
             new_window_show: NewWindowShow::ThisPc,
+            explorer_menu: false,
             startup: Startup::LastSession,
             confirm_delete: true,
             check_updates: true,

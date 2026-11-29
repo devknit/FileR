@@ -20,6 +20,10 @@ t("type.ext_file", "{ext} File", "{ext} ファイル")
 t("type.drive", "Drive", "ドライブ")
 t("place.this_pc", "This PC", "PC")
 t("taskbar.new_window", "New Window", "新しいウィンドウ")
+t("explorer_menu.label", "Open in FileR", "FileR で開く")
+t("explorer_menu.added", "Added Open in FileR to the Explorer menu.", "エクスプローラーのメニューに「FileR で開く」を追加しました。")
+t("explorer_menu.removed", "Removed Open in FileR from the Explorer menu.", "エクスプローラーのメニューから「FileR で開く」を削除しました。")
+t("explorer_menu.failed", "Could not change the Explorer menu: {error}", "エクスプローラーのメニューを変更できませんでした: {error}")
 t("place.desktop", "Desktop", "デスクトップ")
 t("place.documents", "Documents", "ドキュメント")
 t("place.downloads", "Downloads", "ダウンロード")
@@ -251,6 +255,7 @@ opts = {
     "char_key": ("Character Key Action", "文字キーの動作", "Determines the action when you press character keys without modifiers.", "修飾キーなしで文字キーを押したときの動作。"),
     "new_tab": ("New Tab Show", "新しいタブの場所", "Location to open in a new tab.", "新しいタブで開く場所。"),
     "new_window": ("New Window Show", "新しいウィンドウの場所", "Location to open in a new window (Ctrl+N, the taskbar, starting FileR again).", "新しいウィンドウ (Ctrl+N、タスクバー、FileR をもう一度起動) で開く場所。"),
+    "explorer_menu": ("Open In FileR From Explorer", "エクスプローラーに「FileR で開く」を追加", "Add Open in FileR to the right-click menu of folders, drives and the desktop in Explorer (on Windows 11, under Show more options).", "エクスプローラーとデスクトップで、フォルダー・ドライブ・何もない所の右クリック メニューに「FileR で開く」を追加します (Windows 11 では「その他のオプションを確認」の中)。"),
     "startup": ("Load On Startup", "起動時に開く場所", "Previous session or a location to load on startup.", "起動時に前回のセッションを復元するか、指定の場所を開きます。"),
     "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
     "check_updates": ("Check For Updates At Startup", "起動時に更新を確認", "Look for a newer release on GitHub when FileR starts.", "FileR の起動時に、GitHub で新しいリリースがあるか確認します。"),

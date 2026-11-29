@@ -54,13 +54,26 @@ pub fn parse_args(args: &[OsString], is_folder: impl Fn(&std::path::Path) -> boo
         if a == WAIT_PID_ARG {
             wait = it.next().and_then(|p| p.to_str()).and_then(|p| p.parse().ok());
         } else if req == Request::NewWindow {
-            let p = PathBuf::from(a);
+            let p = folder_arg(a);
             if is_folder(&p) {
                 req = Request::Open(p);
             }
         }
     }
     (req, wait)
+}
+
+/// A folder given on the command line. The shell's `"%V"` for a drive is
+/// `"C:\"`, read as `C:"` (a backslash before a quote escapes it).
+fn folder_arg(a: &OsStr) -> PathBuf {
+    let mut w: Vec<u16> = a.encode_wide().collect();
+    if w.last() == Some(&u16::from(b'"')) {
+        w.pop();
+        if w.len() == 2 && w[1] == u16::from(b':') {
+            w.push(u16::from(b'\\'));
+        }
+    }
+    PathBuf::from(OsString::from_wide(&w))
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -267,5 +280,11 @@ mod tests {
         assert_eq!(parse_args(&args(&[r"C:\Work"]), folder), (Request::Open(PathBuf::from(r"C:\Work")), None));
         assert_eq!(parse_args(&args(&[r"C:\nothing.txt"]), folder), (Request::NewWindow, None));
         assert_eq!(parse_args(&args(&["--wait-pid", "1234"]), folder), (Request::NewWindow, Some(1234)));
+    }
+
+    #[test]
+    fn a_drive_from_the_shell_menu_reads_as_its_root() {
+        assert_eq!(folder_arg(OsStr::new("C:\"")), PathBuf::from(r"C:\"));
+        assert_eq!(folder_arg(OsStr::new(r"D:\Work")), PathBuf::from(r"D:\Work"));
     }
 }
