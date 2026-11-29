@@ -272,6 +272,9 @@ pub struct SavedWindow {
     pub size: Option<[f32; 2]>,
 }
 
+/// How many recent places are kept.
+pub const RECENTS_MAX: usize = 60;
+
 #[derive(Clone, Serialize, Deserialize, Debug, Default)]
 #[serde(default)]
 pub struct State {
@@ -320,7 +323,7 @@ impl State {
         }
         self.recents.retain(|r| r != p);
         self.recents.insert(0, p.to_path_buf());
-        self.recents.truncate(60);
+        self.recents.truncate(RECENTS_MAX);
     }
 }
 
@@ -370,6 +373,57 @@ impl Options {
     }
 }
 
+/// `disk` with what differs between `mine` and `base` taken from `mine`.
+/// Recents changed here go first, followed by those only in the file.
+pub fn merge_state(disk: &State, mine: &State, base: &State) -> State {
+    let (Ok(mut disk_v), Ok(mine_v), Ok(base_v)) = (serde_json::to_value(disk), serde_json::to_value(mine), serde_json::to_value(base)) else {
+        return mine.clone();
+    };
+    merge_value(&mut disk_v, &mine_v, &base_v);
+    let mut merged: State = serde_json::from_value(disk_v).unwrap_or_else(|_| mine.clone());
+    if mine.recents != base.recents && !mine.recents.is_empty() {
+        let mut list = mine.recents.clone();
+        for r in &disk.recents {
+            if !list.contains(r) {
+                list.push(r.clone());
+            }
+        }
+        list.truncate(RECENTS_MAX);
+        merged.recents = list;
+    }
+    merged.store_recents = mine.store_recents;
+    merged
+}
+
+/// Puts over `disk` what differs between `mine` and `base`: objects key by
+/// key (a key gone from `mine` goes from `disk` too), anything else whole.
+pub fn merge_value(disk: &mut serde_json::Value, mine: &serde_json::Value, base: &serde_json::Value) {
+    use serde_json::Value;
+    if mine == base {
+        return;
+    }
+    match (disk, mine, base) {
+        (Value::Object(d), Value::Object(m), Value::Object(b)) => {
+            for (key, value) in m {
+                match (d.get_mut(key), b.get(key)) {
+                    (Some(dv), Some(bv)) => merge_value(dv, value, bv),
+                    (_, bv) => {
+                        if bv != Some(value) {
+                            d.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+            }
+            for key in b.keys() {
+                if !m.contains_key(key) {
+                    d.remove(key);
+                }
+            }
+        }
+        (d, m, _) => *d = m.clone(),
+    }
+}
+
 /// `disk` with the options that differ between `mine` and `base` taken
 /// from `mine`.
 pub fn merge_changes(disk: &Options, mine: &Options, base: &Options) -> Options {
@@ -389,6 +443,14 @@ pub fn merge_changes(disk: &Options, mine: &Options, base: &Options) -> Options 
 impl State {
     pub fn load() -> Self {
         load_json("state.json")
+    }
+    /// Saves what changed since `base` (what this FileR last read or
+    /// wrote) over the file, which another FileR may have changed
+    /// meanwhile, and returns what the file holds now.
+    pub fn save_changes(&self, base: &State) -> State {
+        let merged = merge_state(&Self::load(), self, base);
+        merged.save();
+        merged
     }
     pub fn save(&self) {
         if self.store_recents == StoreRecents::Persistent {
@@ -422,6 +484,40 @@ mod tests {
         // Nothing changed here: the file stays as it is.
         let disk = Options { font_size: 12.0, ..Options::default() };
         assert_eq!(merge_changes(&disk, &Options::default(), &Options::default()), disk);
+    }
+
+    #[test]
+    fn only_the_state_changed_here_goes_over_the_file() {
+        use crate::bookmarks::Bm;
+        let p = |s: &str| PathBuf::from(s);
+        let base = State { recents: vec![p("C:/a")], pinned_commands: vec!["x".into()], ..State::default() };
+        // Another FileR added a bookmark, a recent place and a pinned command.
+        let mut disk = base.clone();
+        disk.bookmark_tree = Some(vec![Bm::Path(p("C:/other"))]);
+        disk.recents = vec![p("C:/b"), p("C:/a")];
+        disk.pinned_commands = vec!["x".into(), "y".into()];
+        // This one only went to another folder and moved its window.
+        let mut mine = base.clone();
+        mine.recents = vec![p("C:/c"), p("C:/a")];
+        mine.window = Some(WindowGeometry { pos: [1.0, 2.0], size: [3.0, 4.0], maximized: false });
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.bookmark_tree.as_ref().map(|t| t.len()), Some(1), "the other's bookmark stays");
+        assert_eq!(merged.pinned_commands, vec!["x".to_string(), "y".to_string()]);
+        assert_eq!(merged.recents, vec![p("C:/c"), p("C:/a"), p("C:/b")], "this one's recents first, then the other's");
+        assert!(merged.window.is_some(), "this one's window place is saved");
+        // Maps go key by key: views saved for different folders both stay.
+        let view = crate::views::Saved { view: crate::views::View::default(), recursive: false };
+        let mut disk = State::default();
+        disk.saved_views.insert("c:/x".into(), (p("C:/x"), view.clone()));
+        let mut mine = State::default();
+        mine.saved_views.insert("c:/y".into(), (p("C:/y"), view.clone()));
+        let merged = merge_state(&disk, &mine, &State::default());
+        assert_eq!(merged.saved_views.len(), 2);
+        // Removed here: removed from the file too.
+        let base = merged.clone();
+        let mut mine = merged.clone();
+        mine.saved_views.remove("c:/x");
+        assert_eq!(merge_state(&base, &mine, &base).saved_views.len(), 1);
     }
 
     #[test]

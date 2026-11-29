@@ -480,7 +480,7 @@ impl App {
                         list.push(id);
                     }
                     self.state.pinned_commands = list;
-                    self.state.save();
+                    self.save_state();
                 }
             }
             _ => {}
@@ -1864,7 +1864,7 @@ impl App {
                                     lay.hidden_items.retain(|k| !keys.contains(k));
                                 }
                             }
-                            self.state.save();
+                            self.save_state();
                             Some(Popup::SidebarMenu { section, pos, sel })
                         }
                         Some((2, key, sec)) => {
@@ -1879,7 +1879,7 @@ impl App {
                                 lay.hidden_sections.retain(|h| *h != key);
                             }
                             lay.hidden_items.retain(|k| !keys.contains(k));
-                            self.state.save();
+                            self.save_state();
                             Some(Popup::SidebarMenu { section, pos, sel })
                         }
                         _ => Some(Popup::SidebarMenu { section, pos, sel }),
