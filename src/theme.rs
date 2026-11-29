@@ -248,6 +248,13 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str) {
     for (i, f) in mono.iter().enumerate() {
         mon.insert(i, f.clone());
     }
+    // The last fallback of Segoe UI in Windows' font linking: symbols such
+    // as ⧸ (U+29F8, put in file names for /) that the fonts above lack.
+    if load(&mut fonts, "symbol", "seguisym.ttf", 0) {
+        for family in [FontFamily::Proportional, FontFamily::Monospace] {
+            fonts.families.entry(family).or_default().push("symbol".into());
+        }
+    }
 
     let icon_loaded = load(&mut fonts, "icons", "SegoeIcons.ttf", 0)
         || load(&mut fonts, "icons", "segmdl2.ttf", 0);
@@ -340,4 +347,20 @@ pub fn apply_style(ctx: &egui::Context, p: &Palette, dark: bool, font_pt: f32) {
     style.interaction.selectable_labels = false;
     style.interaction.tooltip_delay = 0.6;
     ctx.set_style(style);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_symbol_missing_from_segoe_ui_and_yu_gothic_is_drawn() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "ja");
+        let _ = ctx.run(Default::default(), |_| {});
+        let name = "【テラリア⧸Terraria】";
+        for font in [FontId::proportional(12.0), mono_font(12.0)] {
+            assert!(ctx.fonts(|f| f.has_glyphs(&font, name)), "{font:?}");
+        }
+    }
 }
