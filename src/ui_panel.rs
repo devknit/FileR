@@ -1117,7 +1117,9 @@ fn display_name(e: &Entry, opts: &Options) -> String {
 
 /// Common interactions of an item (row or tile). Returns true when it was
 /// double-clicked (or single-clicked with "single-click to open").
-fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response) {
+/// `name` is where the item's name is (its column in the details): a slow
+/// second click there starts renaming.
+fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, name: Rect) {
     let e = tab.rows[i].e.clone();
     // An item a copy or move is working on takes nothing: no click, menu,
     // drag or drop until the job is done.
@@ -1135,6 +1137,9 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         return;
     }
     let is_sel = tab.selected.contains(&e.path);
+    // The only item selected before this click (a slow second click on it
+    // starts renaming, as in Explorer).
+    let only_selected = is_sel && tab.selected.len() == 1;
     if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
@@ -1154,6 +1159,8 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
     if open {
         cx.acts.push(Act::OpenEntryAt(cx.panel, i));
     }
+    let on_name = resp.interact_pointer_pos().is_some_and(|p| name.contains(p));
+    slow_click_rename(ui, cx, tab, &e.path, resp.clicked() && only_selected && !double && on_name);
     if resp.secondary_clicked() {
         cx.acts.push(Act::ContextMenu(cx.panel, false));
     }
@@ -1213,6 +1220,34 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         }
     }
     let _ = ui;
+}
+
+/// A click on the item that alone was selected, in the active panel and
+/// without modifiers, starts renaming it once the double-click time has
+/// passed with no other press or key (which would make it a double click or
+/// another action). An item scrolled away meanwhile is not renamed.
+fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Path, clicked_again: bool) {
+    let now = ui.input(|i| i.time);
+    let wait = crate::platform::double_click_time();
+    if clicked_again && cx.active && cx.mods.is_none() && !cx.opts.single_click_open && tab.renaming.is_none() {
+        tab.pending_rename = Some((path.to_path_buf(), now + wait));
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        return;
+    }
+    let Some((p, due)) = &tab.pending_rename else { return };
+    if p != path {
+        return;
+    }
+    let interrupted = ui.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
+    let still_alone = tab.selected.len() == 1 && tab.selected.contains(path);
+    if interrupted || !still_alone || tab.renaming.is_some() || now > due + 1.0 {
+        tab.pending_rename = None;
+    } else if now >= *due {
+        tab.pending_rename = None;
+        tab.start_rename();
+    } else {
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+    }
 }
 
 fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
@@ -1501,7 +1536,8 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
                     cx.acts.push(Act::ActivatePanel(cx.panel));
                 }
             } else {
-                item_interact(ui, cx, tab, i, &resp);
+                let name_col = Rect::from_min_max(Pos2::new(cols.name().0, r.top()), Pos2::new(cols.name().1, r.bottom()));
+                item_interact(ui, cx, tab, i, &resp, name_col);
             }
         }
     });
@@ -1596,7 +1632,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
-                item_interact(ui, cx, tab, i, &resp);
+                item_interact(ui, cx, tab, i, &resp, nr);
             }
         }
     });
@@ -1699,7 +1735,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                     };
                     ui.painter().text(Pos2::new(nr.center().x, r.bottom() - 8.0), Align2::CENTER_BOTTOM, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
                 }
-                item_interact(ui, cx, tab, i, &resp);
+                item_interact(ui, cx, tab, i, &resp, nr);
             }
         }
     });

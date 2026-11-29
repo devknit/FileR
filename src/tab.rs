@@ -260,6 +260,9 @@ pub struct Tab {
     /// The item clicked last and when (egui time): a double click opens
     /// only when both clicks were on the same item.
     pub last_click: Option<(PathBuf, f64)>,
+    /// A slow second click on the selected item: renaming it starts at this
+    /// time (egui time) unless something else happens first.
+    pub pending_rename: Option<(PathBuf, f64)>,
 }
 
 /// A rubber-band selection: where it started (in the listing's content
@@ -314,6 +317,7 @@ impl Tab {
             drag_over_file: false,
             band_pending: None,
             last_click: None,
+            pending_rename: None,
             columns: crate::columns::FACTORY.to_vec(),
             col_widths: crate::columns::FACTORY_WIDTHS,
             remembered: None,
