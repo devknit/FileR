@@ -246,7 +246,7 @@ impl App {
         let tab_w = ((avail + TAB_GAP) / n.max(1) as f32 - TAB_GAP).clamp(TAB_MIN_W, TAB_MAX_W);
         let step = tab_w + TAB_GAP;
         let overflow = (n as f32 * step - TAB_GAP - avail).max(0.0);
-        let titles: Vec<(String, PathBuf)> = panel.tabs.iter().map(|t| (t.title(), t.path.clone())).collect();
+        let titles: Vec<(String, PathBuf, bool, u64)> = panel.tabs.iter().map(|t| (t.title(), t.path.clone(), t.locked, t.id)).collect();
         let active_tab = panel.active;
         // Where the active tab sits among the tabs shown.
         let active_place = active_tab - usize::from(hidden.is_some_and(|h| h < active_tab));
@@ -277,7 +277,7 @@ impl App {
         sui.set_clip_rect(clip.intersect(outer.clip_rect()));
         let ui = &mut sui;
 
-        for (i, (title, path)) in titles.iter().enumerate() {
+        for (i, (title, path, locked, tab_id)) in titles.iter().enumerate() {
             if hidden == Some(i) {
                 continue;
             }
@@ -298,23 +298,40 @@ impl App {
             let tex = self.icons.item_icon(&icon_source(path), 32);
             let icon_x = if narrow { tr_rect.center().x } else { tr_rect.left() + 18.0 };
             image(ui, tex, Pos2::new(icon_x, tr_rect.center().y), 16.0);
+            let color = if active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.75) };
             // A narrow tab has no room for its name or close button (Ctrl+W
-            // or the middle button closes it).
+            // or the middle button closes it); a locked one marks its icon.
             let close_resp = if narrow {
+                if *locked {
+                    let at = Pos2::new(icon_x + 8.0, tr_rect.center().y + 6.0);
+                    let under = if active {
+                        p.bg
+                    } else if resp.hovered() {
+                        p.hover
+                    } else {
+                        p.chrome
+                    };
+                    ui.painter().circle_filled(at, 6.0, under);
+                    paint_glyph(ui, at, glyph::LOCK, 9.0, color);
+                }
                 None
             } else {
                 let close_rect = Rect::from_center_size(Pos2::new(tr_rect.right() - 16.0, tr_rect.center().y), Vec2::splat(20.0));
                 let text_rect = Rect::from_min_max(Pos2::new(tr_rect.left() + 32.0, tr_rect.top()), Pos2::new(close_rect.left() - 4.0, tr_rect.bottom()));
-                let color = if active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.75) };
                 widgets::paint_truncated(ui, text_rect, widgets::simple_job(title, FontId::proportional(self.font_px()), color), false);
-                let close_resp = ui.interact(close_rect, ui.id().with(("tabclose", id, i)), Sense::click());
-                if active || resp.hovered() || close_resp.hovered() {
-                    if close_resp.hovered() {
-                        ui.painter().rect_filled(close_rect, widgets::radius(round, 4), p.hover);
+                // A locked tab shows a lock where the close button would be.
+                let close_resp = (!locked).then(|| ui.interact(close_rect, ui.id().with(("tabclose", id, i)), Sense::click()));
+                match &close_resp {
+                    None => paint_glyph(ui, close_rect.center(), glyph::LOCK, 11.0, color),
+                    Some(c) if active || resp.hovered() || c.hovered() => {
+                        if c.hovered() {
+                            ui.painter().rect_filled(close_rect, widgets::radius(round, 4), p.hover);
+                        }
+                        paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
                     }
-                    paint_glyph(ui, close_rect.center(), glyph::CLOSE, 10.0, p.text);
+                    Some(_) => {}
                 }
-                Some(close_resp)
+                close_resp
             };
             let resp = if narrow { resp.on_hover_text(title) } else { resp };
             if resp.drag_started() && self.tab_drag.is_none() {
@@ -326,7 +343,15 @@ impl App {
             if close_resp.is_some_and(|c| c.clicked()) || resp.middle_clicked() {
                 self.acts.push(Act::CloseTab(id, i));
             } else if resp.clicked() {
+                // A double click once the click before it is used up, so
+                // that quick double clicks each toggle the lock.
+                let now = ui.input(|inp| inp.time);
+                let double = self.tab_last_click.take().is_some_and(|(t, at)| t == *tab_id && now - at <= crate::platform::double_click_time());
+                self.tab_last_click = (!double).then_some((*tab_id, now));
                 self.acts.push(Act::ActivateTab(id, i));
+                if double {
+                    self.acts.push(Act::Cmd(Cmd::ToggleTabLock));
+                }
             } else if resp.secondary_clicked() {
                 let pos = resp.interact_pointer_pos().unwrap_or(tr_rect.left_bottom());
                 self.acts.push(Act::ActivateTab(id, i));

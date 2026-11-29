@@ -220,6 +220,50 @@ impl App {
         }
     }
 
+    /// The current window holds locked tabs.
+    pub fn window_locked(&self) -> bool {
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        ids.iter().any(|id| self.panel_locked(*id))
+    }
+
+    /// Closes a window, as asked in the dialog about its locked tabs:
+    /// `carry` moves them to the end of the main window's active panel
+    /// (when the main window closes, it takes over another window first, so
+    /// they go there).
+    pub fn close_window(&mut self, ctx: &Context, vid: ViewportId, carry: bool) {
+        self.activate(0);
+        let Some(w) = self.wins.iter().position(|x| x.vid == vid) else { return };
+        if self.wins.len() == 1 {
+            // The other windows closed meanwhile: closes as the only one.
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
+            return;
+        }
+        let mut ids = Vec::new();
+        self.root_of(w).leaves(&mut ids);
+        let mut moved = Vec::new();
+        if carry {
+            for p in self.panels.iter_mut().filter(|p| ids.contains(&p.id)) {
+                let (locked, rest): (Vec<Tab>, Vec<Tab>) = std::mem::take(&mut p.tabs).into_iter().partition(|t| t.locked);
+                moved.extend(locked);
+                p.tabs = rest;
+            }
+        }
+        if w == 0 {
+            self.adopt_window(ctx, self.wins.len() - 1);
+        } else {
+            self.drop_window(w);
+        }
+        if moved.is_empty() {
+            return;
+        }
+        let id = self.active_panel;
+        if let Some(p) = self.panel_mut(id) {
+            p.active = p.tabs.len();
+            p.tabs.extend(moved);
+        }
+    }
+
     /// After a tab left panel `id`: an empty panel closes, and a window
     /// left without panels closes too.
     pub fn remove_if_empty(&mut self, id: u64) {

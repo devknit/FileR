@@ -397,11 +397,12 @@ fn the_saved_session_stays_in_the_state_while_running() {
     let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
     crate::i18n::init(None);
     let dir = std::env::temp_dir();
-    let tab = crate::settings::SavedTab { path: dir.clone(), view: crate::settings::ViewMode::Details, zoom: 0 };
+    let tab = crate::settings::SavedTab { path: dir.clone(), view: crate::settings::ViewMode::Details, zoom: 0, locked: true };
     let saved = crate::settings::SavedNode::Panel { tabs: vec![tab], active: 0 };
     let state = State { session: Some(saved), ..Default::default() };
     let app = App::with_context(egui::Context::default(), 0, Options::default(), state, None);
     assert_eq!(app.tab().path, dir, "the session was restored");
+    assert!(app.tab().locked, "the lock was restored");
     // Saved again before this one exits (bookmarks, options), the state
     // must still hold a session for FileR started meanwhile.
     assert!(app.state.session.is_some(), "the session is kept in the state");
@@ -569,4 +570,75 @@ fn many_tabs_stay_clear_of_the_window_buttons() {
     let (x0, _, _) = h.app.strips[&id];
     assert!(x0 > x, "scrolled back");
     assert!(x0 >= 0.0);
+}
+
+#[test]
+fn locked_tabs_stay_open_and_open_folders_in_new_tabs() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_lock_app_{}", std::process::id()));
+    let (a, b) = (dir.join("a"), dir.join("b"));
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    let ctx = h.ctx.clone();
+    let id = h.app.panels[0].id;
+    let paths = |h: &Harness| -> Vec<PathBuf> { h.app.panel(id).unwrap().tabs.iter().map(|t| t.path.clone()).collect() };
+    let set = |h: &mut Harness, list: &[&PathBuf], locked: usize, active: usize| {
+        let p = h.app.panel_mut(id).unwrap();
+        p.tabs = list.iter().map(|d| crate::tab::Tab::new(&ctx, (*d).clone(), crate::settings::ViewMode::Details)).collect();
+        p.tabs[locked].locked = true;
+        p.active = active;
+    };
+    // Closing every tab leaves the locked one; closing it does nothing.
+    set(&mut h, &[&dir, &a, &b, &dir], 1, 2);
+    h.app.exec(Cmd::CloseAllTabs);
+    assert_eq!(paths(&h), vec![a.clone()]);
+    h.app.exec(Cmd::CloseTab);
+    h.app.exec(Cmd::ClosePanel);
+    assert_eq!(paths(&h), vec![a.clone()]);
+    // Closing the others keeps the active tab active.
+    set(&mut h, &[&a, &b, &dir], 0, 2);
+    h.app.exec(Cmd::CloseOtherTabs);
+    assert_eq!(paths(&h), vec![a.clone(), dir.clone()]);
+    assert_eq!(h.app.panel(id).unwrap().active, 1);
+    // Closing the ones to the left of the locked one.
+    set(&mut h, &[&b, &dir, &a], 2, 2);
+    h.app.exec(Cmd::CloseLeftTabs);
+    assert_eq!(paths(&h), vec![a.clone()]);
+    // A move in the locked tab opens a new tab next to it.
+    set(&mut h, &[&a, &dir], 0, 0);
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(b.clone());
+    h.step(Vec::new());
+    assert_eq!(paths(&h), vec![a.clone(), b.clone(), dir.clone()]);
+    let p = h.app.panel(id).unwrap();
+    assert_eq!(p.active, 1);
+    assert!(!p.tabs[1].locked);
+    assert_eq!(p.tabs[1].back, vec![a.clone()], "the new tab goes back to the locked one's folder");
+    // Unlocked, it closes and moves again.
+    h.app.panel_mut(id).unwrap().active = 0;
+    h.app.exec(Cmd::ToggleTabLock);
+    h.app.exec(Cmd::CloseTab);
+    assert_eq!(paths(&h), vec![b.clone(), dir.clone()]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn double_clicking_a_tab_toggles_its_lock() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    let (x, _, _) = h.app.strips[&id];
+    let at = Pos2::new(x + 60.0, 20.0);
+    h.move_to(at);
+    for _ in 0..2 {
+        h.button(true);
+        h.button(false);
+    }
+    h.step(Vec::new());
+    assert!(h.app.panel(id).unwrap().tab().locked, "locked by a double click");
+    // Right after it (egui counts these clicks as triple ones).
+    for _ in 0..2 {
+        h.button(true);
+        h.button(false);
+    }
+    h.step(Vec::new());
+    assert!(!h.app.panel(id).unwrap().tab().locked, "unlocked by another");
 }
