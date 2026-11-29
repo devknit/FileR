@@ -38,7 +38,12 @@ impl App {
             let top = r.top() <= content.top() + 0.5;
             let left_reserve = top && !self.sidebar_visible && r.left() <= content.left() + 0.5;
             let controls = top && r.right() >= content.right() - 0.5;
-            self.draw_panel(ui, *id, *r, left_reserve, controls);
+            // Each panel in a Ui of its own (by the panel's id): the widgets
+            // of one panel (the status bar shown only on the active one)
+            // must not shift the automatic ids of the next, or a drag that
+            // activates a panel would lose its widget at once.
+            let mut pui = ui.new_child(egui::UiBuilder::new().max_rect(*r).id_salt(("panel", *id)));
+            self.draw_panel(&mut pui, *id, *r, left_reserve, controls);
         }
         if self.sidebar_visible {
             self.draw_sidebar(ui, side);
@@ -230,7 +235,8 @@ impl App {
             if resp.drag_started() && self.tab_drag.is_none() {
                 // From the window's top-left corner, for a window that follows the pointer.
                 let grab = resp.interact_pointer_pos().map_or(Vec2::new(120.0, 20.0), |p| p.to_vec2());
-                self.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None });
+                let in_tab = resp.interact_pointer_pos().map_or(Vec2::new(40.0, 14.0), |p| p - tr_rect.min);
+                self.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None, in_tab });
             }
             if close_resp.clicked() || resp.middle_clicked() {
                 self.acts.push(Act::CloseTab(id, i));

@@ -48,6 +48,16 @@ pub struct TabDragState {
     /// The window following the pointer (a torn-off tab, or a window with a
     /// single tab dragged by it).
     pub floating: Option<ViewportId>,
+    /// Pointer offset from the tab's own top-left corner.
+    pub in_tab: Vec2,
+}
+
+/// Files dragged from one of our windows over another one: carried on by
+/// FileR itself (Windows' drag and drop would run the target window's drop
+/// handling inside the source window's frame, which does not work).
+pub struct FileCross {
+    pub paths: Vec<std::path::PathBuf>,
+    pub mods: egui::Modifiers,
 }
 
 pub const WINDOW_SIZE: Vec2 = Vec2::new(1100.0, 680.0);
@@ -244,7 +254,7 @@ impl App {
     }
 
     /// The window under the pointer (ignoring the one following it).
-    fn window_under(&self, _ctx: &Context, floating: Option<ViewportId>) -> Option<usize> {
+    pub fn window_under(&self, _ctx: &Context, floating: Option<ViewportId>) -> Option<usize> {
         #[cfg(test)]
         {
             let _ = floating;
@@ -307,6 +317,9 @@ impl App {
                 // following the pointer.
                 if let Some(tab) = self.take_tab(td.drag.panel, td.drag.index, copy) {
                     let from = td.drag.panel;
+                    // The new window shows the tab first in its strip: put
+                    // that under the pointer, where it was grabbed.
+                    td.grab = self.first_tab_offset() + td.in_tab;
                     let vid = self.new_window(tab, at - td.grab);
                     let new_panel = self.panels.last().map(|p| p.id).unwrap_or(0);
                     td.drag = TabDrag { panel: new_panel, index: 0 };
@@ -352,6 +365,73 @@ impl App {
             None if td.floating.is_none() => self.acts.push(Act::TearOffTab { from: td.drag.panel, index: td.drag.index, copy }),
             None => {}
         }
+    }
+
+    /// Where the first tab of a new window is, from the window's top-left
+    /// corner (after the sidebar, or after the menu buttons without it).
+    pub fn first_tab_offset(&self) -> Vec2 {
+        let side = if self.sidebar_visible { self.sidebar_w } else { 70.0 };
+        Vec2::new(side + 4.0, 6.0)
+    }
+
+    /// Once per frame while files dragged from one of our windows are over
+    /// another: on release, they go into the panel under the pointer there,
+    /// which becomes active (its status bar shows the progress).
+    pub fn file_cross_tick(&mut self, ctx: &Context) {
+        if self.file_cross.is_none() {
+            return;
+        }
+        if cfg!(test) || crate::platform::primary_button_down() {
+            ctx.request_repaint();
+            return;
+        }
+        let Some(fc) = self.file_cross.take() else { return };
+        egui::DragAndDrop::clear_payload(ctx);
+        let Some(w) = self.window_under(ctx, None) else { return };
+        let vid = self.wins[w].vid;
+        let ppp = ctx.pixels_per_point();
+        let (x, y) = crate::platform::cursor_pos();
+        self.in_window(w, |s| {
+            let (cx, cy) = crate::platform::screen_to_client(s.hwnd, x, y);
+            let at = egui::Pos2::new(cx as f32 / ppp, cy as f32 / ppp);
+            let Some(&(id, _)) = s.panel_rects.iter().find(|(_, r)| r.contains(at)) else { return };
+            s.active_panel = id;
+            let dest = s.tab().path.clone();
+            if !crate::fsutil::is_this_pc(&dest) {
+                s.drop_paths(fc.paths, dest, fc.mods);
+            }
+        });
+        ctx.send_viewport_cmd_to(vid, ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
+    /// In the window files are dragged over from another window: the panel
+    /// they would go into, tinted, and what dropping does, by the pointer.
+    pub fn draw_file_cross(&mut self, ctx: &Context) {
+        let Some(fc) = &self.file_cross else { return };
+        if cfg!(test) || self.window_under(ctx, None) != Some(self.cur) {
+            return;
+        }
+        let (x, y) = crate::platform::cursor_pos();
+        let (cx, cy) = crate::platform::screen_to_client(self.hwnd, x, y);
+        let ppp = ctx.pixels_per_point();
+        let at = egui::Pos2::new(cx as f32 / ppp, cy as f32 / ppp);
+        let Some(&(id, r)) = self.panel_rects.iter().find(|(_, r)| r.contains(at)) else { return };
+        let Some(dest) = self.panel(id).map(|p| p.tab().path.clone()) else { return };
+        let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("file_cross")));
+        painter.rect_filled(r, 0.0, self.pal.accent.gamma_multiply(0.18));
+        let name = crate::fsutil::display_name(&dest);
+        let label = match crate::tab::drop_op(&fc.paths, &dest, fc.mods) {
+            crate::tab::DropOp::Copy => crate::i18n::trf("drag.copy_to", &[("name", &name)]),
+            crate::tab::DropOp::Move => crate::i18n::trf("drag.move_to", &[("name", &name)]),
+            crate::tab::DropOp::Link => crate::i18n::trf("drag.link_to", &[("name", &name)]),
+        };
+        let font = egui::FontId::proportional(self.font_px());
+        let g = painter.layout_no_wrap(label, font, self.pal.text);
+        let bx = egui::Rect::from_min_size(at + Vec2::new(14.0, 16.0), g.size() + Vec2::new(12.0, 6.0));
+        painter.rect(bx, 4.0, self.pal.popup, egui::Stroke::new(1.0_f32, self.pal.border), egui::StrokeKind::Inside);
+        painter.galley(bx.min + Vec2::new(6.0, 3.0), g, self.pal.text);
+        ctx.request_repaint();
     }
 
     /// Makes the window following the pointer see-through (or not). It stays

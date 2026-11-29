@@ -218,6 +218,7 @@ impl App {
             }
             if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
                 let mods = ui.input(|i| i.modifiers);
+                self.acts.push(Act::ActivatePanel(id));
                 self.acts.push(Act::Drop(payload.0.clone(), s.path.clone(), mods));
             }
             x += w;
@@ -1160,6 +1161,9 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         // Only a folder takes a drop; on a file (or on itself) nothing
         // happens, as the not-allowed cursor said.
         if e.is_dir && !payload.0.contains(&e.path) {
+            // The panel dropped on becomes active (its status bar shows the
+            // progress).
+            cx.acts.push(Act::ActivatePanel(cx.panel));
             cx.acts.push(Act::Drop(payload.0.clone(), e.path.clone(), cx.mods));
         }
     }
@@ -1205,6 +1209,7 @@ fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: 
             ui.painter().with_clip_rect(view).rect_filled(view, 0.0, cx.pal.accent.gamma_multiply(0.22));
         }
         if let Some(payload) = crate::tab::take_dropped_paths(bg) {
+            cx.acts.push(Act::ActivatePanel(cx.panel));
             cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
         }
     }

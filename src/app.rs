@@ -251,6 +251,8 @@ pub struct App {
     /// A drag handed to Windows came back over the window: no new hand-off
     /// until egui has seen the pointer inside again.
     drag_returned: bool,
+    /// Files dragged from one of our windows over another one.
+    pub file_cross: Option<crate::wins::FileCross>,
     last_paths: HashMap<u64, PathBuf>,
     /// Every window; the current one's state is swapped into the fields
     /// above (see `wins`). Index 0 is the main window.
@@ -434,6 +436,7 @@ impl App {
             inject_release: false,
             handoff_pending: false,
             drag_returned: false,
+            file_cross: None,
             last_paths: HashMap::new(),
             wins: vec![crate::wins::Win::main()],
             cur: 0,
@@ -710,8 +713,18 @@ impl App {
         }
         if ctx.screen_rect().contains(pointer) {
             self.drag_returned = false;
+            self.file_cross = None;
         }
         if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
+            // Over another of our windows: FileR carries the drag on there.
+            let over = self.window_under(ctx, None);
+            if over.is_some_and(|w| w != self.cur) {
+                let mods = ctx.input(|i| i.modifiers);
+                self.file_cross = Some(crate::wins::FileCross { paths, mods });
+                ctx.request_repaint();
+                return;
+            }
+            self.file_cross = None;
             if self.drag_returned {
                 ctx.request_repaint();
                 return;
@@ -1494,7 +1507,8 @@ impl App {
         let (x, y) = platform::cursor_pos();
         let ppp = self.ctx.pixels_per_point();
         let screen = if cfg!(test) { at } else { Pos2::new(x as f32 / ppp, y as f32 / ppp) };
-        self.new_window(tab, screen - egui::Vec2::new(120.0, 20.0));
+        // The new window's tab under the pointer.
+        self.new_window(tab, screen - self.first_tab_offset() - egui::Vec2::new(40.0, 14.0));
         if !copy {
             self.remove_if_empty(from);
         }
@@ -2056,6 +2070,7 @@ impl App {
         self.poll();
         ctx.request_repaint_after(Duration::from_millis(1000));
         self.tab_drag_tick(ctx);
+        self.file_cross_tick(ctx);
         // How each folder was last shown is remembered for it.
         for p in &mut self.panels {
             if !p.tabs.is_empty() {
@@ -2122,6 +2137,7 @@ impl App {
             self.draw_toast(ctx);
         }
         self.draw_drag(ctx);
+        self.draw_file_cross(ctx);
         self.apply_acts();
         // Popups and messages stay in the window that opened them.
         self.popup_vid = self.popup.as_ref().map(|_| self.popup_vid.unwrap_or(vid));
@@ -2148,6 +2164,13 @@ impl App {
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         if dropped.is_empty() {
             return;
+        }
+        // Into the panel under the pointer, which becomes active (its status
+        // bar shows the progress); the active one without a pointer.
+        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+            if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
+                self.active_panel = *id;
+            }
         }
         let dest = self.tab().path.clone();
         if fsutil::is_this_pc(&dest) {
