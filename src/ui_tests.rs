@@ -487,6 +487,13 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
     wait(&mut h);
     assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("a")), "renaming the clicked item");
     h.app.tab_mut().renaming = None;
+    // Outside the name column (as in Explorer): no renaming.
+    let other_column = Pos2::new(r.right() - 40.0, first.y);
+    wait(&mut h);
+    h.click(other_column);
+    wait(&mut h);
+    assert!(h.app.tab().renaming.is_none(), "a click outside the name column does not rename");
+    assert_eq!(h.app.tab().targets(), vec![dir.join("a")], "but the item stays selected");
     // The first click on an item that was not selected only selects it.
     h.click(second);
     wait(&mut h);
