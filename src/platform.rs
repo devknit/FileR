@@ -57,6 +57,16 @@ pub fn set_window_corners(hwnd: isize, round: bool) {
     }
 }
 
+/// The system's double-click time, in seconds.
+pub fn double_click_time() -> f64 {
+    let ms = unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() };
+    if ms == 0 {
+        0.5
+    } else {
+        ms as f64 / 1000.0
+    }
+}
+
 pub fn init_process() {
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);

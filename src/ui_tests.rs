@@ -353,3 +353,48 @@ fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     assert_eq!(again, under, "the list did not scroll");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn quick_clicks_on_two_items_do_not_open_the_second() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_dblclick_{}", std::process::id()));
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let first = Pos2::new(r.left() + 120.0, top + row_h * 0.5);
+    let second = Pos2::new(r.left() + 120.0, top + row_h * 1.5);
+    // One click each, quickly (egui alone would call it a double click).
+    h.move_to(first);
+    h.button(true);
+    h.button(false);
+    h.move_to(second);
+    h.button(true);
+    h.button(false);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let tab = h.app.panel(id).unwrap().tab();
+    assert_eq!(tab.path, dir, "nothing opened");
+    assert_eq!(tab.selected.len(), 1, "the second item is selected");
+    // Two clicks on the same item open it.
+    h.move_to(Pos2::new(second.x, second.y + 1.0));
+    h.button(true);
+    h.button(false);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("b"), "double click opens");
+    let _ = std::fs::remove_dir_all(&dir);
+}

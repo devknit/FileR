@@ -1141,7 +1141,16 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         }
         tab.click(i, cx.mods.ctrl || cx.mods.command, cx.mods.shift);
     }
-    let open = resp.double_clicked() || (cx.opts.single_click_open && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
+    // A double click is two clicks on this same item within the system's
+    // double-click time (egui tells one by time alone, so clicks on two
+    // items in a row would open the second; a third would not count).
+    let mut double = false;
+    if resp.clicked() {
+        let now = ui.input(|i| i.time);
+        double = tab.last_click.take().is_some_and(|(p, t)| p == e.path && now - t <= crate::platform::double_click_time());
+        tab.last_click = (!double).then(|| (e.path.clone(), now));
+    }
+    let open = double || (cx.opts.single_click_open && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
     if open {
         cx.acts.push(Act::OpenEntryAt(cx.panel, i));
     }
@@ -1208,6 +1217,7 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
 
 fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     if resp.clicked() {
+        tab.last_click = None;
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
         }
