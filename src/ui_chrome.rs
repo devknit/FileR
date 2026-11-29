@@ -345,7 +345,7 @@ impl App {
         let open = matches!(self.popup, Some(Popup::Hamburger { .. }));
         paint_icon_button(ui, &p, menu, &mr, glyph::MENU, true, open, round);
         if mr.clicked() {
-            self.acts.push(Act::Popup(Popup::Hamburger { pos: menu.left_bottom() + Vec2::new(0.0, 2.0), sel: 0 }));
+            self.acts.push(Act::Popup(Popup::Hamburger { pos: menu.left_bottom() + Vec2::new(0.0, 2.0), sel: 0, sub: None }));
         }
         let px = if compact { origin.x + 36.0 } else { origin.x + self.sidebar_w - 40.0 };
         let pane = Rect::from_min_size(Pos2::new(px, origin.y + 5.0), Vec2::new(28.0, 26.0));
@@ -597,7 +597,13 @@ impl App {
                 let pos = resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
                 self.acts.push(Act::Popup(Popup::SidebarMenu { section: Some(sec), pos, sel: 0 }));
             }
-            self.place_actions(&resp, &item.path, mods);
+            if crate::gdrive_desktop::is_no_drive(&item.path) {
+                if resp.clicked() {
+                    self.open_gdrive_prompt();
+                }
+            } else {
+                self.place_actions(&resp, &item.path, mods);
+            }
         }
     }
 
@@ -614,6 +620,21 @@ impl App {
                     icon: d.root.to_string_lossy().into_owned(),
                     used: (d.total > 0).then(|| 1.0 - d.free as f32 / d.total as f32),
                     tip: Some(crate::i18n::trf("drive.space", &[("free", &fsutil::format_size(d.free)), ("total", &fsutil::format_size(d.total))])),
+                });
+            }
+            // Without the drive of Google Drive for desktop (which is listed
+            // above once the app runs): an item that offers to install or
+            // start the app.
+            if self.gdrive_status.lock().unwrap().drives.is_empty() {
+                let exe = self.gdrive_status.lock().unwrap().exe.clone();
+                let icon = exe.map_or_else(|| crate::shell::NETWORK.to_string(), |e| e.to_string_lossy().into_owned());
+                all.push(SideEntry {
+                    key: crate::gdrive_desktop::SIDEBAR_KEY.into(),
+                    label: tr("place.gdrive"),
+                    path: PathBuf::from(crate::gdrive_desktop::NO_DRIVE),
+                    icon,
+                    used: None,
+                    tip: None,
                 });
             }
         } else {

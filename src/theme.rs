@@ -164,6 +164,7 @@ pub mod glyph {
     pub const SYSTEM: char = '\u{E770}';
     pub const EXPLORER: char = '\u{EC50}';
     pub const DOWNLOAD: char = '\u{E896}';
+    pub const CLOUD: char = '\u{E753}';
     // Private-use codes drawn by `widgets::paint_glyph`.
     pub const SPLIT_V: char = '\u{F0001}';
     pub const SPLIT_H: char = '\u{F0002}';

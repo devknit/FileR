@@ -138,6 +138,30 @@ t("inspector.truncated", "(beginning only)", "(先頭のみ)")
 t("inspector.filter_lines", "Filter {count} lines...", "{count} 行を絞り込み...")
 t("newfolder.name", "New folder", "新しいフォルダー")
 t("job.copied", "Copied {count} items", "{count} 項目をコピーしました")
+t("place.gdrive", "Google Drive", "Google Drive")
+t("gdrive.not_installed", "Google Drive needs Google Drive for desktop, Google's app that shows Google Drive as a drive. Install it, then sign in with your Google account.", "Google Drive を使うには、Google の公式アプリ「Google Drive for desktop」が必要です。このアプリが Google Drive をドライブとして見せます。インストールしてから、Google アカウントでサインインしてください。")
+t("gdrive.install_winget", "Install with winget", "winget でインストール")
+t("gdrive.download_page", "Open Download Page", "ダウンロード ページを開く")
+t("gdrive.not_running", "Google Drive for desktop is installed but not running. Start it?", "Google Drive for desktop はインストールされていますが、起動していません。起動しますか？")
+t("gdrive.launch", "Start", "起動する")
+t("gdrive.close", "Close", "閉じる")
+t("gdrive.installing", "winget is installing Google Drive for desktop in the console window. When it is done, sign in with your Google account.", "コンソールで winget が Google Drive for desktop をインストールしています。終わったら、Google アカウントでサインインしてください。")
+t("gdrive.launched", "Started Google Drive for desktop. Its drive appears once it is ready.", "Google Drive for desktop を起動しました。準備ができるとドライブが表示されます。")
+t("gdrive.no_drive", "Google Drive for desktop is running, but its drive is not there (it may be starting, quitting or not signed in). Try again in a moment.", "Google Drive for desktop は起動していますが、ドライブがありません（起動・終了の途中か、サインインしていない可能性があります）。少し待ってからもう一度お試しください。")
+t("gdrive.opened", "Opened Google Drive for desktop.", "Google Drive for desktop を開きました。")
+t("gdrive.uninstall_confirm", "Uninstall Google Drive for desktop? Its drive goes away. Files that were only on this PC and not yet uploaded may be lost.", "Google Drive for desktop をアンインストールしますか？ ドライブは表示されなくなります。この PC にだけあって、まだアップロードされていないファイルは失われるおそれがあります。")
+t("gdrive.uninstall", "Uninstall", "アンインストール")
+t("gdrive.uninstalling", "winget is uninstalling Google Drive for desktop in the console window.", "コンソールで winget が Google Drive for desktop をアンインストールしています。")
+t("gdrive.not_installed_short", "Google Drive for desktop is not installed.", "Google Drive for desktop はインストールされていません。")
+t("gdrive.not_running_short", "Google Drive for desktop is not running.", "Google Drive for desktop は起動していません。")
+t("gdrive.quitting", "Asked Google Drive for desktop to quit. Its drive goes away once it has quit.", "Google Drive for desktop に終了を指示しました。終了するとドライブは表示されなくなります。")
+t("gdrive.menu_install", "Install Google Drive for desktop with winget", "winget で Google Drive for desktop をインストール")
+t("gdrive.menu_download_page", "Open Google Drive for desktop download page", "Google Drive for desktop のダウンロード ページを開く")
+t("gdrive.menu_open", "Open Google Drive for desktop", "Google Drive for desktop を開く")
+t("gdrive.menu_start", "Start Google Drive for desktop", "Google Drive for desktop を起動")
+t("gdrive.menu_quit", "Quit Google Drive for desktop", "Google Drive for desktop を終了")
+t("gdrive.menu_uninstall", "Uninstall Google Drive for desktop...", "Google Drive for desktop をアンインストール...")
+t("gdrive.start_failed", "Could not start: {error}", "起動できませんでした: {error}")
 t("job.moved", "Moved {count} items", "{count} 項目を移動しました")
 t("job.trashed", "Moved {count} items to the Recycle Bin", "{count} 項目をごみ箱に移動しました")
 t("job.deleted", "Deleted {count} items", "{count} 項目を削除しました")
@@ -393,6 +417,9 @@ C = {
     "toggle_quick_access": ("Toggle Quick Access", "クイック アクセスの切り替え", "Toggle the Quick Access sidebar.", "クイック アクセスのサイドバーを開閉します。"),
     "open_config_folder": ("Open Config Folder", "設定フォルダーを開く", "Open the folder with options and language files.", "設定と言語ファイルのフォルダーを開きます。"),
     "check_updates": ("Check For Updates", "更新を確認", "Look for a newer release on GitHub and install it.", "GitHub で新しいリリースを確認し、あれば更新します。"),
+    "google_drive": ("Google Drive", "Google Drive", "Open Google Drive for desktop, or install it when it is not installed.", "Google Drive for desktop を開きます。インストールされていなければ、インストールを案内します。"),
+    "quit_google_drive": ("Quit Google Drive For Desktop", "Google Drive for desktop を終了", "Ask Google Drive for desktop to quit (when it runs).", "起動している Google Drive for desktop に終了を指示します。"),
+    "uninstall_google_drive": ("Uninstall Google Drive For Desktop", "Google Drive for desktop をアンインストール", "Uninstall Google Drive for desktop with winget (asks first).", "winget で Google Drive for desktop をアンインストールします（実行前に確認します）。"),
     "reset_font_size": ("Reset Font Size", "フォント サイズをリセット", "Reset the main font size and restore the original UI scale.", "フォント サイズを既定に戻します。"),
     "font_size_up": ("Increase Font Size", "フォントを大きく", "Increase the main font size.", "フォント サイズを大きくします。"),
     "font_size_down": ("Decrease Font Size", "フォントを小さく", "Decrease the main font size.", "フォント サイズを小さくします。"),
