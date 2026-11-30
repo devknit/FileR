@@ -850,6 +850,63 @@ impl Cols {
             Pick::Empty
         }
     }
+
+    /// The parts of `l..r` where a press chooses the item: the checkbox and
+    /// name columns (all of it when the whole row chooses it).
+    fn live_spans(&self, l: f32, r: f32) -> Vec<(f32, f32)> {
+        if self.whole_row {
+            return vec![(l, r)];
+        }
+        let mut out = vec![(self.name().0.max(l), self.name().1.min(r))];
+        if self.check.is_some() {
+            out.push((l, self.check_end.min(r)));
+        }
+        out.retain(|(a, b)| b - a > 0.5);
+        out
+    }
+
+    /// The parts of `l..r` where a press does not choose the item (none
+    /// when the whole row chooses it).
+    fn dead_spans(&self, l: f32, r: f32) -> Vec<(f32, f32)> {
+        if self.whole_row {
+            return Vec::new();
+        }
+        let mut live = vec![self.name()];
+        if self.check.is_some() {
+            live.push((l, self.check_end));
+        }
+        live.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut out = Vec::new();
+        let mut x = l;
+        for (a, b) in live {
+            if a.min(r) > x {
+                out.push((x, a.min(r)));
+            }
+            x = x.max(b);
+        }
+        if r > x {
+            out.push((x, r));
+        }
+        out.retain(|(a, b)| b - a > 0.5);
+        out
+    }
+}
+
+/// Shades the parts of a listing where a click does not choose the item,
+/// within `area` (the ends keep the corners of `rad`).
+fn shade_dead(ui: &Ui, spans: &[(f32, f32)], area: Rect, rad: CornerRadius, color: Color32) {
+    for &(a, b) in spans {
+        let r = Rect::from_min_max(Pos2::new(a, area.top()), Pos2::new(b, area.bottom()));
+        let first = a <= area.left() + 0.5;
+        let last = b >= area.right() - 0.5;
+        let corners = CornerRadius {
+            nw: if first { rad.nw } else { 0 },
+            sw: if first { rad.sw } else { 0 },
+            ne: if last { rad.ne } else { 0 },
+            se: if last { rad.se } else { 0 },
+        };
+        ui.painter().rect_filled(r, corners, color);
+    }
 }
 
 /// Where an item was pressed.
@@ -1374,11 +1431,12 @@ fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
 /// Rubber-band selection from the empty part of a listing: a dashed
 /// accent rectangle with a translucent fill; every item it touches is
 /// selected (added to the selection with Ctrl). Dragging past an edge
-/// scrolls. `item(i)` is the rect of item `i` in content coordinates,
+/// scrolls. `hits(i, band)` tells whether the band (in content coordinates)
+/// touches item `i` where it can be chosen,
 /// `view` the visible area, `scroll_id` the listing's scroll area, `content` the
 /// scrollable extent (0 on the axis that does not scroll).
 #[allow(clippy::too_many_arguments)]
-fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: Rect, scroll_id: egui::Id, content: Vec2, item: &dyn Fn(usize) -> Rect) {
+fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: Rect, scroll_id: egui::Id, content: Vec2, hits: &dyn Fn(usize, Rect) -> bool) {
     let scroll = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(Vec2::ZERO, |s| s.offset);
     let to_content = |p: Pos2| (p - view.min + scroll).to_pos2();
     let over_file = std::mem::take(&mut tab.drag_over_file);
@@ -1417,7 +1475,7 @@ fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: 
     let mut selected = band.base.clone();
     let mut last = None;
     for i in 0..tab.rows.len() {
-        if item(i).intersects(rect) {
+        if hits(i, rect) {
             let path = tab.rows[i].e.path.clone();
             if !selected.insert(path.clone()) && !band.base.is_empty() {
                 // Ctrl: items already selected toggle off.
@@ -1527,6 +1585,11 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     // The scroll bar floats over the rows: with it, a row ends before it.
     let bar = shown as f32 * pitch - ui.spacing().item_spacing.y > body.height();
     let right = if bar { body.right() - ui.spacing().scroll.bar_width - 2.0 } else { body.right() - PAD + 4.0 };
+    // Where a click does not choose the item (with the name column alone
+    // choosing it): a faint shade over the background and the rows.
+    let dead = cols.dead_spans(body.left() + PAD - 4.0, right);
+    let shade = p.text.gamma_multiply(0.04);
+    shade_dead(ui, &dead, Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, body.top()), Pos2::new(right, body.bottom())), CornerRadius::ZERO, shade);
     let out = area.show_rows(&mut sui, row_h, shown, |ui, range| {
         for i in range.start..range.end.min(n) {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
@@ -1538,6 +1601,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             // Only the checkbox and name columns choose the item: the row is
             // lit only over them.
             let over_item = resp.hovered() && ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|q| cols.pick(q.x) != Pick::Empty);
+            let mut filled = true;
             if selected {
                 ui.painter().rect_filled(row, rad, p.accent);
             } else if resp.dnd_hover_payload::<DragPaths>().is_some() && e.is_dir {
@@ -1546,6 +1610,11 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
                 hover_row(ui, &p, row, rad);
             } else if cx.opts.alternating_rows && i % 2 == 1 {
                 ui.painter().rect_filled(row, rad, p.alt_row);
+            } else {
+                filled = false;
+            }
+            if filled {
+                shade_dead(ui, &dead, row, rad, shade);
             }
             if tab.cursor == Some(i) && !selected && cx.keys {
                 ui.painter().rect_stroke(row, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
@@ -1644,10 +1713,13 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             }
         }
     });
-    let width = body.width();
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
-    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, n as f32 * pitch), &|i| {
-        Rect::from_min_size(Pos2::new(0.0, i as f32 * pitch), Vec2::new(width, row_h))
+    // The band chooses an item where a click would (the option), in the
+    // content's coordinates (the listing does not scroll sideways).
+    let live: Vec<(f32, f32)> = cols.live_spans(body.left(), body.right()).into_iter().map(|(a, b)| (a - body.left(), b - body.left())).collect();
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, n as f32 * pitch), &|i, band| {
+        let (top, bottom) = (i as f32 * pitch, i as f32 * pitch + row_h);
+        live.iter().any(|&(a, b)| band.intersects(Rect::from_min_max(Pos2::new(a, top), Pos2::new(b, bottom))))
     });
     if let Some(rr) = rename_rect {
         // Dim everything else while renaming.
@@ -1740,9 +1812,9 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
         }
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
-    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(ncols as f32 * col_w, 0.0), &|i| {
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(ncols as f32 * col_w, 0.0), &|i, band| {
         let (c, rr) = (i / rows_per_col, i % rows_per_col);
-        Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h))
+        band.intersects(Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h)))
     });
     if let Some(rr) = rename_rect {
         rename_field(ui, cx, tab, rr, &font);
@@ -1843,9 +1915,9 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
         }
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
-    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * pitch), &|i| {
+    rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * pitch), &|i, band| {
         let (row, c) = (i / per_row, i % per_row);
-        Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0))
+        band.intersects(Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0)))
     });
     if let Some(rr) = rename_rect {
         rename_field(ui, cx, tab, rr, &font);
@@ -1856,6 +1928,33 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn cols(check: bool, name: (f32, f32), whole_row: bool) -> Cols {
+        let mut at = [(0.0, 0.0); COUNT];
+        at[NAME] = name;
+        Cols { check: check.then(|| Rect::from_min_size(Pos2::ZERO, Vec2::splat(14.0))), check_end: 30.0, at, slots: at, whole_row }
+    }
+
+    #[test]
+    fn dead_spans_leave_out_the_checkbox_and_name_columns() {
+        // Checkbox 10..30, name right after it: the rest of the row.
+        assert_eq!(cols(true, (30.0, 200.0), false).dead_spans(10.0, 500.0), vec![(200.0, 500.0)]);
+        // Without the checkbox: the name alone.
+        assert_eq!(cols(false, (30.0, 200.0), false).dead_spans(10.0, 500.0), vec![(10.0, 30.0), (200.0, 500.0)]);
+        // The name moved behind another column: that column too.
+        assert_eq!(cols(true, (120.0, 300.0), false).dead_spans(10.0, 500.0), vec![(30.0, 120.0), (300.0, 500.0)]);
+        // The name past the right end: nothing beyond the row.
+        assert_eq!(cols(true, (600.0, 700.0), false).dead_spans(10.0, 500.0), vec![(30.0, 500.0)]);
+        // The whole row chooses the item: nothing.
+        assert!(cols(true, (30.0, 200.0), true).dead_spans(10.0, 500.0).is_empty());
+    }
+
+    #[test]
+    fn live_spans_are_the_checkbox_and_name_columns() {
+        assert_eq!(cols(true, (30.0, 200.0), false).live_spans(10.0, 500.0), vec![(30.0, 200.0), (10.0, 30.0)]);
+        assert_eq!(cols(false, (30.0, 200.0), false).live_spans(10.0, 500.0), vec![(30.0, 200.0)]);
+        assert_eq!(cols(true, (30.0, 200.0), true).live_spans(10.0, 500.0), vec![(10.0, 500.0)]);
+    }
 
     #[test]
     fn zoom_curve() {
