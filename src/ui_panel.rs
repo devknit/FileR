@@ -828,6 +828,8 @@ struct Cols {
     /// Where each column is heading; `at` slides there while a column is
     /// being moved.
     slots: [(f32, f32); COUNT],
+    /// A press anywhere in a row chooses its item (an option).
+    whole_row: bool,
 }
 
 impl Cols {
@@ -837,12 +839,12 @@ impl Cols {
 
     /// What a press at `x` in a row does: only the checkbox and name
     /// columns choose the item; the other columns are like the empty part
-    /// of the listing.
+    /// of the listing (unless the option makes the whole row choose it).
     fn pick(&self, x: f32) -> Pick {
         let (l, r) = self.name();
         if self.check.is_some() && x < self.check_end {
             Pick::Check
-        } else if x >= l && x < r {
+        } else if self.whole_row || (x >= l && x < r) {
             Pick::Item
         } else {
             Pick::Empty
@@ -916,6 +918,7 @@ fn column_layout(ui: &Ui, cx: &mut Ctx, header: Rect, tab: u64) -> Cols {
         check_end: left + check_w,
         at,
         slots,
+        whole_row: cx.opts.click_select == crate::settings::ClickSelect::Row,
     }
 }
 
