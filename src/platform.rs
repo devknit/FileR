@@ -73,11 +73,12 @@ pub fn init_process() {
     }
 }
 
-/// Opens a file with its associated application. A shortcut starts its
+/// Opens a file with its associated application, with command-line
+/// arguments `extra` (after a shortcut's own). A shortcut starts its
 /// target directly: opening the .lnk itself makes the shell build the
 /// target's context menu with every extension, and an ignored one can then
 /// be loaded on a thread of the shell's own and hang (OrbisNeighborhoodx64.dll).
-pub fn shell_open(path: &Path) -> Result<(), String> {
+pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
     // A shell item that is not a file (a device in Network).
     if path.to_string_lossy().starts_with("::") {
         return crate::shell::open_item(path);
@@ -95,6 +96,7 @@ pub fn shell_open(path: &Path) -> Result<(), String> {
         }
         None => (path.to_path_buf(), String::new(), path.parent().map(Path::to_path_buf), SW_SHOWNORMAL, "open"),
     };
+    let args = join_args(&args, extra);
     let file = wide(target.as_os_str());
     let verb = wide(OsStr::new(verb));
     let args = (!args.is_empty()).then(|| wide(OsStr::new(&args)));
@@ -113,6 +115,15 @@ pub fn shell_open(path: &Path) -> Result<(), String> {
         Err(format!("ShellExecute error {}", r as isize))
     } else {
         Ok(())
+    }
+}
+
+/// A shortcut's arguments followed by those given (either may be empty).
+fn join_args(own: &str, extra: &str) -> String {
+    match (own.trim(), extra.trim()) {
+        ("", e) => e.to_string(),
+        (o, "") => o.to_string(),
+        (o, e) => format!("{o} {e}"),
     }
 }
 
@@ -475,11 +486,6 @@ pub fn on_a_monitor(pos: [f32; 2], size: [f32; 2]) -> bool {
     let x = (pos[0] + size[0] / 2.0) * scale;
     let y = (pos[1] + 10.0) * scale;
     unsafe { !MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONULL).is_null() }
-}
-
-/// The longest time between the clicks of a double click (system setting).
-pub fn double_click_secs() -> f64 {
-    unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetDoubleClickTime() as f64 / 1000.0 }
 }
 
 /// The shell's name for a kind of file ("テキスト ドキュメント") by its

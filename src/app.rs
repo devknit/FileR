@@ -93,6 +93,18 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
+    /// Editing a bookmark: the name shown, the path and the arguments.
+    BookmarkEdit { at: crate::bookmarks::BmPath, edit: BmEdit },
+}
+
+/// The fields of the bookmark dialog.
+#[derive(Clone, Debug, Default)]
+pub struct BmEdit {
+    pub name: String,
+    pub path: String,
+    pub args: String,
+    /// Put the keyboard in the first field on the next frame.
+    pub focus: bool,
 }
 
 /// A folder listed for the GoTo palette (read on a thread).
@@ -134,8 +146,16 @@ pub enum BmOp {
     /// Removes a folder, keeping what it holds.
     Unwrap(crate::bookmarks::BmPath),
     Move(crate::bookmarks::BmPath, crate::bookmarks::BmPath, crate::bookmarks::Place),
-    /// Folders dropped from a listing, at the end or next to a node.
+    /// Folders and files dropped from a listing, at the end or next to a
+    /// node.
     AddPaths(Vec<PathBuf>, Option<crate::bookmarks::BmPath>, crate::bookmarks::Place),
+    /// Opens the dialog that edits a bookmark's name, path and arguments.
+    Edit(crate::bookmarks::BmPath),
+    /// What the dialog gives back.
+    SetLink(crate::bookmarks::BmPath, crate::bookmarks::Link),
+    /// A bookmark clicked: its folder is shown (in a new tab when true),
+    /// its file opened.
+    Open(crate::bookmarks::Link, bool),
 }
 
 /// Deferred UI requests, applied after drawing.
@@ -291,13 +311,11 @@ pub struct App {
     pub tab_target: Option<usize>,
     /// The main window lost its last panel to another window.
     pub main_empty: bool,
-    /// A bookmark folder being renamed in the sidebar: (where, text, focus
-    /// on the next frame).
+    /// A bookmark or bookmark folder being renamed in the sidebar: (where,
+    /// text, focus on the next frame).
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
-    /// The bookmark folder last clicked in the sidebar.
+    /// The bookmark or bookmark folder last clicked in the sidebar.
     pub bm_selected: Option<crate::bookmarks::BmPath>,
-    /// The bookmark folder clicked last and when (to tell double clicks).
-    pub bm_last_click: Option<(crate::bookmarks::BmPath, f64)>,
     /// The sidebar was clicked last (not a panel): F2 renames the chosen
     /// bookmark folder.
     pub side_focus: bool,
@@ -556,7 +574,6 @@ impl App {
             main_empty: false,
             bm_renaming: None,
             bm_selected: None,
-            bm_last_click: None,
             side_focus: false,
             goto_list: None,
             job_list: None,
@@ -658,7 +675,7 @@ impl App {
 
     pub fn bm_tree_mut(&mut self) -> &mut Vec<crate::bookmarks::Bm> {
         let flat = self.state.bookmarks.clone();
-        self.state.bookmark_tree.get_or_insert_with(|| flat.into_iter().map(crate::bookmarks::Bm::Path).collect())
+        self.state.bookmark_tree.get_or_insert_with(|| flat.into_iter().map(|p| crate::bookmarks::Bm::Path(crate::bookmarks::Link::new(p))).collect())
     }
 
     /// After the bookmarks changed: keeps the flat list in step and saves.
@@ -1553,6 +1570,14 @@ impl App {
                 let p = self.tab().path.clone();
                 self.toggle_bookmark(p);
             }
+            // The chosen folders and files (those already there stay where
+            // they are).
+            Cmd::BookmarkSelection => {
+                let paths = self.tab().targets();
+                if !paths.is_empty() {
+                    self.bookmark_op(BmOp::AddPaths(paths, None, crate::bookmarks::Place::After));
+                }
+            }
             Cmd::Refresh => {
                 self.stats.clear();
                 self.icons.clear();
@@ -1728,7 +1753,7 @@ impl App {
                     self.toast(tr("gdrive.not_installed_short"), false);
                 }
             }
-            Cmd::ResetFontSize => self.opts.font_size = 9.0,
+            Cmd::ResetFontSize => self.opts.font_size = Options::default().font_size,
             Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(20.0),
             Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(7.0),
             Cmd::ScrollSelectUp | Cmd::ScrollSelectDown => {
@@ -1781,12 +1806,18 @@ impl App {
     /// own: ShellExecute can wait for a long time (or for good) and would
     /// freeze the window.
     pub fn open_file(&mut self, path: &Path) {
+        self.open_file_with(path, "");
+    }
+
+    /// Opens a file as `open_file` does, with command-line arguments.
+    pub fn open_file_with(&mut self, path: &Path, args: &str) {
         let tx = self.opened.0.clone();
         let ctx = self.ctx.clone();
         let path = path.to_path_buf();
+        let args = args.to_string();
         let _ = std::thread::Builder::new().name("shell-open".into()).spawn(move || {
             crate::shell::com_init();
-            let r = platform::shell_open(&path);
+            let r = platform::shell_open(&path, &args);
             let _ = tx.send((path, r));
             ctx.request_repaint();
             let until = std::time::Instant::now() + Duration::from_secs(2);
@@ -2025,18 +2056,53 @@ impl App {
                 };
                 self.bm_renaming = Some((at, tr("bookmarks.new_folder"), true));
             }
-            BmOp::Rename(at, name) => {
-                if let Some(Bm::Folder { name: n, .. }) = bookmarks::get_mut(self.bm_tree_mut(), &at) {
+            BmOp::Rename(at, name) => match bookmarks::get_mut(self.bm_tree_mut(), &at) {
+                Some(Bm::Folder { name: n, .. }) => {
                     let name = name.trim();
                     if !name.is_empty() {
                         *n = name.to_string();
                     }
                 }
-            }
+                // Only the name shown: the folder or file keeps its own. An
+                // empty name (or the item's own) shows its own again.
+                Some(Bm::Path(l)) => l.set_name(&name),
+                None => {}
+            },
             BmOp::StartRename(at) => {
-                if let Some(Bm::Folder { name, .. }) = bookmarks::get(self.bm_tree(), &at) {
-                    self.bm_renaming = Some((at, name.clone(), true));
+                let text = match bookmarks::get(self.bm_tree(), &at) {
+                    Some(Bm::Folder { name, .. }) => Some(name.clone()),
+                    Some(Bm::Path(l)) => Some(l.label()),
+                    None => None,
+                };
+                if let Some(text) = text {
+                    self.bm_renaming = Some((at, text, true));
                 }
+            }
+            BmOp::Edit(at) => {
+                if let Some(Bm::Path(l)) = bookmarks::get(self.bm_tree(), &at) {
+                    let edit = BmEdit { name: l.name.clone(), path: l.path.display().to_string(), args: l.args.clone(), focus: true };
+                    self.open_popup(Popup::BookmarkEdit { at, edit });
+                }
+                return;
+            }
+            BmOp::SetLink(at, link) => {
+                if let Some(Bm::Path(l)) = bookmarks::get_mut(self.bm_tree_mut(), &at) {
+                    *l = link;
+                }
+            }
+            BmOp::Open(link, new_tab) => {
+                // Asked only now (a share that is gone would stall the
+                // window): a folder is shown, anything else opened.
+                if fsutil::is_this_pc(&link.path) || link.path.is_dir() {
+                    if new_tab {
+                        self.open_tab_in(self.active_panel, link.path);
+                    } else {
+                        self.tab_mut().navigate(link.path);
+                    }
+                } else {
+                    self.open_file_with(&link.path, &link.args);
+                }
+                return;
             }
             BmOp::Toggle(at) => {
                 if let Some(Bm::Folder { open, .. }) = bookmarks::get_mut(self.bm_tree_mut(), &at) {
@@ -2057,9 +2123,9 @@ impl App {
             }
             BmOp::AddPaths(paths, to, place) => {
                 for p in paths.into_iter().rev() {
-                    if p.is_dir() && !bookmarks::contains(self.bm_tree(), &p) {
+                    if p.exists() && !bookmarks::contains(self.bm_tree(), &p) {
                         let tree = self.bm_tree_mut();
-                        tree.push(Bm::Path(p));
+                        tree.push(Bm::Path(bookmarks::Link::new(p)));
                         let from = vec![tree.len() - 1];
                         if let Some(to) = &to {
                             bookmarks::move_node(tree, &from, to, place);
@@ -2078,7 +2144,7 @@ impl App {
         if self.is_bookmarked(&p) {
             crate::bookmarks::remove_path(self.bm_tree_mut(), &p);
         } else {
-            self.bm_tree_mut().push(crate::bookmarks::Bm::Path(p));
+            self.bm_tree_mut().push(crate::bookmarks::Bm::Path(crate::bookmarks::Link::new(p)));
         }
         self.bookmarks_changed();
     }

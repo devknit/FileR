@@ -18,7 +18,7 @@ pub const EMPTY: usize = 10;
 pub const COUNT: usize = 14;
 
 /// Columns shown out of the box, in order.
-pub const FACTORY: [usize; 6] = [NAME, TYPE, MODIFIED, FOLDERS, FILES, SIZE];
+pub const FACTORY: [usize; 4] = [NAME, SIZE, TYPE, MODIFIED];
 
 /// Width of each column out of the box (the name column takes the rest).
 pub const FACTORY_WIDTHS: [f32; COUNT] = [0.0, 110.0, 150.0, 66.0, 66.0, 80.0, 150.0, 150.0, 140.0, 140.0, 60.0, 60.0, 60.0, 60.0];
@@ -206,7 +206,7 @@ mod tests {
 
     #[test]
     fn toggling_adds_at_the_end_and_removes() {
-        let mut o = FACTORY.to_vec();
+        let mut o = vec![NAME, TYPE, MODIFIED, FOLDERS, FILES, SIZE];
         toggle(&mut o, &[CREATED]);
         assert_eq!(o.last(), Some(&CREATED));
         toggle(&mut o, &[FOLDERS, FILES]);
@@ -215,6 +215,12 @@ mod tests {
         assert_eq!(&o[o.len() - 2..], &[FOLDERS, FILES]);
         toggle(&mut o, &[NAME]);
         assert!(o.contains(&NAME), "the name column stays");
+    }
+
+    #[test]
+    fn factory_columns_are_size_type_and_modified_after_the_name() {
+        assert_eq!(FACTORY, [NAME, SIZE, TYPE, MODIFIED]);
+        assert!(valid_order(&FACTORY));
     }
 
     #[test]

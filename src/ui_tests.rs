@@ -377,6 +377,10 @@ fn the_outlined_item_alone_is_not_a_target() {
     // selection and leaves the outline.
     h.click(Pos2::new(r.left() + 120.0, top + 10.0));
     assert_eq!(h.app.tab().targets().len(), 1, "the clicked row");
+    // Not so soon that the two clicks make a double click (which goes up).
+    for _ in 0..60 {
+        h.step(Vec::new());
+    }
     h.click(Pos2::new(r.left() + 120.0, top + 300.0));
     let tab = h.app.tab();
     assert!(tab.selected.is_empty(), "nothing selected");
@@ -488,13 +492,14 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
     wait(&mut h);
     assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("a")), "renaming the clicked item");
     h.app.tab_mut().renaming = None;
-    // Outside the name column (as in Explorer): no renaming.
+    // Outside the name column (as in Explorer): no renaming, and the
+    // click is one on the empty part.
     let other_column = Pos2::new(r.right() - 40.0, first.y);
     wait(&mut h);
     h.click(other_column);
     wait(&mut h);
     assert!(h.app.tab().renaming.is_none(), "a click outside the name column does not rename");
-    assert_eq!(h.app.tab().targets(), vec![dir.join("a")], "but the item stays selected");
+    assert!(h.app.tab().targets().is_empty(), "and clears the selection");
     // The first click on an item that was not selected only selects it.
     h.click(second);
     wait(&mut h);
@@ -515,6 +520,61 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
     let tab = h.app.panel(id).unwrap().tab();
     assert_eq!(tab.path, dir.join("a"), "double click opens");
     assert!(tab.renaming.is_none(), "and does not rename");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn only_the_checkbox_and_name_columns_choose_items() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_pick_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    assert!(h.app.opts.show_selection_boxes && h.app.opts.double_click_parent, "the defaults");
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let y = |k: f32| top + row_h * (k + 0.5);
+    let check_x = r.left() + 20.0;
+    let name_x = r.left() + 120.0;
+    let other_x = r.right() - 40.0;
+    let wait = |h: &mut Harness| {
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+    };
+    // The checkbox column adds to the selection as Ctrl does, and takes
+    // away again.
+    h.click(Pos2::new(name_x, y(0.0)));
+    wait(&mut h);
+    h.click(Pos2::new(check_x, y(1.0)));
+    wait(&mut h);
+    assert_eq!(h.app.tab().selected.len(), 2, "both chosen");
+    h.click(Pos2::new(check_x, y(0.0)));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "the first taken away");
+    // Another column is the empty part: a click clears the selection...
+    h.click(Pos2::new(other_x, y(1.0)));
+    wait(&mut h);
+    assert!(h.app.tab().selected.is_empty(), "nothing chosen");
+    // ...and a double click there goes up instead of opening the item.
+    h.move_to(Pos2::new(other_x, y(0.0)));
+    h.button(true);
+    h.button(false);
+    h.button(true);
+    h.button(false);
+    wait(&mut h);
+    assert_eq!(h.app.panel(id).unwrap().tab().path.as_path(), dir.parent().unwrap(), "up");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

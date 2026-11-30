@@ -749,14 +749,21 @@ impl App {
         if tree.is_empty() {
             ui.painter().rect_filled(resp.rect, 0.0, self.pal.chrome.gamma_multiply(0.5));
         }
+        // Folders and files dragged in from a listing become bookmarks (at
+        // the end).
+        if let Some(paths) = crate::tab::take_dropped_paths(&resp) {
+            self.acts.push(Act::Bookmarks(crate::app::BmOp::AddPaths(paths.0.clone(), None, crate::bookmarks::Place::After)));
+        } else if resp.dnd_hover_payload::<DragPaths>().is_some() {
+            let r = resp.rect.shrink2(Vec2::new(6.0, 1.0));
+            ui.painter().rect_stroke(r, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, self.pal.accent), egui::StrokeKind::Inside);
+        }
         if !self.side_fold(&resp, "bookmarks", tree.is_empty()) {
             return;
         }
         if !q.is_empty() {
             // While filtering: the matching bookmarks, without folders.
             for (at, b) in flat_with_paths(&tree, &mut Vec::new()) {
-                let name = fsutil::display_name(&b);
-                if name.to_lowercase().contains(q) {
+                if b.label().to_lowercase().contains(q) {
                     self.bm_path_row(ui, row_h, &at, &b, 0.0, current, mods, false);
                 }
             }
@@ -784,21 +791,52 @@ impl App {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn bm_path_row(&mut self, ui: &mut Ui, row_h: f32, at: &[usize], p: &Path, indent: f32, current: &Path, mods: egui::Modifiers, movable: bool) {
+    fn bm_path_row(&mut self, ui: &mut Ui, row_h: f32, at: &[usize], link: &crate::bookmarks::Link, indent: f32, current: &Path, mods: egui::Modifiers, movable: bool) {
+        use crate::app::BmOp;
+        let p = link.path.as_path();
         let tex = self.icons.item_icon(&icon_source(p), 32);
         let selected = self.side_focus && self.bm_selected.as_deref() == Some(at);
-        let resp = self.place_row(ui, row_h, tex, &fsutil::display_name(p), current == p || selected, None, indent, movable);
+        let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
+        let label = if renaming { String::new() } else { link.label() };
+        let resp = self.place_row(ui, row_h, tex, &label, current == p || selected, None, indent, movable && !renaming);
+        if renaming {
+            let r = resp.rect;
+            let text_r = Rect::from_min_max(Pos2::new(r.left() + 42.0 + indent, r.top() + 2.0), Pos2::new(r.right() - 8.0, r.bottom() - 2.0));
+            self.bm_rename_field(ui, at, text_r);
+        }
         if movable {
             self.bm_drag_and_drop(ui, &resp, at, false);
         }
-        // A click (or right click) chooses the bookmark: Delete removes it.
+        // A click (or right click) chooses the bookmark: Delete removes it,
+        // F2 renames it.
         if resp.clicked() || resp.secondary_clicked() {
             self.bm_selected = Some(at.to_vec());
             self.side_focus = true;
         }
-        self.place_actions(&resp, p, mods);
+        // A folder is shown (in a new tab with Ctrl or the middle button), a
+        // file opened with its arguments.
+        if resp.clicked() {
+            self.acts.push(Act::Bookmarks(BmOp::Open(link.clone(), mods.ctrl || mods.command)));
+        }
+        if resp.middle_clicked() {
+            self.acts.push(Act::Bookmarks(BmOp::Open(link.clone(), true)));
+        }
+        // Items dropped on a bookmarked folder go into it (asked only while
+        // something is dragged over it).
+        if resp.dnd_hover_payload::<DragPaths>().is_some() && p.is_dir() {
+            self.place_drop(&resp, p, mods);
+        }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {
+            if ui.button(tr("bookmarks.rename")).clicked() {
+                acts.push(Act::Bookmarks(BmOp::StartRename(at.clone())));
+                ui.close_menu();
+            }
+            if ui.button(tr("bookmarks.edit")).clicked() {
+                acts.push(Act::Bookmarks(BmOp::Edit(at.clone())));
+                ui.close_menu();
+            }
+            ui.separator();
             if ui.button(tr("sidebar.remove_bookmark")).clicked() {
                 acts.push(Act::Bookmarks(crate::app::BmOp::Remove(at.clone())));
                 ui.close_menu();
@@ -829,48 +867,15 @@ impl App {
         let text_r = Rect::from_min_max(Pos2::new(x + 24.0, r.top() + 2.0), Pos2::new(r.right() - 8.0, r.bottom() - 2.0));
         let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
         if renaming {
-            let (mut text, focus) = self.bm_renaming.as_ref().map(|(_, t, f)| (t.clone(), *f)).unwrap();
-            let id = ui.id().with(("bm_rename", at));
-            let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
-            let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
-            if focus {
-                // The whole name is chosen, as when renaming a file.
-                te.request_focus();
-                if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-                    let n = text.chars().count();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
-                    state.store(ui.ctx(), id);
-                }
-            }
-            let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-            let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
-            if esc {
-                self.bm_renaming = None;
-            } else if enter || te.lost_focus() {
-                self.bm_renaming = None;
-                self.acts.push(Act::Bookmarks(BmOp::Rename(at.to_vec(), text)));
-            } else {
-                self.bm_renaming = Some((at.to_vec(), text, false));
-            }
+            self.bm_rename_field(ui, at, text_r);
         } else {
             widgets::paint_truncated(ui, text_r, widgets::simple_job(name, FontId::proportional(self.font_px()), p.text), false);
-            // A click chooses the folder (F2 renames it); the arrow or a
-            // double click opens and closes it.
-            // egui counts clicks on (a second double click right after one
-            // is a 3rd and 4th click, not a double click), so double clicks
-            // are told here: two clicks on the row within the system's time.
+            // A click opens or closes the folder, as on a section's header,
+            // and chooses it (F2 renames it).
             if resp.clicked() {
                 self.bm_selected = Some(at.to_vec());
                 self.side_focus = true;
-                let now = ui.input(|i| i.time);
-                let on_arrow = resp.interact_pointer_pos().is_some_and(|q| q.x < x + 2.0);
-                let second = self.bm_last_click.as_ref().is_some_and(|(a, t)| a == at && now - t <= crate::platform::double_click_secs());
-                if on_arrow || second {
-                    self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
-                    self.bm_last_click = None;
-                } else {
-                    self.bm_last_click = Some((at.to_vec(), now));
-                }
+                self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
             }
             if resp.secondary_clicked() {
                 self.bm_selected = Some(at.to_vec());
@@ -878,10 +883,10 @@ impl App {
             }
         }
         self.bm_drag_and_drop(ui, &resp, at, true);
-        // Folders dragged in from a listing become bookmarks in this folder.
+        // Folders and files dragged in from a listing become bookmarks in
+        // this folder.
         if let Some(paths) = crate::tab::take_dropped_paths(&resp) {
-            let dirs: Vec<PathBuf> = paths.0.iter().filter(|p| p.is_dir()).cloned().collect();
-            self.acts.push(Act::Bookmarks(BmOp::AddPaths(dirs, Some(at.to_vec()), crate::bookmarks::Place::Into)));
+            self.acts.push(Act::Bookmarks(BmOp::AddPaths(paths.0.clone(), Some(at.to_vec()), crate::bookmarks::Place::Into)));
         } else if resp.dnd_hover_payload::<DragPaths>().is_some() {
             ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
         }
@@ -905,6 +910,35 @@ impl App {
                 ui.close_menu();
             }
         });
+    }
+
+    /// The field renaming a bookmark or bookmark folder (Enter or leaving it
+    /// keeps the name, Escape drops it).
+    fn bm_rename_field(&mut self, ui: &mut Ui, at: &[usize], text_r: Rect) {
+        use crate::app::BmOp;
+        let Some((mut text, focus)) = self.bm_renaming.as_ref().map(|(_, t, f)| (t.clone(), *f)) else { return };
+        let id = ui.id().with(("bm_rename", at));
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
+        let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
+        if focus {
+            // The whole name is chosen, as when renaming a file.
+            te.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let n = text.chars().count();
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                state.store(ui.ctx(), id);
+            }
+        }
+        let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
+        if esc {
+            self.bm_renaming = None;
+        } else if enter || te.lost_focus() {
+            self.bm_renaming = None;
+            self.acts.push(Act::Bookmarks(BmOp::Rename(at.to_vec(), text)));
+        } else {
+            self.bm_renaming = Some((at.to_vec(), text, false));
+        }
     }
 
     /// Dragging bookmarks and folders: before or after a row, or into a
@@ -983,9 +1017,7 @@ impl App {
     }
 
     fn place_actions(&mut self, resp: &egui::Response, path: &Path, mods: egui::Modifiers) {
-        if resp.dnd_hover_payload::<DragPaths>().is_some() {
-            crate::tab::set_drop_hint(&resp.ctx, (!fsutil::is_this_pc(path)).then(|| path.to_path_buf()));
-        }
+        self.place_drop(resp, path, mods);
         if resp.clicked() {
             if mods.ctrl || mods.command {
                 self.acts.push(Act::NewTabAt(path.to_path_buf()));
@@ -996,7 +1028,14 @@ impl App {
         if resp.middle_clicked() {
             self.acts.push(Act::NewTabAt(path.to_path_buf()));
         }
-        if let Some(payload) = crate::tab::take_dropped_paths(&resp) {
+    }
+
+    /// Items dragged onto a place go into it.
+    fn place_drop(&mut self, resp: &egui::Response, path: &Path, mods: egui::Modifiers) {
+        if resp.dnd_hover_payload::<DragPaths>().is_some() {
+            crate::tab::set_drop_hint(&resp.ctx, (!fsutil::is_this_pc(path)).then(|| path.to_path_buf()));
+        }
+        if let Some(payload) = crate::tab::take_dropped_paths(resp) {
             if !fsutil::is_this_pc(path) {
                 self.acts.push(Act::Drop(payload.0.clone(), path.to_path_buf(), mods));
             }
@@ -1136,13 +1175,13 @@ fn insertion_line(ui: &Ui, r: Rect, after: bool, color: Color32) {
     ui.painter().hline((r.left() + 8.0)..=(r.right() - 8.0), y, Stroke::new(2.0_f32, color));
 }
 
-/// Every bookmarked path with where it is.
-fn flat_with_paths(nodes: &[crate::bookmarks::Bm], base: &mut Vec<usize>) -> Vec<(Vec<usize>, PathBuf)> {
+/// Every bookmark with where it is.
+fn flat_with_paths(nodes: &[crate::bookmarks::Bm], base: &mut Vec<usize>) -> Vec<(Vec<usize>, crate::bookmarks::Link)> {
     let mut out = Vec::new();
     for (i, n) in nodes.iter().enumerate() {
         base.push(i);
         match n {
-            crate::bookmarks::Bm::Path(p) => out.push((base.clone(), p.clone())),
+            crate::bookmarks::Bm::Path(l) => out.push((base.clone(), l.clone())),
             crate::bookmarks::Bm::Folder { items, .. } => out.extend(flat_with_paths(items, base)),
         }
         base.pop();

@@ -260,16 +260,19 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
         Some(a) => {
             let screen = ctx.screen_rect();
             let est_h = 44.0 + rows_h + footer_h;
-            let h = (est_h + ctx.data(|m| m.get_temp::<f32>(shown_h_id)).unwrap_or(0.0)).min(screen.height() - 12.0);
+            // Below the window's title bar (its buttons stay clear).
+            let top = screen.top() + crate::app::TITLE_H;
+            let bottom = screen.bottom() - 8.0;
+            let h = (est_h + ctx.data(|m| m.get_temp::<f32>(shown_h_id)).unwrap_or(0.0)).min(bottom - top);
             let x = a.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
             // Below the point; else above it when it fits there; else moved
             // up only as far as needed to fit.
-            let y = if a.y + h <= screen.bottom() - 8.0 {
-                a.y
-            } else if a.y - h >= screen.top() + 4.0 {
+            let y = if a.y + h <= bottom {
+                a.y.max(top)
+            } else if a.y - h >= top {
                 a.y - h
             } else {
-                (screen.bottom() - 8.0 - h).max(screen.top() + 4.0)
+                (bottom - h).max(top)
             };
             Pos2::new(x, y)
         }

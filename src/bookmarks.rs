@@ -1,13 +1,79 @@
 //! Bookmarks in the sidebar: folders (containers, not real folders) that
-//! can be nested, holding bookmarked paths.
+//! can be nested, holding bookmarked folders and files.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Bm {
-    Path(PathBuf),
+    Path(Link),
     Folder { name: String, items: Vec<Bm>, open: bool },
+}
+
+/// A bookmarked folder or file. Saved as the bare path while it has no
+/// name or arguments of its own (as older versions saved every bookmark).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(from = "LinkRepr", into = "LinkRepr")]
+pub struct Link {
+    pub path: PathBuf,
+    /// Shown instead of the folder's or file's name (empty: its name). The
+    /// folder or file itself keeps its name.
+    pub name: String,
+    /// Command-line arguments a file is opened with.
+    pub args: String,
+}
+
+impl Link {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, name: String::new(), args: String::new() }
+    }
+
+    /// Sets the name shown; empty (or the item's own name) shows its own.
+    pub fn set_name(&mut self, name: &str) {
+        let name = name.trim();
+        self.name = if name == crate::fsutil::display_name(&self.path) { String::new() } else { name.to_string() };
+    }
+
+    /// What the sidebar shows.
+    pub fn label(&self) -> String {
+        if self.name.trim().is_empty() {
+            crate::fsutil::display_name(&self.path)
+        } else {
+            self.name.clone()
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum LinkRepr {
+    Plain(PathBuf),
+    Full {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        name: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        args: String,
+    },
+}
+
+impl From<LinkRepr> for Link {
+    fn from(r: LinkRepr) -> Self {
+        match r {
+            LinkRepr::Plain(path) => Link::new(path),
+            LinkRepr::Full { path, name, args } => Link { path, name, args },
+        }
+    }
+}
+
+impl From<Link> for LinkRepr {
+    fn from(l: Link) -> Self {
+        if l.name.is_empty() && l.args.is_empty() {
+            LinkRepr::Plain(l.path)
+        } else {
+            LinkRepr::Full { path: l.path, name: l.name, args: l.args }
+        }
+    }
 }
 
 /// Where a node is: indices from the top level down.
@@ -24,14 +90,14 @@ pub enum Place {
 
 pub fn contains(tree: &[Bm], p: &Path) -> bool {
     tree.iter().any(|b| match b {
-        Bm::Path(x) => x == p,
+        Bm::Path(x) => x.path == p,
         Bm::Folder { items, .. } => contains(items, p),
     })
 }
 
 /// Removes every bookmark of `p`.
 pub fn remove_path(tree: &mut Vec<Bm>, p: &Path) {
-    tree.retain(|b| !matches!(b, Bm::Path(x) if x == p));
+    tree.retain(|b| !matches!(b, Bm::Path(x) if x.path == p));
     for b in tree.iter_mut() {
         if let Bm::Folder { items, .. } = b {
             remove_path(items, p);
@@ -39,12 +105,24 @@ pub fn remove_path(tree: &mut Vec<Bm>, p: &Path) {
     }
 }
 
+/// Every bookmark (not the folders holding them), in order.
+pub fn links(tree: &[Bm]) -> Vec<Link> {
+    let mut out = Vec::new();
+    for b in tree {
+        match b {
+            Bm::Path(l) => out.push(l.clone()),
+            Bm::Folder { items, .. } => out.extend(links(items)),
+        }
+    }
+    out
+}
+
 /// Every bookmarked path, in order (for older settings and searching).
 pub fn flatten(tree: &[Bm]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for b in tree {
         match b {
-            Bm::Path(p) => out.push(p.clone()),
+            Bm::Path(l) => out.push(l.path.clone()),
             Bm::Folder { items, .. } => out.extend(flatten(items)),
         }
     }
@@ -142,7 +220,7 @@ mod tests {
     use super::*;
 
     fn p(s: &str) -> Bm {
-        Bm::Path(PathBuf::from(s))
+        Bm::Path(Link::new(PathBuf::from(s)))
     }
     fn f(name: &str, items: Vec<Bm>) -> Bm {
         Bm::Folder { name: name.into(), items, open: true }
@@ -179,5 +257,20 @@ mod tests {
         unwrap_folder(&mut t, &[0]);
         assert_eq!(t, vec![p("b")]);
         assert_eq!(flatten(&t), vec![PathBuf::from("b")]);
+    }
+
+    #[test]
+    fn bookmarks_saved_as_bare_paths_still_load_and_names_and_arguments_are_kept() {
+        // As older versions saved them.
+        let old: Vec<Bm> = serde_json::from_str(r#"[{"Path":"C:\\a"},{"Folder":{"name":"F","items":[{"Path":"C:\\b"}],"open":true}}]"#).unwrap();
+        assert_eq!(old, vec![p(r"C:\a"), f("F", vec![p(r"C:\b")])]);
+        // Without a name or arguments, saved the same way as before.
+        assert_eq!(serde_json::to_string(&p("C:/a")).unwrap(), r#"{"Path":"C:/a"}"#);
+        let named = Bm::Path(Link { path: PathBuf::from("C:/x.exe"), name: "X".into(), args: "-v".into() });
+        let json = serde_json::to_string(&named).unwrap();
+        assert_eq!(serde_json::from_str::<Bm>(&json).unwrap(), named);
+        let Bm::Path(l) = &named else { unreachable!() };
+        assert_eq!(l.label(), "X");
+        assert_eq!(Link::new(PathBuf::from("C:/dir/y.txt")).label(), "y.txt");
     }
 }

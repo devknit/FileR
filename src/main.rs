@@ -148,7 +148,7 @@ fn main() -> eframe::Result {
     let mut state = settings::State::load();
     // Bookmarks from before folders existed become the top level of the tree.
     if state.bookmark_tree.is_none() {
-        state.bookmark_tree = Some(state.bookmarks.iter().cloned().map(bookmarks::Bm::Path).collect());
+        state.bookmark_tree = Some(state.bookmarks.iter().cloned().map(|p| bookmarks::Bm::Path(bookmarks::Link::new(p))).collect());
     }
     load_views(&state);
     i18n::init(settings::config_dir().map(|d| d.join("locales")));

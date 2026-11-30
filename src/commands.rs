@@ -111,6 +111,7 @@ pub enum Cmd {
     SelectAll,
     CopyPath,
     ToggleBookmark,
+    BookmarkSelection,
     Refresh,
     // View
     ViewDetails,
@@ -237,6 +238,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::SelectAll, "select_all", Folder, ["Ctrl+A"]),
     c!(Cmd::CopyPath, "copy_path", Folder, ["Ctrl+Shift+C"]),
     c!(Cmd::ToggleBookmark, "toggle_bookmark", Folder, []),
+    c!(Cmd::BookmarkSelection, "bookmark_selection", Folder, []),
     c!(Cmd::Refresh, "refresh", Folder, ["F5"]),
     c!(Cmd::ViewDetails, "view_details", View, ["Ctrl+Shift+1"]),
     c!(Cmd::ViewTree, "view_tree", View, ["Ctrl+Shift+2"]),
