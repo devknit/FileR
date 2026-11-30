@@ -60,6 +60,15 @@ t("colmenu.restore_default", "Restore Default Columns", "既定の列に戻す")
 t("colmenu.restore_factory", "Restore Factory Columns", "出荷時の列に戻す")
 t("bookmarks.new_folder", "New Folder", "新しいフォルダー")
 t("bookmarks.rename_folder", "Rename", "名前の変更")
+t("bookmarks.rename", "Rename", "名前の変更")
+t("bookmarks.edit", "Edit...", "編集...")
+t("bookmarks.edit_title", "Edit Bookmark", "ブックマークの編集")
+t("bookmarks.edit_name", "Name shown (empty: its own name)", "表示名（空欄なら元の名前）")
+t("bookmarks.edit_name_note", "Only the name in the sidebar changes; the folder or file keeps its own.", "サイドバーの表示だけが変わり、実際のフォルダー名・ファイル名は変わりません。")
+t("bookmarks.edit_path", "Path", "パス")
+t("bookmarks.edit_args", "Command-line arguments (files only)", "コマンドライン引数（ファイルのみ）")
+t("bookmarks.edit_args_hint", "Passed when the file is opened", "ファイルを開くときに渡します")
+t("bookmarks.edit_no_path", "Enter a path.", "パスを入力してください。")
 t("bookmarks.remove_folder", "Delete Folder", "フォルダーを削除")
 t("bookmarks.unwrap_folder", "Delete Folder, Keep Bookmarks", "フォルダーだけ削除（中身は残す）")
 t("sidebar.menu_items", "Show in {name}", "{name}に表示する項目")
@@ -188,7 +197,7 @@ t("confirm.not_trashed_many", "Could not move {count} items to the Recycle Bin. 
 t("confirm.not_trashed_code", "Error code: {code}", "エラー コード: {code}")
 t("job.not_trashed", "could not move to the Recycle Bin (in use or not allowed, {code})", "ごみ箱に移動できませんでした (使用中またはアクセスが拒否されました、{code})")
 t("confirm.irreversible", "This cannot be undone.", "この操作は元に戻せません。")
-t("confirm.bookmark_one", 'Remove the bookmark "{name}"? (The folder itself is not deleted.)', "ブックマーク「{name}」を削除しますか?（フォルダー自体は削除されません）")
+t("confirm.bookmark_one", 'Remove the bookmark "{name}"? (The folder or file itself is not deleted.)', "ブックマーク「{name}」を削除しますか?（フォルダーやファイル自体は削除されません）")
 t("confirm.bookmark_folder", 'Delete the bookmark folder "{name}" and the {count} bookmarks in it? (Folders on disk are not deleted.)', "ブックマークのフォルダー「{name}」と、中のブックマーク {count} 件を削除しますか?（実際のフォルダーは削除されません）")
 t("common.ok", "OK", "OK")
 t("common.cancel", "Cancel", "キャンセル")
@@ -382,6 +391,7 @@ C = {
     "select_all": ("Select All", "すべて選択", "Select every item in the listing.", "一覧のすべての項目を選択します。"),
     "copy_path": ("Copy Path", "パスのコピー", "Copy the paths of selected items as text.", "選択した項目のパスを文字列としてコピーします。"),
     "toggle_bookmark": ("Toggle Bookmark", "ブックマークの切り替え", "Add or remove the current folder from bookmarks.", "現在のフォルダーをブックマークに追加/削除します。"),
+    "bookmark_selection": ("Bookmark Selected Items", "選択項目をブックマーク", "Add the selected folders and files to bookmarks.", "選択したフォルダーやファイルをブックマークに追加します。"),
     "refresh": ("Refresh", "最新の情報に更新", "Reload all listings.", "すべての一覧を読み込み直します。"),
     "view_details": ("View Details", "詳細表示", "Display files with detailed information and metadata.", "ファイルを詳細情報付きで表示します。"),
     "view_tree": ("View Tree", "ツリー表示", "Display files in a hierarchical view with expandable folders.", "フォルダーを展開できる階層表示にします。"),

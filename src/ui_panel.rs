@@ -817,6 +817,9 @@ fn crumb_segments(path: &Path, tail: Option<&Path>, show_tail: bool, drives: &[c
 
 struct Cols {
     check: Option<Rect>,
+    /// Where the checkbox column ends (the left edge of the columns): a
+    /// press left of it toggles the item, as with Ctrl.
+    check_end: f32,
     /// Where each column is drawn, by column id (hidden ones are empty).
     at: [(f32, f32); COUNT],
     /// Where each column is heading; `at` slides there while a column is
@@ -828,6 +831,31 @@ impl Cols {
     fn name(&self) -> (f32, f32) {
         self.at[NAME]
     }
+
+    /// What a press at `x` in a row does: only the checkbox and name
+    /// columns choose the item; the other columns are like the empty part
+    /// of the listing.
+    fn pick(&self, x: f32) -> Pick {
+        let (l, r) = self.name();
+        if self.check.is_some() && x < self.check_end {
+            Pick::Check
+        } else if x >= l && x < r {
+            Pick::Item
+        } else {
+            Pick::Empty
+        }
+    }
+}
+
+/// Where an item was pressed.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pick {
+    /// The item itself (its name, or anywhere in a tile).
+    Item,
+    /// Its checkbox column: toggles it as a click with Ctrl does.
+    Check,
+    /// Another column of its row: as the empty part of the listing.
+    Empty,
 }
 
 /// The column being moved by its header: (column id, pointer offset from
@@ -882,6 +910,7 @@ fn column_layout(ui: &Ui, cx: &mut Ctx, header: Rect, tab: u64) -> Cols {
     }
     Cols {
         check: (check_w > 0.0).then(|| Rect::from_center_size(Pos2::new(left + 10.0, header.center().y), Vec2::splat(14.0))),
+        check_end: left + check_w,
         at,
         slots,
     }
@@ -1161,7 +1190,7 @@ fn display_name(e: &Entry, opts: &Options) -> String {
 /// double-clicked (or single-clicked with "single-click to open").
 /// `name` is where the item's name is (its column in the details): a slow
 /// second click there starts renaming.
-fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, name: Rect) {
+fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, name: Rect, pick: Pick) {
     let e = tab.rows[i].e.clone();
     // An item a copy or move is working on takes nothing: no click, menu,
     // drag or drop until the job is done.
@@ -1178,11 +1207,23 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         let _ = crate::tab::take_dropped_paths(resp);
         return;
     }
+    if pick == Pick::Empty {
+        empty_clicks(cx, tab, resp);
+        item_drop(ui, cx, tab, &e, resp);
+        return;
+    }
     let is_sel = tab.selected.contains(&e.path);
     // The only item selected before this click (a slow second click on it
     // starts renaming, as in Explorer).
     let only_selected = is_sel && tab.selected.len() == 1;
-    if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
+    if pick == Pick::Check && resp.clicked() {
+        if !cx.active {
+            cx.acts.push(Act::ActivatePanel(cx.panel));
+        }
+        tab.toggle_check(i);
+        tab.last_click = None;
+        tab.pending_rename = None;
+    } else if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
         }
@@ -1192,17 +1233,17 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
     // double-click time (egui tells one by time alone, so clicks on two
     // items in a row would open the second; a third would not count).
     let mut double = false;
-    if resp.clicked() {
+    if resp.clicked() && pick == Pick::Item {
         let now = ui.input(|i| i.time);
         double = tab.last_click.take().is_some_and(|(p, t)| p == e.path && now - t <= crate::platform::double_click_time());
         tab.last_click = (!double).then(|| (e.path.clone(), now));
     }
-    let open = double || (cx.opts.single_click_open && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
+    let open = double || (cx.opts.single_click_open && pick == Pick::Item && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
     if open {
         cx.acts.push(Act::OpenEntryAt(cx.panel, i));
     }
     let on_name = resp.interact_pointer_pos().is_some_and(|p| name.contains(p));
-    slow_click_rename(ui, cx, tab, &e.path, resp.clicked() && only_selected && !double && on_name);
+    slow_click_rename(ui, cx, tab, &e.path, resp.clicked() && pick == Pick::Item && only_selected && !double && on_name);
     if resp.secondary_clicked() {
         cx.acts.push(Act::ContextMenu(cx.panel, false));
     }
@@ -1214,15 +1255,19 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
-    // As in Explorer: a folder takes a drop into it, a program (or a
-    // shortcut to one) opens the items, any other file passes the drop on
-    // to the listing's folder. An item being dragged takes nothing.
+    item_drop(ui, cx, tab, &e, resp);
+}
+
+/// As in Explorer: a folder takes a drop into it, a program (or a shortcut
+/// to one) opens the items, any other file passes the drop on to the
+/// listing's folder. An item being dragged takes nothing.
+fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Response) {
     let hovering = resp.dnd_hover_payload::<DragPaths>();
-    let dropped = crate::tab::take_dropped_paths(&resp);
+    let dropped = crate::tab::take_dropped_paths(resp);
     let payload = hovering.clone().or_else(|| dropped.clone());
     let own = payload.as_ref().is_some_and(|pl| pl.0.contains(&e.path));
     // Asked of the shell (the kind's drop handler; where a shortcut leads).
-    let on_file = if payload.is_some() && !own && !e.is_dir { fsutil::file_drop(&e) } else { None };
+    let on_file = if payload.is_some() && !own && !e.is_dir { fsutil::file_drop(e) } else { None };
     let into = match &on_file {
         Some(fsutil::FileDrop::Folder(f)) => Some(f.clone()),
         _ if e.is_dir => Some(e.path.clone()),
@@ -1261,7 +1306,6 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
             cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
         }
     }
-    let _ = ui;
 }
 
 /// A click on the item that alone was selected, in the active panel and
@@ -1293,6 +1337,17 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
 }
 
 fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
+    empty_clicks(cx, tab, resp);
+    // Drops on the empty part are taken after the items were drawn (see
+    // `rubber_band`): the background contains the pointer under every item.
+    tab.drag_over_item = false;
+    let _ = ui;
+}
+
+/// Clicks on the empty part of a listing (or on a column of a row other
+/// than its checkbox and name): a click clears the selection, a double
+/// click goes up (an option), a right click opens the folder's menu.
+fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     if resp.clicked() {
         tab.last_click = None;
         if !cx.active {
@@ -1308,10 +1363,6 @@ fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Respon
         tab.clear_selection();
         cx.acts.push(Act::ContextMenu(cx.panel, true));
     }
-    // Drops on the empty part are taken after the items were drawn (see
-    // `rubber_band`): the background contains the pointer under every item.
-    tab.drag_over_item = false;
-    let _ = ui;
 }
 
 /// Rubber-band selection from the empty part of a listing: a dashed
@@ -1475,11 +1526,14 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             let depth = tab.rows[i].depth;
             let selected = tab.selected.contains(&e.path);
             let rad = widgets::radius(cx.opts.round_corners, 4);
+            // Only the checkbox and name columns choose the item: the row is
+            // lit only over them.
+            let over_item = resp.hovered() && ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|q| cols.pick(q.x) != Pick::Empty);
             if selected {
                 ui.painter().rect_filled(row, rad, p.accent);
             } else if resp.dnd_hover_payload::<DragPaths>().is_some() && e.is_dir {
                 ui.painter().rect_filled(row, rad, p.accent.gamma_multiply(0.5));
-            } else if resp.hovered() {
+            } else if over_item {
                 hover_row(ui, &p, row, rad);
             } else if cx.opts.alternating_rows && i % 2 == 1 {
                 ui.painter().rect_filled(row, rad, p.alt_row);
@@ -1510,12 +1564,9 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
 
             if let (Some(cr), None) = (cols.check, busy) {
                 let crr = Rect::from_center_size(Pos2::new(cr.center().x, r.center().y), cr.size());
+                // A click anywhere in the column toggles it (see `Cols::pick`).
                 if resp.hovered() || (selected && tab.selected.len() > 1) {
-                    let cresp = ui.interact(crr.expand(3.0), ui.id().with(("check", i)), Sense::click());
                     widgets::paint_check(ui, &p, crr, selected);
-                    if cresp.clicked() {
-                        tab.toggle_check(i);
-                    }
                 }
             }
             let mut x = cols.name().0 + 4.0;
@@ -1579,7 +1630,8 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
                 }
             } else {
                 let name_col = Rect::from_min_max(Pos2::new(cols.name().0, r.top()), Pos2::new(cols.name().1, r.bottom()));
-                item_interact(ui, cx, tab, i, &resp, name_col);
+                let pick = resp.interact_pointer_pos().map_or(Pick::Item, |q| cols.pick(q.x));
+                item_interact(ui, cx, tab, i, &resp, name_col, pick);
             }
         }
     });
@@ -1674,7 +1726,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
-                item_interact(ui, cx, tab, i, &resp, nr);
+                item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
             }
         }
     });
@@ -1777,7 +1829,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                     };
                     ui.painter().text(Pos2::new(nr.center().x, r.bottom() - 8.0), Align2::CENTER_BOTTOM, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
                 }
-                item_interact(ui, cx, tab, i, &resp, nr);
+                item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
             }
         }
     });

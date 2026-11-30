@@ -169,7 +169,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             language: "auto".into(),
-            font_size: 9.0,
+            font_size: 10.0,
             inspector_font_size: 10.0,
             spacing: 0.5,
             animations: true,
@@ -179,7 +179,7 @@ impl Default for Options {
             alternating_rows: true,
             inactive_dim: 0.45,
             show_extensions: true,
-            show_hidden: false,
+            show_hidden: true,
             show_system: false,
             path_breadcrumbs: true,
             show_tooltips: true,
@@ -189,9 +189,9 @@ impl Default for Options {
             store_recents: StoreRecents::Persistent,
             show_selection_boxes: true,
             single_click_open: false,
-            double_click_parent: false,
+            double_click_parent: true,
             char_key_action: CharKeyAction::TypeInFilter,
-            new_tab_show: NewTabShow::Current,
+            new_tab_show: NewTabShow::ThisPc,
             new_window_show: NewWindowShow::ThisPc,
             explorer_menu: false,
             startup: Startup::LastSession,
@@ -511,7 +511,7 @@ mod tests {
         let base = State { recents: vec![p("C:/a")], pinned_commands: vec!["x".into()], ..State::default() };
         // Another FileR added a bookmark, a recent place and a pinned command.
         let mut disk = base.clone();
-        disk.bookmark_tree = Some(vec![Bm::Path(p("C:/other"))]);
+        disk.bookmark_tree = Some(vec![Bm::Path(crate::bookmarks::Link::new(p("C:/other")))]);
         disk.recents = vec![p("C:/b"), p("C:/a")];
         disk.pinned_commands = vec!["x".into(), "y".into()];
         // This one only went to another folder and moved its window.

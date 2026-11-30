@@ -1,7 +1,7 @@
 //! Popups: command / GoTo / options / context-menu palettes, dropdown menus,
 //! the delete confirmation and toasts.
 
-use crate::app::{App, Popup};
+use crate::app::{App, Popup, TITLE_H};
 use crate::commands::{self, Cat, Cmd};
 use crate::fsutil;
 use crate::i18n::{self, tr, trf};
@@ -398,6 +398,7 @@ impl App {
                 }
                 next
             }
+            Popup::BookmarkEdit { at, edit } => self.bookmark_edit_dialog(ctx, at, edit),
             other => self.dropdown_popup(ctx, other),
         };
         if self.popup.is_none() {
@@ -520,7 +521,8 @@ impl App {
                 (
                     "sidebar.bookmarks",
                     glyph::STAR,
-                    crate::bookmarks::flatten(self.bm_tree()).iter().map(|p| (p.clone(), fsutil::display_name(p), None)).collect(),
+                    // Folders only: the palette goes to a place.
+                    crate::bookmarks::links(self.bm_tree()).into_iter().filter(|l| fsutil::is_unc(&l.path) || !l.path.is_file()).map(|l| (l.path.clone(), l.label(), None)).collect(),
                 ),
                 (
                     "sidebar.storage",
@@ -592,7 +594,7 @@ impl App {
             }
         } else {
             let mut pool: Vec<PathBuf> = self.state.recents.clone();
-            pool.extend(crate::bookmarks::flatten(self.bm_tree()));
+            pool.extend(crate::bookmarks::flatten(self.bm_tree()).into_iter().filter(|p| !p.is_file()));
             pool.extend(fsutil::known_folders().into_iter().map(|(_, p)| p));
             let mut seen = std::collections::HashSet::new();
             let ql = q.to_lowercase();
@@ -1541,28 +1543,34 @@ impl App {
         let width = (label_w + key_w + 80.0 + extra).clamp(min_w, 560.0);
         let row_h = (self.font_px() + 14.0).round();
         let screen = ctx.screen_rect();
-        let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + 12.0;
-        let max_h = (screen.height() - 40.0).min(520.0);
-        // A list that scrolls keeps its items clear of the scroll bar (taken
-        // from how it was last shown: the estimate above can be off).
-        let scrolls_id = egui::Id::new(("dropdown_scrolls", key));
-        let scrolls: bool = ctx.data(|m| m.get_temp(scrolls_id)).unwrap_or(total_h > max_h);
-        let mut scrolls_now = scrolls;
+        // The frame around the list: margins and stroke.
+        let frame_h = 14.0;
+        let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + frame_h;
+        // A menu takes the height of the window below its title bar (the
+        // window's buttons stay clear) and scrolls only when that is short.
+        let top = screen.top() + TITLE_H;
+        let bottom = screen.bottom() - 8.0;
+        let max_h = (bottom - top).max(row_h * 3.0 + frame_h);
+        // The whole menu's height as last shown (the estimate from the rows
+        // can be off), so a menu above the point ends right at it. Not the
+        // height it was cut to: a menu cut once would stay cut.
+        let full_h_id = egui::Id::new(("dropdown_full_h", key));
+        let full_h = ctx.data(|m| m.get_temp::<f32>(full_h_id)).unwrap_or(total_h);
+        let h = full_h.min(max_h);
+        let scrolls = full_h > max_h + 0.5;
+        // A list that scrolls keeps its items clear of the scroll bar.
         let row_w = if scrolls { width - 18.0 } else { width };
         let x = pos.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
         // Below the point; else above it when it fits there; else moved up
         // only as far as needed to fit (not pinned to the top of the window).
-        // The height it had when last shown (the estimate from the rows can
-        // be off), so a menu above the point ends right at it.
-        let shown_h_id = egui::Id::new(("dropdown_h", key));
-        let h = ctx.data(|m| m.get_temp::<f32>(shown_h_id)).unwrap_or(total_h.min(max_h));
-        let y = if pos.y + h <= screen.bottom() - 8.0 {
-            pos.y
-        } else if pos.y - h >= screen.top() + 4.0 {
+        let y = if pos.y + h <= bottom {
+            pos.y.max(top)
+        } else if pos.y - h >= top {
             pos.y - h
         } else {
-            (screen.bottom() - 8.0 - h).max(screen.top() + 4.0)
+            (bottom - h).max(top)
         };
+        let list_max_h = (bottom - y - frame_h).max(row_h);
 
         // Dragging an item that can move: (item, pointer offset from its top).
         let drag_id = egui::Id::new(("dropdown_drag", key));
@@ -1572,6 +1580,7 @@ impl App {
         let mut live: Vec<usize> = movable.clone();
         let mut floating: Option<Rect> = None;
         let look = RowLook { p, round, font: font.clone(), icon_col, right_col, key_w };
+        let mut content_h = 0.0;
 
         let area = egui::Area::new(egui::Id::new(("dropdown", key)))
             .order(egui::Order::Foreground)
@@ -1587,7 +1596,14 @@ impl App {
                         ui.set_width(width);
                         // Kept at full width so the scroll bar stays at the
                         // right edge, beside the (narrower) items.
-                        let sa = egui::ScrollArea::vertical().max_height(max_h).auto_shrink([false, true]).show(ui, |ui| {
+                        // At least as tall as the items (up to what fits): the
+                        // area would otherwise stay at the size it started
+                        // with (egui's default of 400) or had last time.
+                        let sa = egui::ScrollArea::vertical()
+                            .max_height(list_max_h)
+                            .min_scrolled_height((full_h - frame_h).min(list_max_h))
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             let mut first_top: Option<f32> = None;
                             for (i, d) in items.iter().enumerate() {
@@ -1646,16 +1662,12 @@ impl App {
                                 }
                             }
                         });
-                        scrolls_now = sa.content_size.y > sa.inner_rect.height() + 0.5;
+                        content_h = sa.content_size.y;
                     });
             });
-        if scrolls_now != scrolls {
-            ctx.data_mut(|m| m.insert_temp(scrolls_id, scrolls_now));
-            ctx.request_repaint();
-        }
-        let actual_h = area.response.rect.height();
-        if (actual_h - h).abs() > 0.5 {
-            ctx.data_mut(|m| m.insert_temp(shown_h_id, actual_h));
+        let measured = content_h + frame_h;
+        if content_h > 0.0 && (measured - full_h).abs() > 0.5 {
+            ctx.data_mut(|m| m.insert_temp(full_h_id, measured));
             ctx.request_repaint();
         }
         if let Some((di, _)) = dragging {
@@ -2315,7 +2327,7 @@ impl App {
         let bm_node = c.bookmark.as_deref().and_then(|at| crate::bookmarks::get(self.bm_tree(), at)).cloned();
         let msg = if let Some(node) = &bm_node {
             match node {
-                crate::bookmarks::Bm::Path(b) => trf("confirm.bookmark_one", &[("name", &fsutil::display_name(b))]),
+                crate::bookmarks::Bm::Path(b) => trf("confirm.bookmark_one", &[("name", &b.label())]),
                 crate::bookmarks::Bm::Folder { name, items, .. } => {
                     trf("confirm.bookmark_folder", &[("name", name), ("count", &crate::bookmarks::flatten(items).len())])
                 }
@@ -2383,6 +2395,94 @@ impl App {
             } else if ok {
                 self.start_job(if c.permanent { OpKind::Delete } else { OpKind::Trash }, c.paths, None);
             }
+        }
+    }
+
+    /// Edits a bookmark: the name shown (empty: the folder's or file's
+    /// own), its path and the command-line arguments a file is opened with.
+    fn bookmark_edit_dialog(&mut self, ctx: &Context, at: crate::bookmarks::BmPath, mut edit: crate::app::BmEdit) -> Option<Popup> {
+        let p = self.pal;
+        let screen = ctx.screen_rect();
+        let mut result = None;
+        let width = (screen.width() - 80.0).clamp(280.0, 460.0);
+        egui::Area::new(egui::Id::new("bookmark_edit"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_width(width);
+                        ui.label(egui::RichText::new(tr("bookmarks.edit_title")).color(p.text).size(self.font_px() * 1.15));
+                        ui.add_space(8.0);
+                        let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str| {
+                            ui.label(egui::RichText::new(label).color(p.text_dim));
+                            let te = ui.add(
+                                egui::TextEdit::singleline(text)
+                                    .hint_text(egui::RichText::new(hint).color(p.text_dim))
+                                    .background_color(p.bg)
+                                    .margin(egui::Margin::symmetric(6, 4))
+                                    .desired_width(width),
+                            );
+                            ui.add_space(6.0);
+                            te
+                        };
+                        // Empty: the folder's or file's own name (shown as
+                        // the hint), which follows the path.
+                        let own = fsutil::display_name(std::path::Path::new(edit.path.trim().trim_matches('"')));
+                        let name = field(ui, &tr("bookmarks.edit_name"), &mut edit.name, &own);
+                        if edit.focus {
+                            // The whole name is chosen, as when renaming.
+                            name.request_focus();
+                            let id = name.id;
+                            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                                let n = edit.name.chars().count();
+                                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                                state.store(ui.ctx(), id);
+                            }
+                            edit.focus = false;
+                        }
+                        ui.add_space(-4.0);
+                        ui.label(egui::RichText::new(tr("bookmarks.edit_name_note")).color(p.text_dim).size(self.font_px() * 0.85));
+                        ui.add_space(6.0);
+                        field(ui, &tr("bookmarks.edit_path"), &mut edit.path, "");
+                        field(ui, &tr("bookmarks.edit_args"), &mut edit.args, &tr("bookmarks.edit_args_hint"));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(egui::Button::new(egui::RichText::new(tr("common.ok")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                result = Some(true);
+                            }
+                            if ui.add(egui::Button::new(tr("common.cancel")).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                result = Some(false);
+                            }
+                        });
+                    });
+            });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            result = Some(true);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(false);
+        }
+        match result {
+            Some(true) => {
+                let path = edit.path.trim().trim_matches('"').trim();
+                if path.is_empty() {
+                    self.toast(tr("bookmarks.edit_no_path"), true);
+                    return Some(Popup::BookmarkEdit { at, edit });
+                }
+                let mut link = crate::bookmarks::Link::new(PathBuf::from(path));
+                link.set_name(&edit.name);
+                link.args = edit.args.trim().to_string();
+                self.bookmark_op(crate::app::BmOp::SetLink(at, link));
+                None
+            }
+            Some(false) => None,
+            None => Some(Popup::BookmarkEdit { at, edit }),
         }
     }
 
