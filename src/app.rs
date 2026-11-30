@@ -219,6 +219,9 @@ pub struct App {
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     pub sidebar_visible: bool,
     pub sidebar_w: f32,
+    /// Share of the panel the inspector takes on the right / below.
+    pub inspector_w: f32,
+    pub inspector_h: f32,
     pub sidebar_filter: String,
     pub collapsed: HashSet<String>,
     pub popup: Option<Popup>,
@@ -479,6 +482,7 @@ impl App {
         let active_panel = panels[0].id;
         let sidebar_visible = state.sidebar_visible.unwrap_or(true);
         let sidebar_w = state.sidebar_w_or_default();
+        let (inspector_w, inspector_h) = state.inspector_size_or_default();
         let collapsed = state.collapsed_sections.iter().cloned().collect();
         let font = opts.font_size;
         Self {
@@ -507,6 +511,8 @@ impl App {
             drives,
             sidebar_visible,
             sidebar_w,
+            inspector_w,
+            inspector_h,
             sidebar_filter: String::new(),
             collapsed,
             popup: None,
@@ -1132,6 +1138,8 @@ impl App {
         }
         self.state.sidebar_visible = Some(self.sidebar_visible);
         self.state.sidebar_width = Some(self.sidebar_w);
+        self.state.inspector_width = Some(self.inspector_w);
+        self.state.inspector_height = Some(self.inspector_h);
         self.state.collapsed_sections = self.collapsed.iter().cloned().collect();
         self.save_state();
         self.save_options();
@@ -2779,4 +2787,28 @@ impl State {
     pub fn sidebar_w_or_default(&self) -> f32 {
         self.sidebar_width.unwrap_or(188.0).clamp(140.0, 480.0)
     }
+    pub fn inspector_size_or_default(&self) -> (f32, f32) {
+        (
+            self.inspector_width.unwrap_or(INSPECTOR_W).clamp(INSPECTOR_MIN, INSPECTOR_MAX),
+            self.inspector_height.unwrap_or(INSPECTOR_H).clamp(INSPECTOR_MIN, INSPECTOR_MAX),
+        )
+    }
+}
+
+/// Default share of the panel for the inspector on the right / below, and
+/// the range it can be dragged to.
+pub const INSPECTOR_W: f32 = 0.42;
+pub const INSPECTOR_H: f32 = 0.45;
+pub const INSPECTOR_MIN: f32 = 0.1;
+pub const INSPECTOR_MAX: f32 = 0.9;
+/// Fewest points the inspector and the listing keep beside / above each
+/// other.
+pub const INSPECTOR_MIN_W: f32 = 240.0;
+pub const INSPECTOR_MIN_H: f32 = 150.0;
+
+/// Points the inspector takes of `total` for `share`, leaving at least
+/// `min` to it and to the listing (half each when `total` is smaller).
+pub fn inspector_extent(total: f32, share: f32, min: f32) -> f32 {
+    let lo = min.min(total / 2.0);
+    (total * share).round().clamp(lo, (total - lo).max(lo))
 }
