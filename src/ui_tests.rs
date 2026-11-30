@@ -928,3 +928,135 @@ fn ctrl_shift_1_shows_details_on_a_japanese_keyboard() {
     press(&mut h, Key::Exclamationmark, Key::Num1);
     assert_eq!(h.app.tab().view, ViewMode::Details, "Ctrl+Shift+1");
 }
+
+/// A folder with `n` files in the first panel, loaded.
+fn files_in_panel(h: &mut Harness, tag: &str, n: usize) -> (u64, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("filer_{tag}_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for k in 0..n {
+        std::fs::write(dir.join(format!("f{k:02}.txt")), "x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..50 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == n {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().rows.len(), n);
+    (id, dir)
+}
+
+#[test]
+fn home_end_and_page_keys_take_shift_and_ctrl_as_explorer_does() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "navkeys", 60);
+    let tab = |h: &Harness| {
+        let t = h.app.panel(id).unwrap().tab();
+        (t.cursor, t.selected.len())
+    };
+    h.app.panel_mut(id).unwrap().tab_mut().move_cursor(4, false);
+
+    // Shift+End: from the item chosen to the last.
+    h.key(Key::End, Modifiers::SHIFT);
+    assert_eq!(tab(&h), (Some(59), 56), "Shift+End");
+    // Ctrl+Home: the cursor alone moves.
+    h.key(Key::Home, Modifiers::CTRL);
+    assert_eq!(tab(&h), (Some(0), 56), "Ctrl+Home");
+    // Shift+Home from a plain choice: from the first to it.
+    h.app.panel_mut(id).unwrap().tab_mut().move_cursor(9, false);
+    h.key(Key::Home, Modifiers::SHIFT);
+    assert_eq!(tab(&h), (Some(0), 10), "Shift+Home");
+    // Ctrl+End: the cursor alone moves.
+    h.key(Key::End, Modifiers::CTRL);
+    assert_eq!(tab(&h), (Some(59), 10), "Ctrl+End");
+    // Ctrl+Shift+Home: as Shift.
+    h.app.panel_mut(id).unwrap().tab_mut().move_cursor(4, false);
+    h.key(Key::Home, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(tab(&h), (Some(0), 5), "Ctrl+Shift+Home");
+    // Shift+PageDown: a page further, all between chosen.
+    h.app.panel_mut(id).unwrap().tab_mut().move_cursor(0, false);
+    let page = h.app.panel(id).unwrap().page_rows;
+    h.key(Key::PageDown, Modifiers::SHIFT);
+    assert_eq!(tab(&h), (Some(page), page + 1), "Shift+PageDown");
+    h.key(Key::PageUp, Modifiers::SHIFT);
+    assert_eq!(tab(&h), (Some(0), 1), "Shift+PageUp");
+    // Ctrl+PageDown is still the next tab, not a move in the listing.
+    h.app.exec(Cmd::NewTab);
+    h.app.exec(Cmd::SelectTab(1));
+    h.step(Vec::new());
+    h.key(Key::PageDown, Modifiers::CTRL);
+    assert_eq!(h.app.panel(id).unwrap().active, 1, "Ctrl+PageDown");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_sidebar_keeps_shift_and_ctrl_arrows() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "sidemods", 5);
+    h.app.panel_mut(id).unwrap().tab_mut().move_cursor(2, false);
+    h.key(Key::Tab, Modifiers::NONE);
+    assert!(h.app.side_focus);
+    h.key(Key::Home, Modifiers::NONE);
+    let rows = |h: &Harness| h.app.side_rows.iter().position(|r| Some(&r.key) == h.app.side_cursor.as_ref());
+    for m in [Modifiers::SHIFT, Modifiers::CTRL, Modifiers::CTRL | Modifiers::SHIFT] {
+        let before = rows(&h).unwrap();
+        h.key(Key::ArrowDown, m);
+        assert_eq!(rows(&h), Some(before + 1), "{m:?}+Down moves in the sidebar");
+    }
+    h.key(Key::End, Modifiers::SHIFT);
+    assert_eq!(rows(&h), Some(h.app.side_rows.len() - 1), "Shift+End");
+    h.key(Key::Home, Modifiers::NONE);
+    h.key(Key::PageDown, Modifiers::NONE);
+    assert!(rows(&h).unwrap() > 1, "PageDown moves a page");
+    let t = h.app.panel(id).unwrap().tab();
+    assert_eq!((t.cursor, t.selected.len()), (Some(2), 1), "the listing did not move");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn with_the_whole_row_option_any_column_chooses_the_item() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_pickrow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    h.app.opts.click_select = crate::settings::ClickSelect::Row;
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let y = |k: f32| top + row_h * (k + 0.5);
+    let other_x = r.right() - 40.0;
+    let wait = |h: &mut Harness| {
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+    };
+    // Another column chooses the item of its row.
+    h.click(Pos2::new(other_x, y(1.0)));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "chosen from another column");
+    // A double click there opens it (the parent is below the rows).
+    h.move_to(Pos2::new(other_x, y(0.0)));
+    h.button(true);
+    h.button(false);
+    h.button(true);
+    h.button(false);
+    wait(&mut h);
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("a"), "opened");
+    let _ = std::fs::remove_dir_all(&dir);
+}

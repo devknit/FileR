@@ -565,6 +565,7 @@ impl App {
         // applies spacing to the sidebar too).
         let row_h = (self.font_px() + 9.0 + self.opts.spacing * 8.0).round();
         self.side_rows.clear();
+        self.side_page = (body.height() / row_h).floor().max(1.0) as usize;
         // The scroll bar floats over the rows: with it, the rows (inset by
         // 6) end 2 before it.
         bui.spacing_mut().scroll.floating_allocated_width = bui.spacing().scroll.bar_width - 4.0;
@@ -1040,16 +1041,21 @@ impl App {
     pub fn side_keys(&mut self, ctx: &egui::Context) {
         use egui::Key;
         let take = |ctrl: bool, k: Key| ctx.input_mut(|i| take_key(i, ctrl, k));
-        let down = take(false, Key::ArrowDown);
-        let up = take(false, Key::ArrowUp);
-        let right = take(false, Key::ArrowRight);
-        let left = take(false, Key::ArrowLeft);
-        let home = take(false, Key::Home);
-        let end = take(false, Key::End);
+        // The sidebar chooses one row at a time: Shift and Ctrl move as the
+        // plain keys do (Ctrl with the page keys still switches tabs).
+        let mv = |ctrl_too: bool, k: Key| ctx.input_mut(|i| take_move(i, ctrl_too, k));
+        let down = mv(true, Key::ArrowDown);
+        let up = mv(true, Key::ArrowUp);
+        let right = mv(true, Key::ArrowRight);
+        let left = mv(true, Key::ArrowLeft);
+        let home = mv(true, Key::Home);
+        let end = mv(true, Key::End);
+        let page_down = mv(false, Key::PageDown);
+        let page_up = mv(false, Key::PageUp);
         let ctrl_enter = take(true, Key::Enter);
         let enter = take(false, Key::Enter);
         take(false, Key::Escape);
-        if !(down || up || right || left || home || end || ctrl_enter || enter) || self.side_rows.is_empty() {
+        if !(down || up || right || left || home || end || page_down || page_up || ctrl_enter || enter) || self.side_rows.is_empty() {
             return;
         }
         let Some(i) = self.side_cursor.as_ref().and_then(|k| self.side_rows.iter().position(|r| &r.key == k)) else {
@@ -1071,6 +1077,12 @@ impl App {
         }
         if end {
             to = last;
+        }
+        if page_down {
+            to = (i + self.side_page).min(last);
+        }
+        if page_up {
+            to = i.saturating_sub(self.side_page);
         }
         if right {
             match row.open {
@@ -1306,6 +1318,14 @@ pub struct BmDrag(pub crate::bookmarks::BmPath);
 fn take_key(i: &mut egui::InputState, ctrl: bool, key: egui::Key) -> bool {
     let before = i.events.len();
     i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && (m.ctrl || m.command) == ctrl && !m.shift && !m.alt));
+    i.events.len() != before
+}
+
+/// Takes the presses of `key` without Alt (Alt+Left is Back), with or
+/// without Shift, and with or without Ctrl when `ctrl_too`.
+fn take_move(i: &mut egui::InputState, ctrl_too: bool, key: egui::Key) -> bool {
+    let before = i.events.len();
+    i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && !m.alt && (ctrl_too || !(m.ctrl || m.command))));
     i.events.len() != before
 }
 

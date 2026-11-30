@@ -261,6 +261,7 @@ opts = {
     "selection_boxes": ("Show Selection Boxes", "選択ボックスを表示", "Toggle visibility of checkboxes when selecting multiple items.", "複数選択用のチェックボックスを表示します。"),
     "single_click": ("Single-click To Open", "シングルクリックで開く", "Open items with a single click.", "シングルクリックで項目を開きます。"),
     "double_click_parent": ("Double-click To Parent", "ダブルクリックで上へ", "Go to the parent folder by double clicking the background.", "何もない所をダブルクリックすると上のフォルダーへ移動します。"),
+    "click_select": ("Click To Select", "クリックで選べる範囲", "Where a click in a row of the details view chooses its item. With the name column only, the other columns are like the background (a double click goes to the parent folder); a rubber band chooses from anywhere.", "詳細表示で、行のどこをクリックするとその項目を選ぶかです。名前列だけにすると、ほかの列は何もない所と同じ扱いになります (ダブルクリックで上へ)。矩形選択は、どの列からでも選べます。"),
     "char_key": ("Character Key Action", "文字キーの動作", "Determines the action when you press character keys without modifiers.", "修飾キーなしで文字キーを押したときの動作。"),
     "new_tab": ("New Tab Show", "新しいタブの場所", "Location to open in a new tab.", "新しいタブで開く場所。"),
     "new_window": ("New Window Show", "新しいウィンドウの場所", "Location to open in a new window (Ctrl+N, the taskbar, starting FileR again).", "新しいウィンドウ (Ctrl+N、タスクバー、FileR をもう一度起動) で開く場所。"),
@@ -282,6 +283,8 @@ t("opt.thumbnails.never", "Never", "読み込まない")
 t("opt.store_recents.persistent", "Persistent", "保存する")
 t("opt.store_recents.session", "This Session Only", "起動中のみ")
 t("opt.store_recents.off", "Don't Keep", "記録しない")
+t("opt.click_select.name", "Name Column Only", "名前列だけ")
+t("opt.click_select.row", "Whole Row", "行全体")
 t("opt.char_key.filter", "Type In Filter", "フィルターに入力")
 t("opt.char_key.jump", "Jump To Name", "名前へジャンプ")
 t("opt.char_key.ignore", "Do Nothing", "何もしない")

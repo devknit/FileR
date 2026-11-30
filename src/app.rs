@@ -320,6 +320,8 @@ pub struct App {
     pub side_rows: Vec<crate::ui_chrome::SideRow>,
     /// Scroll the sidebar to its cursor in the next frame.
     pub side_scroll: bool,
+    /// Rows the sidebar shows at once (PageUp and PageDown move that far).
+    pub side_page: usize,
     /// The sidebar has the keys (clicked last, or reached with Tab): F2
     /// renames the chosen bookmark folder.
     pub side_focus: bool,
@@ -580,6 +582,7 @@ impl App {
             side_cursor: None,
             side_rows: Vec::new(),
             side_scroll: false,
+            side_page: 10,
             side_focus: false,
             goto_list: None,
             job_list: None,
@@ -1360,6 +1363,32 @@ impl App {
                 } else {
                     t.move_cursor(target, m.shift);
                 }
+                return None;
+            }
+        }
+        // Home, End and the page keys as in Explorer: Shift chooses from the
+        // anchor, Ctrl moves the cursor alone (with the page keys, Ctrl
+        // switches and moves tabs).
+        let page = self.active().page_rows.max(1) as isize;
+        let n = self.tab().rows.len() as isize;
+        let jump = match key {
+            Key::Home => Some(0),
+            Key::End => Some(n - 1),
+            Key::PageUp => Some(cur.max(0) - page),
+            Key::PageDown => Some(cur.max(0) + page),
+            _ => None,
+        };
+        let ctrl = m.ctrl || m.command;
+        let page_key = matches!(key, Key::PageUp | Key::PageDown);
+        if let Some(target) = jump.filter(|_| n > 0 && !m.alt && !(page_key && ctrl)) {
+            let t = self.tab_mut();
+            if m.shift {
+                t.move_cursor(target.max(0), true);
+                return None;
+            }
+            if ctrl {
+                t.cursor = Some(target.clamp(0, n - 1) as usize);
+                t.scroll_to_cursor = true;
                 return None;
             }
         }

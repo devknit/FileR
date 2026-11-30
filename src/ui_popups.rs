@@ -7,7 +7,7 @@ use crate::fsutil;
 use crate::i18n::{self, tr, trf};
 use crate::ops::OpKind;
 use crate::palette::{self, PEvent, PRow, RowIcon, RowRight, Spec};
-use crate::settings::{CharKeyAction, NewTabShow, NewWindowShow, Startup, ViewMode};
+use crate::settings::{CharKeyAction, ClickSelect, NewTabShow, NewWindowShow, Startup, ViewMode};
 use crate::shell::MenuItem;
 use crate::tab::match_name;
 use crate::theme::glyph;
@@ -210,6 +210,7 @@ enum Opt {
     SelectionBoxes,
     SingleClick,
     DoubleClickParent,
+    ClickSelect,
     ShowTooltips,
     Overscroll,
     ReverseScroll,
@@ -226,7 +227,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language, Check Updates and the last three are FileR's own.
-const OPTS: [Opt; 34] = [
+const OPTS: [Opt; 35] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -249,6 +250,7 @@ const OPTS: [Opt; 34] = [
     Opt::SelectionBoxes,
     Opt::SingleClick,
     Opt::DoubleClickParent,
+    Opt::ClickSelect,
     Opt::Overscroll,
     Opt::ReverseScroll,
     Opt::CharKey,
@@ -262,6 +264,15 @@ const OPTS: [Opt; 34] = [
     Opt::LocaleFolder,
     Opt::ThemeFolder,
 ];
+
+const CLICK_SELECT: [ClickSelect; 2] = [ClickSelect::Name, ClickSelect::Row];
+
+fn click_select_key(c: ClickSelect) -> &'static str {
+    match c {
+        ClickSelect::Name => "opt.click_select.name",
+        ClickSelect::Row => "opt.click_select.row",
+    }
+}
 
 const THUMBS: [crate::settings::Thumbnails; 3] =
     [crate::settings::Thumbnails::Always, crate::settings::Thumbnails::LocalDisk, crate::settings::Thumbnails::Never];
@@ -320,6 +331,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::SelectionBoxes => "opt.selection_boxes",
         Opt::SingleClick => "opt.single_click",
         Opt::DoubleClickParent => "opt.double_click_parent",
+        Opt::ClickSelect => "opt.click_select",
         Opt::CharKey => "opt.char_key",
         Opt::NewTab => "opt.new_tab",
         Opt::NewWindow => "opt.new_window",
@@ -745,6 +757,7 @@ impl App {
             Opt::SelectionBoxes => onoff(o_.show_selection_boxes),
             Opt::SingleClick => onoff(o_.single_click_open),
             Opt::DoubleClickParent => onoff(o_.double_click_parent),
+            Opt::ClickSelect => RowRight::Choice(tr(click_select_key(o_.click_select))),
             Opt::CharKey => RowRight::Choice(tr(match o_.char_key_action {
                 CharKeyAction::TypeInFilter => "opt.char_key.filter",
                 CharKeyAction::JumpToName => "opt.char_key.jump",
@@ -830,6 +843,10 @@ impl App {
             Opt::SelectionBoxes => o_.show_selection_boxes = !o_.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = !o_.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = !o_.double_click_parent,
+            Opt::ClickSelect => {
+                let i = CLICK_SELECT.iter().position(|a| *a == o_.click_select).unwrap_or(0) as i32;
+                o_.click_select = CLICK_SELECT[((i + d).rem_euclid(CLICK_SELECT.len() as i32)) as usize];
+            }
             Opt::CharKey => {
                 let all = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore];
                 let i = all.iter().position(|a| *a == o_.char_key_action).unwrap_or(0) as i32;
@@ -886,6 +903,7 @@ impl App {
             .map(|(a, k)| (tr(k), a == o_.char_key_action, None))
             .collect(),
             Opt::Thumbnails => THUMBS.iter().map(|a| (tr(thumbs_key(*a)), *a == o_.thumbnails, None)).collect(),
+            Opt::ClickSelect => CLICK_SELECT.iter().map(|a| (tr(click_select_key(*a)), *a == o_.click_select, None)).collect(),
             Opt::StoreRecents => RECENTS.iter().map(|a| (tr(recents_key(*a)), *a == o_.store_recents, None)).collect(),
             Opt::NewTab => [
                 (NewTabShow::Current, "opt.location.current"),
@@ -929,6 +947,7 @@ impl App {
             }
             Opt::NewTab => o_.new_tab_show = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc][i.min(2)],
             Opt::Thumbnails => o_.thumbnails = THUMBS[i.min(2)],
+            Opt::ClickSelect => o_.click_select = CLICK_SELECT[i.min(CLICK_SELECT.len() - 1)],
             Opt::StoreRecents => o_.store_recents = RECENTS[i.min(2)],
             Opt::NewWindow => o_.new_window_show = NEW_WINDOW[i.min(NEW_WINDOW.len() - 1)],
             Opt::Startup => o_.startup = [Startup::LastSession, Startup::Home, Startup::ThisPc][i.min(2)],
@@ -963,6 +982,7 @@ impl App {
             Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open == d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
+            Opt::ClickSelect => o_.click_select == d.click_select,
             Opt::Overscroll => o_.overscroll == d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
             Opt::CharKey => o_.char_key_action == d.char_key_action,
@@ -1009,6 +1029,7 @@ impl App {
             Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = d.single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,
+            Opt::ClickSelect => o_.click_select = d.click_select,
             Opt::Overscroll => o_.overscroll = d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
             Opt::CharKey => o_.char_key_action = d.char_key_action,

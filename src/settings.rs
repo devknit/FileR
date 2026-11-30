@@ -66,6 +66,16 @@ impl ViewMode {
     }
 }
 
+/// Where a click in a row of the details view chooses its item.
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
+pub enum ClickSelect {
+    /// The name (and checkbox) column alone: the other columns are like
+    /// the empty part of the listing.
+    Name,
+    /// Anywhere in the row.
+    Row,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum CharKeyAction {
     TypeInFilter,
@@ -148,6 +158,7 @@ pub struct Options {
     pub show_selection_boxes: bool,
     pub single_click_open: bool,
     pub double_click_parent: bool,
+    pub click_select: ClickSelect,
     pub char_key_action: CharKeyAction,
     pub new_tab_show: NewTabShow,
     pub new_window_show: NewWindowShow,
@@ -190,6 +201,7 @@ impl Default for Options {
             show_selection_boxes: true,
             single_click_open: false,
             double_click_parent: true,
+            click_select: ClickSelect::Name,
             char_key_action: CharKeyAction::TypeInFilter,
             new_tab_show: NewTabShow::ThisPc,
             new_window_show: NewWindowShow::ThisPc,
