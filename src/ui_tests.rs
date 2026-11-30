@@ -294,9 +294,10 @@ fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
     h.click(Pos2::new(r.left() + 120.0, y));
     let under: Vec<String> = h.app.panel(id).unwrap().tab().selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(under.len(), 1, "one row clicked");
-    // A band from the size column (outside the names) starting there.
+    // A band from the size column (outside the names) starting there, into
+    // the name column (only there does it choose, by default).
     let x = r.right() - 40.0;
-    h.drag(Pos2::new(x, y), Pos2::new(x - 300.0, y + 3.0));
+    h.drag(Pos2::new(x, y), Pos2::new(r.left() + 120.0, y + 3.0));
     let tab = h.app.panel(id).unwrap().tab();
     let mut names: Vec<String> = tab.selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     names.sort();
@@ -1058,5 +1059,34 @@ fn with_the_whole_row_option_any_column_chooses_the_item() {
     h.button(false);
     wait(&mut h);
     assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("a"), "opened");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_rubber_band_chooses_where_a_click_would() {
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "bandrange", 5);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let y = |k: f32| top + row_h * k;
+    let other_x = r.right() - 40.0;
+    let name_x = r.left() + 120.0;
+    let chosen = |h: &Harness| h.app.panel(id).unwrap().tab().selected.len();
+
+    // The name column alone: a band over the other columns chooses nothing...
+    assert_eq!(h.app.opts.click_select, crate::settings::ClickSelect::Name);
+    h.drag(Pos2::new(other_x, y(0.3)), Pos2::new(other_x - 60.0, y(2.5)));
+    assert_eq!(chosen(&h), 0, "nothing under the other columns");
+    // ...and one reaching the name column chooses the rows it crosses.
+    h.drag(Pos2::new(other_x, y(0.3)), Pos2::new(name_x, y(2.5)));
+    assert_eq!(chosen(&h), 3, "the rows crossed in the name column");
+
+    // The whole row: the other columns choose too (from below the rows).
+    h.app.opts.click_select = crate::settings::ClickSelect::Row;
+    h.click(Pos2::new(other_x, y(7.0)));
+    assert_eq!(chosen(&h), 0);
+    h.drag(Pos2::new(other_x, y(7.0)), Pos2::new(other_x - 60.0, y(3.5)));
+    assert_eq!(chosen(&h), 2, "rows 4 and 5 from another column");
     let _ = std::fs::remove_dir_all(&dir);
 }
