@@ -66,14 +66,14 @@ impl App {
         // Inspector placement
         let (main, insp_rect) = match &self.panels[pi].inspector {
             Some(i) if i.below => {
-                let h = (below.height() * 0.45).round();
+                let h = crate::app::inspector_extent(below.height(), self.inspector_h, crate::app::INSPECTOR_MIN_H);
                 (
                     Rect::from_min_max(below.min, Pos2::new(below.right(), below.bottom() - h)),
                     Some(Rect::from_min_max(Pos2::new(below.left(), below.bottom() - h), below.max)),
                 )
             }
             Some(_) => {
-                let w = (below.width() * 0.42).round();
+                let w = crate::app::inspector_extent(below.width(), self.inspector_w, crate::app::INSPECTOR_MIN_W);
                 (
                     Rect::from_min_max(below.min, Pos2::new(below.right() - w, below.bottom())),
                     Some(Rect::from_min_max(Pos2::new(below.right() - w, below.top()), below.max)),
@@ -113,12 +113,54 @@ impl App {
                 crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
                 crate::inspector::Event::None => {}
             }
+            let layout = panels[pi].inspector.as_ref().map(|i| i.below);
+            if let Some(insp_below) = layout {
+                self.inspector_resizer(ui, id, below, ir, insp_below);
+            }
         }
         if active {
             let mut ids = Vec::new();
             self.root.leaves(&mut ids);
             if ids.len() > 1 {
                 focus_outline(ui, self.pal.accent, below, tab_rect, self.opts.round_corners);
+            }
+        }
+    }
+
+    /// Drag handle on the edge between the listing and the inspector `ir`
+    /// in `area`; a double click puts back the default size.
+    fn inspector_resizer(&mut self, ui: &mut Ui, id: u64, area: Rect, ir: Rect, below: bool) {
+        let r = if below {
+            Rect::from_min_max(Pos2::new(ir.left(), ir.top() - 3.0), Pos2::new(ir.right(), ir.top() + 2.0))
+        } else {
+            Rect::from_min_max(Pos2::new(ir.left() - 2.0, ir.top()), Pos2::new(ir.left() + 3.0, ir.bottom()))
+        };
+        let resp = ui.interact(r, ui.id().with(("insp_resize", id)), Sense::click_and_drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(if below { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
+            let line = if below {
+                Rect::from_min_max(Pos2::new(ir.left(), ir.top() - 1.0), Pos2::new(ir.right(), ir.top() + 1.0))
+            } else {
+                Rect::from_min_max(Pos2::new(ir.left() - 1.0, ir.top()), Pos2::new(ir.left() + 1.0, ir.bottom()))
+            };
+            ui.painter().rect_filled(line, 0.0, self.pal.accent);
+        }
+        if resp.double_clicked() {
+            if below {
+                self.inspector_h = crate::app::INSPECTOR_H;
+            } else {
+                self.inspector_w = crate::app::INSPECTOR_W;
+            }
+        } else if resp.dragged() {
+            if let Some(pos) = resp.interact_pointer_pos() {
+                let (min, max) = (crate::app::INSPECTOR_MIN, crate::app::INSPECTOR_MAX);
+                if below && area.height() > 0.0 {
+                    let h = crate::app::inspector_extent(area.height(), (area.bottom() - pos.y) / area.height(), crate::app::INSPECTOR_MIN_H);
+                    self.inspector_h = (h / area.height()).clamp(min, max);
+                } else if !below && area.width() > 0.0 {
+                    let w = crate::app::inspector_extent(area.width(), (area.right() - pos.x) / area.width(), crate::app::INSPECTOR_MIN_W);
+                    self.inspector_w = (w / area.width()).clamp(min, max);
+                }
             }
         }
     }

@@ -313,6 +313,9 @@ pub struct State {
     pub window: Option<WindowGeometry>,
     pub sidebar_visible: Option<bool>,
     pub sidebar_width: Option<f32>,
+    /// Share of the panel the inspector takes on the right / below.
+    pub inspector_width: Option<f32>,
+    pub inspector_height: Option<f32>,
     pub collapsed_sections: Vec<String>,
     /// Context menu items each shell extension class (CLSID) was seen to
     /// add, kept so they can be shown after the extension is ignored.

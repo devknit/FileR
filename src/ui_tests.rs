@@ -651,3 +651,43 @@ fn quit_saves_the_session_as_closing_all_windows_does() {
     h.app.exec(crate::commands::Cmd::Quit);
     assert!(h.app.state.session.is_some(), "the windows are saved for the next start");
 }
+
+#[test]
+fn drag_inspector_edge_resizes_and_double_click_resets() {
+    use crate::app::{inspector_extent, INSPECTOR_H, INSPECTOR_MIN_H, INSPECTOR_MIN_W, INSPECTOR_W, TITLE_H};
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step(Vec::new());
+    let r = h.app.panel_rect(id);
+    let area = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+    let edge = |w: f32| area.right() - inspector_extent(area.width(), w, INSPECTOR_MIN_W);
+    let y = area.center().y;
+
+    // Drag the edge to the middle: the inspector takes half the panel.
+    let x = edge(h.app.inspector_w);
+    h.drag(Pos2::new(x, y), Pos2::new(area.center().x, y));
+    assert!((h.app.inspector_w - 0.5).abs() < 0.01, "{}", h.app.inspector_w);
+
+    // Dragged past the left end, the listing keeps its least width.
+    let x = edge(h.app.inspector_w);
+    h.drag(Pos2::new(x, y), Pos2::new(area.left() - 50.0, y));
+    let w = inspector_extent(area.width(), h.app.inspector_w, INSPECTOR_MIN_W);
+    assert!((area.width() - w - INSPECTOR_MIN_W).abs() < 1.0, "{w}");
+
+    // A double click on the edge puts back the default.
+    let x = edge(h.app.inspector_w);
+    h.click(Pos2::new(x, y));
+    h.click(Pos2::new(x, y));
+    assert_eq!(h.app.inspector_w, INSPECTOR_W);
+
+    // Below the list: drag the top edge up; the width stays as it was.
+    h.app.exec(Cmd::ToggleInspectorLayout);
+    h.step(Vec::new());
+    let top = area.bottom() - inspector_extent(area.height(), h.app.inspector_h, INSPECTOR_MIN_H);
+    let x = area.center().x;
+    h.drag(Pos2::new(x, top), Pos2::new(x, area.bottom() - area.height() * 0.6));
+    assert!((h.app.inspector_h - 0.6).abs() < 0.01, "{}", h.app.inspector_h);
+    assert_eq!(h.app.inspector_w, INSPECTOR_W);
+    assert_ne!(h.app.inspector_h, INSPECTOR_H);
+}
