@@ -292,44 +292,35 @@ pub fn list_subdirs(path: &Path, show_hidden: bool) -> Vec<PathBuf> {
 
 /// Case-insensitive "natural" ordering: `file2` < `file10`.
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
-    let mut ai = a.chars().peekable();
-    let mut bi = b.chars().peekable();
+    // Works on slices of the names: sorting many items compares them often,
+    // and nothing is allocated for a comparison.
+    let digits = |s: &str| s.len() - s.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+    let (mut ra, mut rb) = (a, b);
     loop {
-        match (ai.peek().copied(), bi.peek().copied()) {
+        match (ra.chars().next(), rb.chars().next()) {
             (None, None) => return a.cmp(b),
             (None, Some(_)) => return Ordering::Less,
             (Some(_), None) => return Ordering::Greater,
             (Some(x), Some(y)) => {
                 if x.is_ascii_digit() && y.is_ascii_digit() {
-                    let mut na = String::new();
-                    while let Some(&c) = ai.peek() {
-                        if !c.is_ascii_digit() {
-                            break;
-                        }
-                        na.push(c);
-                        ai.next();
-                    }
-                    let mut nb = String::new();
-                    while let Some(&c) = bi.peek() {
-                        if !c.is_ascii_digit() {
-                            break;
-                        }
-                        nb.push(c);
-                        bi.next();
-                    }
-                    let ta = na.trim_start_matches('0');
-                    let tb = nb.trim_start_matches('0');
+                    let (na, nb) = (digits(ra), digits(rb));
+                    let ta = ra[..na].trim_start_matches('0');
+                    let tb = rb[..nb].trim_start_matches('0');
                     let ord = ta.len().cmp(&tb.len()).then_with(|| ta.cmp(tb));
                     if ord != Ordering::Equal {
                         return ord;
                     }
+                    ra = &ra[na..];
+                    rb = &rb[nb..];
                 } else {
-                    let ord = x.to_lowercase().cmp(y.to_lowercase());
-                    if ord != Ordering::Equal {
-                        return ord;
+                    if x != y {
+                        let ord = x.to_lowercase().cmp(y.to_lowercase());
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
                     }
-                    ai.next();
-                    bi.next();
+                    ra = &ra[x.len_utf8()..];
+                    rb = &rb[y.len_utf8()..];
                 }
             }
         }
@@ -650,6 +641,13 @@ mod tests {
         let mut v = vec!["file10.txt", "File2.txt", "file1.txt", "a", "B"];
         v.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(v, vec!["a", "B", "file1.txt", "File2.txt", "file10.txt"]);
+        // Leading zeros do not count, but break a tie; so does the case.
+        assert_eq!(natural_cmp("x007y", "x7z"), Ordering::Less);
+        assert_eq!(natural_cmp("x007", "x7"), "x007".cmp("x7"));
+        assert_eq!(natural_cmp("Abc", "abc"), "Abc".cmp("abc"));
+        assert_eq!(natural_cmp("v1.10", "v1.9"), Ordering::Greater);
+        assert_eq!(natural_cmp("Äb", "äa"), Ordering::Greater);
+        assert_eq!(natural_cmp("写真2", "写真10"), Ordering::Less);
     }
 
     #[test]

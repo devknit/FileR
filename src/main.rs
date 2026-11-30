@@ -13,6 +13,7 @@ mod explorer_menu;
 mod inspector;
 mod instance;
 mod layout;
+mod listing;
 mod ops;
 mod palette;
 mod platform;

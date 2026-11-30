@@ -2,6 +2,7 @@
 //! selection, tree expansion and the "include subfolders" mode.
 
 use crate::fsutil::{self, Entry};
+use crate::listing::Chunk;
 use crate::settings::ViewMode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -154,7 +155,7 @@ pub fn take_dropped_paths(resp: &egui::Response) -> Option<std::sync::Arc<DragPa
 /// One visible row.
 #[derive(Clone, Debug)]
 pub struct Row {
-    pub e: Entry,
+    pub e: Arc<Entry>,
     pub depth: u16,
     /// Character ranges of `e.name` that matched the filter.
     pub hl: Vec<(usize, usize)>,
@@ -184,10 +185,11 @@ struct LoadResult {
 
 /// Background recursive listing used by "include subfolders".
 struct Walk {
-    results: Arc<Mutex<Vec<Entry>>>,
+    results: Arc<Mutex<Vec<Arc<Entry>>>>,
     done: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
-    seen: usize,
+    /// What was taken from `results` so far.
+    found: Vec<Chunk>,
 }
 
 impl Drop for Walk {
@@ -218,10 +220,23 @@ pub struct Tab {
     pub forward: Vec<PathBuf>,
     /// Deepest path visited below `path`, shown greyed in the breadcrumbs.
     pub crumb_tail: Option<PathBuf>,
-    entries: Vec<Entry>,
+    entries: Chunk,
     pub rows: Vec<Row>,
     pub counts: Counts,
+    /// The rows must be built again.
     dirty: bool,
+    /// The walk found more since the rows were asked for.
+    grown: bool,
+    /// Builds the rows (see `listing`).
+    worker: crate::listing::Worker,
+    /// The rows asked for last, and whether they are still being built.
+    gen: u64,
+    building: bool,
+    /// Changes when the items are replaced.
+    data_gen: u64,
+    /// The cursor when the rows were asked for.
+    asked_cursor: Option<PathBuf>,
+    after_load: Option<AfterLoad>,
     last_list_opts: (bool, bool),
     pub selected: HashSet<PathBuf>,
     pub cursor: Option<usize>,
@@ -278,6 +293,20 @@ pub struct Tab {
     pub redirect: Vec<Nav>,
 }
 
+/// Listings up to this many items are built while the frame waits.
+const SMALL_LISTING: usize = 20_000;
+
+/// What to do once the rows include the items just loaded.
+struct AfterLoad {
+    /// The first rows built for this.
+    gen: u64,
+    /// The item to put the cursor on (and select).
+    keep: Option<PathBuf>,
+    select: bool,
+    /// The item to rename.
+    rename: Option<PathBuf>,
+}
+
 /// A rubber-band selection: where it started (in the listing's content
 /// coordinates) and the selection to add to (Ctrl).
 pub struct Band {
@@ -294,10 +323,17 @@ impl Tab {
             back: Vec::new(),
             forward: Vec::new(),
             crumb_tail: None,
-            entries: Vec::new(),
+            entries: Chunk::default(),
             rows: Vec::new(),
             counts: Counts::default(),
             dirty: true,
+            grown: false,
+            worker: crate::listing::Worker::new(ctx.clone()),
+            gen: 0,
+            building: false,
+            data_gen: 0,
+            asked_cursor: None,
+            after_load: None,
             last_list_opts: (false, false),
             selected: HashSet::new(),
             cursor: None,
@@ -361,7 +397,7 @@ impl Tab {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some() || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
+        self.loading.is_some() || self.building || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
     }
 
     pub fn reload(&mut self) {
@@ -373,7 +409,7 @@ impl Tab {
         self.loading = Some(rx);
         // Reading the network again (F5) keeps what was found before:
         // devices do not turn up on every search.
-        let found_before: Vec<Entry> = if fsutil::is_network(&path) { self.entries.iter().filter(|e| e.kind.is_some()).cloned().collect() } else { Vec::new() };
+        let found_before: Vec<Entry> = if fsutil::is_network(&path) { self.entries.iter().filter(|e| e.kind.is_some()).map(|e| (**e).clone()).collect() } else { Vec::new() };
         self.load_started = Instant::now();
         std::thread::spawn(move || {
             let mtime = if fsutil::is_this_pc(&path) {
@@ -440,7 +476,8 @@ impl Tab {
         self.selected.clear();
         self.cursor = None;
         self.anchor = None;
-        self.entries.clear();
+        self.entries = Chunk::default();
+        self.data_gen += 1;
         self.rows.clear();
         self.counts = Counts::default();
         self.error = None;
@@ -648,6 +685,7 @@ impl Tab {
             self.start_walk();
         } else {
             self.walk = None;
+            self.data_gen += 1;
         }
         self.dirty = true;
     }
@@ -667,7 +705,7 @@ impl Tab {
                     return;
                 }
                 if let Ok(md) = e.metadata() {
-                    batch.push(Entry::from_metadata(e.path().to_path_buf(), &md));
+                    batch.push(Arc::new(Entry::from_metadata(e.path().to_path_buf(), &md)));
                 }
                 if last.elapsed() > Duration::from_millis(200) {
                     r.lock().unwrap().append(&mut batch);
@@ -683,8 +721,9 @@ impl Tab {
             results,
             done,
             cancel,
-            seen: 0,
+            found: Vec::new(),
         });
+        self.data_gen += 1;
     }
 
     /// Integrates background results; `watch` enables change detection.
@@ -707,11 +746,12 @@ impl Tab {
                 Err(TryRecvError::Empty) => break,
             }
         }
+        // What the walk found so far joins the listing.
         if let Some(w) = &mut self.walk {
-            let r = w.results.lock().unwrap();
-            if r.len() != w.seen {
-                w.seen = r.len();
-                self.dirty = true;
+            let batch = std::mem::take(&mut *w.results.lock().unwrap());
+            if !batch.is_empty() {
+                w.found.push(Arc::new(batch));
+                self.grown = true;
             }
         }
         if watch
@@ -731,8 +771,13 @@ impl Tab {
             self.last_list_opts = lo;
             self.dirty = true;
         }
-        if self.dirty {
+        // A change asks for new rows at once (those being built for the
+        // old state are dropped); more found by the walk waits for the rows
+        // being built, or they would never be finished.
+        if self.dirty || (self.grown && !self.building) {
             self.rebuild(opts);
+        } else {
+            self.take_built(Duration::ZERO);
         }
     }
 
@@ -741,13 +786,14 @@ impl Tab {
         match res.result {
             Ok(entries) => {
                 self.error = None;
-                self.entries = entries;
+                self.entries = Arc::new(entries.into_iter().map(Arc::new).collect());
             }
             Err(e) => {
                 self.error = Some(e);
-                self.entries.clear();
+                self.entries = Chunk::default();
             }
         }
+        self.data_gen += 1;
         // Refresh expanded tree folders as well.
         let expanded: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         self.children.clear();
@@ -765,19 +811,88 @@ impl Tab {
             self.children.values().flatten().map(|e| &e.path).collect();
         self.selected
             .retain(|p| existing.contains(p) || children_paths.contains(p));
+        // Taken care of by the first rows built with the items loaded.
+        self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
         self.rebuild(opts);
-        if let Some(k) = keep {
-            if let Some(i) = self.index_of(&k) {
+    }
+
+    /// Asks for the rows to be built again. Small listings are waited for
+    /// (shown in the same frame); large ones come in a later frame.
+    fn rebuild(&mut self, opts: &ListOptions) {
+        self.gen += 1;
+        let mut chunks = vec![self.entries.clone()];
+        if let Some(w) = &self.walk {
+            chunks.extend(w.found.iter().cloned());
+        }
+        let size: usize = chunks.iter().map(|c| c.len()).sum();
+        let tree = (self.view == ViewMode::Tree).then(|| crate::listing::Tree {
+            expanded: self.expanded.clone(),
+            children: self.children.iter().map(|(k, v)| (k.clone(), v.iter().cloned().map(Arc::new).collect())).collect(),
+        });
+        self.asked_cursor = self.cursor_path();
+        let after = self.after_load.as_ref();
+        self.worker.send(crate::listing::Request {
+            gen: self.gen,
+            data_gen: self.data_gen,
+            chunks,
+            query: self.filter.trim().to_lowercase(),
+            order: crate::listing::Order { key: self.sort, ascending: self.ascending, folders: self.folder_order },
+            show: crate::listing::Show {
+                hidden: opts.show_hidden,
+                system: opts.show_system,
+                hidden_types: self.hidden_types.clone(),
+                hide_dirs: self.hide_dirs,
+                hide_files: self.hide_files,
+            },
+            tree,
+            find: vec![self.asked_cursor.clone(), after.and_then(|a| a.keep.clone()), after.and_then(|a| a.rename.clone())],
+        });
+        self.building = true;
+        self.dirty = false;
+        self.grown = false;
+        let wait = if size < SMALL_LISTING { Duration::from_millis(500) } else { Duration::ZERO };
+        self.take_built(wait);
+    }
+
+    /// Shows the rows built last, when they are for the state asked last.
+    fn take_built(&mut self, wait: Duration) {
+        if !self.building {
+            return;
+        }
+        let Some(b) = self.worker.take(self.gen, wait) else { return };
+        if b.gen != self.gen {
+            return;
+        }
+        self.building = false;
+        let cur = self.cursor_path();
+        let old = std::mem::replace(&mut self.rows, b.rows);
+        // Freeing millions of rows takes a while too.
+        if old.len() > SMALL_LISTING {
+            std::thread::spawn(move || drop(old));
+        }
+        self.counts = b.counts;
+        self.cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
+        let query = !self.filter.trim().is_empty();
+        if self.cursor.is_none() && !query && !self.rows.is_empty() {
+            self.cursor = Some(0);
+        }
+        if query && !self.rows.is_empty() && self.cursor.is_none() {
+            self.cursor = Some(0);
+            self.anchor = Some(0);
+            self.selected = HashSet::from([self.rows[0].e.path.clone()]);
+            self.scroll_to_cursor = true;
+        }
+        if self.after_load.as_ref().is_some_and(|a| b.gen >= a.gen) {
+            let a = self.after_load.take().unwrap();
+            if let (Some(k), Some(i)) = (a.keep, b.found[1]) {
                 self.cursor = Some(i);
                 self.anchor = Some(i);
-                if select {
+                if a.select {
                     self.selected = HashSet::from([k]);
                     self.scroll_to_cursor = true;
                 }
             }
-        }
-        if let Some(r) = self.rename_after_load.take() {
-            if let Some(i) = self.index_of(&r) {
+            if let (Some(r), Some(i)) = (a.rename, b.found[2]) {
                 self.cursor = Some(i);
                 self.anchor = Some(i);
                 self.selected = HashSet::from([r.clone()]);
@@ -791,122 +906,6 @@ impl Tab {
         }
     }
 
-    fn visible(&self, e: &Entry, opts: &ListOptions) -> bool {
-        (opts.show_hidden || !e.hidden)
-            && (opts.show_system || !(e.system && e.hidden))
-            && (e.is_dir || !self.hidden_types.contains(&e.ext))
-            && !(e.is_dir && self.hide_dirs)
-            && !(!e.is_dir && self.hide_files)
-    }
-
-    fn sorted(&self, mut list: Vec<Entry>, opts: &ListOptions) -> Vec<Entry> {
-        list.retain(|e| self.visible(e, opts));
-        let (key, asc, order) = (self.sort, self.ascending, self.folder_order);
-        list.sort_by(|x, y| {
-            let group = match order {
-                FolderOrder::FoldersFirst => y.is_dir.cmp(&x.is_dir),
-                FolderOrder::FilesFirst => x.is_dir.cmp(&y.is_dir),
-                FolderOrder::Mixed => std::cmp::Ordering::Equal,
-            };
-            group.then_with(|| {
-                let o = match key {
-                    SortKey::Name | SortKey::Folders | SortKey::Files => fsutil::natural_cmp(&x.name, &y.name),
-                    // By the kind's name (as shown), then the extension.
-                    SortKey::Type => fsutil::natural_cmp(&fsutil::type_label(x), &fsutil::type_label(y)).then_with(|| x.ext.cmp(&y.ext)),
-                    SortKey::Modified => x.modified.cmp(&y.modified),
-                    SortKey::Size => x.size.cmp(&y.size),
-                    SortKey::Created => x.created.cmp(&y.created),
-                    SortKey::Accessed => x.accessed.cmp(&y.accessed),
-                };
-                let o = if asc { o } else { o.reverse() };
-                o.then_with(|| fsutil::natural_cmp(&x.name, &y.name))
-            })
-        });
-        list
-    }
-
-    fn rebuild(&mut self, opts: &ListOptions) {
-        let cur = self.cursor_path();
-        let query = self.filter.trim().to_lowercase();
-        let mut source = self.entries.clone();
-        if let Some(w) = &self.walk {
-            source.extend(w.results.lock().unwrap().iter().cloned());
-        }
-        // Totals count everything in the folder (hidden items included);
-        // the shown counts are what the listing actually displays.
-        let dirs_total = source.iter().filter(|e| e.is_dir).count();
-        let files_total = source.len() - dirs_total;
-        let list = self.sorted(source, opts);
-        let mut rows = Vec::with_capacity(list.len());
-        let mut counts = Counts::default();
-        let tree = self.view == ViewMode::Tree;
-        self.push_rows(&list, 0, &query, tree, opts, &mut rows, &mut counts);
-        counts.dirs_total = dirs_total;
-        counts.files_total = files_total;
-        self.rows = rows;
-        self.counts = counts;
-        self.dirty = false;
-        self.cursor = cur.and_then(|p| self.index_of(&p));
-        if self.cursor.is_none() && query.is_empty() && !self.rows.is_empty() {
-            self.cursor = Some(0);
-        }
-        if !query.is_empty() && !self.rows.is_empty() && self.cursor.is_none() {
-            self.cursor = Some(0);
-            self.anchor = Some(0);
-            self.selected = HashSet::from([self.rows[0].e.path.clone()]);
-            self.scroll_to_cursor = true;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn push_rows(
-        &self,
-        list: &[Entry],
-        depth: u16,
-        query: &str,
-        tree: bool,
-        opts: &ListOptions,
-        rows: &mut Vec<Row>,
-        counts: &mut Counts,
-    ) {
-        for e in list {
-            if e.is_dir {
-                counts.dirs_total += 1;
-            } else {
-                counts.files_total += 1;
-            }
-            let hl = if query.is_empty() {
-                Some(Vec::new())
-            } else {
-                match_name(query, &e.name)
-            };
-            let Some(hl) = hl else {
-                if tree && e.is_dir && self.expanded.contains(&e.path) {
-                    // Keep expanded folders whose children match.
-                    let kids = self.sorted(self.children.get(&e.path).cloned().unwrap_or_default(), opts);
-                    let before = rows.len();
-                    rows.push(Row { e: e.clone(), depth, hl: Vec::new() });
-                    let mut c = Counts::default();
-                    self.push_rows(&kids, depth + 1, query, tree, opts, rows, &mut c);
-                    if rows.len() == before + 1 {
-                        rows.pop();
-                    }
-                }
-                continue;
-            };
-            if e.is_dir {
-                counts.dirs += 1;
-            } else {
-                counts.files += 1;
-            }
-            rows.push(Row { e: e.clone(), depth, hl });
-            if tree && e.is_dir && self.expanded.contains(&e.path) {
-                let kids = self.sorted(self.children.get(&e.path).cloned().unwrap_or_default(), opts);
-                self.push_rows(&kids, depth + 1, query, tree, opts, rows, counts);
-            }
-        }
-    }
-
     pub fn index_of(&self, p: &Path) -> Option<usize> {
         self.rows.iter().position(|r| r.e.path == p)
     }
@@ -916,14 +915,14 @@ impl Tab {
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
-        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
+        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &*r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
         // Items a copy or move is working on take no other operation.
         self.rows
             .iter()
-            .map(|r| &r.e)
+            .map(|r| &*r.e)
             .filter(|e| self.selected.contains(&e.path) && crate::ops::busy_of(&e.path).is_none())
             .collect()
     }
@@ -1071,31 +1070,62 @@ impl Tab {
 /// Wildcards `*` / `?` match the whole name; otherwise a substring match is
 /// tried first, then a subsequence match. Returns highlighted char ranges.
 pub fn match_name(query: &str, name: &str) -> Option<Vec<(usize, usize)>> {
-    if query.contains('*') || query.contains('?') {
-        return fsutil::Matcher::new(query).matches(name).then(Vec::new);
+    Query::new(query).matches(name)
+}
+
+/// Filter text (lower case) made ready once for matching many names.
+pub struct Query {
+    chars: Vec<char>,
+    wild: Option<fsutil::Matcher>,
+}
+
+impl Query {
+    pub fn new(query: &str) -> Self {
+        let wild = (query.contains('*') || query.contains('?')).then(|| fsutil::Matcher::new(query));
+        Query { chars: query.chars().collect(), wild }
     }
-    let n: Vec<char> = name.chars().flat_map(|c| c.to_lowercase().next()).collect();
-    let q: Vec<char> = query.chars().collect();
-    if q.is_empty() {
-        return Some(Vec::new());
-    }
-    if q.len() <= n.len() {
-        if let Some(start) = (0..=n.len() - q.len()).find(|&s| n[s..s + q.len()] == q[..]) {
-            return Some(vec![(start, start + q.len())]);
+
+    /// The character ranges of `name` that match, or `None`.
+    pub fn matches(&self, name: &str) -> Option<Vec<(usize, usize)>> {
+        if let Some(m) = &self.wild {
+            return m.matches(name).then(Vec::new);
         }
-    }
-    let mut ranges: Vec<(usize, usize)> = Vec::new();
-    let mut qi = 0;
-    for (i, c) in n.iter().enumerate() {
-        if qi < q.len() && *c == q[qi] {
-            match ranges.last_mut() {
-                Some(r) if r.1 == i => r.1 = i + 1,
-                _ => ranges.push((i, i + 1)),
+        let q = &self.chars;
+        if q.is_empty() {
+            return Some(Vec::new());
+        }
+        // Most names do not match: whether the characters are in them, in
+        // order, is seen first without allocating (a name with the text in
+        // one piece has them too).
+        let mut wanted = q.iter();
+        let mut want = wanted.next();
+        for c in name.chars().flat_map(|c| c.to_lowercase().next()) {
+            if want == Some(&c) {
+                want = wanted.next();
             }
-            qi += 1;
         }
+        if want.is_some() {
+            return None;
+        }
+        let n: Vec<char> = name.chars().flat_map(|c| c.to_lowercase().next()).collect();
+        if q.len() <= n.len() {
+            if let Some(start) = (0..=n.len() - q.len()).find(|&s| n[s..s + q.len()] == q[..]) {
+                return Some(vec![(start, start + q.len())]);
+            }
+        }
+        let mut ranges: Vec<(usize, usize)> = Vec::new();
+        let mut qi = 0;
+        for (i, c) in n.iter().enumerate() {
+            if qi < q.len() && *c == q[qi] {
+                match ranges.last_mut() {
+                    Some(r) if r.1 == i => r.1 = i + 1,
+                    _ => ranges.push((i, i + 1)),
+                }
+                qi += 1;
+            }
+        }
+        (qi == q.len() && q.iter().any(|c| !c.is_whitespace())).then_some(ranges)
     }
-    (qi == q.len() && q.iter().any(|c| !c.is_whitespace())).then_some(ranges)
 }
 
 #[cfg(test)]
