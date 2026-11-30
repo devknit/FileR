@@ -540,12 +540,20 @@ impl App {
         ui.painter().rect_filled(fb, widgets::radius(round, 5), p.bg);
         paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, p.text_dim);
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(fb.left() + 26.0, fb.top() + 4.0), fb.max - Vec2::new(4.0, 2.0))));
-        fui.add(
+        let te = fui.add(
             egui::TextEdit::singleline(&mut self.sidebar_filter)
                 .frame(false)
                 .hint_text(egui::RichText::new(tr("sidebar.filter")).color(p.text_dim))
                 .desired_width(fb.width() - 34.0),
         );
+        // Down goes from the filter to the first item it leaves.
+        if te.has_focus() && ui.input_mut(|i| take_key(i, false, egui::Key::ArrowDown)) {
+            te.surrender_focus();
+            let first = self.side_rows.iter().find(|r| !matches!(r.key, SideKey::Header(_))).map(|r| r.key.clone());
+            self.side_cursor = first.or_else(|| self.side_rows.first().map(|r| r.key.clone()));
+            self.side_focus = true;
+            self.side_scroll = true;
+        }
 
         let body = Rect::from_min_max(Pos2::new(side.left(), fb.bottom() + 8.0), side.max);
         let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -556,6 +564,10 @@ impl App {
         // The list's row height: font size and the spacing option (File Pilot
         // applies spacing to the sidebar too).
         let row_h = (self.font_px() + 9.0 + self.opts.spacing * 8.0).round();
+        self.side_rows.clear();
+        // The scroll bar floats over the rows: with it, the rows (inset by
+        // 6) end 2 before it.
+        bui.spacing_mut().scroll.floating_allocated_width = bui.spacing().scroll.bar_width - 4.0;
 
         egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink([false, false]).show(&mut bui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
@@ -580,6 +592,7 @@ impl App {
                 self.acts.push(Act::Popup(Popup::SidebarMenu { section: None, pos, sel: 0 }));
             }
         });
+        self.side_scroll = false;
         let _ = round;
     }
 
@@ -589,6 +602,11 @@ impl App {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click_and_drag());
         self.section_header(ui, r, &resp, g, title, expanded);
+        let act = if expanded.is_some() { SideAct::Fold(sec) } else { SideAct::Recents };
+        self.side_row(ui, SideRow { key: SideKey::Header(sec), rect: r, depth: 0, open: expanded, current: false, act });
+        if resp.clicked() || resp.secondary_clicked() {
+            self.side_choose(SideKey::Header(sec));
+        }
         if resp.drag_started() {
             resp.dnd_set_drag_payload(SideSection(sec));
         }
@@ -651,6 +669,13 @@ impl App {
                 Some(t) => resp.on_hover_text(t),
                 None => resp,
             };
+            let no_drive = crate::gdrive_desktop::is_no_drive(&item.path);
+            let act = if no_drive { SideAct::Gdrive } else { SideAct::Place(item.path.clone()) };
+            let key = SideKey::Item(item.key.clone());
+            self.side_row(ui, SideRow { key: key.clone(), rect: resp.rect, depth: 1, open: None, current: current == item.path, act });
+            if resp.clicked() || resp.secondary_clicked() {
+                self.side_choose(key);
+            }
             if resp.drag_started() {
                 resp.dnd_set_drag_payload(SideItem(sec, item.key.clone()));
             }
@@ -671,7 +696,7 @@ impl App {
                 let pos = resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
                 self.acts.push(Act::Popup(Popup::SidebarMenu { section: Some(sec), pos, sel: 0 }));
             }
-            if crate::gdrive_desktop::is_no_drive(&item.path) {
+            if no_drive {
                 if resp.clicked() {
                     self.open_gdrive_prompt();
                 }
@@ -795,10 +820,12 @@ impl App {
         use crate::app::BmOp;
         let p = link.path.as_path();
         let tex = self.icons.item_icon(&icon_source(p), 32);
-        let selected = self.side_focus && self.bm_selected.as_deref() == Some(at);
         let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
         let label = if renaming { String::new() } else { link.label() };
-        let resp = self.place_row(ui, row_h, tex, &label, current == p || selected, None, indent, movable && !renaming);
+        let resp = self.place_row(ui, row_h, tex, &label, current == p, None, indent, movable && !renaming);
+        let depth = if movable { at.len() } else { 1 };
+        let row = SideRow { key: SideKey::Bm(at.to_vec()), rect: resp.rect, depth, open: None, current: current == p, act: SideAct::BmOpen(link.clone()) };
+        self.side_row(ui, row);
         if renaming {
             let r = resp.rect;
             let text_r = Rect::from_min_max(Pos2::new(r.left() + 42.0 + indent, r.top() + 2.0), Pos2::new(r.right() - 8.0, r.bottom() - 2.0));
@@ -810,8 +837,7 @@ impl App {
         // A click (or right click) chooses the bookmark: Delete removes it,
         // F2 renames it.
         if resp.clicked() || resp.secondary_clicked() {
-            self.bm_selected = Some(at.to_vec());
-            self.side_focus = true;
+            self.side_choose(SideKey::Bm(at.to_vec()));
         }
         // A folder is shown (in a new tab with Ctrl or the middle button), a
         // file opened with its arguments.
@@ -855,10 +881,8 @@ impl App {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h), Sense::click_and_drag());
         let inner = r.shrink2(Vec2::new(6.0, 1.0));
-        let selected = self.side_focus && self.bm_selected.as_deref() == Some(at);
-        if selected {
-            ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover);
-        } else if resp.hovered() {
+        self.side_row(ui, SideRow { key: SideKey::Bm(at.to_vec()), rect: r, depth: at.len(), open: Some(open), current: false, act: SideAct::BmToggle(at.to_vec()) });
+        if resp.hovered() {
             ui.painter().rect_filled(inner, widgets::radius(self.opts.round_corners, 5), p.hover.gamma_multiply(0.7));
         }
         let x = r.left() + 22.0 + indent;
@@ -873,13 +897,11 @@ impl App {
             // A click opens or closes the folder, as on a section's header,
             // and chooses it (F2 renames it).
             if resp.clicked() {
-                self.bm_selected = Some(at.to_vec());
-                self.side_focus = true;
+                self.side_choose(SideKey::Bm(at.to_vec()));
                 self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
             }
             if resp.secondary_clicked() {
-                self.bm_selected = Some(at.to_vec());
-                self.side_focus = true;
+                self.side_choose(SideKey::Bm(at.to_vec()));
             }
         }
         self.bm_drag_and_drop(ui, &resp, at, true);
@@ -971,6 +993,126 @@ impl App {
         }
         if let Some(from) = resp.dnd_release_payload::<BmDrag>() {
             self.acts.push(Act::Bookmarks(crate::app::BmOp::Move(from.0.clone(), at.to_vec(), place)));
+        }
+    }
+
+    /// Notes a sidebar row for the keys and outlines it when it has the
+    /// cursor.
+    fn side_row(&mut self, ui: &Ui, row: SideRow) {
+        if self.side_focus && self.side_cursor.as_ref() == Some(&row.key) {
+            let r = row.rect.shrink2(Vec2::new(6.0, 1.0));
+            ui.painter().rect_stroke(r, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, self.pal.accent), egui::StrokeKind::Inside);
+            if self.side_scroll {
+                ui.scroll_to_rect(row.rect, None);
+                self.side_scroll = false;
+            }
+        }
+        self.side_rows.push(row);
+    }
+
+    fn side_choose(&mut self, key: SideKey) {
+        self.side_cursor = Some(key);
+        self.side_focus = true;
+    }
+
+    /// The bookmark or bookmark folder the sidebar's cursor is on.
+    pub fn bm_selected(&self) -> Option<crate::bookmarks::BmPath> {
+        match &self.side_cursor {
+            Some(SideKey::Bm(at)) => Some(at.clone()),
+            _ => None,
+        }
+    }
+
+    /// Gives the sidebar the keys: on the row chosen last, or else on the
+    /// folder shown, or else on the first row.
+    pub fn focus_sidebar(&mut self) {
+        self.side_focus = true;
+        self.side_scroll = true;
+        if self.side_cursor.as_ref().is_some_and(|k| self.side_rows.iter().any(|r| &r.key == k)) {
+            return;
+        }
+        self.side_cursor = self.side_rows.iter().find(|r| r.current).or(self.side_rows.first()).map(|r| r.key.clone());
+    }
+
+    /// The keys of the sidebar, as in a listing: Up and Down move, Right
+    /// opens (or goes to the first child), Left closes (or goes to the
+    /// parent), Enter acts as a click, Ctrl+Enter opens in a new tab.
+    pub fn side_keys(&mut self, ctx: &egui::Context) {
+        use egui::Key;
+        let take = |ctrl: bool, k: Key| ctx.input_mut(|i| take_key(i, ctrl, k));
+        let down = take(false, Key::ArrowDown);
+        let up = take(false, Key::ArrowUp);
+        let right = take(false, Key::ArrowRight);
+        let left = take(false, Key::ArrowLeft);
+        let home = take(false, Key::Home);
+        let end = take(false, Key::End);
+        let ctrl_enter = take(true, Key::Enter);
+        let enter = take(false, Key::Enter);
+        take(false, Key::Escape);
+        if !(down || up || right || left || home || end || ctrl_enter || enter) || self.side_rows.is_empty() {
+            return;
+        }
+        let Some(i) = self.side_cursor.as_ref().and_then(|k| self.side_rows.iter().position(|r| &r.key == k)) else {
+            self.side_cursor = None;
+            self.focus_sidebar();
+            return;
+        };
+        let last = self.side_rows.len() - 1;
+        let row = self.side_rows[i].clone();
+        let mut to = i;
+        if down {
+            to = (i + 1).min(last);
+        }
+        if up {
+            to = i.saturating_sub(1);
+        }
+        if home {
+            to = 0;
+        }
+        if end {
+            to = last;
+        }
+        if right {
+            match row.open {
+                Some(false) => self.side_run(&row, false),
+                Some(true) if self.side_rows.get(i + 1).is_some_and(|r| r.depth > row.depth) => to = i + 1,
+                _ => {}
+            }
+        }
+        if left {
+            if row.open == Some(true) {
+                self.side_run(&row, false);
+            } else if let Some(p) = self.side_rows[..i].iter().rposition(|r| r.depth < row.depth) {
+                to = p;
+            }
+        }
+        if ctrl_enter || enter {
+            self.side_run(&row, ctrl_enter);
+        }
+        if to != i {
+            self.side_cursor = Some(self.side_rows[to].key.clone());
+            self.side_scroll = true;
+        }
+    }
+
+    /// What a click on the row does (`new_tab`: as with Ctrl).
+    fn side_run(&mut self, row: &SideRow, new_tab: bool) {
+        use crate::app::BmOp;
+        match &row.act {
+            SideAct::Fold(sec) => {
+                if *sec == "bookmarks" && self.bm_tree().is_empty() {
+                    return;
+                }
+                if !self.collapsed.remove(*sec) {
+                    self.collapsed.insert(sec.to_string());
+                }
+            }
+            SideAct::Recents => self.acts.push(Act::Popup(Popup::Recents { pos: Pos2::new(row.rect.right() - 4.0, row.rect.top()), sel: 0 })),
+            SideAct::Place(p) if new_tab => self.acts.push(Act::NewTabAt(p.clone())),
+            SideAct::Place(p) => self.acts.push(Act::NavigateActive(p.clone())),
+            SideAct::Gdrive => self.open_gdrive_prompt(),
+            SideAct::BmToggle(at) => self.acts.push(Act::Bookmarks(BmOp::Toggle(at.clone()))),
+            SideAct::BmOpen(link) => self.acts.push(Act::Bookmarks(BmOp::Open(link.clone(), new_tab))),
         }
     }
 
@@ -1157,6 +1299,47 @@ pub struct SideItem(pub &'static str, pub String);
 /// Drag payload: a bookmark or bookmark folder being moved.
 #[derive(Clone, Debug)]
 pub struct BmDrag(pub crate::bookmarks::BmPath);
+
+/// Takes the presses of `key` with Ctrl (or without), and without Shift
+/// and Alt: egui's `consume_key` also takes them with Shift or Alt (as
+/// Alt+Left, Back).
+fn take_key(i: &mut egui::InputState, ctrl: bool, key: egui::Key) -> bool {
+    let before = i.events.len();
+    i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && (m.ctrl || m.command) == ctrl && !m.shift && !m.alt));
+    i.events.len() != before
+}
+
+/// A row of the sidebar, as the keys move through it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SideKey {
+    Header(&'static str),
+    Item(String),
+    Bm(crate::bookmarks::BmPath),
+}
+
+/// What a click (or Enter) on a sidebar row does.
+#[derive(Clone, Debug)]
+pub enum SideAct {
+    Fold(&'static str),
+    Recents,
+    Place(PathBuf),
+    Gdrive,
+    BmToggle(crate::bookmarks::BmPath),
+    BmOpen(crate::bookmarks::Link),
+}
+
+#[derive(Clone, Debug)]
+pub struct SideRow {
+    pub key: SideKey,
+    pub rect: Rect,
+    /// Headers 0, their items 1, items in bookmark folders deeper.
+    pub depth: usize,
+    /// Open or closed (headers and bookmark folders).
+    pub open: Option<bool>,
+    /// The folder shown in the active tab.
+    pub current: bool,
+    pub act: SideAct,
+}
 
 /// An item of the storage or places section.
 #[derive(Clone, Debug)]

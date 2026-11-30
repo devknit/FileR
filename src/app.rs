@@ -314,10 +314,14 @@ pub struct App {
     /// A bookmark or bookmark folder being renamed in the sidebar: (where,
     /// text, focus on the next frame).
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
-    /// The bookmark or bookmark folder last clicked in the sidebar.
-    pub bm_selected: Option<crate::bookmarks::BmPath>,
-    /// The sidebar was clicked last (not a panel): F2 renames the chosen
-    /// bookmark folder.
+    /// The sidebar row the keys move through (the one last clicked).
+    pub side_cursor: Option<crate::ui_chrome::SideKey>,
+    /// The sidebar's rows as drawn in the last frame, top to bottom.
+    pub side_rows: Vec<crate::ui_chrome::SideRow>,
+    /// Scroll the sidebar to its cursor in the next frame.
+    pub side_scroll: bool,
+    /// The sidebar has the keys (clicked last, or reached with Tab): F2
+    /// renames the chosen bookmark folder.
     pub side_focus: bool,
     /// The folder the GoTo palette lists (read again each time it opens).
     pub goto_list: Option<GoList>,
@@ -573,7 +577,9 @@ impl App {
             tab_target: None,
             main_empty: false,
             bm_renaming: None,
-            bm_selected: None,
+            side_cursor: None,
+            side_rows: Vec::new(),
+            side_scroll: false,
             side_focus: false,
             goto_list: None,
             job_list: None,
@@ -1191,6 +1197,25 @@ impl App {
 
     // ------------------------------------------------------------ input
 
+    /// Tab (and Ctrl+Tab) also moves egui's keyboard focus to the next
+    /// widget, a tab or a sidebar row; while a widget has it, egui reports
+    /// that it wants the keys and none reach the listing. Only a text field
+    /// keeps the focus (dialogs keep theirs).
+    fn drop_widget_focus(&mut self, ctx: &Context) {
+        if self.dialog_open() {
+            return;
+        }
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            if egui::TextEdit::load_state(ctx, id).is_none() {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+    }
+
+    fn dialog_open(&self) -> bool {
+        self.popup.is_some() || self.confirm.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+    }
+
     fn handle_keys(&mut self, ctx: &Context) {
         let focused = ctx.input(|i| i.focused);
         let v = platform::key_down(VK_V);
@@ -1204,7 +1229,7 @@ impl App {
         self.apps_key_down = apps;
 
         // Keys go to an open dialog (Enter, Escape), not to the listing.
-        if self.popup.is_some() || self.confirm.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some() {
+        if self.dialog_open() {
             return;
         }
 
@@ -1229,11 +1254,15 @@ impl App {
             self.filter_keys(ctx);
             return;
         }
-        if apps_edge && focused && !ctx.wants_keyboard_input() {
+        let side = self.side_focus && self.sidebar_visible;
+        if apps_edge && focused && !side && !ctx.wants_keyboard_input() {
             self.exec(Cmd::ContextMenu);
         }
         if ctx.wants_keyboard_input() {
             return;
+        }
+        if side {
+            self.side_keys(ctx);
         }
 
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
@@ -1242,9 +1271,12 @@ impl App {
         let mut skip_text = false;
         for ev in &events {
             match ev {
-                Event::Key { key, pressed: true, modifiers, .. } => {
+                Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
                     skip_text = modifiers.ctrl || modifiers.alt || modifiers.command;
-                    if let Some(c) = self.key_command(*key, *modifiers) {
+                    // The key is the character typed (Shift+1 is "!" on many
+                    // keyboards): without a command for it, the key pressed.
+                    let c = self.key_command(*key, *modifiers).or_else(|| physical_key.filter(|p| p != key).and_then(|p| commands::lookup(p, *modifiers)));
+                    if let Some(c) = c {
                         cmds.push(c);
                         skip_text = true;
                     }
@@ -1270,11 +1302,15 @@ impl App {
         ctx.input_mut(|i| {
             i.events.retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)));
         });
+        // While the sidebar has the keys, nothing acts on the listing's items.
+        if side {
+            cmds.retain(|c| !acts_on_items(*c));
+        }
         for c in cmds {
             self.exec(c);
         }
         let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
-        if !typed.is_empty() {
+        if !typed.is_empty() && !side {
             match self.opts.char_key_action {
                 crate::settings::CharKeyAction::TypeInFilter => {
                     let t = self.tab_mut();
@@ -1463,11 +1499,11 @@ impl App {
                     self.open_window(dir);
                 }
             }
+            // Folders open and close in the tree view only (no other view
+            // turns into it).
+            Cmd::TreeOpen | Cmd::TreeOpenAll | Cmd::TreeClose if self.tab().view != ViewMode::Tree => {}
             Cmd::TreeOpen | Cmd::TreeOpenAll => {
                 if let Some(e) = self.tab().cursor_entry().cloned() {
-                    if self.tab().view != ViewMode::Tree {
-                        self.tab_mut().set_view(ViewMode::Tree);
-                    }
                     if e.is_dir {
                         self.tab_mut().expand(&e.path, cmd == Cmd::TreeOpenAll);
                     }
@@ -1524,9 +1560,10 @@ impl App {
             }
             // Delete in the sidebar removes the chosen bookmark or folder
             // (with what it holds, as "Delete Folder" in its menu).
-            Cmd::Delete | Cmd::DeletePermanently if self.side_focus && self.bm_selected.is_some() => {
-                let at = self.bm_selected.clone().unwrap();
-                self.ask_remove_bookmark(at);
+            Cmd::Delete | Cmd::DeletePermanently if self.side_focus => {
+                if let Some(at) = self.bm_selected() {
+                    self.ask_remove_bookmark(at);
+                }
             }
             Cmd::Delete | Cmd::DeletePermanently => {
                 let paths = self.tab().targets();
@@ -1540,9 +1577,10 @@ impl App {
                     self.start_job(OpKind::Trash, paths, None);
                 }
             }
-            Cmd::Rename if self.side_focus && self.bm_selected.is_some() => {
-                let at = self.bm_selected.clone().unwrap();
-                self.bookmark_op(BmOp::StartRename(at));
+            Cmd::Rename if self.side_focus => {
+                if let Some(at) = self.bm_selected() {
+                    self.bookmark_op(BmOp::StartRename(at));
+                }
             }
             Cmd::Rename => self.tab_mut().start_rename(),
             Cmd::NewFolder => {
@@ -1634,13 +1672,25 @@ impl App {
                 let (k, a) = (t.sort, t.ascending);
                 t.set_sort(k, !a);
             }
+            // The sidebar takes its turn before the first panel.
             Cmd::NextPanel | Cmd::PrevPanel => {
                 let mut ids = Vec::new();
                 self.root.leaves(&mut ids);
-                if let Some(i) = ids.iter().position(|&id| id == self.active_panel) {
-                    let n = ids.len() as isize;
-                    let d = if cmd == Cmd::NextPanel { 1 } else { -1 };
-                    self.active_panel = ids[((i as isize + d).rem_euclid(n)) as usize];
+                let next = cmd == Cmd::NextPanel;
+                if self.side_focus {
+                    self.side_focus = false;
+                    if let Some(&id) = if next { ids.first() } else { ids.last() } {
+                        self.active_panel = id;
+                    }
+                } else if let Some(i) = ids.iter().position(|&id| id == self.active_panel) {
+                    let wraps = if next { i + 1 == ids.len() } else { i == 0 };
+                    if wraps && self.sidebar_visible {
+                        self.focus_sidebar();
+                    } else {
+                        let n = ids.len() as isize;
+                        let d = if next { 1 } else { -1 };
+                        self.active_panel = ids[((i as isize + d).rem_euclid(n)) as usize];
+                    }
                 }
             }
             Cmd::PanelLeft | Cmd::PanelRight | Cmd::PanelAbove | Cmd::PanelBelow => {
@@ -1735,7 +1785,10 @@ impl App {
                 self.fullscreen = !self.fullscreen;
                 self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
             }
-            Cmd::ToggleQuickAccess => self.sidebar_visible = !self.sidebar_visible,
+            Cmd::ToggleQuickAccess => {
+                self.sidebar_visible = !self.sidebar_visible;
+                self.side_focus &= self.sidebar_visible;
+            }
             Cmd::OpenConfigFolder => {
                 if let Some(d) = crate::settings::config_dir() {
                     let _ = std::fs::create_dir_all(d.join("locales"));
@@ -2111,15 +2164,15 @@ impl App {
             }
             BmOp::Remove(at) => {
                 bookmarks::take(self.bm_tree_mut(), &at);
-                self.bm_selected = None;
+                self.side_cursor = None;
             }
             BmOp::Unwrap(at) => {
                 bookmarks::unwrap_folder(self.bm_tree_mut(), &at);
-                self.bm_selected = None;
+                self.side_cursor = None;
             }
             BmOp::Move(from, to, place) => {
                 bookmarks::move_node(self.bm_tree_mut(), &from, &to, place);
-                self.bm_selected = None;
+                self.side_cursor = None;
             }
             BmOp::AddPaths(paths, to, place) => {
                 for p in paths.into_iter().rev() {
@@ -2627,6 +2680,7 @@ impl App {
             platform::set_window_corners(self.hwnd, self.opts.round_corners);
         }
         if ctx.input(|i| i.focused) {
+            self.drop_widget_focus(ctx);
             self.handle_keys(ctx);
         }
         self.handle_os_drop(ctx);
@@ -2877,4 +2931,32 @@ pub const INSPECTOR_MIN_H: f32 = 150.0;
 pub fn inspector_extent(total: f32, share: f32, min: f32) -> f32 {
     let lo = min.min(total / 2.0);
     (total * share).round().clamp(lo, (total - lo).max(lo))
+}
+
+/// Commands on the listing's cursor or selection (Delete and F2 also work
+/// on the sidebar's bookmarks, so they are not here).
+fn acts_on_items(c: Cmd) -> bool {
+    matches!(
+        c,
+        Cmd::Activate
+            | Cmd::ToggleCursorSelection
+            | Cmd::OpenInNewTab
+            | Cmd::OpenInRightSplit
+            | Cmd::OpenInBottomSplit
+            | Cmd::OpenInNewWindow
+            | Cmd::TreeOpen
+            | Cmd::TreeClose
+            | Cmd::TreeOpenAll
+            | Cmd::Properties
+            | Cmd::ContextMenu
+            | Cmd::Copy
+            | Cmd::Cut
+            | Cmd::SelectAll
+            | Cmd::CopyPath
+            | Cmd::BookmarkSelection
+            | Cmd::SelectFirst
+            | Cmd::SelectLast
+            | Cmd::ScrollSelectUp
+            | Cmd::ScrollSelectDown
+    )
 }
