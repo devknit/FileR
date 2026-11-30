@@ -48,22 +48,11 @@ impl Order {
     }
 
     /// Sorts `items` (stable: equal items keep their order); `None` when
-    /// `stale` says the order is no longer wanted. Then the comparisons
-    /// left are cut short, as sorting millions of items takes seconds.
+    /// `stale` says the order is no longer wanted, as sorting millions of
+    /// items takes seconds.
     pub fn sort(&self, items: Vec<Arc<Entry>>, stale: &dyn Fn() -> bool) -> Option<Vec<Arc<Entry>>> {
-        let mut count = 0u32;
-        let mut gave_up = false;
-        let mut cmp = |x: &Entry, y: &Entry, lx: u32, ly: u32| {
-            count = count.wrapping_add(1);
-            if count % 4096 == 0 && !gave_up {
-                gave_up = stale();
-            }
-            if gave_up { Ordering::Equal } else { self.cmp(x, y, lx, ly) }
-        };
         if self.key != SortKey::Type {
-            let mut items = items;
-            items.sort_by(|x, y| cmp(x, y, 0, 0));
-            return (!gave_up).then_some(items);
+            return sort_stoppable(items, &|x: &Arc<Entry>, y: &Arc<Entry>| self.cmp(x, y, 0, 0), stale);
         }
         // The kinds' names are looked up once for each kind, and ranked.
         let mut labels: HashMap<(Option<&str>, bool, &str, bool), String> = HashMap::new();
@@ -74,27 +63,71 @@ impl Order {
         names.sort_by(|a, b| fsutil::natural_cmp(a, b));
         names.dedup();
         let rank: HashMap<&str, u32> = names.iter().enumerate().map(|(i0, n)| (n.as_str(), i0 as u32)).collect();
-        let mut ranked: Vec<(u32, &Arc<Entry>)> = items
+        let ranked: Vec<(u32, &Arc<Entry>)> = items
             .iter()
             .map(|e| (rank[labels[&(e.kind.as_deref(), e.drive.is_some(), e.ext.as_str(), e.is_dir)].as_str()], e))
             .collect();
-        ranked.sort_by(|(lx, x), (ly, y)| cmp(x, y, *lx, *ly));
-        (!gave_up).then(|| ranked.into_iter().map(|(_, e)| e.clone()).collect())
+        let ranked = sort_stoppable(ranked, &|(lx, x): &(u32, &Arc<Entry>), (ly, y): &(u32, &Arc<Entry>)| self.cmp(x, y, *lx, *ly), stale)?;
+        Some(ranked.into_iter().map(|(_, e)| e.clone()).collect())
     }
 
-    /// Merges two sorted lists (`a` first among equal items).
-    fn merge(&self, a: Vec<Arc<Entry>>, b: Vec<Arc<Entry>>) -> Vec<Arc<Entry>> {
-        let mut out = Vec::with_capacity(a.len() + b.len());
-        let mut b = b.into_iter().peekable();
-        for x in a {
-            while let Some(y) = b.next_if(|y| self.cmp(&x, y, 0, 0) == Ordering::Greater) {
-                out.push(y);
-            }
-            out.push(x);
-        }
-        out.extend(b);
-        out
+    /// Merges two sorted lists (`a` first among equal items); `None` when
+    /// `stale` says the order is no longer wanted.
+    fn merge(&self, a: Vec<Arc<Entry>>, b: Vec<Arc<Entry>>, stale: &dyn Fn() -> bool) -> Option<Vec<Arc<Entry>>> {
+        merge_by(a, b, &|x: &Arc<Entry>, y: &Arc<Entry>| self.cmp(x, y, 0, 0), stale)
     }
+}
+
+/// Items sorted at a time by `sort_stoppable`.
+const RUN: usize = 1 << 16;
+
+/// A stable sort that can be given up (`None`) when `stale` says so: runs of
+/// `RUN` items are sorted, then merged in pairs, and `stale` is asked in
+/// between. The comparison itself must not change midway: Rust's sorts may
+/// panic when it is not a total order.
+fn sort_stoppable<T>(items: Vec<T>, cmp: &dyn Fn(&T, &T) -> Ordering, stale: &dyn Fn() -> bool) -> Option<Vec<T>> {
+    let mut runs: Vec<Vec<T>> = Vec::new();
+    let mut rest = items.into_iter();
+    loop {
+        let mut run: Vec<T> = rest.by_ref().take(RUN).collect();
+        if run.is_empty() {
+            break;
+        }
+        if stale() {
+            return None;
+        }
+        run.sort_by(|x, y| cmp(x, y));
+        runs.push(run);
+    }
+    while runs.len() > 1 {
+        let mut merged = Vec::with_capacity(runs.len() / 2 + 1);
+        let mut pairs = runs.into_iter();
+        while let Some(a) = pairs.next() {
+            match pairs.next() {
+                Some(b) => merged.push(merge_by(a, b, cmp, stale)?),
+                None => merged.push(a),
+            }
+        }
+        runs = merged;
+    }
+    Some(runs.pop().unwrap_or_default())
+}
+
+/// Merges two sorted lists, `a` first among equal items.
+fn merge_by<T>(a: Vec<T>, b: Vec<T>, cmp: &dyn Fn(&T, &T) -> Ordering, stale: &dyn Fn() -> bool) -> Option<Vec<T>> {
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    let mut b = b.into_iter().peekable();
+    for (i0, x) in a.into_iter().enumerate() {
+        if i0 % RUN == 0 && stale() {
+            return None;
+        }
+        while let Some(y) = b.next_if(|y| cmp(&x, y) == Ordering::Greater) {
+            out.push(y);
+        }
+        out.push(x);
+    }
+    out.extend(b);
+    Some(out)
 }
 
 /// Which items are shown (before the filter).
@@ -172,7 +205,7 @@ impl Builder {
                     req.order.sort(all, stale)?
                 } else {
                     let more = req.order.sort(more, stale)?;
-                    req.order.merge(std::mem::take(&mut self.sorted), more)
+                    req.order.merge(std::mem::take(&mut self.sorted), more, stale)?
                 }
             };
             self.sorted = sorted;
@@ -364,6 +397,31 @@ mod tests {
         let order = Order { key: SortKey::Name, ascending: true, folders: FolderOrder::FoldersFirst };
         let names: Vec<String> = Builder::default().build(&request(1, chunks()[..1].to_vec(), "", order), &|| false).unwrap().rows.iter().map(|r| r.e.name.clone()).collect();
         assert_eq!(names, ["a", "sub", "B.PNG", "b.png", "file1.txt", "File2.txt", "file10.txt", "readme.md", "x007.md", "x7.md"]);
+    }
+
+    #[test]
+    fn the_stoppable_sort_is_stable_and_gives_up_without_panicking() {
+        let mut seed = 7u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed >> 33
+        };
+        for len in [0, 1, 5, RUN - 1, RUN, RUN * 3 + 17] {
+            let items: Vec<(u64, usize)> = (0..len).map(|i0| (next() % 1000, i0)).collect();
+            let by_key = |x: &(u64, usize), y: &(u64, usize)| x.0.cmp(&y.0);
+            let mut expected = items.clone();
+            expected.sort_by(by_key);
+            assert_eq!(sort_stoppable(items.clone(), &by_key, &|| false), Some(expected), "{len}");
+            for after in [1, 2, 3, 5, 8] {
+                let asked = std::cell::Cell::new(0);
+                let stale = || {
+                    asked.set(asked.get() + 1);
+                    asked.get() >= after
+                };
+                let r = sort_stoppable(items.clone(), &by_key, &stale);
+                assert!(r.is_none() || asked.get() < after, "{len} {after}");
+            }
+        }
     }
 
     #[test]
