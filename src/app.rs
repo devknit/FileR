@@ -2522,7 +2522,7 @@ impl App {
                     self.active_panel = id;
                     let Some(e) = self.tab().rows.get(i).map(|r| r.e.clone()) else { continue };
                     if e.is_dir {
-                        self.tab_mut().navigate(e.path);
+                        self.tab_mut().navigate(e.path.clone());
                     } else {
                         self.open_file(&e.path);
                     }
