@@ -42,6 +42,8 @@ struct Ctx<'a> {
     row_h: f32,
     panel: u64,
     active: bool,
+    /// The keys go to this listing (not to the sidebar).
+    keys: bool,
     mods: Modifiers,
     ppp: f32,
 }
@@ -118,7 +120,7 @@ impl App {
                 self.inspector_resizer(ui, id, below, ir, insp_below);
             }
         }
-        if active {
+        if active && !self.side_focus {
             let mut ids = Vec::new();
             self.root.leaves(&mut ids);
             if ids.len() > 1 {
@@ -339,6 +341,7 @@ impl App {
             row_h,
             panel: panel.id,
             active,
+            keys: active && !self.side_focus,
             mods,
             ppp,
         };
@@ -1518,10 +1521,13 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     let mut rename_rect = None;
     let folder_total = if cx.col_order.contains(&columns::FOLDER_USAGE) { folder_total(cx.stats, tab, cx.opts.folder_sizes) } else { 0 };
     let shown = n + overscroll_rows(cx.opts.overscroll, n, pitch, body.height());
+    // The scroll bar floats over the rows: with it, a row ends before it.
+    let bar = shown as f32 * pitch - ui.spacing().item_spacing.y > body.height();
+    let right = if bar { body.right() - ui.spacing().scroll.bar_width - 2.0 } else { body.right() - PAD + 4.0 };
     let out = area.show_rows(&mut sui, row_h, shown, |ui, range| {
         for i in range.start..range.end.min(n) {
             let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
-            let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(body.right() - PAD + 4.0, r.bottom()));
+            let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(right, r.bottom()));
             let e = tab.rows[i].e.clone();
             let depth = tab.rows[i].depth;
             let selected = tab.selected.contains(&e.path);
@@ -1538,7 +1544,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             } else if cx.opts.alternating_rows && i % 2 == 1 {
                 ui.painter().rect_filled(row, rad, p.alt_row);
             }
-            if tab.cursor == Some(i) && !selected && cx.active {
+            if tab.cursor == Some(i) && !selected && cx.keys {
                 ui.painter().rect_stroke(row, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
             }
             let text_color = if selected { p.on_accent() } else { p.text };
@@ -1701,7 +1707,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 } else if resp.hovered() {
                     hover_row(ui, &p, r, rad);
                 }
-                if tab.cursor == Some(i) && !selected && cx.active {
+                if tab.cursor == Some(i) && !selected && cx.keys {
                     ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
                 }
                 let px = (icon * cx.ppp).round() as u32;
@@ -1789,7 +1795,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                 } else if resp.hovered() {
                     hover_row(ui, &p, r, rad);
                 }
-                if tab.cursor == Some(i) && !selected && cx.active {
+                if tab.cursor == Some(i) && !selected && cx.keys {
                     ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
                 }
                 let ir = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 8.0 + icon / 2.0), Vec2::splat(icon));

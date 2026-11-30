@@ -751,3 +751,180 @@ fn drag_inspector_edge_resizes_and_double_click_resets() {
     assert_eq!(h.app.inspector_w, INSPECTOR_W);
     assert_ne!(h.app.inspector_h, INSPECTOR_H);
 }
+
+impl Harness {
+    /// Press and release `key` with `mods`.
+    fn key(&mut self, key: egui::Key, mods: Modifiers) {
+        self.mods = mods;
+        let ev = |pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
+        self.step(vec![ev(true)]);
+        self.step(vec![ev(false)]);
+        self.mods = Modifiers::NONE;
+        self.step(Vec::new());
+    }
+}
+
+#[test]
+fn tab_keeps_moving_between_panels_and_ctrl_tab_between_tabs() {
+    let mut h = Harness::new();
+    h.app.sidebar_visible = false;
+    h.app.exec(Cmd::SplitRight);
+    h.step(Vec::new());
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    assert_eq!(ids.len(), 2);
+    let start = h.app.active_panel;
+    for n in 1..=4 {
+        h.key(egui::Key::Tab, Modifiers::NONE);
+        assert_eq!(h.app.active_panel == start, n % 2 == 0, "Tab #{n}");
+    }
+    for n in 1..=4 {
+        h.key(egui::Key::Tab, Modifiers::SHIFT);
+        assert_eq!(h.app.active_panel == start, n % 2 == 0, "Shift+Tab #{n}");
+    }
+
+    h.app.exec(Cmd::NewTab);
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    assert_eq!(h.app.active().tabs.len(), 3);
+    assert_eq!(h.app.active().active, 2);
+    for want in [0, 1, 2, 0] {
+        h.key(egui::Key::Tab, Modifiers::CTRL);
+        assert_eq!(h.app.active().active, want, "Ctrl+Tab");
+    }
+    for want in [2, 1, 0, 2] {
+        h.key(egui::Key::Tab, Modifiers::CTRL | Modifiers::SHIFT);
+        assert_eq!(h.app.active().active, want, "Ctrl+Shift+Tab");
+    }
+}
+
+#[test]
+fn the_sidebar_takes_the_keys_with_tab() {
+    use crate::ui_chrome::{SideAct, SideKey};
+    use egui::Key;
+    let mut h = Harness::new();
+    let panel = h.app.active_panel;
+    assert!(!h.app.side_focus);
+
+    // Tab goes to the sidebar (after the only panel) and back.
+    h.key(Key::Tab, Modifiers::NONE);
+    assert!(h.app.side_focus, "Tab into the sidebar");
+    assert!(h.app.side_cursor.is_some());
+    h.key(Key::Tab, Modifiers::NONE);
+    assert!(!h.app.side_focus, "Tab back to the listing");
+    assert_eq!(h.app.active_panel, panel);
+    h.key(Key::Tab, Modifiers::SHIFT);
+    assert!(h.app.side_focus, "Shift+Tab into the sidebar");
+
+    // Up and Down move through the rows; Home and End to the ends.
+    h.key(Key::Home, Modifiers::NONE);
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&h.app.side_rows[0].key));
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&h.app.side_rows[1].key));
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&h.app.side_rows[0].key));
+    h.key(Key::End, Modifiers::NONE);
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&h.app.side_rows.last().unwrap().key));
+
+    // A folder of the places section: Enter shows it, Ctrl+Enter in a new tab.
+    let row = h.app.side_rows.iter().find(|r| matches!(&r.act, SideAct::Place(p) if p.is_dir() && *p != h.app.tab().path)).cloned().expect("a place");
+    let SideAct::Place(dir) = row.act.clone() else { unreachable!() };
+    let before = h.app.tab().path.clone();
+    h.app.side_cursor = Some(row.key.clone());
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.app.tab().path, dir, "Enter shows the place");
+    assert!(h.app.side_focus, "the sidebar keeps the keys");
+    // Alt+Left is still Back (not Left in the sidebar).
+    h.key(Key::ArrowLeft, Modifiers::ALT);
+    assert_eq!(h.app.tab().path, before, "Alt+Left goes back");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&row.key));
+    h.key(Key::ArrowRight, Modifiers::ALT);
+    assert_eq!(h.app.tab().path, dir, "Alt+Right goes forward");
+    let tabs = h.app.active().tabs.len();
+    h.key(Key::Enter, Modifiers::CTRL);
+    assert_eq!(h.app.active().tabs.len(), tabs + 1, "Ctrl+Enter opens a new tab");
+
+    // Left goes to the section's header, then closes it; Right opens it,
+    // then goes to its first item.
+    h.app.side_cursor = Some(row.key.clone());
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    let SideKey::Header(sec) = h.app.side_cursor.clone().unwrap() else { panic!("not on a header: {:?}", h.app.side_cursor) };
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    assert!(h.app.collapsed.contains(sec), "Left closes {sec}");
+    assert!(!h.app.side_rows.iter().any(|r| r.key == row.key), "its items are gone");
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert!(!h.app.collapsed.contains(sec), "Right opens {sec}");
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    let i = h.app.side_rows.iter().position(|r| r.key == SideKey::Header(sec)).unwrap();
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&h.app.side_rows[i + 1].key), "Right goes to the first item");
+
+    // Keys for the listing's items do nothing there meanwhile.
+    h.key(Key::A, Modifiers::CTRL);
+    assert!(h.app.tab().selected.is_empty(), "Ctrl+A does not select in the listing");
+
+    // A click in the listing takes the keys back.
+    let r = h.app.panel_rect(panel);
+    h.click(Pos2::new(r.center().x, r.bottom() - 30.0));
+    assert!(!h.app.side_focus);
+}
+
+#[test]
+fn right_opens_folders_only_in_the_tree_view() {
+    use crate::settings::ViewMode;
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_treekeys_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("a").join("inner")).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let folder = dir.join("a");
+    h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Details);
+    h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
+    h.step(Vec::new());
+
+    // Details: Right and Shift+Right leave the view and the folder as they are.
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::ArrowRight, Modifiers::SHIFT);
+    let t = h.app.panel(id).unwrap().tab();
+    assert_eq!(t.view, ViewMode::Details, "still the details view");
+    assert!(!t.is_expanded(&folder), "not opened");
+
+    // Tree: Right opens the folder, Left closes it.
+    h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Tree);
+    h.step(Vec::new());
+    h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert!(h.app.panel(id).unwrap().tab().is_expanded(&folder), "Right opens it in the tree");
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    assert!(!h.app.panel(id).unwrap().tab().is_expanded(&folder), "Left closes it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ctrl_shift_1_shows_details_on_a_japanese_keyboard() {
+    use crate::settings::ViewMode;
+    use egui::Key;
+    let mut h = Harness::new();
+    // A Japanese keyboard: Shift+1 is "!" (an egui key of its own), while
+    // Shift+2 is '"' (none, so egui sends the physical 2).
+    let press = |h: &mut Harness, key: Key, physical: Key| {
+        let mods = Modifiers::CTRL | Modifiers::SHIFT;
+        h.mods = mods;
+        let ev = |pressed| Event::Key { key, physical_key: Some(physical), pressed, repeat: false, modifiers: mods };
+        h.step(vec![ev(true)]);
+        h.step(vec![ev(false)]);
+        h.mods = Modifiers::NONE;
+        h.step(Vec::new());
+    };
+    press(&mut h, Key::Num2, Key::Num2);
+    assert_eq!(h.app.tab().view, ViewMode::Tree);
+    press(&mut h, Key::Exclamationmark, Key::Num1);
+    assert_eq!(h.app.tab().view, ViewMode::Details, "Ctrl+Shift+1");
+}
