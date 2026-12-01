@@ -209,12 +209,14 @@ enum Opt {
     StoreRecents,
     SelectionBoxes,
     SingleClick,
+    SidebarSingleClick,
     DoubleClickParent,
     ClickSelect,
     ShowTooltips,
     Overscroll,
     ReverseScroll,
     SmoothScroll,
+    SidebarSmoothScroll,
     CharKey,
     NewTab,
     NewWindow,
@@ -228,7 +230,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language, Check Updates and the last three are FileR's own.
-const OPTS: [Opt; 36] = [
+const OPTS: [Opt; 38] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -250,11 +252,13 @@ const OPTS: [Opt; 36] = [
     Opt::StoreRecents,
     Opt::SelectionBoxes,
     Opt::SingleClick,
+    Opt::SidebarSingleClick,
     Opt::DoubleClickParent,
     Opt::ClickSelect,
     Opt::Overscroll,
     Opt::ReverseScroll,
     Opt::SmoothScroll,
+    Opt::SidebarSmoothScroll,
     Opt::CharKey,
     Opt::Startup,
     Opt::NewTab,
@@ -318,6 +322,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::Overscroll => "opt.overscroll",
         Opt::ReverseScroll => "opt.reverse_scroll",
         Opt::SmoothScroll => "opt.smooth_scroll",
+        Opt::SidebarSmoothScroll => "opt.sidebar_smooth_scroll",
         Opt::RoundCorners => "opt.round_corners",
         Opt::FollowSystem => "opt.follow_system",
         Opt::ColorScheme => "opt.color_scheme",
@@ -333,6 +338,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::StoreRecents => "opt.store_recents",
         Opt::SelectionBoxes => "opt.selection_boxes",
         Opt::SingleClick => "opt.single_click",
+        Opt::SidebarSingleClick => "opt.sidebar_single_click",
         Opt::DoubleClickParent => "opt.double_click_parent",
         Opt::ClickSelect => "opt.click_select",
         Opt::CharKey => "opt.char_key",
@@ -745,6 +751,7 @@ impl App {
             Opt::Overscroll => onoff(o_.overscroll),
             Opt::ReverseScroll => onoff(o_.reverse_scroll),
             Opt::SmoothScroll => onoff(o_.smooth_scroll),
+            Opt::SidebarSmoothScroll => onoff(o_.sidebar_smooth_scroll),
             Opt::RoundCorners => onoff(o_.round_corners),
             Opt::FollowSystem => onoff(o_.follow_system_theme),
             Opt::ColorScheme => RowRight::Choice(crate::scheme::display_name(&o_.color_scheme)),
@@ -760,6 +767,7 @@ impl App {
             Opt::StoreRecents => RowRight::Choice(tr(recents_key(o_.store_recents))),
             Opt::SelectionBoxes => onoff(o_.show_selection_boxes),
             Opt::SingleClick => onoff(o_.single_click_open),
+            Opt::SidebarSingleClick => onoff(o_.sidebar_single_click_open),
             Opt::DoubleClickParent => onoff(o_.double_click_parent),
             Opt::ClickSelect => RowRight::Choice(tr(click_select_key(o_.click_select))),
             Opt::CharKey => RowRight::Choice(tr(match o_.char_key_action {
@@ -817,6 +825,7 @@ impl App {
             Opt::Overscroll => o_.overscroll = !o_.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
             Opt::SmoothScroll => o_.smooth_scroll = !o_.smooth_scroll,
+            Opt::SidebarSmoothScroll => o_.sidebar_smooth_scroll = !o_.sidebar_smooth_scroll,
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
                 let all = crate::scheme::list();
@@ -847,6 +856,7 @@ impl App {
             }
             Opt::SelectionBoxes => o_.show_selection_boxes = !o_.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = !o_.single_click_open,
+            Opt::SidebarSingleClick => o_.sidebar_single_click_open = !o_.sidebar_single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = !o_.double_click_parent,
             Opt::ClickSelect => {
                 let i = CLICK_SELECT.iter().position(|a| *a == o_.click_select).unwrap_or(0) as i32;
@@ -986,11 +996,13 @@ impl App {
             Opt::StoreRecents => o_.store_recents == d.store_recents,
             Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open == d.single_click_open,
+            Opt::SidebarSingleClick => o_.sidebar_single_click_open == d.sidebar_single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
             Opt::ClickSelect => o_.click_select == d.click_select,
             Opt::Overscroll => o_.overscroll == d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
             Opt::SmoothScroll => o_.smooth_scroll == d.smooth_scroll,
+            Opt::SidebarSmoothScroll => o_.sidebar_smooth_scroll == d.sidebar_smooth_scroll,
             Opt::CharKey => o_.char_key_action == d.char_key_action,
             Opt::NewTab => o_.new_tab_show == d.new_tab_show,
             Opt::NewWindow => o_.new_window_show == d.new_window_show,
@@ -1034,11 +1046,13 @@ impl App {
             Opt::StoreRecents => o_.store_recents = d.store_recents,
             Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
             Opt::SingleClick => o_.single_click_open = d.single_click_open,
+            Opt::SidebarSingleClick => o_.sidebar_single_click_open = d.sidebar_single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,
             Opt::ClickSelect => o_.click_select = d.click_select,
             Opt::Overscroll => o_.overscroll = d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
             Opt::SmoothScroll => o_.smooth_scroll = d.smooth_scroll,
+            Opt::SidebarSmoothScroll => o_.sidebar_smooth_scroll = d.sidebar_smooth_scroll,
             Opt::CharKey => o_.char_key_action = d.char_key_action,
             Opt::NewTab => o_.new_tab_show = d.new_tab_show,
             Opt::NewWindow => o_.new_window_show = d.new_window_show,

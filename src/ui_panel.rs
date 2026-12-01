@@ -1246,7 +1246,20 @@ fn scroll_offset(ui: &Ui, id: egui::Id, cursor: Option<usize>, want: bool, item_
 /// moves the offset along `axis` by `per_notch` items of `pitch`, to an
 /// item's edge. Returns the offset to scroll to, when it moves.
 fn wheel_step(ui: &Ui, opts: &Options, id: egui::Id, axis: usize, hover: Rect, pitch: f32, per_notch: f32) -> Option<f32> {
-    if opts.smooth_scroll || pitch <= 0.0 || !ui.rect_contains_pointer(hover) {
+    if opts.smooth_scroll || pitch <= 0.0 {
+        return None;
+    }
+    let steps = wheel_steps(ui, id, axis, hover, per_notch)?;
+    let off = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |s| s.offset[axis]);
+    Some(wheel_target(off, pitch, steps, wheel_max(ui, id)))
+}
+
+/// The whole items the wheel moves the area `id` by in this frame, at
+/// `per_notch` items a notch (the rest kept for the next notches), while
+/// the pointer is over `hover`; the area itself then no longer scrolls by
+/// the wheel.
+pub(crate) fn wheel_steps(ui: &Ui, id: egui::Id, axis: usize, hover: Rect, per_notch: f32) -> Option<f32> {
+    if !ui.rect_contains_pointer(hover) {
         return None;
     }
     let speed = ui.ctx().options(|o| o.line_scroll_speed).max(1.0);
@@ -1263,12 +1276,13 @@ fn wheel_step(ui: &Ui, opts: &Options, id: egui::Id, axis: usize, hover: Rect, p
     let steps = acc.trunc();
     acc -= steps;
     ui.data_mut(|d| d.insert_temp(acc_id, acc));
-    if steps == 0.0 {
-        return None;
-    }
-    let off = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |s| s.offset[axis]);
-    let max = ui.data(|d| d.get_temp::<f32>(id.with("wheel_max"))).unwrap_or(f32::INFINITY);
-    Some(wheel_target(off, pitch, steps, max))
+    (steps != 0.0).then_some(steps)
+}
+
+/// How far the area `id` scrolled at most in the last frame (see
+/// `remember_wheel_max`).
+pub(crate) fn wheel_max(ui: &Ui, id: egui::Id) -> f32 {
+    ui.data(|d| d.get_temp::<f32>(id.with("wheel_max"))).unwrap_or(f32::INFINITY)
 }
 
 /// Where a wheel step of `steps` items goes from `off`: to an item's edge,
@@ -1280,14 +1294,14 @@ fn wheel_target(off: f32, pitch: f32, steps: f32, max: f32) -> f32 {
 
 /// Keeps how far the area `out` scrolls along `axis`, for the wheel steps
 /// of the next frame.
-fn remember_wheel_max<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axis: usize) {
+pub(crate) fn remember_wheel_max<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axis: usize) {
     let max = (out.content_size[axis] - out.inner_rect.size()[axis]).max(0.0);
     ui.data_mut(|d| d.insert_temp(out.id.with("wheel_max"), max));
 }
 
 /// Items a notch of the wheel moves the details by: Windows' setting (a view
 /// of them when it scrolls a screen at a time).
-fn wheel_lines(pitch: f32, view: f32) -> f32 {
+pub(crate) fn wheel_lines(pitch: f32, view: f32) -> f32 {
     match crate::platform::wheel_scroll_lines() {
         Some(n) => n as f32,
         None => (view / pitch).floor().max(1.0),

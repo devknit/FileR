@@ -157,6 +157,7 @@ pub struct Options {
     pub store_recents: StoreRecents,
     pub show_selection_boxes: bool,
     pub single_click_open: bool,
+    pub sidebar_single_click_open: bool,
     pub double_click_parent: bool,
     pub click_select: ClickSelect,
     pub char_key_action: CharKeyAction,
@@ -175,6 +176,7 @@ pub struct Options {
     /// The wheel scrolls the listings smoothly; off, by whole items (as
     /// Explorer does).
     pub smooth_scroll: bool,
+    pub sidebar_smooth_scroll: bool,
     /// Shell extension DLLs (file names) never loaded into FileR.
     pub ignored_shell_extensions: Vec<String>,
 }
@@ -203,6 +205,7 @@ impl Default for Options {
             store_recents: StoreRecents::Persistent,
             show_selection_boxes: true,
             single_click_open: false,
+            sidebar_single_click_open: true,
             double_click_parent: true,
             click_select: ClickSelect::Name,
             char_key_action: CharKeyAction::TypeInFilter,
@@ -215,6 +218,7 @@ impl Default for Options {
             overscroll: true,
             reverse_scroll: false,
             smooth_scroll: false,
+            sidebar_smooth_scroll: true,
             ignored_shell_extensions: Vec::new(),
         }
     }
