@@ -965,6 +965,114 @@ fn the_sidebar_takes_the_keys_with_tab() {
 }
 
 #[test]
+fn sidebar_items_open_as_the_sidebar_single_click_option_says() {
+    use crate::ui_chrome::{SideAct, SideKey};
+    let mut h = Harness::new();
+    // The places only: the drives above them come in meanwhile, moving them.
+    h.app.state.sidebar.hidden_sections = h.app.state.sidebar.sections().into_iter().filter(|s| *s != "places").map(str::to_string).collect();
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let start = h.app.tab().path.clone();
+    let places: Vec<_> = h.app.side_rows.iter().filter(|r| matches!(&r.act, SideAct::Place(p) if p.is_dir() && *p != start)).cloned().collect();
+    assert!(places.len() >= 2, "two places to click");
+    let (row, other) = (places[0].key.clone(), places[1].key.clone());
+    let SideAct::Place(dir) = places[0].act.clone() else { unreachable!() };
+    let quick_click = |h: &mut Harness, key: &SideKey| {
+        let r = h.app.side_rows.iter().find(|r| &r.key == key).map(|r| r.rect).expect("the row");
+        assert!(r.bottom() < 600.0, "the row is in sight: {r:?}");
+        h.move_to(r.center());
+        h.button(true);
+        h.button(false);
+    };
+    let settle = |h: &mut Harness| {
+        for _ in 0..40 {
+            h.step(Vec::new());
+        }
+    };
+
+    // On by default, as before the option.
+    assert!(h.app.opts.sidebar_single_click_open);
+    // Off: a click chooses the place, a double click shows it; the panels'
+    // option does not count.
+    h.app.opts.sidebar_single_click_open = false;
+    h.app.opts.single_click_open = true;
+    quick_click(&mut h, &row);
+    settle(&mut h);
+    assert_eq!(h.app.tab().path, start, "a click does not show it");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&row), "a click chooses it");
+    // A click on another place, then at once one on this: no double click.
+    quick_click(&mut h, &other);
+    quick_click(&mut h, &row);
+    settle(&mut h);
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&row));
+    assert_eq!(h.app.tab().path, start, "clicks on two places are no double click");
+    quick_click(&mut h, &row);
+    quick_click(&mut h, &row);
+    settle(&mut h);
+    assert_eq!(h.app.tab().path, dir, "a double click shows it");
+
+    // On (with the panels' option off): a click shows it.
+    let id = h.app.active_panel;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(start.clone());
+    h.app.opts.single_click_open = false;
+    h.app.opts.sidebar_single_click_open = true;
+    settle(&mut h);
+    assert_eq!(h.app.tab().path, start);
+    quick_click(&mut h, &row);
+    settle(&mut h);
+    assert_eq!(h.app.tab().path, dir, "a click shows it");
+}
+
+#[test]
+fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
+    use crate::bookmarks::{Bm, Link};
+    let mut h = Harness::new();
+    // The places and many bookmarks, more than the sidebar shows (without
+    // the drives, which come in meanwhile and would move the rows).
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "recents".to_string()];
+    for _ in 0..40 {
+        h.app.bm_tree_mut().push(Bm::Path(Link::new(std::env::temp_dir())));
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // The rows' places in the content, scrolled to the start: the rows
+    // differ in height (headers, the space between sections).
+    let top0 = h.app.side_rows[0].rect.top();
+    let tops: Vec<f32> = h.app.side_rows.iter().map(|r| r.rect.top() - top0).collect();
+    let offset = |h: &Harness| top0 - h.app.side_rows[0].rect.top();
+    let notch = |h: &mut Harness| {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: Modifiers::NONE }]);
+    };
+    let lines = crate::platform::wheel_scroll_lines().unwrap_or(3) as usize;
+    assert!(tops.len() > 4 * lines, "rows to scroll: {}", tops.len());
+    h.move_to(Pos2::new(60.0, 400.0));
+
+    // Off: a notch moves the rows Windows is set to, at once, to a row's top.
+    assert!(h.app.opts.sidebar_smooth_scroll, "smooth by default");
+    h.app.opts.sidebar_smooth_scroll = false;
+    notch(&mut h);
+    h.step(Vec::new());
+    assert!((offset(&h) - tops[lines]).abs() < 0.5, "one notch: {} vs {}", offset(&h), tops[lines]);
+    notch(&mut h);
+    notch(&mut h);
+    h.step(Vec::new());
+    assert!((offset(&h) - tops[3 * lines]).abs() < 0.5, "two more: {} vs {}", offset(&h), tops[3 * lines]);
+
+    // On: the same notch has not got there in its first frames.
+    h.app.opts.sidebar_smooth_scroll = true;
+    let before = offset(&h);
+    notch(&mut h);
+    let mid = offset(&h);
+    assert!(mid < tops[4 * lines] - 0.5, "smooth scrolling eases in: {before} -> {mid}");
+    for _ in 0..90 {
+        h.step(Vec::new());
+    }
+    assert!(offset(&h) > before, "and scrolls");
+}
+
+#[test]
 fn right_opens_folders_only_in_the_tree_view() {
     use crate::settings::ViewMode;
     use egui::Key;

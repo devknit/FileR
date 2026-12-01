@@ -322,6 +322,9 @@ pub struct App {
     pub side_scroll: bool,
     /// Rows the sidebar shows at once (PageUp and PageDown move that far).
     pub side_page: usize,
+    /// Where the sidebar's content began in the last frame (the top of its
+    /// first row, scrolled): its rows' places in it, for the wheel.
+    pub side_origin: f32,
     /// The sidebar has the keys (clicked last, or reached with Tab): F2
     /// renames the chosen bookmark folder.
     pub side_focus: bool,
@@ -583,6 +586,7 @@ impl App {
             side_rows: Vec::new(),
             side_scroll: false,
             side_page: 10,
+            side_origin: 0.0,
             side_focus: false,
             goto_list: None,
             job_list: None,

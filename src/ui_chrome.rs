@@ -564,14 +564,21 @@ impl App {
         // The list's row height: font size and the spacing option (File Pilot
         // applies spacing to the sidebar too).
         let row_h = (self.font_px() + 9.0 + self.opts.spacing * 8.0).round();
+        let area_id = bui.make_persistent_id(egui::Id::new("sidebar"));
+        let wheel = self.side_wheel(&bui, area_id, body, row_h);
         self.side_rows.clear();
         self.side_page = (body.height() / row_h).floor().max(1.0) as usize;
         // The scroll bar floats over the rows: with it, the rows (inset by
         // 6) end 2 before it.
         bui.spacing_mut().scroll.floating_allocated_width = bui.spacing().scroll.bar_width - 4.0;
 
-        egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink([false, false]).show(&mut bui, |ui| {
+        let mut area = egui::ScrollArea::vertical().id_salt("sidebar").auto_shrink([false, false]);
+        if let Some(y) = wheel {
+            area = area.vertical_scroll_offset(y);
+        }
+        let out = area.show(&mut bui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
+            self.side_origin = ui.max_rect().top();
             for sec in self.state.sidebar.sections() {
                 if self.state.sidebar.hidden_sections.iter().any(|h| h == sec) {
                     continue;
@@ -593,8 +600,23 @@ impl App {
                 self.acts.push(Act::Popup(Popup::SidebarMenu { section: None, pos, sel: 0 }));
             }
         });
+        crate::ui_panel::remember_wheel_max(&bui, &out, 1);
         self.side_scroll = false;
         let _ = round;
+    }
+
+    /// The wheel over the sidebar by whole rows, as in the listing, with its
+    /// own smooth scrolling off: each notch moves the rows Windows is set to,
+    /// to the top of a row (of the last frame: they differ in height).
+    /// Returns the offset to scroll to, when it moves.
+    fn side_wheel(&self, ui: &Ui, id: egui::Id, body: Rect, row_h: f32) -> Option<f32> {
+        if self.opts.sidebar_smooth_scroll || self.side_rows.is_empty() {
+            return None;
+        }
+        let steps = crate::ui_panel::wheel_steps(ui, id, 1, body, crate::ui_panel::wheel_lines(row_h, body.height()))?;
+        let off = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |s| s.offset.y);
+        let tops: Vec<f32> = self.side_rows.iter().map(|r| r.rect.top() - self.side_origin).collect();
+        Some(side_wheel_target(&tops, off, steps, crate::ui_panel::wheel_max(ui, id)))
     }
 
     /// The header of a sidebar section: click to fold (or open the recent
@@ -698,7 +720,7 @@ impl App {
                 self.acts.push(Act::Popup(Popup::SidebarMenu { section: Some(sec), pos, sel: 0 }));
             }
             if no_drive {
-                if resp.clicked() {
+                if self.side_open(&resp) {
                     self.open_gdrive_prompt();
                 }
             } else {
@@ -840,9 +862,9 @@ impl App {
         if resp.clicked() || resp.secondary_clicked() {
             self.side_choose(SideKey::Bm(at.to_vec()));
         }
-        // A folder is shown (in a new tab with Ctrl or the middle button), a
-        // file opened with its arguments.
-        if resp.clicked() {
+        // Opened (see `side_open`), a folder is shown (in a new tab with Ctrl
+        // or the middle button), a file opened with its arguments.
+        if self.side_open(&resp) {
             self.acts.push(Act::Bookmarks(BmOp::Open(link.clone(), mods.ctrl || mods.command)));
         }
         if resp.middle_clicked() {
@@ -1011,6 +1033,18 @@ impl App {
         self.side_rows.push(row);
     }
 
+    /// Whether an item of the sidebar (a place, drive or bookmark) is opened:
+    /// by a click with the sidebar's own "single-click to open" (apart from
+    /// the panels'), else by a double click on it (a click only chooses it).
+    /// Headers and bookmark folders open and close with a click either way.
+    fn side_open(&self, resp: &egui::Response) -> bool {
+        if self.opts.sidebar_single_click_open {
+            resp.clicked()
+        } else {
+            widgets::double_clicked(resp)
+        }
+    }
+
     fn side_choose(&mut self, key: SideKey) {
         self.side_cursor = Some(key);
         self.side_focus = true;
@@ -1107,7 +1141,7 @@ impl App {
         }
     }
 
-    /// What a click on the row does (`new_tab`: as with Ctrl).
+    /// What opening the row does (`new_tab`: as with Ctrl).
     fn side_run(&mut self, row: &SideRow, new_tab: bool) {
         use crate::app::BmOp;
         match &row.act {
@@ -1172,7 +1206,7 @@ impl App {
 
     fn place_actions(&mut self, resp: &egui::Response, path: &Path, mods: egui::Modifiers) {
         self.place_drop(resp, path, mods);
-        if resp.clicked() {
+        if self.side_open(resp) {
             if mods.ctrl || mods.command {
                 self.acts.push(Act::NewTabAt(path.to_path_buf()));
             } else {
@@ -1195,6 +1229,15 @@ impl App {
             }
         }
     }
+}
+
+/// Where a wheel step of `steps` rows takes the sidebar from `off`: from the
+/// row nearest to it, to the top of a row (`tops`, in the content), within
+/// the area's range `max`.
+fn side_wheel_target(tops: &[f32], off: f32, steps: f32, max: f32) -> f32 {
+    let Some(at) = (0..tops.len()).min_by(|a, b| (tops[*a] - off).abs().total_cmp(&(tops[*b] - off).abs())) else { return off };
+    let to = (at as f32 + steps).clamp(0.0, (tops.len() - 1) as f32) as usize;
+    tops[to].min(max).max(0.0)
 }
 
 /// Parsing name used to fetch the icon of a location.
@@ -1337,7 +1380,7 @@ pub enum SideKey {
     Bm(crate::bookmarks::BmPath),
 }
 
-/// What a click (or Enter) on a sidebar row does.
+/// What opening a sidebar row (a click or double click, or Enter) does.
 #[derive(Clone, Debug)]
 pub enum SideAct {
     Fold(&'static str),
@@ -1390,4 +1433,23 @@ fn flat_with_paths(nodes: &[crate::bookmarks::Bm], base: &mut Vec<usize>) -> Vec
         base.pop();
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sidebar_wheel_goes_to_a_row_top_within_the_range() {
+        // A header, two items, a drive with its bar, the next header after
+        // the space between sections.
+        let tops = [0.0, 30.0, 56.0, 82.0, 122.0, 152.0];
+        assert_eq!(side_wheel_target(&tops, 0.0, 3.0, 1000.0), 82.0);
+        assert_eq!(side_wheel_target(&tops, 60.0, 1.0, 1000.0), 82.0, "from the nearest row");
+        assert_eq!(side_wheel_target(&tops, 82.0, 2.0, 1000.0), 152.0, "rows of other heights");
+        assert_eq!(side_wheel_target(&tops, 56.0, -3.0, 1000.0), 0.0, "not before the first row");
+        assert_eq!(side_wheel_target(&tops, 82.0, 9.0, 1000.0), 152.0, "not after the last row");
+        assert_eq!(side_wheel_target(&tops, 30.0, 3.0, 100.0), 100.0, "not beyond the range");
+        assert_eq!(side_wheel_target(&[], 40.0, 3.0, 100.0), 40.0, "no rows: stays");
+    }
 }
