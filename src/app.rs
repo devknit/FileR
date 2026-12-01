@@ -2701,6 +2701,7 @@ impl App {
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
         self.drawing = Some(vid);
+        crate::widgets::note_clicks(ctx);
         if ctx.input(|i| i.focused) {
             self.last_focused = vid;
         }

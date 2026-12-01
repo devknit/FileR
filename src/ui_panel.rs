@@ -147,7 +147,7 @@ impl App {
             };
             ui.painter().rect_filled(line, 0.0, self.pal.accent);
         }
-        if resp.double_clicked() {
+        if widgets::double_clicked(&resp) {
             if below {
                 self.inspector_h = crate::app::INSPECTOR_H;
             } else {
@@ -1471,7 +1471,7 @@ fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
         }
         tab.clear_selection();
     }
-    if resp.double_clicked() && cx.opts.double_click_parent {
+    if widgets::double_clicked(resp) && cx.opts.double_click_parent {
         cx.acts.push(Act::ActivatePanel(cx.panel));
         cx.acts.push(Act::Cmd(Cmd::Up));
     }
