@@ -403,7 +403,7 @@ impl App {
             if dr.drag_started() {
                 self.acts.push(Act::StartDrag);
             }
-            if dr.double_clicked() {
+            if widgets::double_clicked(&dr) {
                 self.acts.push(Act::ToggleMaximize);
             }
         }
@@ -531,7 +531,7 @@ impl App {
         if dr.drag_started() {
             self.acts.push(Act::StartDrag);
         }
-        if dr.double_clicked() {
+        if widgets::double_clicked(&dr) {
             self.acts.push(Act::ToggleMaximize);
         }
 

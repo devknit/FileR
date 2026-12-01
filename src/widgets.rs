@@ -15,6 +15,48 @@ pub fn is_round() -> bool {
     ROUND.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Where the last two releases of the primary button were, in the window
+/// being drawn: kept for `double_clicked`.
+pub fn note_clicks(ctx: &egui::Context) {
+    let releases: Vec<egui::Pos2> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect()
+    });
+    if releases.is_empty() {
+        return;
+    }
+    let id = clicks_id(ctx);
+    ctx.data_mut(|d| {
+        let (mut prev, mut last) = d.get_temp::<(Option<egui::Pos2>, Option<egui::Pos2>)>(id).unwrap_or_default();
+        for p in releases {
+            prev = last;
+            last = Some(p);
+        }
+        d.insert_temp(id, (prev, last));
+    });
+}
+
+/// A double click on `resp`, with both clicks on it: egui counts any two
+/// quick clicks, the first of them anywhere (in the sidebar, then on the
+/// listing).
+pub fn double_clicked(resp: &Response) -> bool {
+    resp.double_clicked()
+        && resp
+            .ctx
+            .data(|d| d.get_temp::<(Option<egui::Pos2>, Option<egui::Pos2>)>(clicks_id(&resp.ctx)))
+            .and_then(|(prev, _)| prev)
+            .is_some_and(|p| resp.rect.contains(p))
+}
+
+fn clicks_id(ctx: &egui::Context) -> egui::Id {
+    egui::Id::new("primary_releases").with(ctx.viewport_id())
+}
+
 /// Corner radius `r` when corners are rounded, square otherwise.
 pub fn rr(r: u8) -> CornerRadius {
     radius(true, r)

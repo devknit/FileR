@@ -633,6 +633,48 @@ fn only_the_checkbox_and_name_columns_choose_items() {
 }
 
 #[test]
+fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_dbl_area_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    // An empty sidebar: its every point is empty space.
+    h.app.state.sidebar.hidden_sections = h.app.state.sidebar.sections().iter().map(|s| s.to_string()).collect();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let side = Pos2::new(r.left() / 2.0, r.bottom() - 100.0);
+    let empty = Pos2::new(r.center().x, r.bottom() - 100.0);
+    let quick_click = |h: &mut Harness, p: Pos2| {
+        h.move_to(p);
+        h.button(true);
+        h.button(false);
+    };
+    // The sidebar, then at once the empty part of the listing.
+    quick_click(&mut h, side);
+    quick_click(&mut h, empty);
+    for _ in 0..30 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir, "not up");
+    // Two clicks there: up.
+    quick_click(&mut h, empty);
+    quick_click(&mut h, empty);
+    for _ in 0..30 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().path.as_path(), dir.parent().unwrap(), "up");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_google_drive_submenu_opens_and_takes_clicks() {
     use crate::app::Popup;
     let mut h = Harness::new();
