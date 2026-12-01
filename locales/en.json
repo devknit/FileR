@@ -276,7 +276,7 @@
   "opt.single_click": "Single-click To Open In Panels",
   "opt.single_click.desc": "Open items in the file lists of the panels with a single click. When off, they open with a double click.",
   "opt.sidebar_single_click": "Single-click To Open In Sidebar",
-  "opt.sidebar_single_click.desc": "Open places, drives and bookmarks in the sidebar with a single click. When off, they open with a double click.",
+  "opt.sidebar_single_click.desc": "Open places, drives and bookmarks in the sidebar, and open or close its sections and bookmark folders, with a single click. When off, use a double click (Recents still opens with a click).",
   "opt.double_click_parent": "Double-click To Parent",
   "opt.double_click_parent.desc": "Go to the parent folder by double clicking the background.",
   "opt.click_select": "Click To Select",
