@@ -1037,6 +1037,69 @@ fn sidebar_items_open_as_the_sidebar_single_click_option_says() {
 }
 
 #[test]
+fn sidebar_headers_and_bookmark_folders_fold_as_the_sidebar_single_click_option_says() {
+    use crate::app::Popup;
+    use crate::bookmarks::{Bm, Link};
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
+    h.app.bm_tree_mut().push(Bm::Folder { name: "f".into(), items: vec![Bm::Path(Link::new(std::env::temp_dir()))], open: false });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let quick_click = |h: &mut Harness, key: &SideKey| {
+        let r = h.app.side_rows.iter().find(|r| &r.key == key).map(|r| r.rect).expect("the row");
+        assert!(r.bottom() < 600.0, "the row is in sight: {r:?}");
+        h.move_to(r.center());
+        h.button(true);
+        h.button(false);
+    };
+    let settle = |h: &mut Harness| {
+        for _ in 0..40 {
+            h.step(Vec::new());
+        }
+    };
+    let folder_open = |h: &Harness| matches!(h.app.bm_tree().first(), Some(Bm::Folder { open: true, .. }));
+    let header = SideKey::Header("places");
+    let folder = SideKey::Bm(vec![0]);
+
+    // Off: a click chooses the header or folder, a double click folds it.
+    h.app.opts.sidebar_single_click_open = false;
+    h.app.opts.single_click_open = true;
+    quick_click(&mut h, &header);
+    settle(&mut h);
+    assert!(!h.app.collapsed.contains("places"), "a click does not fold the header");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&header), "a click chooses the header");
+    quick_click(&mut h, &folder);
+    settle(&mut h);
+    assert!(!folder_open(&h), "a click does not open the folder");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&folder), "a click chooses the folder");
+    quick_click(&mut h, &folder);
+    quick_click(&mut h, &folder);
+    settle(&mut h);
+    assert!(folder_open(&h), "a double click opens the folder");
+    quick_click(&mut h, &header);
+    quick_click(&mut h, &header);
+    settle(&mut h);
+    assert!(h.app.collapsed.contains("places"), "a double click folds the header");
+    // The recent items' header still opens its list with a click.
+    quick_click(&mut h, &SideKey::Header("recents"));
+    settle(&mut h);
+    assert!(matches!(h.app.popup, Some(Popup::Recents { .. })), "a click opens the recent items");
+    h.app.popup = None;
+    settle(&mut h);
+
+    // On: a click folds them.
+    h.app.opts.sidebar_single_click_open = true;
+    quick_click(&mut h, &header);
+    settle(&mut h);
+    assert!(!h.app.collapsed.contains("places"), "a click opens the header");
+    quick_click(&mut h, &folder);
+    settle(&mut h);
+    assert!(!folder_open(&h), "a click closes the folder");
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();

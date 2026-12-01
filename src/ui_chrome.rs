@@ -619,8 +619,9 @@ impl App {
         Some(side_wheel_target(&tops, off, steps, crate::ui_panel::wheel_max(ui, id)))
     }
 
-    /// The header of a sidebar section: click to fold (or open the recent
-    /// items), drag to move the section, right click for its menu.
+    /// The header of a sidebar section: open to fold (as an item, see
+    /// `side_open`; a click opens the recent items), drag to move the
+    /// section, right click for its menu.
     fn side_header(&mut self, ui: &mut Ui, sec: &'static str, g: char, title: &str, row_h: f32, expanded: Option<bool>) -> egui::Response {
         let w = ui.available_width();
         let (r, resp) = ui.allocate_exact_size(Vec2::new(w, row_h + 4.0), Sense::click_and_drag());
@@ -661,9 +662,10 @@ impl App {
         }
     }
 
-    /// Whether a folded section is open (and folds it on a click).
+    /// Whether a folded section is open (and folds it when opened as an
+    /// item, see `side_open`).
     fn side_fold(&mut self, resp: &egui::Response, sec: &str, empty: bool) -> bool {
-        if resp.clicked() && !empty && !self.collapsed.remove(sec) {
+        if self.side_open(resp) && !empty && !self.collapsed.remove(sec) {
             self.collapsed.insert(sec.to_string());
         }
         !self.collapsed.contains(sec) && !empty
@@ -917,14 +919,13 @@ impl App {
             self.bm_rename_field(ui, at, text_r);
         } else {
             widgets::paint_truncated(ui, text_r, widgets::simple_job(name, FontId::proportional(self.font_px()), p.text), false);
-            // A click opens or closes the folder, as on a section's header,
-            // and chooses it (F2 renames it).
-            if resp.clicked() {
+            // A click chooses the folder (F2 renames it); it opens or closes
+            // as an item opens (see `side_open`), as a section's header does.
+            if resp.clicked() || resp.secondary_clicked() {
                 self.side_choose(SideKey::Bm(at.to_vec()));
-                self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
             }
-            if resp.secondary_clicked() {
-                self.side_choose(SideKey::Bm(at.to_vec()));
+            if self.side_open(&resp) {
+                self.acts.push(Act::Bookmarks(BmOp::Toggle(at.to_vec())));
             }
         }
         self.bm_drag_and_drop(ui, &resp, at, true);
@@ -1033,10 +1034,11 @@ impl App {
         self.side_rows.push(row);
     }
 
-    /// Whether an item of the sidebar (a place, drive or bookmark) is opened:
-    /// by a click with the sidebar's own "single-click to open" (apart from
-    /// the panels'), else by a double click on it (a click only chooses it).
-    /// Headers and bookmark folders open and close with a click either way.
+    /// Whether an item of the sidebar (a place, drive, bookmark, bookmark
+    /// folder or section header) is opened: by a click with the sidebar's
+    /// own "single-click to open" (apart from the panels'), else by a double
+    /// click on it (a click only chooses it). The recent items' header opens
+    /// with a click either way.
     fn side_open(&self, resp: &egui::Response) -> bool {
         if self.opts.sidebar_single_click_open {
             resp.clicked()
