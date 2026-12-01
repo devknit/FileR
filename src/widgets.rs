@@ -15,42 +15,55 @@ pub fn is_round() -> bool {
     ROUND.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Where the last two releases of the primary button were, in the window
-/// being drawn: kept for `double_clicked`.
+/// The primary button's clicks in the window being drawn, kept for
+/// `double_clicked`: the click waiting for a second one (where and when),
+/// and where the first click was when this frame's click is the second.
+#[derive(Clone, Copy, Default)]
+struct Clicks {
+    pending: Option<(egui::Pos2, f64)>,
+    double_from: Option<egui::Pos2>,
+}
+
+/// Notes the releases of the primary button for `double_clicked`.
 pub fn note_clicks(ctx: &egui::Context) {
-    let releases: Vec<egui::Pos2> = ctx.input(|i| {
-        i.events
+    let (releases, now): (Vec<egui::Pos2>, f64) = ctx.input(|i| {
+        let releases = i
+            .events
             .iter()
             .filter_map(|e| match e {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
                 _ => None,
             })
-            .collect()
+            .collect();
+        (releases, i.time)
     });
-    if releases.is_empty() {
-        return;
-    }
     let id = clicks_id(ctx);
     ctx.data_mut(|d| {
-        let (mut prev, mut last) = d.get_temp::<(Option<egui::Pos2>, Option<egui::Pos2>)>(id).unwrap_or_default();
+        let mut c = d.get_temp::<Clicks>(id).unwrap_or_default();
+        c.double_from = None;
         for p in releases {
-            prev = last;
-            last = Some(p);
+            (c.pending, c.double_from) = next_click(c.pending, p, now, crate::platform::double_click_time());
         }
-        d.insert_temp(id, (prev, last));
+        d.insert_temp(id, c);
     });
 }
 
-/// A double click on `resp`, with both clicks on it: egui counts any two
-/// quick clicks, the first of them anywhere (in the sidebar, then on the
-/// listing).
+/// After a click at `p` (at `now`): the click left waiting, and where the
+/// first click was if this one makes a double click. A double click uses up
+/// both clicks, so the next click starts again (quick double clicks each
+/// count, as in Windows; egui counts the third and fourth as a triple).
+fn next_click(pending: Option<(egui::Pos2, f64)>, p: egui::Pos2, now: f64, limit: f64) -> (Option<(egui::Pos2, f64)>, Option<egui::Pos2>) {
+    match pending {
+        Some((first, at)) if now - at <= limit => (None, Some(first)),
+        _ => (Some((p, now)), None),
+    }
+}
+
+/// A double click on `resp`, with both clicks on it, within the system's
+/// double-click time: the first of two quick clicks may be anywhere (in the
+/// sidebar, then on the listing).
 pub fn double_clicked(resp: &Response) -> bool {
-    resp.double_clicked()
-        && resp
-            .ctx
-            .data(|d| d.get_temp::<(Option<egui::Pos2>, Option<egui::Pos2>)>(clicks_id(&resp.ctx)))
-            .and_then(|(prev, _)| prev)
-            .is_some_and(|p| resp.rect.contains(p))
+    resp.clicked() && resp.ctx.data(|d| d.get_temp::<Clicks>(clicks_id(&resp.ctx))).and_then(|c| c.double_from).is_some_and(|p| resp.rect.contains(p))
 }
 
 fn clicks_id(ctx: &egui::Context) -> egui::Id {
@@ -250,5 +263,29 @@ pub fn paint_check(ui: &Ui, p: &Palette, rect: Rect, checked: bool) {
         paint_glyph(ui, rect.center(), crate::theme::glyph::ACCEPT, rect.height() * 0.75, Color32::WHITE);
     } else {
         ui.painter().rect_stroke(rect, rr(3), Stroke::new(1.0_f32, p.text_dim), StrokeKind::Inside);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::next_click;
+    use egui::Pos2;
+
+    #[test]
+    fn quick_double_clicks_each_count() {
+        let p = Pos2::new(10.0, 10.0);
+        let mut pending = None;
+        let mut doubles = Vec::new();
+        for (n, t) in [0.0, 0.1, 0.2, 0.3, 0.4, 0.5].into_iter().enumerate() {
+            let (next, double) = next_click(pending, p, t, 0.5);
+            pending = next;
+            if double.is_some() {
+                doubles.push(n);
+            }
+        }
+        assert_eq!(doubles, vec![1, 3, 5], "each second click makes a double click");
+        let (pending, double) = next_click(Some((p, 0.0)), p, 0.6, 0.5);
+        assert!(double.is_none(), "too late for a double click");
+        assert_eq!(pending, Some((p, 0.6)), "it waits for a second click");
     }
 }
