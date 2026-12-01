@@ -247,6 +247,7 @@ opts = {
     "cache_size": ("Thumbnail Cache Size", "サムネイルのキャッシュ サイズ", "Memory kept for thumbnails. Beyond it, those shown longest ago are let go.", "サムネイルのために使うメモリーの上限です。超えると、表示してから時間のたったものから手放します。"),
     "store_recents": ("Store Recents", "最近使った項目の保存", "How the folders you visit are kept for Recents.", "最近使った項目に、開いたフォルダーをどう残すかです。"),
     "reverse_scroll": ("Reverse Scroll Direction", "スクロール方向を反転", "Reverses the scroll direction in scrollable views.", "スクロールできる表示でスクロールの向きを逆にします。"),
+    "smooth_scroll": ("Smooth Scrolling", "滑らかにスクロール", "Scrolls the file list smoothly with the mouse wheel. When off, the wheel moves the list by whole rows, as many as set in the Windows mouse settings, like Explorer.", "マウスのホイールでファイルの一覧を滑らかにスクロールします。オフにすると、エクスプローラーのように行単位で動かします（1 回に動く行数は Windows のマウスの設定に従います）。"),
     "spacing": ("Spacing", "行間", "Defines the space between items in a list.", "一覧の項目どうしの間隔。"),
     "round_corners": ("Round Corners", "角を丸くする", "Applies rounding to the corners of popups, buttons and selections.", "ポップアップ、ボタン、選択範囲の角を丸くします。"),
     "follow_system": ("System Light / Dark Scheme", "システムのライト/ダークに従う", "Automatically adapt between light and dark color schemes based on system settings.", "システム設定に合わせてライト/ダークを自動で切り替えます。"),

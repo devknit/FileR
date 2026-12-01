@@ -214,6 +214,7 @@ enum Opt {
     ShowTooltips,
     Overscroll,
     ReverseScroll,
+    SmoothScroll,
     CharKey,
     NewTab,
     NewWindow,
@@ -227,7 +228,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language, Check Updates and the last three are FileR's own.
-const OPTS: [Opt; 35] = [
+const OPTS: [Opt; 36] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -253,6 +254,7 @@ const OPTS: [Opt; 35] = [
     Opt::ClickSelect,
     Opt::Overscroll,
     Opt::ReverseScroll,
+    Opt::SmoothScroll,
     Opt::CharKey,
     Opt::Startup,
     Opt::NewTab,
@@ -315,6 +317,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::ShowTooltips => "opt.show_tooltips",
         Opt::Overscroll => "opt.overscroll",
         Opt::ReverseScroll => "opt.reverse_scroll",
+        Opt::SmoothScroll => "opt.smooth_scroll",
         Opt::RoundCorners => "opt.round_corners",
         Opt::FollowSystem => "opt.follow_system",
         Opt::ColorScheme => "opt.color_scheme",
@@ -741,6 +744,7 @@ impl App {
             Opt::ShowTooltips => onoff(o_.show_tooltips),
             Opt::Overscroll => onoff(o_.overscroll),
             Opt::ReverseScroll => onoff(o_.reverse_scroll),
+            Opt::SmoothScroll => onoff(o_.smooth_scroll),
             Opt::RoundCorners => onoff(o_.round_corners),
             Opt::FollowSystem => onoff(o_.follow_system_theme),
             Opt::ColorScheme => RowRight::Choice(crate::scheme::display_name(&o_.color_scheme)),
@@ -812,6 +816,7 @@ impl App {
             Opt::ShowTooltips => o_.show_tooltips = !o_.show_tooltips,
             Opt::Overscroll => o_.overscroll = !o_.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
+            Opt::SmoothScroll => o_.smooth_scroll = !o_.smooth_scroll,
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
                 let all = crate::scheme::list();
@@ -985,6 +990,7 @@ impl App {
             Opt::ClickSelect => o_.click_select == d.click_select,
             Opt::Overscroll => o_.overscroll == d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
+            Opt::SmoothScroll => o_.smooth_scroll == d.smooth_scroll,
             Opt::CharKey => o_.char_key_action == d.char_key_action,
             Opt::NewTab => o_.new_tab_show == d.new_tab_show,
             Opt::NewWindow => o_.new_window_show == d.new_window_show,
@@ -1032,6 +1038,7 @@ impl App {
             Opt::ClickSelect => o_.click_select = d.click_select,
             Opt::Overscroll => o_.overscroll = d.overscroll,
             Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
+            Opt::SmoothScroll => o_.smooth_scroll = d.smooth_scroll,
             Opt::CharKey => o_.char_key_action = d.char_key_action,
             Opt::NewTab => o_.new_tab_show = d.new_tab_show,
             Opt::NewWindow => o_.new_window_show = d.new_window_show,

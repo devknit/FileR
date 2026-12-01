@@ -67,6 +67,21 @@ pub fn double_click_time() -> f64 {
     }
 }
 
+/// How many lines Windows scrolls for a notch of the wheel (its mouse
+/// settings), or `None` when it is set to scroll a screen at a time.
+pub fn wheel_scroll_lines() -> Option<u32> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SystemParametersInfoW, SPI_GETWHEELSCROLLLINES};
+    let mut lines: u32 = 3;
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &mut lines as *mut u32 as *mut _, 0) };
+    if ok == 0 {
+        Some(3)
+    } else if lines == u32::MAX {
+        None
+    } else {
+        Some(lines)
+    }
+}
+
 pub fn init_process() {
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);

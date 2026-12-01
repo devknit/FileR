@@ -1241,6 +1241,59 @@ fn scroll_offset(ui: &Ui, id: egui::Id, cursor: Option<usize>, want: bool, item_
     }
 }
 
+/// The wheel by whole items (as Explorer does), with smooth scrolling off:
+/// over `hover`, the area itself no longer scrolls by the wheel; each notch
+/// moves the offset along `axis` by `per_notch` items of `pitch`, to an
+/// item's edge. Returns the offset to scroll to, when it moves.
+fn wheel_step(ui: &Ui, opts: &Options, id: egui::Id, axis: usize, hover: Rect, pitch: f32, per_notch: f32) -> Option<f32> {
+    if opts.smooth_scroll || pitch <= 0.0 || !ui.rect_contains_pointer(hover) {
+        return None;
+    }
+    let speed = ui.ctx().options(|o| o.line_scroll_speed).max(1.0);
+    let raw = ui.ctx().input_mut(|i| {
+        if i.modifiers.command {
+            return 0.0;
+        }
+        i.smooth_scroll_delta[axis] = 0.0;
+        i.raw_scroll_delta[axis]
+    });
+    let acc_id = id.with("wheel_acc");
+    let mut acc = ui.data(|d| d.get_temp::<f32>(acc_id)).unwrap_or(0.0);
+    acc -= raw / speed * per_notch;
+    let steps = acc.trunc();
+    acc -= steps;
+    ui.data_mut(|d| d.insert_temp(acc_id, acc));
+    if steps == 0.0 {
+        return None;
+    }
+    let off = egui::scroll_area::State::load(ui.ctx(), id).map_or(0.0, |s| s.offset[axis]);
+    let max = ui.data(|d| d.get_temp::<f32>(id.with("wheel_max"))).unwrap_or(f32::INFINITY);
+    Some(wheel_target(off, pitch, steps, max))
+}
+
+/// Where a wheel step of `steps` items goes from `off`: to an item's edge,
+/// within the area's range. egui would also keep it within, but only after
+/// one frame drawn beyond the end, which looks like a bounce.
+fn wheel_target(off: f32, pitch: f32, steps: f32, max: f32) -> f32 {
+    (((off / pitch).round() + steps) * pitch).min(max).max(0.0)
+}
+
+/// Keeps how far the area `out` scrolls along `axis`, for the wheel steps
+/// of the next frame.
+fn remember_wheel_max<R>(ui: &Ui, out: &egui::scroll_area::ScrollAreaOutput<R>, axis: usize) {
+    let max = (out.content_size[axis] - out.inner_rect.size()[axis]).max(0.0);
+    ui.data_mut(|d| d.insert_temp(out.id.with("wheel_max"), max));
+}
+
+/// Items a notch of the wheel moves the details by: Windows' setting (a view
+/// of them when it scrolls a screen at a time).
+fn wheel_lines(pitch: f32, view: f32) -> f32 {
+    match crate::platform::wheel_scroll_lines() {
+        Some(n) => n as f32,
+        None => (view / pitch).floor().max(1.0),
+    }
+}
+
 fn display_name(e: &Entry, opts: &Options) -> String {
     if !opts.show_extensions && !e.is_dir && !e.ext.is_empty() {
         e.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| e.name.clone())
@@ -1568,7 +1621,8 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
     let scroll_id = egui::Id::new(("rows", tab.id));
     // show_rows puts the item spacing between rows: that is the pitch.
     let pitch = row_h + ui.spacing().item_spacing.y;
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, pitch, body.height());
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, pitch, body.height())
+        .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, wheel_lines(pitch, body.height())));
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false])
@@ -1714,6 +1768,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
         }
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
+    remember_wheel_max(ui, &out, 1);
     // The band chooses an item where a click would (the option), in the
     // content's coordinates (the listing does not scroll sideways).
     let live: Vec<(f32, f32)> = cols.live_spans(body.left(), body.right()).into_iter().map(|(a, b)| (a - body.left(), b - body.left())).collect();
@@ -1756,6 +1811,8 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
             }
         }
         tab.scroll_to_cursor = false;
+    } else if let Some(x) = wheel_step(ui, cx.opts, area_id(ui, scroll_id), 0, body, col_w, 1.0) {
+        area_sc = area_sc.horizontal_scroll_offset(x);
     }
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
@@ -1812,6 +1869,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
         }
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
+    remember_wheel_max(ui, &out, 0);
     rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(ncols as f32 * col_w, 0.0), &|i, band| {
         let (c, rr) = (i / rows_per_col, i % rows_per_col);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h)))
@@ -1838,7 +1896,8 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
     let scroll_id = egui::Id::new(("tiles", tab.id));
     let cursor_row = tab.cursor.map(|c| c / per_row);
     let pitch = tile_h + ui.spacing().item_spacing.y;
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height());
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height())
+        .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, 1.0));
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let mut sa = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false])
@@ -1915,6 +1974,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
         }
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
+    remember_wheel_max(ui, &out, 1);
     rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * pitch), &|i, band| {
         let (row, c) = (i / per_row, i % per_row);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0)))
@@ -1933,6 +1993,18 @@ mod tests {
         let mut at = [(0.0, 0.0); COUNT];
         at[NAME] = name;
         Cols { check: check.then(|| Rect::from_min_size(Pos2::ZERO, Vec2::splat(14.0))), check_end: 30.0, at, slots: at, whole_row }
+    }
+
+    #[test]
+    fn wheel_target_goes_to_an_item_edge_within_the_range() {
+        assert_eq!(wheel_target(0.0, 30.0, 3.0, 1000.0), 90.0);
+        assert_eq!(wheel_target(44.0, 30.0, 3.0, 1000.0), 120.0, "from the nearest edge");
+        assert_eq!(wheel_target(60.0, 30.0, -3.0, 1000.0), 0.0, "not before the start");
+        // At the end, which is not on an edge: further down stays there
+        // instead of going beyond it for a frame.
+        assert_eq!(wheel_target(950.0, 30.0, 3.0, 950.0), 950.0);
+        assert_eq!(wheel_target(900.0, 30.0, 3.0, 950.0), 950.0);
+        assert_eq!(wheel_target(950.0, 30.0, -3.0, 950.0), 870.0, "back up to an edge");
     }
 
     #[test]
