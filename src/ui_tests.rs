@@ -326,7 +326,13 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let at = Pos2::new(r.left() + 120.0, top + 60.0);
+    // Which row is at `at`: a click of its own, not one that makes a double
+    // click with the last (which would open the file) or clicks the selected
+    // item again (which would rename it).
     let selected = |h: &mut Harness| -> usize {
+        let tab = h.app.panel_mut(id).unwrap().tab_mut();
+        tab.last_click = None;
+        tab.clear_selection();
         h.click(at);
         let tab = h.app.panel(id).unwrap().tab();
         assert_eq!(tab.selected.len(), 1, "one row clicked");
@@ -355,6 +361,12 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
         h.step(Vec::new());
     }
     assert!(selected(&mut h) > before, "and scrolls");
+    // And no click opened a file (one opened goes into the recents).
+    for _ in 0..10 {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!h.app.state.recents.iter().any(|p| p.parent() == Some(dir.as_path())), "nothing opened: {:?}", h.app.state.recents);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

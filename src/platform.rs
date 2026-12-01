@@ -94,6 +94,10 @@ pub fn init_process() {
 /// target's context menu with every extension, and an ignored one can then
 /// be loaded on a thread of the shell's own and hang (OrbisNeighborhoodx64.dll).
 pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
+    // Tests open items too (a double click): never start another application.
+    if cfg!(test) {
+        return Ok(());
+    }
     // A shell item that is not a file (a device in Network).
     if path.to_string_lossy().starts_with("::") {
         return crate::shell::open_item(path);
