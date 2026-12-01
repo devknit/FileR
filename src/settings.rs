@@ -374,24 +374,49 @@ pub fn config_dir() -> Option<PathBuf> {
 }
 
 fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
-    config_dir()
-        .map(|d| d.join(name))
-        .and_then(|f| std::fs::read_to_string(f).ok())
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default()
+    read_config(name).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
 }
 
 fn save_json<T: Serialize>(name: &str, value: &T) {
+    let Ok(text) = serde_json::to_string_pretty(value) else { return };
+    write_config(name, text);
+}
+
+/// A file of the config folder.
+#[cfg(not(test))]
+fn read_config(name: &str) -> Option<String> {
+    std::fs::read_to_string(config_dir()?.join(name)).ok()
+}
+
+/// Writes a file of the config folder (through a temporary one, so that it
+/// never holds half of it).
+#[cfg(not(test))]
+fn write_config(name: &str, text: String) {
     let Some(dir) = config_dir() else { return };
     if std::fs::create_dir_all(&dir).is_err() {
         return;
     }
-    let Ok(text) = serde_json::to_string_pretty(value) else { return };
     let file = dir.join(name);
     let tmp = file.with_extension("tmp");
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, &file);
     }
+}
+
+/// Tests keep the config files in memory: shared by the tests of the
+/// process, as a folder of its own would be, and gone with it (a folder
+/// would be left behind, as nothing runs after the last test).
+#[cfg(test)]
+static TEST_CONFIG: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+#[cfg(test)]
+fn read_config(name: &str) -> Option<String> {
+    TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+}
+
+#[cfg(test)]
+fn write_config(name: &str, text: String) {
+    TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), text);
 }
 
 impl Options {
@@ -563,5 +588,15 @@ mod tests {
         let dir = config_dir().unwrap();
         assert!(dir.starts_with(std::env::temp_dir()), "{}", dir.display());
         assert_ne!(Some(dir), dirs::config_dir().map(|d| d.join("FileR")));
+    }
+
+    #[test]
+    fn tests_save_the_settings_in_memory_and_leave_no_files() {
+        // A name of its own: the other tests share the files saved.
+        let saved = Options { show_hidden: true, font_size: 17.0, ..Options::default() };
+        save_json("probe.json", &saved);
+        let read: Options = load_json("probe.json");
+        assert_eq!(read, saved, "read back as saved");
+        assert!(!config_dir().unwrap().join("probe.json").exists(), "no file written");
     }
 }
