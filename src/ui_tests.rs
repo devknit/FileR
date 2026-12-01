@@ -306,6 +306,59 @@ fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
 }
 
 #[test]
+fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_wheel_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 80 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().rows.len(), 80, "listed");
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let at = Pos2::new(r.left() + 120.0, top + 60.0);
+    let selected = |h: &mut Harness| -> usize {
+        h.click(at);
+        let tab = h.app.panel(id).unwrap().tab();
+        assert_eq!(tab.selected.len(), 1, "one row clicked");
+        let name = tab.selected.iter().next().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        name[1..3].parse().unwrap()
+    };
+    let notch = |h: &mut Harness| {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: Modifiers::NONE }]);
+    };
+    let first = selected(&mut h);
+    let lines = crate::platform::wheel_scroll_lines().unwrap_or(3) as usize;
+    // At once, with no frames to settle: the rows move by whole rows.
+    h.move_to(at);
+    notch(&mut h);
+    assert_eq!(selected(&mut h), first + lines, "one notch moves the lines Windows is set to");
+    notch(&mut h);
+    notch(&mut h);
+    assert_eq!(selected(&mut h), first + 3 * lines, "three more");
+    // Smooth: the same notch has not got there in its first frames.
+    h.app.opts.smooth_scroll = true;
+    let before = selected(&mut h);
+    notch(&mut h);
+    let mid = selected(&mut h);
+    assert!(mid < before + lines, "smooth scrolling eases in: {before} -> {mid}");
+    for _ in 0..90 {
+        h.step(Vec::new());
+    }
+    assert!(selected(&mut h) > before, "and scrolls");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_band_icons_{}", std::process::id()));

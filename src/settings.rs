@@ -172,6 +172,9 @@ pub struct Options {
     /// empty space (File Pilot's Overscroll).
     pub overscroll: bool,
     pub reverse_scroll: bool,
+    /// The wheel scrolls the listings smoothly; off, by whole items (as
+    /// Explorer does).
+    pub smooth_scroll: bool,
     /// Shell extension DLLs (file names) never loaded into FileR.
     pub ignored_shell_extensions: Vec<String>,
 }
@@ -211,6 +214,7 @@ impl Default for Options {
             check_updates: true,
             overscroll: true,
             reverse_scroll: false,
+            smooth_scroll: false,
             ignored_shell_extensions: Vec::new(),
         }
     }

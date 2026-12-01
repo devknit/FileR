@@ -245,6 +245,8 @@
   "opt.store_recents.desc": "How the folders you visit are kept for Recents.",
   "opt.reverse_scroll": "Reverse Scroll Direction",
   "opt.reverse_scroll.desc": "Reverses the scroll direction in scrollable views.",
+  "opt.smooth_scroll": "Smooth Scrolling",
+  "opt.smooth_scroll.desc": "Scrolls the file list smoothly with the mouse wheel. When off, the wheel moves the list by whole rows, as many as set in the Windows mouse settings, like Explorer.",
   "opt.spacing": "Spacing",
   "opt.spacing.desc": "Defines the space between items in a list.",
   "opt.round_corners": "Round Corners",
