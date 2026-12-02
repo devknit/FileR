@@ -106,11 +106,19 @@ impl App {
             let font = self.opts.inspector_font_size;
             let round = self.opts.round_corners;
             let pal = self.pal;
+            let md_id = self.opts.markdown_theme.clone();
+            let md = crate::inspector::MarkdownLook { theme: crate::markdown::theme(&md_id, self.dark), id: &md_id, serif: self.serif_fonts };
             let App { panels, icons, .. } = self;
             let insp = panels[pi].inspector.as_mut().unwrap();
             let mut iui = ui.new_child(egui::UiBuilder::new().max_rect(ir).id_salt(("insp", id)));
             iui.set_clip_rect(ir);
-            match insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons) {
+            let ev = insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons, &md);
+            if md.theme.serif && !self.serif_fonts && panels[pi].inspector.as_ref().is_some_and(|i| i.shows_markdown()) {
+                self.serif_fonts = true;
+                crate::theme::install_fonts(&self.ctx, &crate::i18n::current(), true);
+            }
+            let insp = panels[pi].inspector.as_mut().unwrap();
+            match ev {
                 crate::inspector::Event::Close => panels[pi].inspector = None,
                 crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
                 crate::inspector::Event::FilterMenu(anchor) => {
@@ -119,6 +127,17 @@ impl App {
                 }
                 crate::inspector::Event::ChannelMenu(anchor) => {
                     self.acts.push(Act::Popup(Popup::InspectorChannels { panel: id, anchor, sel: 0 }));
+                }
+                crate::inspector::Event::ThemeMenu(anchor) => {
+                    self.acts.push(Act::Popup(Popup::MarkdownTheme { anchor, sel: 0 }));
+                }
+                crate::inspector::Event::Reveal(target) => {
+                    let tab = panels[pi].tab_mut();
+                    if target.is_dir() {
+                        tab.navigate(target);
+                    } else if let Some(dir) = target.parent() {
+                        tab.navigate_select(dir.to_path_buf(), target);
+                    }
                 }
                 crate::inspector::Event::None => {}
             }

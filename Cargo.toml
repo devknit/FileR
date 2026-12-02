@@ -12,6 +12,9 @@ path = "src/main.rs"
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
+egui_commonmark = { version = "0.20", default-features = false, features = ["pulldown_cmark", "load-images"] }
+pulldown-cmark = { version = "0.12", default-features = false }
+egui_extras = { version = "0.31", default-features = false, features = ["image", "file"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico", "tiff"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

@@ -209,9 +209,16 @@ fn load_tweaked(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index
     true
 }
 
+/// The family of the Markdown themes set in serif (`install_fonts`).
+pub fn serif_font(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name("serif".into()))
+}
+
 /// Segoe UI for Latin text with CJK fallbacks ordered for the UI language,
-/// Consolas for the inspector and the system icon font.
-pub fn install_fonts(ctx: &egui::Context, lang: &str) {
+/// Consolas for the inspector and the system icon font. `serif` loads
+/// Georgia and Yu Mincho for the serif family; without it the family is the
+/// proportional one (those fonts are large, loaded only once needed).
+pub fn install_fonts(ctx: &egui::Context, lang: &str, serif: bool) {
     let mut fonts = egui::FontDefinitions::default();
     let mut proportional: Vec<String> = Vec::new();
     let mut mono: Vec<String> = Vec::new();
@@ -267,6 +274,18 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str) {
     fonts
         .families
         .insert(FontFamily::Name("icons".into()), icon_family);
+
+    let mut serif_family: Vec<String> = Vec::new();
+    if serif {
+        if load(&mut fonts, "georgia", "georgia.ttf", 0) {
+            serif_family.push("georgia".into());
+        }
+        if load_tweaked(&mut fonts, "yumincho", "yumin.ttf", 0, CJK_Y_OFFSET) {
+            serif_family.push("yumincho".into());
+        }
+    }
+    serif_family.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
+    fonts.families.insert(FontFamily::Name("serif".into()), serif_family);
 
     ctx.set_fonts(fonts);
 }
@@ -357,7 +376,7 @@ mod tests {
     #[test]
     fn a_symbol_missing_from_segoe_ui_and_yu_gothic_is_drawn() {
         let ctx = egui::Context::default();
-        install_fonts(&ctx, "ja");
+        install_fonts(&ctx, "ja", false);
         let _ = ctx.run(Default::default(), |_| {});
         let name = "【テラリア⧸Terraria】";
         for font in [FontId::proportional(12.0), mono_font(12.0)] {

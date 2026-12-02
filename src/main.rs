@@ -11,6 +11,7 @@ mod i18n;
 mod icons;
 mod explorer_menu;
 mod inspector;
+mod markdown;
 mod instance;
 mod layout;
 mod listing;

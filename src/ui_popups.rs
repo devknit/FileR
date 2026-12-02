@@ -2312,6 +2312,32 @@ impl App {
                     DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::InspectorChannels { panel, anchor, sel }),
                 }
             }
+            Popup::MarkdownTheme { anchor, mut sel } => {
+                use crate::markdown::{label, LIGHT_END, THEMES};
+                let mut items = Vec::new();
+                let mut ids = Vec::new();
+                for (i, id) in THEMES.iter().enumerate() {
+                    if i == 1 || i == LIGHT_END {
+                        items.push(DItem::sep());
+                        ids.push("");
+                    }
+                    items.push(DItem::new(label(id)).check(*id == self.opts.markdown_theme));
+                    ids.push(*id);
+                }
+                let row = (self.font_px() + 14.0).round();
+                let h = THEMES.len() as f32 * row + 2.0 * 9.0 + 14.0;
+                let pos = Pos2::new(anchor.x, anchor.y - h - 4.0);
+                match self.dropdown_ex(ctx, "markdown_theme", pos, &mut sel, &items, 160.0) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(id) = ids.get(i).filter(|id| !id.is_empty()) {
+                            self.opts.markdown_theme = id.to_string();
+                        }
+                        None
+                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::MarkdownTheme { anchor, sel }),
+                }
+            }
             Popup::ViewMenu { panel, pos, sel } => {
                 if self.view_popup(ctx, panel, pos) {
                     Some(Popup::ViewMenu { panel, pos, sel })
