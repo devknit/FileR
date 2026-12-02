@@ -27,6 +27,18 @@ pub enum Event {
     None,
     Close,
     ToggleLayout,
+    /// Open the menu of the image filter above the button at this point.
+    FilterMenu(Pos2),
+    /// Open the menu of the image channels above the button at this point.
+    ChannelMenu(Pos2),
+}
+
+/// A decoded image: unmultiplied RGBA, and which channels its file has.
+struct Decoded {
+    size: [usize; 2],
+    rgba: Vec<u8>,
+    color: bool,
+    alpha: bool,
 }
 
 pub struct Inspector {
@@ -36,7 +48,14 @@ pub struct Inspector {
     content: Content,
     image: Option<TextureHandle>,
     image_size: [usize; 2],
-    image_rx: Option<Receiver<Option<ColorImage>>>,
+    image_rx: Option<Receiver<Option<Decoded>>>,
+    source: Option<Decoded>,
+    /// R, G, B and A as chosen (see `shown_channels` for those drawn).
+    channels: [bool; 4],
+    /// Pixels drawn with the nearest filter instead of bilinear.
+    pub nearest: bool,
+    /// The channels and filter the texture was made with.
+    uploaded: Option<([bool; 4], bool)>,
     fit: bool,
     zoom: f32,
     pub line_numbers: bool,
@@ -53,6 +72,10 @@ impl Inspector {
             image: None,
             image_size: [0, 0],
             image_rx: None,
+            source: None,
+            channels: [true; 4],
+            nearest: false,
+            uploaded: None,
             fit: true,
             zoom: 1.0,
             line_numbers: true,
@@ -61,9 +84,43 @@ impl Inspector {
         }
     }
 
+    /// The image's channels R, G, B and A: whether its file has each, and
+    /// whether each is drawn. None while no image is shown.
+    pub fn channels(&self) -> Option<([bool; 4], [bool; 4])> {
+        let src = self.source.as_ref()?;
+        Some(([src.color, src.color, src.color, src.alpha], shown_channels(self.channels, src.color, src.alpha)))
+    }
+
+    /// Shows every channel the image has.
+    pub fn all_channels(&mut self) {
+        self.channels = [true; 4];
+    }
+
+    /// Shows channel `c` only, unless the image does not have it.
+    pub fn solo_channel(&mut self, c: usize) {
+        if self.channels().is_some_and(|(available, _)| available[c]) {
+            self.channels = [false; 4];
+            self.channels[c] = true;
+        }
+    }
+
+    /// Turns channel `c` on or off, unless it is missing or the last one on.
+    pub fn toggle_channel(&mut self, c: usize) {
+        let Some((available, shown)) = self.channels() else { return };
+        let src = self.source.as_ref().unwrap();
+        let mut next = self.channels;
+        next[c] = !shown[c];
+        if available[c] && shown_channels(next, src.color, src.alpha).iter().any(|&on| on) {
+            self.channels = next;
+        }
+    }
+
     fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
         self.image = None;
         self.image_rx = None;
+        self.source = None;
+        self.uploaded = None;
+        self.channels = [true; 4];
         self.filter.clear();
         self.fit = true;
         self.content = match e {
@@ -82,8 +139,14 @@ impl Inspector {
                 let ctx = ctx.clone();
                 std::thread::spawn(move || {
                     let img = image::open(&path).ok().map(|i| {
+                        let ct = i.color();
                         let rgba = i.to_rgba8();
-                        ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw())
+                        Decoded {
+                            size: [rgba.width() as usize, rgba.height() as usize],
+                            rgba: rgba.into_raw(),
+                            color: ct.has_color(),
+                            alpha: ct.has_alpha(),
+                        }
                     });
                     let _ = tx.send(img);
                     ctx.request_repaint();
@@ -125,10 +188,22 @@ impl Inspector {
                 match img {
                     Some(img) => {
                         self.image_size = img.size;
-                        self.image = Some(ui.ctx().load_texture("inspector", img, TextureOptions::LINEAR));
+                        self.source = Some(img);
                     }
                     None => self.content = Content::Binary,
                 }
+            }
+        }
+        if let Some(src) = &self.source {
+            let shown = shown_channels(self.channels, src.color, src.alpha);
+            if self.uploaded != Some((shown, self.nearest)) {
+                let img = ColorImage::from_rgba_unmultiplied(src.size, &compose(&src.rgba, shown));
+                let options = if self.nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+                match &mut self.image {
+                    Some(tex) => tex.set(img, options),
+                    None => self.image = Some(ui.ctx().load_texture("inspector", img, options)),
+                }
+                self.uploaded = Some((shown, self.nearest));
             }
         }
 
@@ -138,19 +213,12 @@ impl Inspector {
         let body = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), Pos2::new(rect.right(), rect.bottom() - 34.0));
         let footer = Rect::from_min_max(Pos2::new(rect.left(), body.bottom()), rect.max);
 
-        // Header: close, layout toggle, view tools, path
-        let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(6.0, 2.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
+        // Header: name, view tools, layout toggle, close
+        let mut hui = ui.new_child(egui::UiBuilder::new().max_rect(header.shrink2(Vec2::new(6.0, 2.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
         if icon_button(&mut hui, p, glyph::CLOSE, 26.0, true, false, round).on_hover_text(tr("inspector.close")).clicked() {
             ev = Event::Close;
         }
         hui.add_space(6.0);
-        if icon_button(&mut hui, p, glyph::SPLIT_RIGHT, 26.0, true, !self.below, round)
-            .on_hover_text(tr("inspector.right"))
-            .clicked()
-            && self.below
-        {
-            ev = Event::ToggleLayout;
-        }
         if icon_button(&mut hui, p, glyph::LIST, 26.0, true, self.below, round)
             .on_hover_text(tr("inspector.below"))
             .clicked()
@@ -158,29 +226,30 @@ impl Inspector {
         {
             ev = Event::ToggleLayout;
         }
+        if icon_button(&mut hui, p, glyph::SPLIT_RIGHT, 26.0, true, !self.below, round)
+            .on_hover_text(tr("inspector.right"))
+            .clicked()
+            && self.below
+        {
+            ev = Event::ToggleLayout;
+        }
         hui.add_space(8.0);
         match &self.content {
             Content::Text { .. } => {
-                if icon_button(&mut hui, p, glyph::LIST, 26.0, true, self.line_numbers, round)
-                    .on_hover_text(tr("inspector.line_numbers"))
-                    .clicked()
-                {
-                    self.line_numbers = !self.line_numbers;
-                }
                 if icon_button(&mut hui, p, glyph::RETURN, 26.0, true, self.wrap, round)
                     .on_hover_text(tr("inspector.wrap"))
                     .clicked()
                 {
                     self.wrap = !self.wrap;
                 }
-            }
-            Content::Image => {
-                if icon_button(&mut hui, p, glyph::ZOOM_FIT, 26.0, true, self.fit, round)
-                    .on_hover_text(tr("inspector.fit"))
+                if icon_button(&mut hui, p, glyph::LIST, 26.0, true, self.line_numbers, round)
+                    .on_hover_text(tr("inspector.line_numbers"))
                     .clicked()
                 {
-                    self.fit = true;
+                    self.line_numbers = !self.line_numbers;
                 }
+            }
+            Content::Image => {
                 if icon_button(&mut hui, p, glyph::ONE_TO_ONE, 26.0, true, !self.fit && (self.zoom - 1.0).abs() < 0.001, round)
                     .on_hover_text(tr("inspector.actual_size"))
                     .clicked()
@@ -188,13 +257,20 @@ impl Inspector {
                     self.fit = false;
                     self.zoom = 1.0;
                 }
+                if icon_button(&mut hui, p, glyph::ZOOM_FIT, 26.0, true, self.fit, round)
+                    .on_hover_text(tr("inspector.fit"))
+                    .clicked()
+                {
+                    self.fit = true;
+                }
             }
             _ => {}
         }
         if let Some(e) = entry {
-            let name_w = (header.right() - hui.cursor().left() - 12.0).max(10.0);
-            let r = Rect::from_min_size(Pos2::new(header.right() - name_w - 8.0, header.top()), Vec2::new(name_w, header.height()));
-            widgets::paint_truncated(ui, r, widgets::simple_job(&e.name, FontId::proportional(12.0), p.text), true);
+            let left = header.left() + 8.0;
+            let right = (hui.min_rect().left() - 12.0).max(left + 10.0);
+            let r = Rect::from_min_max(Pos2::new(left, header.top()), Pos2::new(right, header.bottom()));
+            widgets::paint_truncated(ui, r, widgets::simple_job(&e.name, FontId::proportional(12.0), p.text), false);
         }
 
         let font_px = font_pt * 96.0 / 72.0;
@@ -325,6 +401,20 @@ impl Inspector {
                     .desired_width(fr.width() - 34.0),
             );
         }
+        if let Some(src) = &self.source {
+            let shown = shown_channels(self.channels, src.color, src.alpha);
+            let label: String = "RGBA".chars().zip(shown).filter(|(_, on)| *on).map(|(c, _)| c).collect();
+            let resp = dropdown_button(&mut fui, p, round, label, &["RGBA".to_string()], tr("inspector.channels"));
+            if resp.clicked() {
+                ev = Event::ChannelMenu(resp.rect.left_top());
+            }
+            fui.add_space(6.0);
+            let label = tr(if self.nearest { "inspector.nearest" } else { "inspector.bilinear" });
+            let resp = dropdown_button(&mut fui, p, round, label, &[tr("inspector.nearest"), tr("inspector.bilinear")], tr("inspector.filter"));
+            if resp.clicked() {
+                ev = Event::FilterMenu(resp.rect.left_top());
+            }
+        }
         fui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(z) = &zoom_label {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::hover());
@@ -339,6 +429,49 @@ impl Inspector {
         ui.painter().vline(rect.left(), rect.y_range(), Stroke::new(1.0_f32, p.chrome));
         ev
     }
+}
+
+/// A button showing `label` with a down arrow, opening a menu. As wide as the
+/// widest of `labels` (all it can show), so it keeps its width.
+fn dropdown_button(ui: &mut Ui, p: &Palette, round: bool, label: String, labels: &[String], tip: String) -> egui::Response {
+    let font = FontId::proportional(12.0);
+    let text_w = labels.iter().map(|l| ui.painter().layout_no_wrap(l.clone(), font.clone(), p.text).size().x).fold(0.0, f32::max);
+    let (r, resp) = ui.allocate_exact_size(Vec2::new(text_w + 34.0, 24.0), Sense::click());
+    ui.painter().rect_filled(r, widgets::radius(round, 4), if resp.hovered() { p.hover } else { p.chrome });
+    ui.painter().text(Pos2::new(r.left() + 10.0, r.center().y), Align2::LEFT_CENTER, label, font, p.text);
+    paint_glyph(ui, Pos2::new(r.right() - 12.0, r.center().y), glyph::CHEVRON_DOWN_SMALL, 10.0, p.text_dim);
+    resp.on_hover_text(tip)
+}
+
+/// The channels drawn for the chosen ones: a channel the image does not have
+/// is not drawn. A grayscale image has its gray in R, G and B together: shown
+/// unless none of them is chosen (its alpha alone).
+fn shown_channels(chosen: [bool; 4], color: bool, alpha: bool) -> [bool; 4] {
+    let gray = chosen[..3].iter().any(|&on| on);
+    let rgb = |c: usize| if color { chosen[c] } else { gray };
+    [rgb(0), rgb(1), rgb(2), chosen[3] && alpha]
+}
+
+/// RGBA pixels showing the channels `on`: two or more of R, G and B in
+/// their colors (the others at 0); one of them, or A alone, in gray. Opaque
+/// unless A is on.
+fn compose(src: &[u8], on: [bool; 4]) -> Vec<u8> {
+    let colors: Vec<usize> = (0..3).filter(|&c| on[c]).collect();
+    let mut out = Vec::with_capacity(src.len());
+    for px in src.chunks_exact(4) {
+        let a = if on[3] { px[3] } else { 255 };
+        match colors.as_slice() {
+            [] => out.extend_from_slice(&[px[3], px[3], px[3], 255]),
+            [c] => out.extend_from_slice(&[px[*c], px[*c], px[*c], a]),
+            _ => out.extend_from_slice(&[
+                if on[0] { px[0] } else { 0 },
+                if on[1] { px[1] } else { 0 },
+                if on[2] { px[2] } else { 0 },
+                a,
+            ]),
+        }
+    }
+    out
 }
 
 fn paint_checker(ui: &Ui, rect: Rect, p: &Palette) {
@@ -356,5 +489,30 @@ fn paint_checker(ui: &Ui, rect: Rect, p: &Palette) {
             let r = Rect::from_min_size(rect.min + Vec2::new(x as f32 * s, y as f32 * s), Vec2::splat(s)).intersect(rect);
             ui.painter().rect_filled(r, 0.0, b);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{compose, shown_channels};
+
+    const PX: [u8; 4] = [10, 20, 30, 40];
+
+    #[test]
+    fn channels_combine_in_color_and_alone_in_gray() {
+        assert_eq!(compose(&PX, [true; 4]), PX, "all channels: the image as it is");
+        assert_eq!(compose(&PX, [true, true, false, true]), [10, 20, 0, 40], "R and G in their colors");
+        assert_eq!(compose(&PX, [true, false, true, false]), [10, 0, 30, 255], "without A it is opaque");
+        assert_eq!(compose(&PX, [false, true, false, false]), [20, 20, 20, 255], "G alone in gray");
+        assert_eq!(compose(&PX, [false, false, true, true]), [30, 30, 30, 40], "B alone keeps A when A is on");
+        assert_eq!(compose(&PX, [false, false, false, true]), [40, 40, 40, 255], "A alone in gray");
+    }
+
+    #[test]
+    fn missing_channels_are_not_shown() {
+        assert_eq!(shown_channels([true; 4], true, false), [true, true, true, false], "no alpha: A is off");
+        assert_eq!(shown_channels([true, false, false, true], false, true), [true; 4], "gray in R, G and B together");
+        assert_eq!(shown_channels([false, false, false, true], false, true), [false, false, false, true], "the alpha of a gray image alone");
+        assert_eq!(shown_channels([true, false, true, true], true, true), [true, false, true, true]);
     }
 }

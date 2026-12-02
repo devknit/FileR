@@ -113,6 +113,13 @@ impl App {
             match insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons) {
                 crate::inspector::Event::Close => panels[pi].inspector = None,
                 crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
+                crate::inspector::Event::FilterMenu(anchor) => {
+                    let sel = usize::from(!insp.nearest);
+                    self.acts.push(Act::Popup(Popup::InspectorFilter { panel: id, anchor, sel }));
+                }
+                crate::inspector::Event::ChannelMenu(anchor) => {
+                    self.acts.push(Act::Popup(Popup::InspectorChannels { panel: id, anchor, sel: 0 }));
+                }
                 crate::inspector::Event::None => {}
             }
             let layout = panels[pi].inspector.as_ref().map(|i| i.below);
