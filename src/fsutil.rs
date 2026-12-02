@@ -208,6 +208,12 @@ fn link_drop(lnk: &Path) -> Option<FileDrop> {
     }
 }
 
+/// The folder a shortcut (.lnk) leads to, for `path` being one to a folder.
+pub fn folder_shortcut(path: &Path) -> Option<PathBuf> {
+    let lnk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+    lnk.then(|| crate::shell::read_shortcut(path)).flatten().map(|l| l.target).filter(|t| t.is_dir())
+}
+
 /// Explorer's Network folder.
 pub fn is_network(path: &Path) -> bool {
     path.as_os_str().eq_ignore_ascii_case(crate::shell::NETWORK)
@@ -612,6 +618,21 @@ mod tests {
         assert_eq!(display_name(Path::new(r"\\NAS\Books")), "Books");
         assert_eq!(display_name(Path::new(r"\\NAS")), "NAS");
         assert_eq!(parent_dir(Path::new(r"C:\a\b")), PathBuf::from(r"C:\a"));
+    }
+
+    #[test]
+    fn a_shortcut_to_a_folder_leads_to_the_folder() {
+        crate::shell::com_init();
+        let dir = std::env::temp_dir().join(format!("filer_lnk_{}", std::process::id()));
+        let target = dir.join("target folder");
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(dir.join("file.txt"), b"x").unwrap();
+        crate::shell::create_shortcut(&target, &dir.join("to folder.lnk")).unwrap();
+        crate::shell::create_shortcut(&dir.join("file.txt"), &dir.join("to file.lnk")).unwrap();
+        assert_eq!(folder_shortcut(&dir.join("to folder.lnk")), Some(target.clone()));
+        assert_eq!(folder_shortcut(&dir.join("to file.lnk")), None, "a shortcut to a file is opened");
+        assert_eq!(folder_shortcut(&dir.join("file.txt")), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -3,7 +3,7 @@
 
 use crate::commands::{self, Cmd};
 use crate::folder_stats::FolderStats;
-use crate::fsutil::{self, Entry};
+use crate::fsutil;
 use crate::i18n::{self, tr, trf};
 use crate::icons::IconCache;
 use crate::inspector::Inspector;
@@ -1876,18 +1876,26 @@ impl App {
     }
 
     fn activate_targets(&mut self) {
-        let targets = self.tab().target_entries();
-        let dirs: Vec<&Entry> = targets.iter().filter(|e| e.is_dir).collect();
-        if targets.len() == 1 && dirs.len() == 1 {
-            let p = dirs[0].path.clone();
+        // Shortcuts to folders go to their folders, as the folders do.
+        let targets: Vec<(PathBuf, bool)> = self
+            .tab()
+            .target_entries()
+            .iter()
+            .map(|e| match (e.is_dir, fsutil::folder_shortcut(&e.path)) {
+                (false, Some(dir)) => (dir, true),
+                _ => (e.path.clone(), e.is_dir),
+            })
+            .collect();
+        if let [(p, true)] = targets.as_slice() {
+            let p = p.clone();
             self.tab_mut().navigate(p);
             return;
         }
-        for e in &targets {
-            if e.is_dir {
-                self.open_tab_in(self.active_panel, e.path.clone());
+        for (p, dir) in targets {
+            if dir {
+                self.open_tab_in(self.active_panel, p);
             } else {
-                self.open_file(&e.path);
+                self.open_file(&p);
             }
         }
     }
@@ -1895,7 +1903,13 @@ impl App {
     /// Opens a file with its associated application, from a thread of its
     /// own: ShellExecute can wait for a long time (or for good) and would
     /// freeze the window.
+    /// A shortcut to a folder goes to the folder in the active tab instead
+    /// (Google Drive's shortcuts would open in the browser).
     pub fn open_file(&mut self, path: &Path) {
+        if let Some(dir) = fsutil::folder_shortcut(path) {
+            self.tab_mut().navigate(dir);
+            return;
+        }
         self.open_file_with(path, "");
     }
 
