@@ -256,6 +256,99 @@ pub fn paint_more(ui: &Ui, center: egui::Pos2, color: Color32) {
     }
 }
 
+const EDIT_MENU_PASS: &str = "edit_menu_pass";
+
+/// Whether the menu of a text field was open in this frame (an item may have
+/// closed it already): a press in it is not one outside the field.
+pub fn edit_menu_open(ctx: &egui::Context) -> bool {
+    ctx.is_context_menu_open() || ctx.data(|d| d.get_temp::<u64>(egui::Id::new(EDIT_MENU_PASS))) == Some(ctx.cumulative_pass_nr())
+}
+
+/// The menu of a text field on a right click (as Explorer's): undo, cut,
+/// copy, paste, delete and select all, on `text`, the field's text, and its
+/// selection. `resp` is the field's response; `single_line` pastes the
+/// clipboard's text on one line. Returns whether the text changed. While the
+/// menu is open the field loses its focus to the menu, and gets it back
+/// after an item.
+pub fn edit_menu(resp: &Response, text: &mut String, single_line: bool) -> bool {
+    use egui::text::{CCursor, CCursorRange};
+    use egui::text_edit::TextEditState;
+    let (ctx, id) = (resp.ctx.clone(), resp.id);
+    let before = text.clone();
+    if ctx.is_context_menu_open() {
+        // Not inside `data_mut`: the context is locked there.
+        let pass = ctx.cumulative_pass_nr();
+        ctx.data_mut(|d| d.insert_temp(egui::Id::new(EDIT_MENU_PASS), pass));
+    }
+    // The field moves its cursor on a right click too: the selection from
+    // before it is kept (Explorer's menu works on it).
+    let kept = id.with("edit_menu_selection");
+    let right = resp.hovered() && ctx.input(|i| i.pointer.secondary_pressed() || i.pointer.secondary_down() || i.pointer.secondary_released());
+    if let Some(mut state) = TextEditState::load(&ctx, id) {
+        if right {
+            if let Some(r) = ctx.data(|d| d.get_temp::<CCursorRange>(kept)) {
+                state.cursor.set_char_range(Some(r));
+                state.store(&ctx, id);
+            }
+        } else if !resp.context_menu_opened() {
+            if let Some(r) = state.cursor.char_range() {
+                ctx.data_mut(|d| d.insert_temp(kept, r));
+            }
+        }
+    }
+    resp.context_menu(|ui| {
+        let mut state = TextEditState::load(&ctx, id).unwrap_or_default();
+        let range = state.cursor.char_range().unwrap_or(CCursorRange::one(CCursor::new(text.chars().count())));
+        let (a, b) = (range.primary.index.min(range.secondary.index), range.primary.index.max(range.secondary.index));
+        let byte = |i: usize| text.char_indices().nth(i).map_or(text.len(), |(at, _)| at);
+        let (from, to) = (byte(a), byte(b));
+        let selected = a != b;
+        let mut undoer = state.undoer();
+        let can_undo = undoer.has_undo(&(range, text.clone()));
+        let item = |ui: &mut Ui, key: &str, keys: &str, on: bool| ui.add_enabled(on, egui::Button::new(crate::i18n::tr(key)).shortcut_text(keys)).clicked();
+        let mut cursor: Option<CCursorRange> = None;
+        if item(ui, "edit.undo", "Ctrl+Z", can_undo) {
+            if let Some((r, t)) = undoer.undo(&(range, text.clone())).cloned() {
+                *text = t;
+                cursor = Some(r);
+                state.set_undoer(undoer);
+            }
+        }
+        ui.separator();
+        if item(ui, "edit.cut", "Ctrl+X", selected) {
+            ctx.copy_text(text[from..to].to_string());
+            text.replace_range(from..to, "");
+            cursor = Some(CCursorRange::one(CCursor::new(a)));
+        }
+        if item(ui, "edit.copy", "Ctrl+C", selected) {
+            ctx.copy_text(text[from..to].to_string());
+            cursor = Some(range);
+        }
+        let clip = crate::platform::clipboard_get_text().map(|t| if single_line { t.replace(['\r', '\n'], "") } else { t });
+        if item(ui, "edit.paste", "Ctrl+V", clip.as_ref().is_some_and(|t| !t.is_empty())) {
+            if let Some(t) = clip {
+                text.replace_range(from..to, &t);
+                cursor = Some(CCursorRange::one(CCursor::new(a + t.chars().count())));
+            }
+        }
+        if item(ui, "edit.delete", "Del", selected) {
+            text.replace_range(from..to, "");
+            cursor = Some(CCursorRange::one(CCursor::new(a)));
+        }
+        ui.separator();
+        if item(ui, "edit.select_all", "Ctrl+A", !text.is_empty()) {
+            cursor = Some(CCursorRange::two(CCursor::new(0), CCursor::new(text.chars().count())));
+        }
+        if let Some(r) = cursor {
+            state.cursor.set_char_range(Some(r));
+            state.store(&ctx, id);
+            ctx.memory_mut(|m| m.request_focus(id));
+            ui.close_menu();
+        }
+    });
+    *text != before
+}
+
 /// Checkbox square used for selection boxes.
 pub fn paint_check(ui: &Ui, p: &Palette, rect: Rect, checked: bool) {
     if checked {

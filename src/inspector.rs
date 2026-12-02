@@ -465,12 +465,13 @@ impl Inspector {
             fui.painter().rect_filled(fr, widgets::radius(round, 5), p.chrome);
             paint_glyph(&fui, Pos2::new(fr.left() + 14.0, fr.center().y), glyph::SEARCH, 12.0, p.text_dim);
             let mut child = fui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(fr.left() + 26.0, fr.top() + 4.0), fr.max - Vec2::new(4.0, 2.0))));
-            child.add(
+            let te = child.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .frame(false)
                     .hint_text(egui::RichText::new(trf("inspector.filter_lines", &[("count", &line_count)])).color(p.text_dim))
                     .desired_width(fr.width() - 34.0),
             );
+            widgets::edit_menu(&te, &mut self.filter, true);
         }
         if let Some(src) = &self.source {
             let shown = shown_channels(self.channels, src.color, src.alpha);
