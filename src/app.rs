@@ -93,6 +93,10 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
+    /// The inspector's image filter, opened above the button at `anchor`.
+    InspectorFilter { panel: u64, anchor: Pos2, sel: usize },
+    /// The inspector's image channels, opened above the button at `anchor`.
+    InspectorChannels { panel: u64, anchor: Pos2, sel: usize },
     /// Editing a bookmark: the name shown, the path and the arguments.
     BookmarkEdit { at: crate::bookmarks::BmPath, edit: BmEdit },
 }

@@ -34,11 +34,14 @@ struct DItem {
     movable: bool,
     /// Shifted right (an item under another in a tree).
     indent: f32,
+    /// A click on the checkbox (or Space) toggles it apart from choosing the
+    /// item (`DResult::Toggled`).
+    check_apart: bool,
 }
 
 impl DItem {
     fn new(label: impl Into<String>) -> Self {
-        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false, indent: 0.0 }
+        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false, indent: 0.0, check_apart: false }
     }
     fn sep() -> Self {
         Self { sep: true, enabled: false, ..Self::new("") }
@@ -89,6 +92,10 @@ impl DItem {
         self.checkbox = Some(on);
         self
     }
+    fn check_apart(mut self) -> Self {
+        self.check_apart = true;
+        self
+    }
     fn swatch(mut self, c: Color32) -> Self {
         self.swatch = Some(c);
         self
@@ -107,6 +114,10 @@ enum GdriveAct {
     Uninstall,
 }
 
+/// The width at the right of a `check_apart` item where a click toggles its
+/// checkbox.
+const CHECK_ZONE: f32 = 36.0;
+
 enum DResult {
     None,
     Close,
@@ -116,6 +127,8 @@ enum DResult {
     Moved(usize, usize, bool),
     /// The movable items were dragged into this order.
     Reordered(Vec<usize>),
+    /// The checkbox of an item with `check_apart` was clicked.
+    Toggled(usize),
 }
 
 /// How the rows of a dropdown look.
@@ -176,6 +189,10 @@ fn paint_row(ui: &egui::Ui, look: &RowLook, d: &DItem, r: Rect, highlighted: boo
     } else if let Some(on) = d.checkbox {
         let cr = Rect::from_center_size(Pos2::new(r.right() - 16.0, r.center().y), Vec2::splat(15.0));
         widgets::paint_check(ui, &p, cr, on);
+        if highlighted && d.check_apart {
+            // Kept a box on the highlighted row: the box is a target of its own.
+            ui.painter().rect_stroke(cr, widgets::rr(3), Stroke::new(1.0_f32, Color32::WHITE), egui::StrokeKind::Outside);
+        }
         kr -= 30.0;
     } else if look.right_col {
         kr -= 30.0;
@@ -1117,7 +1134,7 @@ impl App {
                     self.set_choice(o, i);
                     None
                 }
-                DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some((ci, rect, sel)),
+                DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some((ci, rect, sel)),
             };
             return Some(Popup::Options { st, choice: next });
         }
@@ -1569,6 +1586,9 @@ impl App {
             if !selectable.contains(sel) {
                 *sel = selectable[0];
             }
+            if take(Key::Space) && items[*sel].check_apart {
+                return DResult::Toggled(*sel);
+            }
             if take(Key::Enter) || take(Key::Space) {
                 return DResult::Chose(*sel);
             }
@@ -1694,13 +1714,21 @@ impl App {
                                     // Drawn following the pointer instead (below).
                                     continue;
                                 }
-                                let highlighted = d.enabled && *sel == i && dragging.is_none();
+                                // The checkbox of a `check_apart` item: hovered on its
+                                // own, apart from the row.
+                                let in_check = |pp: Pos2| d.check_apart && pp.x >= r.right() - CHECK_ZONE;
+                                let on_check = d.enabled && resp.hover_pos().is_some_and(in_check);
+                                let highlighted = d.enabled && *sel == i && dragging.is_none() && !on_check;
                                 if highlighted && by_key {
                                     ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
                                 }
+                                if on_check {
+                                    let hr = Rect::from_center_size(Pos2::new(draw_r.right() - 16.0, draw_r.center().y), Vec2::splat(26.0));
+                                    ui.painter().rect_filled(hr, widgets::radius(round, 5), p.hover);
+                                }
                                 paint_row(ui, &look, d, draw_r, highlighted);
                                 if resp.clicked() {
-                                    result = DResult::Chose(i);
+                                    result = if resp.interact_pointer_pos().is_some_and(in_check) { DResult::Toggled(i) } else { DResult::Chose(i) };
                                 }
                             }
                         });
@@ -1816,7 +1844,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None => Some(Popup::ColumnMenu { panel, col, pos, sel }),
+                    DResult::None | DResult::Toggled(_) => Some(Popup::ColumnMenu { panel, col, pos, sel }),
                 }
                 }
 
@@ -1876,7 +1904,7 @@ impl App {
                         self.exec(cmd);
                         self.popup.take()
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Hamburger { pos, sel, sub }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::Hamburger { pos, sel, sub }),
                 }
             }
             Popup::ColumnMenu { panel, col, pos, sel } => {
@@ -1968,7 +1996,7 @@ impl App {
                         }
                         _ => Some(Popup::SidebarMenu { section, pos, sel }),
                     },
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::SidebarMenu { section, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::SidebarMenu { section, pos, sel }),
                 }
             }
             Popup::TabMenu { panel, tab, pos, mut sel } => {
@@ -2027,7 +2055,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::TabMenu { panel, tab, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::TabMenu { panel, tab, pos, sel }),
                 }
             }
             Popup::TabList { panel, pos, mut sel } => {
@@ -2047,7 +2075,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::TabList { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::TabList { panel, pos, sel }),
                 }
             }
             Popup::Folder { panel, dir, pos, mut sel, items } => {
@@ -2071,7 +2099,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Folder { panel, dir, pos, sel, items }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::Folder { panel, dir, pos, sel, items }),
                 }
             }
             Popup::History { panel, pos, mut sel } => {
@@ -2102,7 +2130,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::History { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::History { panel, pos, sel }),
                 }
             }
             Popup::Types { panel, pos, mut sel } => {
@@ -2133,7 +2161,7 @@ impl App {
                         }
                         Some(Popup::Types { panel, pos, sel })
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Types { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::Types { panel, pos, sel }),
                 }
             }
             Popup::Recents { pos, mut sel } => {
@@ -2155,7 +2183,7 @@ impl App {
                         }
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::Recents { pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::Recents { pos, sel }),
                 }
             }
             Popup::PanelMenu { panel, pos, mut sel } => {
@@ -2226,7 +2254,62 @@ impl App {
                         }
                         self.popup.take()
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::PanelMenu { panel, pos, sel }),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::PanelMenu { panel, pos, sel }),
+                }
+            }
+            Popup::InspectorFilter { panel, anchor, mut sel } => {
+                let nearest = self.panel(panel).and_then(|p| p.inspector.as_ref()).map(|i| i.nearest).unwrap_or(false);
+                let items = [DItem::new(tr("inspector.nearest")).check(nearest), DItem::new(tr("inspector.bilinear")).check(!nearest)];
+                let h = 2.0 * (self.font_px() + 14.0).round() + 14.0;
+                let pos = Pos2::new(anchor.x, anchor.y - h - 4.0);
+                match self.dropdown_ex(ctx, "inspector_filter", pos, &mut sel, &items, 120.0) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
+                            insp.nearest = i == 0;
+                        }
+                        None
+                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::InspectorFilter { panel, anchor, sel }),
+                }
+            }
+            Popup::InspectorChannels { panel, anchor, mut sel } => {
+                let Some((available, shown)) = self.panel(panel).and_then(|p| p.inspector.as_ref()).and_then(|i| i.channels()) else {
+                    return None;
+                };
+                let names = ["inspector.channel_red", "inspector.channel_green", "inspector.channel_blue", "inspector.channel_alpha"];
+                let all: String = "RGBA".chars().zip(available).filter(|(_, on)| *on).map(|(c, _)| c).collect();
+                let all = if all.is_empty() { "RGB".to_string() } else if available[..3].iter().all(|&on| !on) { format!("RGB{all}") } else { all };
+                let every = shown.iter().zip(available).all(|(&s, a)| s || !a) && shown[..3].iter().any(|&on| on);
+                let mut items = vec![DItem::new(all).checkbox(every).check_apart(), DItem::sep()];
+                items.extend(names.iter().enumerate().map(|(c, n)| DItem::new(tr(n)).checkbox(shown[c]).on(available[c]).check_apart()));
+                let h = 4.0 * (self.font_px() + 14.0).round() + 9.0 + (self.font_px() + 14.0).round() + 14.0;
+                let pos = Pos2::new(anchor.x, anchor.y - h - 4.0);
+                match self.dropdown_ex(ctx, "inspector_channels", pos, &mut sel, &items, 140.0) {
+                    DResult::Close => None,
+                    DResult::Chose(0) => {
+                        if let Some(i) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
+                            i.all_channels();
+                        }
+                        None
+                    }
+                    DResult::Chose(i) => {
+                        if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
+                            insp.solo_channel(i - 2);
+                        }
+                        None
+                    }
+                    DResult::Toggled(i) => {
+                        if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
+                            if i == 0 {
+                                insp.all_channels();
+                            } else {
+                                insp.toggle_channel(i - 2);
+                            }
+                        }
+                        Some(Popup::InspectorChannels { panel, anchor, sel })
+                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::InspectorChannels { panel, anchor, sel }),
                 }
             }
             Popup::ViewMenu { panel, pos, sel } => {
