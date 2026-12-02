@@ -97,6 +97,8 @@ pub enum Popup {
     InspectorFilter { panel: u64, anchor: Pos2, sel: usize },
     /// The inspector's image channels, opened above the button at `anchor`.
     InspectorChannels { panel: u64, anchor: Pos2, sel: usize },
+    /// The theme of the Markdown preview, opened above the button at `anchor`.
+    MarkdownTheme { anchor: Pos2, sel: usize },
     /// Editing a bookmark: the name shown, the path and the arguments.
     BookmarkEdit { at: crate::bookmarks::BmPath, edit: BmEdit },
 }
@@ -218,6 +220,8 @@ pub struct App {
     pub state: State,
     pub pal: Palette,
     pub dark: bool,
+    /// The serif fonts of the Markdown themes are loaded.
+    pub serif_fonts: bool,
     pub panels: Vec<Panel>,
     pub root: Node,
     pub active_panel: u64,
@@ -417,7 +421,9 @@ impl App {
     pub fn with_context(ctx: Context, hwnd: isize, opts: Options, state: State, start: Option<PathBuf>) -> Self {
         crate::shell::com_init();
         let lang = i18n::current();
-        theme::install_fonts(&ctx, &lang);
+        theme::install_fonts(&ctx, &lang, false);
+        // Images in Markdown previews (file:// URIs), decoded with `image`.
+        egui_extras::install_image_loaders(&ctx);
         let (scheme, pal, dark) = resolve_scheme(&opts, &ctx);
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 
@@ -535,6 +541,7 @@ impl App {
             state,
             pal,
             dark,
+            serif_fonts: false,
             panels,
             root,
             active_panel,
@@ -985,7 +992,7 @@ impl App {
         let lang = i18n::current();
         let (scheme, pal, dark) = resolve_scheme(&self.opts, &self.ctx);
         if lang != self.applied.0 {
-            theme::install_fonts(&self.ctx, &lang);
+            theme::install_fonts(&self.ctx, &lang, self.serif_fonts);
         }
         if lang != self.applied.0 || (self.opts.font_size - self.applied.1).abs() > 0.01 || scheme != self.applied.2 {
             self.pal = pal;

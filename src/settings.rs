@@ -179,6 +179,8 @@ pub struct Options {
     pub sidebar_smooth_scroll: bool,
     /// Shell extension DLLs (file names) never loaded into FileR.
     pub ignored_shell_extensions: Vec<String>,
+    /// Id of the theme of the Markdown preview (`markdown::THEMES`).
+    pub markdown_theme: String,
 }
 
 impl Default for Options {
@@ -220,6 +222,7 @@ impl Default for Options {
             smooth_scroll: false,
             sidebar_smooth_scroll: true,
             ignored_shell_extensions: Vec::new(),
+            markdown_theme: "auto".into(),
         }
     }
 }

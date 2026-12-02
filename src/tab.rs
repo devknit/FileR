@@ -545,6 +545,22 @@ impl Tab {
         self.change_path(path, None);
     }
 
+    /// Goes to `path` (as `navigate` does) and selects `item` in it.
+    pub fn navigate_select(&mut self, path: PathBuf, item: PathBuf) {
+        if path == self.path {
+            self.reload_and_select(item, false);
+            return;
+        }
+        if self.held(Nav::To(path.clone())) {
+            return;
+        }
+        let old = std::mem::replace(&mut self.path, path.clone());
+        self.back.push(old.clone());
+        self.forward.clear();
+        self.update_tail(&old);
+        self.change_path(path, Some(item));
+    }
+
     pub fn go_back(&mut self) {
         if self.back.is_empty() || self.held(Nav::Back) {
             return;

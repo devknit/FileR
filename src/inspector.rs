@@ -16,6 +16,8 @@ enum Content {
         lines: Vec<String>,
         encoding: &'static str,
         truncated: bool,
+        /// The preview of a Markdown file.
+        markdown: Option<crate::markdown::Doc>,
     },
     Image,
     Folder(Vec<Entry>),
@@ -31,6 +33,18 @@ pub enum Event {
     FilterMenu(Pos2),
     /// Open the menu of the image channels above the button at this point.
     ChannelMenu(Pos2),
+    /// Open the menu of the Markdown themes above the button at this point.
+    ThemeMenu(Pos2),
+    /// A link of a Markdown file to a file or folder: show it in the listing.
+    Reveal(PathBuf),
+}
+
+/// How the inspector draws a Markdown file: its theme, the theme's id and
+/// whether the serif fonts are loaded.
+pub struct MarkdownLook<'a> {
+    pub theme: crate::markdown::Theme,
+    pub id: &'a str,
+    pub serif: bool,
 }
 
 /// A decoded image: unmultiplied RGBA, and which channels its file has.
@@ -61,6 +75,11 @@ pub struct Inspector {
     pub line_numbers: bool,
     pub wrap: bool,
     filter: String,
+    /// A Markdown file shown as its text instead of the preview.
+    pub markdown_source: bool,
+    markdown_cache: egui_commonmark::CommonMarkCache,
+    /// The heading to scroll to (its anchor) once this file is shown.
+    goto: Option<(PathBuf, String)>,
 }
 
 impl Inspector {
@@ -81,7 +100,15 @@ impl Inspector {
             line_numbers: true,
             wrap: false,
             filter: String::new(),
+            markdown_source: false,
+            markdown_cache: egui_commonmark::CommonMarkCache::default(),
+            goto: None,
         }
+    }
+
+    /// A Markdown file is shown as its preview.
+    pub fn shows_markdown(&self) -> bool {
+        matches!(self.content, Content::Text { markdown: Some(_), .. }) && !self.markdown_source
     }
 
     /// The image's channels R, G, B and A: whether its file has each, and
@@ -159,6 +186,7 @@ impl Inspector {
                     lines: text.lines().map(|l| l.replace('\t', "    ")).collect(),
                     encoding,
                     truncated,
+                    markdown: crate::markdown::is_markdown(&e.ext).then(|| crate::markdown::prepare(&text)),
                 },
                 Ok(None) => Content::Binary,
                 Err(err) => Content::Error(err.to_string()),
@@ -176,6 +204,7 @@ impl Inspector {
         font_pt: f32,
         round: bool,
         icons: &mut crate::icons::IconCache,
+        md: &MarkdownLook,
     ) -> Event {
         let path = entry.map(|e| e.path.clone());
         if path != self.path {
@@ -234,19 +263,29 @@ impl Inspector {
             ev = Event::ToggleLayout;
         }
         hui.add_space(8.0);
+        let preview = self.shows_markdown();
         match &self.content {
-            Content::Text { .. } => {
-                if icon_button(&mut hui, p, glyph::RETURN, 26.0, true, self.wrap, round)
-                    .on_hover_text(tr("inspector.wrap"))
-                    .clicked()
+            Content::Text { markdown, .. } => {
+                if markdown.is_some()
+                    && icon_button(&mut hui, p, glyph::EYE, 26.0, true, preview, round)
+                        .on_hover_text(tr("inspector.markdown_preview"))
+                        .clicked()
                 {
-                    self.wrap = !self.wrap;
+                    self.markdown_source = !self.markdown_source;
                 }
-                if icon_button(&mut hui, p, glyph::LIST, 26.0, true, self.line_numbers, round)
-                    .on_hover_text(tr("inspector.line_numbers"))
-                    .clicked()
-                {
-                    self.line_numbers = !self.line_numbers;
+                if !preview {
+                    if icon_button(&mut hui, p, glyph::RETURN, 26.0, true, self.wrap, round)
+                        .on_hover_text(tr("inspector.wrap"))
+                        .clicked()
+                    {
+                        self.wrap = !self.wrap;
+                    }
+                    if icon_button(&mut hui, p, glyph::LIST, 26.0, true, self.line_numbers, round)
+                        .on_hover_text(tr("inspector.line_numbers"))
+                        .clicked()
+                    {
+                        self.line_numbers = !self.line_numbers;
+                    }
                 }
             }
             Content::Image => {
@@ -311,7 +350,33 @@ impl Inspector {
                 });
                 status.push(trf("inspector.items", &[("count", &list.len())]));
             }
-            Content::Text { lines, encoding, truncated } => {
+            Content::Text { lines, encoding, truncated, markdown: Some(doc) } if preview => {
+                let dir = entry.and_then(|e| e.path.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
+                let mut goto = self.goto.as_ref().filter(|(p, _)| Some(p) == self.path.as_ref()).map(|(_, a)| a.clone());
+                let had = goto.is_some();
+                let clicked = crate::markdown::show(&mut bui, &mut self.markdown_cache, doc, &dir, &md.theme, font_px, md.serif, &mut goto);
+                if had && goto.is_none() {
+                    self.goto = None;
+                }
+                if let Some(link) = clicked {
+                    match crate::markdown::resolve_link(&dir, &link) {
+                        (None, Some(anchor)) => self.goto = self.path.clone().map(|p| (p, anchor)),
+                        (Some(target), anchor) if target.exists() => {
+                            if let Some(a) = anchor.filter(|_| target.is_file()) {
+                                self.goto = Some((target.clone(), a));
+                            }
+                            ev = Event::Reveal(target);
+                        }
+                        _ => {}
+                    }
+                }
+                status.push(encoding.to_string());
+                status.push(trf("inspector.lines", &[("count", &lines.len())]));
+                if *truncated {
+                    status.push(tr("inspector.truncated"));
+                }
+            }
+            Content::Text { lines, encoding, truncated, .. } => {
                 let q = self.filter.to_lowercase();
                 let shown: Vec<(usize, &String)> = lines
                     .iter()
@@ -388,7 +453,13 @@ impl Inspector {
         // Footer
         ui.painter().rect_filled(footer, 0.0, p.bg);
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(footer.shrink2(Vec2::new(8.0, 4.0))).layout(egui::Layout::left_to_right(egui::Align::Center)));
-        if matches!(self.content, Content::Text { .. }) {
+        if preview {
+            let labels: Vec<String> = crate::markdown::THEMES.iter().map(|id| crate::markdown::label(id)).collect();
+            let resp = dropdown_button(&mut fui, p, round, crate::markdown::label(md.id), &labels, tr("inspector.markdown_theme"));
+            if resp.clicked() {
+                ev = Event::ThemeMenu(resp.rect.left_top());
+            }
+        } else if matches!(self.content, Content::Text { .. }) {
             let line_count = if let Content::Text { lines, .. } = &self.content { lines.len() } else { 0 };
             let fr = fui.allocate_exact_size(Vec2::new((footer.width() * 0.45).min(240.0), 26.0), Sense::hover()).0;
             fui.painter().rect_filled(fr, widgets::radius(round, 5), p.chrome);
