@@ -314,6 +314,7 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
                                 .desired_width(te_w)
                                 .font(font.clone()),
                         );
+                        crate::widgets::edit_menu(&te, &mut st.query, true);
                         let te_id = egui::Id::new(("palette_query", spec.id));
                         if !st.opened {
                             te.request_focus();
@@ -439,7 +440,9 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     // resizes the window (title bar, window edges), as in File Pilot.
     let screen = ctx.screen_rect();
     let window_chrome = |pos: Pos2| pos.y < screen.top() + crate::app::TITLE_H || !screen.shrink(6.0).contains(pos);
+    // A press in the menu of the query field (right click) is not outside.
     let clicked_outside = !inert
+        && !crate::widgets::edit_menu_open(ctx)
         && ctx.input(|i| i.pointer.any_pressed())
         && ctx
             .input(|i| i.pointer.interact_pos())

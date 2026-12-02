@@ -2579,6 +2579,7 @@ impl App {
                                     .margin(egui::Margin::symmetric(6, 4))
                                     .desired_width(width),
                             );
+                            widgets::edit_menu(&te, text, true);
                             ui.add_space(6.0);
                             te
                         };

@@ -642,6 +642,28 @@ pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
     true
 }
 
+/// Text on the system clipboard.
+pub fn clipboard_get_text() -> Option<String> {
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT) == 0 || OpenClipboard(null_mut()) == 0 {
+            return None;
+        }
+        let h = GetClipboardData(CF_UNICODETEXT);
+        let p = if h.is_null() { null_mut() } else { GlobalLock(h) as *const u16 };
+        let text = (!p.is_null()).then(|| {
+            let mut len = 0;
+            while *p.add(len) != 0 {
+                len += 1;
+            }
+            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
+            GlobalUnlock(h);
+            s
+        });
+        CloseClipboard();
+        text
+    }
+}
+
 /// Files currently on the system clipboard and whether they were cut.
 pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
     unsafe {

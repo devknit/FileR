@@ -438,6 +438,7 @@ impl App {
                 .hint_text(egui::RichText::new(trf("filter.hint", &[("count", &total)])).color(p.text_dim))
                 .desired_width(te_rect.width()),
         );
+        let menu_changed = widgets::edit_menu(&resp, &mut text, true);
         if self.filter_focus && id == self.active_panel {
             if !resp.has_focus() {
                 resp.request_focus();
@@ -451,10 +452,10 @@ impl App {
         if resp.gained_focus() {
             self.filter_focus = true;
         }
-        if resp.lost_focus() {
+        if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
             self.filter_focus = false;
         }
-        if resp.changed() {
+        if resp.changed() || menu_changed {
             self.panels[pi].tab_mut().set_filter(text);
         }
         let mut bx = fb.right() - btn_w - 2.0;
@@ -1626,6 +1627,7 @@ fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId
     ui.painter().rect(r, CornerRadius::same(3), cx.pal.bg, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 1.0))));
     let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
+    widgets::edit_menu(&resp, &mut rn.text, true);
     if rn.first {
         rn.first = false;
         resp.request_focus();
@@ -1639,7 +1641,7 @@ fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
             state.store(ui.ctx(), id);
         }
-    } else if resp.lost_focus() {
+    } else if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
         let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let (path, text) = (rn.path.clone(), rn.text.clone());
         tab.renaming = None;

@@ -546,6 +546,7 @@ impl App {
                 .hint_text(egui::RichText::new(tr("sidebar.filter")).color(p.text_dim))
                 .desired_width(fb.width() - 34.0),
         );
+        widgets::edit_menu(&te, &mut self.sidebar_filter, true);
         // Down goes from the filter to the first item it leaves.
         if te.has_focus() && ui.input_mut(|i| take_key(i, false, egui::Key::ArrowDown)) {
             te.surrender_focus();
@@ -966,6 +967,7 @@ impl App {
         let id = ui.id().with(("bm_rename", at));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
         let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
+        widgets::edit_menu(&te, &mut text, true);
         if focus {
             // The whole name is chosen, as when renaming a file.
             te.request_focus();
@@ -979,7 +981,7 @@ impl App {
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
         if esc {
             self.bm_renaming = None;
-        } else if enter || te.lost_focus() {
+        } else if enter || (te.lost_focus() && !widgets::edit_menu_open(ui.ctx())) {
             self.bm_renaming = None;
             self.acts.push(Act::Bookmarks(BmOp::Rename(at.to_vec(), text)));
         } else {
