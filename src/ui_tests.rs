@@ -1398,3 +1398,38 @@ fn the_rubber_band_chooses_where_a_click_would() {
     assert_eq!(chosen(&h), 2, "rows 4 and 5 from another column");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn escape_while_renaming_keeps_the_old_name() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_rename_esc_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("file.txt"), b"x").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let tab = h.app.panel_mut(id).unwrap().tab_mut();
+    tab.cursor = Some(0);
+    tab.selected.insert(dir.join("file.txt"));
+    tab.start_rename();
+    assert!(h.app.tab().renaming.is_some(), "renaming starts");
+    for n in 0..3 {
+        h.step(Vec::new());
+        assert!(h.app.tab().renaming.is_some(), "still renaming after frame {n}");
+    }
+    h.step(vec![Event::Text("a".into())]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.as_str()), Some("a.txt"), "typed over the name");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.tab().renaming.is_none(), "renaming ends");
+    assert!(dir.join("file.txt").exists() && !dir.join("a.txt").exists(), "the old name stays");
+    let _ = std::fs::remove_dir_all(&dir);
+}

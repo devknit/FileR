@@ -1251,6 +1251,18 @@ impl App {
             return;
         }
 
+        // Escape while renaming drops the new name. egui takes the focus from
+        // the field before it is drawn (the field would see no Escape, as
+        // the listing below takes the key, and keep the name).
+        let renaming = self.panels.iter().any(|p| p.tab().renaming.is_some()) || self.bm_renaming.is_some();
+        if renaming && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            for p in &mut self.panels {
+                p.tab_mut().renaming = None;
+            }
+            self.bm_renaming = None;
+            return;
+        }
+
         // Mouse side buttons: back / forward in the hovered panel.
         let (x1, x2, hover) = ctx.input(|i| {
             (
