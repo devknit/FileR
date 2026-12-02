@@ -629,7 +629,10 @@ mod tests {
         std::fs::write(dir.join("file.txt"), b"x").unwrap();
         crate::shell::create_shortcut(&target, &dir.join("to folder.lnk")).unwrap();
         crate::shell::create_shortcut(&dir.join("file.txt"), &dir.join("to file.lnk")).unwrap();
-        assert_eq!(folder_shortcut(&dir.join("to folder.lnk")), Some(target.clone()));
+        // Compared as canonical paths: the temporary folder can come in its
+        // short (8.3) form, the shortcut's target in its long one.
+        let found = folder_shortcut(&dir.join("to folder.lnk")).map(|p| std::fs::canonicalize(p).unwrap());
+        assert_eq!(found, Some(std::fs::canonicalize(&target).unwrap()));
         assert_eq!(folder_shortcut(&dir.join("to file.lnk")), None, "a shortcut to a file is opened");
         assert_eq!(folder_shortcut(&dir.join("file.txt")), None);
         let _ = std::fs::remove_dir_all(&dir);
