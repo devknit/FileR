@@ -75,6 +75,7 @@ t("sidebar.menu_items", "Show in {name}", "{name}に表示する項目")
 t("sidebar.menu_sections", "Sidebar Sections", "サイドバーのセクション")
 t("sidebar.menu_tree", "Show in Sidebar", "サイドバーに表示する項目")
 t("view.default_set", "This view is now the default", "現在の表示を既定に設定しました")
+t("view.default_reset", "Folders without a view of their own are shown as out of the box again", "表示を変えていないフォルダーを、工場出荷時の表示に戻しました")
 t("palette.nav_back", "Back", "戻る")
 t("palette.loading", "Loading...", "読み込み中...")
 t("place.linux", "Linux", "Linux")
@@ -479,6 +480,7 @@ C = {
     "quit": ("Quit", "終了", "Close every window and quit FileR, as Close All Windows on the taskbar. All windows open again at the next start.", "タスクバーの「すべてのウィンドウを閉じる」と同じく、すべてのウィンドウを閉じて FileR を終了します。次に起動すると、すべてのウィンドウが復元されます。"),
     "close_window": ("Close Window", "ウィンドウを閉じる", "Close the currently opened window.", "現在のウィンドウを閉じます。"),
     "reset_view": ("Reset View To Default", "表示を既定に戻す", "Show this folder with the default view settings (sort, folders first, view, columns).", "このフォルダーの表示（並べ替え、フォルダーを先に、表示の形式、列）を既定に戻します。"),
+    "reset_default_view": ("Reset Default View", "既定の表示を工場出荷時に戻す", "Show folders without a view of their own as out of the box again (undoes Set View As Default).", "表示を変えていないフォルダーの既定の表示を、工場出荷時に戻します (「現在の表示を既定に設定」を取り消します)。"),
     "set_default_view": ("Set View As Default", "現在の表示を既定に設定", "Make how this folder is shown the default for folders shown no other way.", "このフォルダーの今の表示を、ほかに表示を変えていないフォルダーの既定にします。"),
     "clear_folder_views": ("Clear Folder Views", "フォルダー表示をすべて消去", "Remove saved view settings for all folders.", "すべてのフォルダーの保存された表示設定を削除します。"),
     "size_all_columns_to_fit": ("Size All Columns To Fit", "すべての列の幅を合わせる", "Fit every detail column to its content.", "詳細表示のすべての列の幅を、中身に合わせます。"),

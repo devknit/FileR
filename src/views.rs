@@ -76,12 +76,14 @@ pub enum Source {
 
 struct Store {
     saved: HashMap<String, (PathBuf, Saved)>,
-    default: View,
+    /// The default view set by the user ("Set as default"); None: the
+    /// factory one, as it is in this version.
+    default: Option<View>,
 }
 
 fn store() -> &'static Mutex<Store> {
     static S: OnceLock<Mutex<Store>> = OnceLock::new();
-    S.get_or_init(|| Mutex::new(Store { saved: HashMap::new(), default: View::default() }))
+    S.get_or_init(|| Mutex::new(Store { saved: HashMap::new(), default: None }))
 }
 
 fn key(path: &Path) -> String {
@@ -101,7 +103,7 @@ pub fn resolve(path: &Path) -> (View, Source) {
             }
         }
     }
-    (s.default.clone(), Source::Default)
+    (s.default.clone().unwrap_or_default(), Source::Default)
 }
 
 #[cfg(test)]
@@ -119,19 +121,44 @@ pub fn clear() {
     store().lock().unwrap().saved.clear();
 }
 
+/// The view of folders without one of their own: the one the user set,
+/// else the factory one.
 pub fn default_view() -> View {
-    store().lock().unwrap().default.clone()
+    store().lock().unwrap().default.clone().unwrap_or_default()
 }
 
 pub fn set_default(view: View) {
-    store().lock().unwrap().default = view;
+    store().lock().unwrap().default = Some(view);
+}
+
+/// Back to the factory view for folders without one of their own.
+pub fn reset_default() {
+    store().lock().unwrap().default = None;
+}
+
+/// The user set a default view of their own.
+pub fn has_own_default() -> bool {
+    store().lock().unwrap().default.is_some()
+}
+
+/// The factory view before 0.5 (#107). It was saved as the default view
+/// though nobody chose it, and kept folders from the factory view after.
+pub fn old_factory() -> View {
+    use columns::{FILES, FOLDERS, MODIFIED, NAME, SIZE, TYPE};
+    View { columns: vec![NAME, TYPE, MODIFIED, FOLDERS, FILES, SIZE], ..View::default() }
+}
+
+/// The default view saved in the settings, as the user meant it: the old
+/// factory view saved for everybody is no choice of theirs.
+pub fn chosen_default(saved: Option<View>) -> Option<View> {
+    saved.filter(|v| !v.same(&old_factory()))
 }
 
 /// Remembers how a folder is shown now (a view like the default one is not
 /// kept).
 pub fn remember(path: &Path, view: &View) {
     let mut s = store().lock().unwrap();
-    if view.same(&s.default) {
+    if view.same(&s.default.clone().unwrap_or_default()) {
         s.saved.remove(&key(path));
     } else {
         s.saved.insert(key(path), (path.to_path_buf(), Saved { view: view.clone(), recursive: false }));
@@ -142,13 +169,11 @@ pub fn remember(path: &Path, view: &View) {
 pub fn load(saved: &BTreeMap<String, (PathBuf, Saved)>, default: Option<View>) {
     let mut s = store().lock().unwrap();
     s.saved = saved.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-    if let Some(d) = default {
-        s.default = d;
-    }
+    s.default = default;
 }
 
-/// The saved views and the default one, for saving.
-pub fn snapshot() -> (BTreeMap<String, (PathBuf, Saved)>, View) {
+/// The saved views and the default one set by the user, for saving.
+pub fn snapshot() -> (BTreeMap<String, (PathBuf, Saved)>, Option<View>) {
     let s = store().lock().unwrap();
     (s.saved.iter().map(|(k, v)| (k.clone(), v.clone())).collect(), s.default.clone())
 }
@@ -183,6 +208,48 @@ mod tests {
         remove(&base);
         assert_eq!(resolve(&deep).1, Source::Default);
         clear();
+    }
+
+    #[test]
+    fn the_default_view_is_the_factory_one_unless_set() {
+        let _guard = crate::views_test_lock();
+        clear();
+        reset_default();
+        let dir = PathBuf::from(r"C:\views_default_test");
+        assert!(resolve(&dir).0.same(&View::default()));
+        assert_eq!(snapshot().1.map(|v| v.columns), None, "nothing to save");
+        let mut own = View::default();
+        own.columns = vec![columns::NAME, columns::MODIFIED];
+        set_default(own.clone());
+        assert!(resolve(&dir).0.same(&own));
+        assert!(has_own_default());
+        // A folder shown as the default is not kept for it.
+        remember(&dir, &own);
+        assert!(snapshot().0.is_empty());
+        reset_default();
+        assert!(resolve(&dir).0.same(&View::default()));
+        assert!(!has_own_default());
+        clear();
+    }
+
+    #[test]
+    fn the_old_factory_view_saved_for_everybody_is_no_choice() {
+        assert!(chosen_default(Some(old_factory())).is_none());
+        // As saved by 0.4 (state.json of a user who never set a default).
+        let saved: View = serde_json::from_str(
+            r#"{"sort": "Name", "ascending": true, "order": "FoldersFirst", "mode": "Details", "zoom": 0, "columns": [0, 1, 2, 3, 4, 5], "widths": [0.0, 110.0, 150.0, 66.0, 66.0, 80.0, 150.0, 150.0, 140.0, 140.0, 60.0, 60.0, 60.0, 60.0]}"#,
+        )
+        .unwrap();
+        assert!(chosen_default(Some(saved.clone())).is_none());
+        // Anything else was set by the user.
+        let mut wider = saved.clone();
+        wider.widths[1] = 200.0;
+        assert!(chosen_default(Some(wider)).is_some());
+        let mut sorted = saved;
+        sorted.sort = SortKey::Size;
+        assert!(chosen_default(Some(sorted)).is_some());
+        assert!(chosen_default(Some(View::default())).is_some());
+        assert!(chosen_default(None).is_none());
     }
 
     #[test]
