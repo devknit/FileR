@@ -173,6 +173,9 @@ pub struct Rename {
     pub path: PathBuf,
     pub text: String,
     pub first: bool,
+    /// Made just now (New folder, New > ...): cancelling the name removes
+    /// it, as if it had not been made.
+    pub created: bool,
 }
 
 struct LoadResult {
@@ -454,6 +457,7 @@ impl Tab {
         self.reload();
     }
 
+    /// With `rename`, `path` was made just now and is named next.
     pub fn reload_and_select(&mut self, path: PathBuf, rename: bool) {
         if rename {
             self.rename_after_load = Some(path);
@@ -917,6 +921,7 @@ impl Tab {
                     text: fsutil::display_name(&r),
                     path: r,
                     first: true,
+                    created: true,
                 });
             }
         }
@@ -1034,6 +1039,7 @@ impl Tab {
             text: fsutil::display_name(&p),
             path: p,
             first: true,
+            created: false,
         });
     }
 

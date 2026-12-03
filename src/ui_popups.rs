@@ -1534,7 +1534,15 @@ impl App {
                         self.menus.close(token);
                         self.exec(cmd);
                     }
-                    None => self.menus.invoke(token, self.hwnd, it.id),
+                    None => {
+                        self.menus.invoke(token, self.hwnd, it.id);
+                        // New > (a kind of file) in the empty area.
+                        if paths.is_empty() && it.verb.starts_with('.') {
+                            let dir = self.tab().path.clone();
+                            let ext = it.verb.clone();
+                            self.watch_new_file(self.active_panel, dir, &ext);
+                        }
+                    }
                 }
             }
             for p in &mut self.panels {
@@ -2903,6 +2911,8 @@ fn verb_cmd(verb: &str) -> Option<Cmd> {
         "paste" => Some(Cmd::Paste),
         "delete" => Some(Cmd::Delete),
         "properties" => Some(Cmd::Properties),
+        // New > Folder in the empty area: made and named by FileR.
+        "NewFolder" => Some(Cmd::NewFolder),
         _ => None,
     }
 }

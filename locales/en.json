@@ -223,6 +223,7 @@
   "error.exists": "\"{name}\" already exists",
   "error.rename": "Could not rename: {error}",
   "error.create_folder": "Could not create folder: {error}",
+  "error.remove_new": "Could not remove the new item: {error}",
   "error.open": "Could not open: {error}",
   "order.folders_first": "Folders first, then files",
   "order.files_first": "Files first, then folders",
