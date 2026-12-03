@@ -392,9 +392,9 @@ pub struct App {
     pending_since: Option<Instant>,
     /// Saved and closing: the main window's close goes through.
     quitting: bool,
-    /// The tab clicked last and when (egui time), to tell double clicks:
-    /// egui counts the clicks of two quick double clicks as triple ones.
-    pub tab_last_click: Option<(u64, f64)>,
+    /// The tab clicked last: a double click toggles its lock only when both
+    /// clicks were on it.
+    pub tab_last_click: Option<u64>,
     /// The options as this FileR last read or wrote them: only the ones
     /// changed since go over the file (another FileR may have saved its
     /// own changes meanwhile).

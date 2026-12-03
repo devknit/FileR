@@ -345,9 +345,8 @@ impl App {
             } else if resp.clicked() {
                 // A double click once the click before it is used up, so
                 // that quick double clicks each toggle the lock.
-                let now = ui.input(|inp| inp.time);
-                let double = self.tab_last_click.take().is_some_and(|(t, at)| t == *tab_id && now - at <= crate::platform::double_click_time());
-                self.tab_last_click = (!double).then_some((*tab_id, now));
+                let double = self.tab_last_click.take() == Some(*tab_id) && widgets::double_clicked(&resp);
+                self.tab_last_click = (!double).then_some(*tab_id);
                 self.acts.push(Act::ActivateTab(id, i));
                 if double {
                     self.acts.push(Act::Cmd(Cmd::ToggleTabLock));

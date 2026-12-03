@@ -284,9 +284,9 @@ pub struct Tab {
     /// A rubber band asked for by a row (a drag outside the name column):
     /// the screen position where the drag started.
     pub band_pending: Option<egui::Pos2>,
-    /// The item clicked last and when (egui time): a double click opens
-    /// only when both clicks were on the same item.
-    pub last_click: Option<(PathBuf, f64)>,
+    /// The item clicked last: a double click opens only when both clicks
+    /// were on the same item.
+    pub last_click: Option<PathBuf>,
     /// A slow second click on the selected item: renaming it starts at this
     /// time (egui time) unless something else happens first.
     pub pending_rename: Option<(PathBuf, f64)>,
