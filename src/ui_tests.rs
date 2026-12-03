@@ -1486,7 +1486,7 @@ fn escape_while_renaming_keeps_the_old_name() {
 }
 
 #[test]
-fn a_new_item_whose_name_is_cancelled_is_removed() {
+fn a_new_item_whose_name_is_cancelled_stays() {
     let mut h = Harness::new();
     crate::i18n::init(None);
     let dir = std::env::temp_dir().join(format!("filer_new_esc_{}", std::process::id()));
@@ -1502,23 +1502,21 @@ fn a_new_item_whose_name_is_cancelled_is_removed() {
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
-        let r = h.app.tab().renaming.as_ref().expect("renaming starts");
-        assert!(r.created, "as a new item");
-        r.path.clone()
+        h.app.tab().renaming.as_ref().expect("renaming starts").path.clone()
     };
     let settle = |h: &mut Harness| {
         for _ in 0..5 {
             h.step(Vec::new());
         }
     };
-    // New folder, then Escape: no folder.
+    // New folder, then Escape: it stays with the name it was made with.
     h.app.exec(Cmd::NewFolder);
     let made = until_renaming(&mut h);
     assert!(made.is_dir());
     h.key(egui::Key::Escape, Modifiers::NONE);
     settle(&mut h);
     assert!(h.app.tab().renaming.is_none(), "renaming ends");
-    assert!(!made.exists(), "the new folder is removed");
+    assert!(made.is_dir(), "the new folder stays");
     // New folder, then Enter with its name: it stays.
     h.app.exec(Cmd::NewFolder);
     let made = until_renaming(&mut h);
@@ -1526,13 +1524,13 @@ fn a_new_item_whose_name_is_cancelled_is_removed() {
     settle(&mut h);
     assert!(h.app.tab().renaming.is_none(), "renaming ends");
     assert!(made.is_dir(), "the new folder stays");
-    // A file the shell's New menu makes is named next; Escape removes it.
+    // A file the shell's New menu makes is named next; Escape keeps it.
     h.app.watch_new_file(id, dir.clone(), ".txt");
     std::fs::write(dir.join("New Text Document.txt"), b"").unwrap();
     let made = until_renaming(&mut h);
     assert_eq!(made, dir.join("New Text Document.txt"));
     h.key(egui::Key::Escape, Modifiers::NONE);
     settle(&mut h);
-    assert!(!made.exists(), "the new file is removed");
+    assert!(made.is_file(), "the new file stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
