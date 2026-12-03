@@ -93,7 +93,10 @@ use std::path::PathBuf;
 /// remembered before become folders with a saved view, and the columns
 /// shown so far become the default view.
 fn load_views(state: &settings::State) {
-    let mut default = state.default_view.clone().unwrap_or_else(|| {
+    let default = state.default_view.clone().or_else(|| {
+        if state.column_order.is_none() && state.column_widths.is_none() {
+            return None;
+        }
         let mut v = views::View::default();
         if let Some(o) = state.column_order.clone().filter(|o| columns::valid_order(o)) {
             v.columns = o;
@@ -101,17 +104,21 @@ fn load_views(state: &settings::State) {
         if let Some(w) = &state.column_widths {
             v.widths = columns::widths_from(w).to_vec();
         }
-        v
+        Some(v)
     });
-    default.widths = columns::widths_from(&default.widths).to_vec();
+    let default = views::chosen_default(default).map(|mut d| {
+        d.widths = columns::widths_from(&d.widths).to_vec();
+        d
+    });
+    let base = default.clone().unwrap_or_default();
     let mut saved = state.saved_views.clone();
     if saved.is_empty() {
         for (k, old) in &state.folder_views {
-            let view = views::View { sort: old.sort, ascending: old.ascending, order: old.order, ..default.clone() };
+            let view = views::View { sort: old.sort, ascending: old.ascending, order: old.order, ..base.clone() };
             saved.insert(k.clone(), (PathBuf::from(k), views::Saved { view, recursive: false }));
         }
     }
-    views::load(&saved, Some(default));
+    views::load(&saved, default);
 }
 
 /// The window icon (the same picture as the executable's).

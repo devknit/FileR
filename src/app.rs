@@ -1749,6 +1749,22 @@ impl App {
                 self.save_state();
                 self.toast(tr("view.default_set"), false);
             }
+            Cmd::ResetDefaultView => {
+                let before = crate::views::default_view();
+                crate::views::reset_default();
+                let after = crate::views::default_view();
+                // Tabs shown as the default view go on with the new one.
+                for p in &mut self.panels {
+                    for t in &mut p.tabs {
+                        if crate::views::resolve(&t.path).1 == crate::views::Source::Default && t.current_view().same(&before) {
+                            t.apply_view(&after);
+                        }
+                    }
+                }
+                self.store_views();
+                self.save_state();
+                self.toast(tr("view.default_reset"), false);
+            }
             Cmd::ClearFolderViews => {
                 crate::views::clear();
                 self.store_views();
@@ -2171,7 +2187,7 @@ impl App {
     pub fn store_views(&mut self) {
         let (saved, default) = crate::views::snapshot();
         self.state.saved_views = saved;
-        self.state.default_view = Some(default);
+        self.state.default_view = default;
         self.state.folder_views.clear();
     }
 
