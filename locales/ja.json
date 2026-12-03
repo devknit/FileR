@@ -223,6 +223,7 @@
   "error.exists": "「{name}」は既に存在します",
   "error.rename": "名前を変更できませんでした: {error}",
   "error.create_folder": "フォルダーを作成できませんでした: {error}",
+  "error.remove_new": "作った項目を削除できませんでした: {error}",
   "error.open": "開けませんでした: {error}",
   "order.folders_first": "フォルダーが先、ファイルが後",
   "order.files_first": "ファイルが先、フォルダーが後",

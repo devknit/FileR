@@ -165,6 +165,19 @@ pub enum BmOp {
 }
 
 /// Deferred UI requests, applied after drawing.
+/// How long a file asked of the shell's New menu is waited for.
+const NEW_FILE_WAIT: Duration = Duration::from_secs(5);
+
+pub struct NewFile {
+    panel: u64,
+    dir: PathBuf,
+    /// The kind of file asked for (".txt").
+    ext: String,
+    /// The names in the folder before.
+    before: HashSet<std::ffi::OsString>,
+    until: Instant,
+}
+
 pub enum Act {
     Cmd(Cmd),
     /// Call off one item of a copy, move or delete.
@@ -183,6 +196,8 @@ pub enum Act {
     ContextMenu(u64, bool),
     Drop(Vec<PathBuf>, PathBuf, Modifiers),
     Rename(u64, PathBuf, String),
+    /// The name of an item made just now was cancelled: remove the item.
+    RemoveNew(u64, PathBuf),
     Popup(Popup),
     StartDrag,
     ToggleMaximize,
@@ -244,6 +259,8 @@ pub struct App {
     pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
     /// The "still waiting for the shell" notice was shown for this token.
     menu_wait_noted: u64,
+    /// A file the shell's New menu is making: named once it turns up.
+    pub new_file: Option<NewFile>,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     pub sidebar_visible: bool,
     pub sidebar_w: f32,
@@ -532,6 +549,7 @@ impl App {
             ext_probing: false,
             ext_sample: None,
             pending_menu: None,
+            new_file: None,
             menu_wait_noted: 0,
             ctx,
             hwnd,
@@ -756,6 +774,7 @@ impl App {
         self.icons.poll(&self.ctx);
         self.stats.poll();
         self.poll_menus();
+        self.poll_new_file();
         self.poll_jobs();
         self.poll_update();
         if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(6)) {
@@ -1256,8 +1275,14 @@ impl App {
         // the listing below takes the key, and keep the name).
         let renaming = self.panels.iter().any(|p| p.tab().renaming.is_some()) || self.bm_renaming.is_some();
         if renaming && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            let mut made = Vec::new();
             for p in &mut self.panels {
-                p.tab_mut().renaming = None;
+                if let Some(r) = p.tab_mut().renaming.take().filter(|r| r.created) {
+                    made.push((p.id, r.path));
+                }
+            }
+            for (panel, path) in made {
+                self.remove_new_item(panel, path);
             }
             self.bm_renaming = None;
             return;
@@ -2378,6 +2403,49 @@ impl App {
         }
     }
 
+    /// An item made just now whose name was cancelled goes away, as if it
+    /// had not been made (an empty folder only).
+    pub fn remove_new_item(&mut self, panel: u64, path: PathBuf) {
+        let removed = if path.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
+        if let Err(e) = removed {
+            self.toast(trf("error.remove_new", &[("error", &e)]), true);
+        }
+        if let Some(p) = self.panel_mut(panel) {
+            p.tab_mut().reload();
+        }
+    }
+
+    /// The shell's New > (a kind of file) was run in `dir`: the file it makes
+    /// is named next, as in Explorer.
+    pub fn watch_new_file(&mut self, panel: u64, dir: PathBuf, ext: &str) {
+        let before = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
+        self.new_file = Some(NewFile { panel, dir, ext: ext.to_lowercase(), before, until: Instant::now() + NEW_FILE_WAIT });
+    }
+
+    fn poll_new_file(&mut self) {
+        let Some(w) = &self.new_file else { return };
+        if Instant::now() > w.until {
+            self.new_file = None;
+            return;
+        }
+        let found = std::fs::read_dir(&w.dir).ok().and_then(|r| {
+            r.flatten()
+                .map(|e| e.file_name())
+                .find(|n| !w.before.contains(n) && n.to_string_lossy().to_lowercase().ends_with(&w.ext))
+        });
+        match found {
+            Some(name) => {
+                let w = self.new_file.take().unwrap();
+                if let Some(p) = self.panel_mut(w.panel) {
+                    if p.tab().path == w.dir {
+                        p.tab_mut().reload_and_select(w.dir.join(name), true);
+                    }
+                }
+            }
+            None => self.ctx.request_repaint_after(Duration::from_millis(100)),
+        }
+    }
+
     pub fn open_context_menu(&mut self, panel: u64, background: bool) {
         self.active_panel = panel;
         let dir = self.tab().path.clone();
@@ -2595,6 +2663,7 @@ impl App {
                 }
                 Act::Drop(paths, dest, mods) => self.drop_paths(paths, dest, mods),
                 Act::Rename(id, old, name) => self.rename(id, old, name),
+                Act::RemoveNew(id, path) => self.remove_new_item(id, path),
                 Act::Popup(p) => self.open_popup(p),
                 Act::StartDrag => self.ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
                 Act::ToggleMaximize => {
