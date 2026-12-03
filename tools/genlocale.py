@@ -228,7 +228,6 @@ t("error.path_not_found", "Path not found: {path}", "パスが見つかりませ
 t("error.exists", '"{name}" already exists', "「{name}」は既に存在します")
 t("error.rename", "Could not rename: {error}", "名前を変更できませんでした: {error}")
 t("error.create_folder", "Could not create folder: {error}", "フォルダーを作成できませんでした: {error}")
-t("error.remove_new", "Could not remove the new item: {error}", "作った項目を削除できませんでした: {error}")
 t("error.open", "Could not open: {error}", "開けませんでした: {error}")
 t("order.folders_first", "Folders first, then files", "フォルダーが先、ファイルが後")
 t("order.files_first", "Files first, then folders", "ファイルが先、フォルダーが後")

@@ -196,8 +196,6 @@ pub enum Act {
     ContextMenu(u64, bool),
     Drop(Vec<PathBuf>, PathBuf, Modifiers),
     Rename(u64, PathBuf, String),
-    /// The name of an item made just now was cancelled: remove the item.
-    RemoveNew(u64, PathBuf),
     Popup(Popup),
     StartDrag,
     ToggleMaximize,
@@ -1275,14 +1273,8 @@ impl App {
         // the listing below takes the key, and keep the name).
         let renaming = self.panels.iter().any(|p| p.tab().renaming.is_some()) || self.bm_renaming.is_some();
         if renaming && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            let mut made = Vec::new();
             for p in &mut self.panels {
-                if let Some(r) = p.tab_mut().renaming.take().filter(|r| r.created) {
-                    made.push((p.id, r.path));
-                }
-            }
-            for (panel, path) in made {
-                self.remove_new_item(panel, path);
+                p.tab_mut().renaming = None;
             }
             self.bm_renaming = None;
             return;
@@ -2403,18 +2395,6 @@ impl App {
         }
     }
 
-    /// An item made just now whose name was cancelled goes away, as if it
-    /// had not been made (an empty folder only).
-    pub fn remove_new_item(&mut self, panel: u64, path: PathBuf) {
-        let removed = if path.is_dir() { std::fs::remove_dir(&path) } else { std::fs::remove_file(&path) };
-        if let Err(e) = removed {
-            self.toast(trf("error.remove_new", &[("error", &e)]), true);
-        }
-        if let Some(p) = self.panel_mut(panel) {
-            p.tab_mut().reload();
-        }
-    }
-
     /// The shell's New > (a kind of file) was run in `dir`: the file it makes
     /// is named next, as in Explorer.
     pub fn watch_new_file(&mut self, panel: u64, dir: PathBuf, ext: &str) {
@@ -2663,7 +2643,6 @@ impl App {
                 }
                 Act::Drop(paths, dest, mods) => self.drop_paths(paths, dest, mods),
                 Act::Rename(id, old, name) => self.rename(id, old, name),
-                Act::RemoveNew(id, path) => self.remove_new_item(id, path),
                 Act::Popup(p) => self.open_popup(p),
                 Act::StartDrag => self.ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag),
                 Act::ToggleMaximize => {

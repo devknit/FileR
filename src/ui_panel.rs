@@ -1641,12 +1641,10 @@ fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId
         }
     } else if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
         let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
-        let (path, text, created) = (rn.path.clone(), rn.text.clone(), rn.created);
+        let (path, text) = (rn.path.clone(), rn.text.clone());
         tab.renaming = None;
         if !cancel {
             cx.acts.push(Act::Rename(cx.panel, path, text));
-        } else if created {
-            cx.acts.push(Act::RemoveNew(cx.panel, path));
         }
     }
 }

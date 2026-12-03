@@ -173,9 +173,6 @@ pub struct Rename {
     pub path: PathBuf,
     pub text: String,
     pub first: bool,
-    /// Made just now (New folder, New > ...): cancelling the name removes
-    /// it, as if it had not been made.
-    pub created: bool,
 }
 
 struct LoadResult {
@@ -921,7 +918,6 @@ impl Tab {
                     text: fsutil::display_name(&r),
                     path: r,
                     first: true,
-                    created: true,
                 });
             }
         }
@@ -1039,7 +1035,6 @@ impl Tab {
             text: fsutil::display_name(&p),
             path: p,
             first: true,
-            created: false,
         });
     }
 
