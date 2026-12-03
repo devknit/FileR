@@ -147,6 +147,7 @@ fn main() -> eframe::Result {
 
     let opts = settings::Options::load();
     shell_block::configure(&opts.ignored_shell_extensions);
+    commands::set_user_keys(&opts.key_bindings);
     let mut state = settings::State::load();
     // Bookmarks from before folders existed become the top level of the tree.
     if state.bookmark_tree.is_none() {

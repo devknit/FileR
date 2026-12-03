@@ -68,12 +68,12 @@ impl DItem {
     }
     fn cmd(c: Cmd) -> Self {
         let info = commands::info(c);
-        Self::new(tr(&format!("cmd.{}", info.id))).keys(&info.keys.first().map(|k| commands::chip(k)).unwrap_or_default())
+        Self::new(tr(&format!("cmd.{}", info.id))).keys(&commands::first_chip(c))
     }
     /// A command with every key binding listed, as File Pilot's menus do.
     fn cmd_all(c: Cmd) -> Self {
         let info = commands::info(c);
-        let keys: Vec<String> = info.keys.iter().map(|k| commands::chip(k)).collect();
+        let keys: Vec<String> = commands::chips(c);
         Self::new(tr(&format!("cmd.{}", info.id))).keys(&keys.join("   "))
     }
     fn radio(mut self, on: bool) -> Self {
@@ -241,13 +241,14 @@ enum Opt {
     Startup,
     ConfirmDelete,
     CheckUpdates,
+    KeyBindings,
     IgnoredExtensions,
     LocaleFolder,
     ThemeFolder,
 }
 
-/// In File Pilot's order; Language, Check Updates and the last three are FileR's own.
-const OPTS: [Opt; 38] = [
+/// In File Pilot's order; Language, Check Updates and the last four are FileR's own.
+const OPTS: [Opt; 39] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -283,6 +284,7 @@ const OPTS: [Opt; 38] = [
     Opt::ExplorerMenu,
     Opt::ConfirmDelete,
     Opt::CheckUpdates,
+    Opt::KeyBindings,
     Opt::IgnoredExtensions,
     Opt::LocaleFolder,
     Opt::ThemeFolder,
@@ -365,6 +367,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::Startup => "opt.startup",
         Opt::ConfirmDelete => "opt.confirm_delete",
         Opt::CheckUpdates => "opt.check_updates",
+        Opt::KeyBindings => "opt.key_bindings",
         Opt::IgnoredExtensions => "opt.ignored_extensions",
         Opt::LocaleFolder => "opt.locale_folder",
         Opt::ThemeFolder => "opt.theme_folder",
@@ -427,6 +430,8 @@ impl App {
             Popup::GoTo { st, collapsed, nav } => self.goto_palette(ctx, st, collapsed, nav),
             Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
             Popup::IgnoredExtensions { st, probed } => self.ignored_extensions_palette(ctx, st, probed),
+            Popup::KeyList { st } => self.key_list_palette(ctx, st),
+            Popup::KeyEdit { cmd, st, capture, pending, from_list } => self.key_edit_palette(ctx, cmd, st, capture, pending, from_list),
             Popup::IgnoreItem { st, label, target, probing, found } => self.ignore_item_palette(ctx, st, label, target, probing, found),
             Popup::Context { st, token, items, stack, paths, anchor, icons } => {
                 let next = self.context_palette(ctx, st, token, items, stack, paths, anchor, icons);
@@ -461,9 +466,10 @@ impl App {
                 title,
                 hl,
                 desc: Some(tr(&format!("cmd.{}.desc", info.id))),
-                right: RowRight::Chips(info.keys.iter().map(|k| commands::chip(k)).collect()),
+                right: RowRight::Chips(commands::chips(info.cmd)),
                 category: cat_label.then(|| (info.cat.glyph(), tr(info.cat.key()))),
                 pinned: Some(pinned.iter().any(|p| p == info.id)),
+                action: Some(glyph::KEYBOARD),
                 ..Default::default()
             }
         };
@@ -524,6 +530,11 @@ impl App {
                 }
                 None => {}
             },
+            PEvent::Action(i) => {
+                if let Some(Some(Err(cmd))) = targets.get(i) {
+                    return Some(Popup::KeyEdit { cmd: *cmd, st: palette::PaletteState::default(), capture: false, pending: None, from_list: false });
+                }
+            }
             PEvent::TogglePin(i) => {
                 if let Some(Some(Err(cmd))) = targets.get(i) {
                     let id = commands::info(*cmd).id.to_string();
@@ -806,6 +817,10 @@ impl App {
             Opt::ExplorerMenu => onoff(o_.explorer_menu),
             Opt::ConfirmDelete => onoff(o_.confirm_delete),
             Opt::CheckUpdates => onoff(o_.check_updates),
+            Opt::KeyBindings => RowRight::Choice(match o_.key_bindings.len() {
+                0 => tr("keys.default"),
+                n => trf("keys.count", &[("count", &n)]),
+            }),
             Opt::IgnoredExtensions => RowRight::Choice(match o_.ignored_shell_extensions.len() {
                 0 => tr("ignored.none"),
                 n => trf("ignored.count", &[("count", &n)]),
@@ -901,7 +916,7 @@ impl App {
             Opt::ExplorerMenu => o_.explorer_menu = !o_.explorer_menu,
             Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
             Opt::CheckUpdates => o_.check_updates = !o_.check_updates,
-            Opt::IgnoredExtensions => {}
+            Opt::KeyBindings | Opt::IgnoredExtensions => {}
             Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
             Opt::ThemeFolder => {
                 if let Some(d) = crate::settings::config_dir() {
@@ -1027,6 +1042,7 @@ impl App {
             Opt::ExplorerMenu => o_.explorer_menu == d.explorer_menu,
             Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
             Opt::CheckUpdates => o_.check_updates == d.check_updates,
+            Opt::KeyBindings => o_.key_bindings.is_empty(),
             Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty(),
             Opt::LocaleFolder | Opt::ThemeFolder => true,
         }
@@ -1077,6 +1093,7 @@ impl App {
             Opt::ExplorerMenu => o_.explorer_menu = d.explorer_menu,
             Opt::ConfirmDelete => o_.confirm_delete = d.confirm_delete,
             Opt::CheckUpdates => o_.check_updates = d.check_updates,
+            Opt::KeyBindings => o_.key_bindings.clear(),
             Opt::IgnoredExtensions => {
                 if !o_.ignored_shell_extensions.is_empty() {
                     o_.ignored_shell_extensions.clear();
@@ -1141,6 +1158,9 @@ impl App {
         let mut choice = None;
         match ev {
             PEvent::Close => return None,
+            PEvent::Activate(i) if ids[i] == Opt::KeyBindings => {
+                return Some(Popup::KeyList { st: palette::PaletteState::default() });
+            }
             PEvent::Activate(i) if ids[i] == Opt::IgnoredExtensions => {
                 return Some(Popup::IgnoredExtensions { st: palette::PaletteState::default(), probed: false });
             }
@@ -1163,6 +1183,249 @@ impl App {
             _ => {}
         }
         Some(Popup::Options { st, choice })
+    }
+
+    /// Every command with its keys: choosing one changes its keys.
+    fn key_list_palette(&mut self, ctx: &Context, mut st: palette::PaletteState) -> Option<Popup> {
+        let q = st.query.trim().to_lowercase();
+        let mut rows = Vec::new();
+        let mut targets: Vec<Option<Cmd>> = Vec::new();
+        for cat in Cat::ALL {
+            let mut header = Some(PRow { header: true, expanded: true, icon: RowIcon::Glyph(cat.glyph()), title: tr(cat.key()), ..Default::default() });
+            for info in commands::ALL.iter().filter(|i| i.cat == cat) {
+                let title = tr(&format!("cmd.{}", info.id));
+                let chips = commands::chips(info.cmd);
+                let hl = match_name(&q, &title);
+                if !q.is_empty() && hl.is_none() && !chips.iter().any(|c| c.to_lowercase().contains(&q)) {
+                    continue;
+                }
+                // Searching: one list, each row with its category.
+                if q.is_empty() {
+                    if let Some(h) = header.take() {
+                        rows.push(h);
+                        targets.push(None);
+                    }
+                }
+                rows.push(PRow {
+                    title,
+                    hl: hl.unwrap_or_default(),
+                    right: RowRight::Chips(chips),
+                    reset: self.opts.key_bindings.contains_key(info.id),
+                    indent: if q.is_empty() { 14.0 } else { 0.0 },
+                    category: (!q.is_empty()).then(|| (cat.glyph(), tr(cat.key()))),
+                    ..Default::default()
+                });
+                targets.push(Some(info.cmd));
+            }
+        }
+        // Opened: the first command, not its category.
+        if !st.opened && q.is_empty() {
+            st.select(1);
+        }
+        let mut spec = self.spec("keylist", tr("keys.list_placeholder"), self.basic_footer(), false);
+        spec.title = Some(tr("keys.list_title"));
+        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+            PEvent::Close => return Some(Popup::Options { st: palette::PaletteState::default(), choice: None }),
+            PEvent::Activate(i) => {
+                if let Some(Some(cmd)) = targets.get(i) {
+                    return Some(Popup::KeyEdit { cmd: *cmd, st: palette::PaletteState::default(), capture: false, pending: None, from_list: true });
+                }
+            }
+            PEvent::Reset(i) => {
+                if let Some(Some(cmd)) = targets.get(i) {
+                    self.opts.key_bindings.remove(commands::info(*cmd).id);
+                    self.save_options();
+                }
+            }
+            _ => {}
+        }
+        Some(Popup::KeyList { st })
+    }
+
+    /// The keys of one command: removing them, adding one (pressed next),
+    /// going back to the default ones.
+    fn key_edit_palette(&mut self, ctx: &Context, cmd: Cmd, mut st: palette::PaletteState, mut capture: bool, mut pending: Option<String>, from_list: bool) -> Option<Popup> {
+        enum Target {
+            None,
+            Remove(String),
+            Add,
+            Reset,
+            Replace,
+            Cancel,
+        }
+        let id = commands::info(cmd).id;
+        let back = || {
+            if from_list {
+                Popup::KeyList { st: palette::PaletteState::default() }
+            } else {
+                Popup::Commands { st: palette::PaletteState::default(), open_cat: Some(commands::info(cmd).cat) }
+            }
+        };
+        // The row to choose once the rows are made: "Add a key" after one was
+        // pressed, "Cancel" when it belongs to another command.
+        let mut choose: Option<Target> = None;
+        if !st.opened {
+            choose = Some(Target::Remove(String::new()));
+        }
+        if capture {
+            if let Some(press) = self.capture_key(ctx) {
+                capture = false;
+                choose = Some(Target::Add);
+                if let Some(b) = press {
+                    let k = b.name();
+                    if b.types_text() {
+                        self.toast(tr("keys.needs_modifier"), true);
+                    } else if !commands::keyboard_keys(cmd).contains(&k) {
+                        if commands::conflicts(&k, cmd).is_empty() {
+                            self.add_key(cmd, &k);
+                        } else {
+                            pending = Some(k);
+                            choose = Some(Target::Cancel);
+                        }
+                    }
+                }
+            }
+        }
+        st.query.clear();
+        let mut rows = Vec::new();
+        let mut targets = Vec::new();
+        if let Some(k) = &pending {
+            let names: Vec<String> = commands::conflicts(k, cmd).into_iter().map(|c| tr(&format!("cmd.{}", commands::info(c).id))).collect();
+            rows.push(PRow {
+                icon: RowIcon::Glyph(glyph::KEYBOARD),
+                title: trf("keys.conflict", &[("key", &commands::chip(k)), ("names", &names.join(" / "))]),
+                enabled: false,
+                ..Default::default()
+            });
+            targets.push(Target::None);
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::ACCEPT), title: tr("keys.replace"), ..Default::default() });
+            targets.push(Target::Replace);
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::CLOSE), title: tr("keys.cancel"), ..Default::default() });
+            targets.push(Target::Cancel);
+        } else if capture {
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::KEYBOARD), title: tr("keys.press"), desc: Some(tr("keys.press.desc")), ..Default::default() });
+            targets.push(Target::None);
+        } else {
+            rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::KEYBOARD), title: tr("keys.assigned"), ..Default::default() });
+            targets.push(Target::None);
+            let all = commands::keys(cmd);
+            for k in &all {
+                if commands::is_fixed(k) {
+                    rows.push(PRow { title: commands::chip(k), desc: Some(tr("keys.fixed")), enabled: false, indent: 14.0, ..Default::default() });
+                    targets.push(Target::None);
+                } else {
+                    let taken = commands::parse_binding(k).is_some_and(|b| b.taken_by_listing());
+                    let desc = if taken { format!("{}  |  {}", tr("keys.remove_hint"), tr("keys.taken")) } else { tr("keys.remove_hint") };
+                    rows.push(PRow { title: commands::chip(k), desc: Some(desc), action: Some(glyph::CLOSE), indent: 14.0, ..Default::default() });
+                    targets.push(Target::Remove(k.clone()));
+                }
+            }
+            if all.is_empty() {
+                rows.push(PRow { title: tr("keys.none"), enabled: false, indent: 14.0, ..Default::default() });
+                targets.push(Target::None);
+            }
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: tr("keys.add"), desc: Some(tr("keys.add.desc")), ..Default::default() });
+            targets.push(Target::Add);
+            let defaults: Vec<String> = commands::default_keyboard_keys(cmd).iter().map(|k| commands::chip(k)).collect();
+            let defaults = if defaults.is_empty() { tr("keys.none") } else { defaults.join("  ") };
+            rows.push(PRow {
+                icon: RowIcon::Glyph(glyph::RESET),
+                title: tr("keys.reset"),
+                desc: Some(trf("keys.reset.desc", &[("keys", &defaults)])),
+                enabled: self.opts.key_bindings.contains_key(id),
+                ..Default::default()
+            });
+            targets.push(Target::Reset);
+        }
+        if let Some(want) = choose {
+            let at = targets.iter().position(|t| matches!((t, &want), (Target::Remove(_), Target::Remove(_)) | (Target::Add, Target::Add) | (Target::Cancel, Target::Cancel)));
+            let at = at.or_else(|| targets.iter().position(|t| matches!(t, Target::Add)));
+            if let Some(at) = at {
+                st.select(at);
+            }
+        }
+        let mut spec = self.spec("keyedit", String::new(), self.basic_footer(), false);
+        spec.title = Some(trf("keys.title", &[("name", &tr(&format!("cmd.{id}")))]));
+        let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
+        if capture {
+            return Some(Popup::KeyEdit { cmd, st, capture, pending, from_list });
+        }
+        match ev {
+            PEvent::Close if pending.is_some() => {
+                pending = None;
+                st.select(add_row(cmd));
+            }
+            PEvent::Close | PEvent::Back => return Some(back()),
+            PEvent::Activate(i) | PEvent::Action(i) => match targets.get(i) {
+                Some(Target::Remove(k)) => {
+                    commands::remove_key(&mut self.opts.key_bindings, cmd, k);
+                    self.save_options();
+                }
+                Some(Target::Add) => {
+                    capture = true;
+                    st.select(0);
+                }
+                Some(Target::Reset) if self.opts.key_bindings.contains_key(id) => {
+                    self.opts.key_bindings.remove(id);
+                    self.save_options();
+                }
+                Some(Target::Replace) => {
+                    if let Some(k) = pending.take() {
+                        for other in commands::conflicts(&k, cmd) {
+                            commands::remove_key(&mut self.opts.key_bindings, other, &k);
+                        }
+                        self.add_key(cmd, &k);
+                    }
+                    st.select(add_row(cmd));
+                }
+                Some(Target::Cancel) => {
+                    pending = None;
+                    st.select(add_row(cmd));
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        Some(Popup::KeyEdit { cmd, st, capture, pending, from_list })
+    }
+
+    /// Adds a key to a command, saying so when the listing may take it.
+    fn add_key(&mut self, cmd: Cmd, k: &str) {
+        commands::add_key(&mut self.opts.key_bindings, cmd, k);
+        self.save_options();
+        if commands::parse_binding(k).is_some_and(|b| b.taken_by_listing()) {
+            self.toast(tr("keys.taken"), false);
+        }
+    }
+
+    /// The key pressed while waiting for one (taken from egui's input):
+    /// Some(None) when Escape gave up, None while nothing was pressed.
+    fn capture_key(&mut self, ctx: &Context) -> Option<Option<commands::Binding>> {
+        let (events, mods) = ctx.input_mut(|i| {
+            let events = i.events.clone();
+            i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Paste(_)));
+            (events, i.modifiers)
+        });
+        let insert = crate::platform::key_down(crate::app::VK_INSERT);
+        for ev in events {
+            let press = match ev {
+                egui::Event::Key { key: Key::Escape, pressed: true, modifiers, .. } if !modifiers.ctrl && !modifiers.alt && !modifiers.shift => return Some(None),
+                egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => commands::Binding::from_press(key, physical_key, modifiers),
+                // egui turns these keys into clipboard events.
+                egui::Event::Copy => commands::Binding::from_press(if insert { Key::Insert } else { Key::C }, None, mods),
+                egui::Event::Cut => commands::Binding::from_press(if crate::platform::key_down(crate::app::VK_DELETE) { Key::Delete } else { Key::X }, None, mods),
+                egui::Event::Paste(_) => commands::Binding::from_press(if insert { Key::Insert } else { Key::V }, None, mods),
+                _ => None,
+            };
+            if press.is_some() {
+                return Some(press);
+            }
+        }
+        // Without text on the clipboard egui sends nothing for Ctrl+V.
+        if (mods.ctrl || mods.command) && crate::platform::key_down(crate::app::VK_V) {
+            return Some(commands::Binding::from_press(Key::V, None, mods));
+        }
+        None
     }
 
     /// One line on a shell extension DLL: the items it adds to the context
@@ -1861,7 +2124,7 @@ impl App {
             Popup::Hamburger { pos, mut sel, mut sub } => {
                 const GDRIVE: usize = 7;
                 let items = vec![
-                    DItem::cmd(Cmd::GoTo).g(glyph::GOTO).keys("Ctrl+P  F4"),
+                    DItem::cmd_all(Cmd::GoTo).g(glyph::GOTO),
                     DItem::cmd(Cmd::Commands).g(glyph::COMMAND),
                     DItem::cmd(Cmd::Options).g(glyph::SETTINGS),
                     DItem::sep(),
@@ -2431,7 +2694,7 @@ impl App {
                             let tip = format!(
                                 "{} {}",
                                 trf("bottom.cmd", &[("name", &tr(&format!("cmd.{}", info.id)))]),
-                                info.keys.first().map(|k| commands::chip(k)).unwrap_or_default()
+                                commands::first_chip(cmd)
                             );
                             if resp.on_hover_text(tip).clicked() {
                                 set_view = Some(v);
@@ -2892,6 +3155,12 @@ impl App {
 }
 
 /// Short display of a path for secondary text.
+/// Where "Add a key" is in the keys of a command: after the header and
+/// its keys (or the row saying it has none).
+fn add_row(cmd: Cmd) -> usize {
+    1 + commands::keys(cmd).len().max(1)
+}
+
 fn compact(p: &Path) -> String {
     let s = p.display().to_string();
     if let Some(home) = dirs::home_dir() {
@@ -2921,7 +3190,7 @@ fn verb_cmd(verb: &str) -> Option<Cmd> {
 fn verb_keys(verb: &str) -> RowRight {
     match verb_cmd(verb) {
         Some(cmd) => {
-            let keys: Vec<String> = commands::info(cmd).keys.iter().map(|k| commands::chip(k)).collect();
+            let keys: Vec<String> = commands::chips(cmd);
             if keys.is_empty() {
                 RowRight::None
             } else {

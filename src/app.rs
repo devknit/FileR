@@ -26,8 +26,9 @@ pub const TITLE_H: f32 = 36.0;
 pub const TOOLBAR_H: f32 = 30.0;
 pub const HEADER_H: f32 = 28.0;
 pub const BOTTOM_H: f32 = 36.0;
-const VK_V: i32 = 0x56;
-const VK_INSERT: i32 = 0x2D;
+pub const VK_V: i32 = 0x56;
+pub const VK_INSERT: i32 = 0x2D;
+pub const VK_DELETE: i32 = 0x2E;
 const VK_APPS: i32 = 0x5D;
 
 pub struct Panel {
@@ -67,6 +68,12 @@ pub enum Popup {
     GoTo { st: PaletteState, collapsed: HashSet<&'static str>, nav: GoNav },
     Options { st: PaletteState, choice: Option<(u8, egui::Rect, usize)> },
     IgnoredExtensions { st: PaletteState, probed: bool },
+    /// Every command and its keys, to change them.
+    KeyList { st: PaletteState },
+    /// The keys of one command. `capture`: waiting for the key to add;
+    /// `pending`: a key that another command has, to be taken from it or
+    /// not; `from_list`: opened from `KeyList` (else from the commands).
+    KeyEdit { cmd: commands::Cmd, st: PaletteState, capture: bool, pending: Option<String>, from_list: bool },
     /// Which extension adds a context menu item, and ignoring it.
     IgnoreItem { st: PaletteState, label: String, target: Target, probing: bool, found: Option<Option<String>> },
     Context {
@@ -1207,6 +1214,7 @@ impl App {
     /// FileR saved meanwhile (and taking those on).
     pub fn save_options(&mut self) {
         let merged = self.opts.save_changes(&self.opts_base);
+        commands::set_user_keys(&merged.key_bindings);
         self.opts = merged.clone();
         self.opts_base = merged;
         self.opts_saved_at = Instant::now();
@@ -1330,20 +1338,31 @@ impl App {
                 }
                 Event::Text(t) if !skip_text => typed.push_str(t),
                 Event::Text(_) => skip_text = false,
-                Event::Copy => cmds.push(Cmd::Copy),
-                Event::Cut => cmds.push(Cmd::Cut),
+                // egui turns these keys into clipboard events (with Shift
+                // or Alt too): the command is the one bound to the key.
+                Event::Copy => cmds.extend(commands::lookup(if ins { Key::Insert } else { Key::C }, mods)),
+                Event::Cut => cmds.extend(commands::lookup(if platform::key_down(VK_DELETE) { Key::Delete } else { Key::X }, mods)),
                 Event::Paste(_) => {
                     if self.last_paste.elapsed() > Duration::from_millis(200) {
                         self.last_paste = Instant::now();
-                        cmds.push(Cmd::Paste);
+                        cmds.extend(commands::lookup(if ins { Key::Insert } else { Key::V }, mods));
                     }
                 }
                 _ => {}
             }
         }
-        if focused && ((v_edge && (mods.ctrl || mods.command)) || (ins_edge && mods.shift)) && self.last_paste.elapsed() > Duration::from_millis(200) {
+        // Without text on the clipboard egui sends no paste: the keys are
+        // read here.
+        let paste_key = if v_edge && (mods.ctrl || mods.command) {
+            Some(Key::V)
+        } else if ins_edge && mods.shift {
+            Some(Key::Insert)
+        } else {
+            None
+        };
+        if let Some(k) = paste_key.filter(|_| focused && self.last_paste.elapsed() > Duration::from_millis(200)) {
             self.last_paste = Instant::now();
-            cmds.push(Cmd::Paste);
+            cmds.extend(commands::lookup(k, mods));
         }
         // Consume handled keys so egui widgets do not react to them.
         ctx.input_mut(|i| {

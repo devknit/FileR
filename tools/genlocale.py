@@ -289,6 +289,7 @@ opts = {
     "startup": ("Load On Startup", "起動時に開く場所", "Previous session or a location to load on startup.", "起動時に前回のセッションを復元するか、指定の場所を開きます。"),
     "confirm_delete": ("Confirm Before Recycling", "ごみ箱へ移動する前に確認", "Ask before moving items to the Recycle Bin.", "項目をごみ箱へ移動する前に確認します。"),
     "check_updates": ("Check For Updates At Startup", "起動時に更新を確認", "Look for a newer release on GitHub when FileR starts.", "FileR の起動時に、GitHub で新しいリリースがあるか確認します。"),
+    "key_bindings": ("Key Bindings", "キーの割り当て", "Change the keys of the commands (also from the keyboard button of a command in the command palette).", "コマンドのキーを変更します (コマンドパレットで、コマンドのキーボードのボタンからも変更できます)。"),
     "ignored_extensions": ("Ignored Shell Extensions", "無視するシェル拡張", "Shell extensions (DLL names) never loaded into FileR, for ones that hang or crash. Takes effect after a restart.", "FileR に読み込ませないシェル拡張 (DLL 名)。止まる・落ちる拡張を外すときに使います。再起動後に反映されます。"),
     "locale_folder": ("Language Files Folder", "言語ファイルのフォルダー", "Open the folder where additional <language-code>.json files can be placed.", "追加の言語ファイル (<言語コード>.json) を置くフォルダーを開きます。"),
     "theme_folder": ("Color Scheme Files Folder", "配色ファイルのフォルダー", "Open the folder for additional <id>.json color schemes (sepia.json is an example).", "追加の配色ファイル (<ID>.json) のフォルダーを開きます。sepia.json が見本です。"),
@@ -348,6 +349,26 @@ t("role.overlay", "Icon overlay", "アイコンのオーバーレイ")
 t("role.thumbnail", "Thumbnails", "サムネイル")
 t("role.preview", "Preview", "プレビュー")
 t("role.icon", "Icons", "アイコン")
+t("keys.default", "Default", "既定")
+t("keys.count", "{count} changed", "{count} 件を変更")
+t("keys.list_title", "Choose a command to change its keys. The reset button returns it to the default keys.", "キーを変えるコマンドを選びます。元に戻すボタンで既定のキーに戻ります。")
+t("keys.list_placeholder", "Search commands or keys...", "コマンドやキーを検索...")
+t("keys.title", "Keys of \"{name}\"", "「{name}」のキー")
+t("keys.assigned", "Keys", "割り当てたキー")
+t("keys.none", "None", "なし")
+t("keys.remove_hint", "Select to remove this key.", "選ぶとこのキーを外します。")
+t("keys.taken", "The listing uses this key itself in some views (moving the cursor), so the command may not run there.", "一覧ではカーソル移動などに使うキーのため、場面によってはコマンドが働きません。")
+t("keys.fixed", "Mouse actions cannot be changed.", "マウスの操作は変更できません。")
+t("keys.add", "Add a Key...", "キーを追加...")
+t("keys.add.desc", "Select this, then press the key to add.", "選んでから、追加するキーを押します。")
+t("keys.press", "Press the key to add (Escape to cancel)", "追加するキーを押してください (Esc でやめる)")
+t("keys.press.desc", "Ctrl, Shift and Alt can be held with it.", "Ctrl・Shift・Alt と組み合わせられます。")
+t("keys.reset", "Reset to Default Keys", "既定のキーに戻す")
+t("keys.reset.desc", "Default: {keys}", "既定: {keys}")
+t("keys.conflict", "{key} already runs \"{names}\".", "{key} は「{names}」に割り当て済みです。")
+t("keys.replace", "Remove It There and Add It Here", "そちらから外して、こちらに割り当てる")
+t("keys.cancel", "Cancel", "やめる")
+t("keys.needs_modifier", "Keys that type a character need Ctrl or Alt.", "文字を入力するキーは、Ctrl か Alt と組み合わせてください。")
 t("ignored.remove_hint", "Select to stop ignoring it.", "選ぶと一覧から外します。")
 t("ignored.count", "{count}", "{count} 件")
 t("ignored.none", "None", "なし")
