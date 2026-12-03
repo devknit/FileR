@@ -3,6 +3,8 @@
 //! descriptions are localized via `cmd.<id>` / `cmd.<id>.desc`.
 
 use egui::{Key, Modifiers};
+use std::collections::BTreeMap;
+use std::sync::RwLock;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub enum Cat {
@@ -189,12 +191,13 @@ pub struct Info {
     pub cmd: Cmd,
     pub id: &'static str,
     pub cat: Cat,
-    pub keys: &'static [&'static str],
+    /// The keys it has unless the user set others (`keys`).
+    pub defaults: &'static [&'static str],
 }
 
 macro_rules! c {
     ($cmd:expr, $id:literal, $cat:ident, [$($k:literal),*]) => {
-        Info { cmd: $cmd, id: $id, cat: Cat::$cat, keys: &[$($k),*] }
+        Info { cmd: $cmd, id: $id, cat: Cat::$cat, defaults: &[$($k),*] }
     };
 }
 
@@ -228,7 +231,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::AddressBar, "address_bar", Folder, ["Ctrl+L", "Alt+D"]),
     c!(Cmd::Properties, "properties", Folder, ["Alt+Enter"]),
     c!(Cmd::ContextMenu, "context_menu", Folder, ["Shift+F10", "Apps"]),
-    c!(Cmd::Copy, "copy", Folder, ["Ctrl+C"]),
+    c!(Cmd::Copy, "copy", Folder, ["Ctrl+C", "Ctrl+Insert"]),
     c!(Cmd::Cut, "cut", Folder, ["Ctrl+X"]),
     c!(Cmd::Paste, "paste", Folder, ["Ctrl+V", "Shift+Insert"]),
     c!(Cmd::Delete, "delete", Folder, ["Delete"]),
@@ -350,30 +353,19 @@ pub fn parse_binding(s: &str) -> Option<Binding> {
         key: Key::Escape,
     };
     let mut key = None;
+    // Modifiers first, then one key (a part that is neither: not a binding).
     for part in s.split('+') {
-        match part {
-            "Ctrl" => b.ctrl = true,
-            "Shift" => b.shift = true,
-            "Alt" => b.alt = true,
-            "Comma" => key = Some(Key::Comma),
-            "Plus" => key = Some(Key::Plus),
-            "Minus" => key = Some(Key::Minus),
-            "Equals" => key = Some(Key::Equals),
-            "Space" => key = Some(Key::Space),
-            "Enter" => key = Some(Key::Enter),
-            "Backspace" => key = Some(Key::Backspace),
-            "Delete" => key = Some(Key::Delete),
-            "Insert" => key = Some(Key::Insert),
-            "Tab" => key = Some(Key::Tab),
-            "Left" => key = Some(Key::ArrowLeft),
-            "Right" => key = Some(Key::ArrowRight),
-            "Up" => key = Some(Key::ArrowUp),
-            "Down" => key = Some(Key::ArrowDown),
-            "PageUp" => key = Some(Key::PageUp),
-            "PageDown" => key = Some(Key::PageDown),
-            "Home" => key = Some(Key::Home),
-            "End" => key = Some(Key::End),
-            other => key = Key::from_name(other),
+        if key.is_some() {
+            return None;
+        }
+        if part.eq_ignore_ascii_case("Ctrl") {
+            b.ctrl = true;
+        } else if part.eq_ignore_ascii_case("Shift") {
+            b.shift = true;
+        } else if part.eq_ignore_ascii_case("Alt") {
+            b.alt = true;
+        } else {
+            key = Some(Key::from_name(part).or_else(|| Key::ALL.iter().copied().find(|k| k.name().eq_ignore_ascii_case(part)))?);
         }
     }
     b.key = key?;
@@ -384,7 +376,7 @@ impl Binding {
     pub fn matches(&self, key: Key, m: Modifiers) -> bool {
         // A symbol may need Shift on the keyboard at hand ("=" and "+" on a
         // Japanese one): a binding without Shift accepts it either way.
-        let symbol = matches!(key, Key::Equals | Key::Plus | Key::Minus | Key::Comma | Key::Period | Key::Colon | Key::Semicolon | Key::Slash | Key::Backslash | Key::Questionmark);
+        let symbol = is_symbol(key);
         let shift_ok = self.shift == m.shift || (symbol && !self.shift);
         self.key == key && self.ctrl == (m.ctrl || m.command) && shift_ok && self.alt == m.alt
     }
@@ -392,19 +384,214 @@ impl Binding {
 
 /// Finds the command bound to a key press.
 pub fn lookup(key: Key, m: Modifiers) -> Option<Cmd> {
-    ALL.iter()
-        .find(|i| {
-            i.keys
-                .iter()
-                .filter_map(|k| parse_binding(k))
-                .any(|b| b.matches(key, m))
-        })
-        .map(|i| i.cmd)
+    lookup_in(&USER_KEYS.read().unwrap_or_else(|e| e.into_inner()), key, m)
 }
 
-/// Localized key chip text ("Ctrl+Shift+S").
+/// `lookup` with the keys set in `map`.
+fn lookup_in(map: &BTreeMap<String, Vec<String>>, key: Key, m: Modifiers) -> Option<Cmd> {
+    ALL.iter().find(|i| keys_in(map, i.cmd).iter().filter_map(|k| parse_binding(k)).any(|b| b.matches(key, m))).map(|i| i.cmd)
+}
+
+/// The keys the user set, by command id (`Options::key_bindings`).
+static USER_KEYS: RwLock<BTreeMap<String, Vec<String>>> = RwLock::new(BTreeMap::new());
+
+/// Takes on the keys the user set (from the options).
+pub fn set_user_keys(map: &BTreeMap<String, Vec<String>>) {
+    *USER_KEYS.write().unwrap_or_else(|e| e.into_inner()) = map.clone();
+}
+
+/// A key not changed here: mouse buttons, the wheel and the menu key.
+pub fn is_fixed(k: &str) -> bool {
+    k.contains("Mouse") || k == "Apps"
+}
+
+/// The keys of a command: those the user set in place of its keyboard
+/// keys (the ones that are keys, each once), then its fixed ones.
+pub fn keys(cmd: Cmd) -> Vec<String> {
+    keys_in(&USER_KEYS.read().unwrap_or_else(|e| e.into_inner()), cmd)
+}
+
+/// `keys` with the keys set in `map`.
+fn keys_in(map: &BTreeMap<String, Vec<String>>, cmd: Cmd) -> Vec<String> {
+    let i = info(cmd);
+    match map.get(i.id) {
+        Some(list) => {
+            let mut out: Vec<String> = Vec::new();
+            for k in list.iter().filter_map(|k| normalize(k)) {
+                if !out.contains(&k) {
+                    out.push(k);
+                }
+            }
+            out.extend(i.defaults.iter().filter(|k| is_fixed(k)).map(|k| k.to_string()));
+            out
+        }
+        None => i.defaults.iter().map(|k| k.to_string()).collect(),
+    }
+}
+
+/// The keyboard keys of a command (those that can be changed).
+pub fn keyboard_keys(cmd: Cmd) -> Vec<String> {
+    keys(cmd).into_iter().filter(|k| !is_fixed(k)).collect()
+}
+
+/// The keyboard keys a command has unless the user set others.
+pub fn default_keyboard_keys(cmd: Cmd) -> Vec<String> {
+    info(cmd).defaults.iter().filter(|k| !is_fixed(k)).map(|k| k.to_string()).collect()
+}
+
+/// The key chips of a command, in its order.
+pub fn chips(cmd: Cmd) -> Vec<String> {
+    keys(cmd).iter().map(|k| chip(k)).collect()
+}
+
+/// The first key chip of a command ("" without keys).
+pub fn first_chip(cmd: Cmd) -> String {
+    keys(cmd).first().map(|k| chip(k)).unwrap_or_default()
+}
+
+/// The key list of a command, set by the user: the same as its defaults
+/// takes the setting away.
+pub fn set_keys(map: &mut BTreeMap<String, Vec<String>>, cmd: Cmd, list: Vec<String>) {
+    let id = info(cmd).id;
+    if list == default_keyboard_keys(cmd) {
+        map.remove(id);
+    } else {
+        map.insert(id.to_string(), list);
+    }
+}
+
+/// Takes a key (and any spelled otherwise that the same press runs) from a
+/// command.
+pub fn remove_key(map: &mut BTreeMap<String, Vec<String>>, cmd: Cmd, k: &str) {
+    let Some(b) = parse_binding(k) else { return };
+    let list = keys_in(map, cmd).into_iter().filter(|o| !is_fixed(o)).filter(|o| !parse_binding(o).is_some_and(|o| o.same_press(&b))).collect();
+    set_keys(map, cmd, list);
+}
+
+/// Adds a key to a command.
+pub fn add_key(map: &mut BTreeMap<String, Vec<String>>, cmd: Cmd, k: &str) {
+    let mut list: Vec<String> = keys_in(map, cmd).into_iter().filter(|o| !is_fixed(o)).collect();
+    if !list.iter().any(|o| o == k) {
+        list.push(k.to_string());
+    }
+    set_keys(map, cmd, list);
+}
+
+/// A key in one spelling ("Ctrl+Shift+Alt+Key"), or None if it is not one.
+pub fn normalize(s: &str) -> Option<String> {
+    if is_fixed(s) {
+        return None;
+    }
+    parse_binding(s.trim()).map(|b| b.name())
+}
+
+/// The commands other than `cmd` that a key would also run.
+pub fn conflicts(k: &str, cmd: Cmd) -> Vec<Cmd> {
+    conflicts_in(&USER_KEYS.read().unwrap_or_else(|e| e.into_inner()), k, cmd)
+}
+
+/// `conflicts` with the keys set in `map`.
+fn conflicts_in(map: &BTreeMap<String, Vec<String>>, k: &str, cmd: Cmd) -> Vec<Cmd> {
+    let Some(b) = parse_binding(k) else { return Vec::new() };
+    ALL.iter()
+        .filter(|i| i.cmd != cmd)
+        .filter(|i| keys_in(map, i.cmd).iter().filter_map(|k| parse_binding(k)).any(|o| o.same_press(&b)))
+        .map(|i| i.cmd)
+        .collect()
+}
+
+impl Binding {
+    /// "Ctrl+Shift+Alt+Key", as `parse_binding` reads it.
+    pub fn name(&self) -> String {
+        let mut s = String::new();
+        if self.ctrl {
+            s.push_str("Ctrl+");
+        }
+        if self.shift {
+            s.push_str("Shift+");
+        }
+        if self.alt {
+            s.push_str("Alt+");
+        }
+        s.push_str(self.key.name());
+        s
+    }
+
+    /// Both are matched by the same key press.
+    fn same_press(&self, o: &Binding) -> bool {
+        let m = Modifiers { ctrl: o.ctrl, shift: o.shift, alt: o.alt, ..Default::default() };
+        self.matches(o.key, m) || o.matches(self.key, Modifiers { ctrl: self.ctrl, shift: self.shift, alt: self.alt, ..Default::default() })
+    }
+
+    /// A key that types a character: without Ctrl or Alt it goes to the
+    /// filter (or the jump to a name), not to a command.
+    pub fn types_text(&self) -> bool {
+        !self.ctrl && !self.alt && (is_symbol(self.key) || self.key.name().len() == 1)
+    }
+
+    /// The listing takes the key itself in some views (moving the cursor,
+    /// Escape, F10): a command on it may not run there.
+    pub fn taken_by_listing(&self) -> bool {
+        let plain = !self.ctrl && !self.shift && !self.alt;
+        match self.key {
+            Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight | Key::Home | Key::End => !self.alt,
+            Key::PageUp | Key::PageDown => !self.alt && !self.ctrl,
+            Key::Escape | Key::F10 => plain,
+            _ => false,
+        }
+    }
+
+    /// The binding of a key press, as the user means it: a symbol typed
+    /// with Shift ("+" on a Japanese keyboard) without Shift; a digit or a
+    /// letter typed with Shift as the key pressed ("!" is Shift+1).
+    pub fn from_press(key: Key, physical: Option<Key>, m: Modifiers) -> Option<Binding> {
+        if matches!(key, Key::Escape) && !m.ctrl && !m.alt && !m.shift && !m.command {
+            return None;
+        }
+        let key = match physical {
+            Some(p) if p != key && p.name().len() == 1 && m.shift => p,
+            _ => key,
+        };
+        let symbol = is_symbol(key);
+        Some(Binding { ctrl: m.ctrl || m.command, shift: m.shift && !symbol, alt: m.alt, key })
+    }
+}
+
+fn is_symbol(key: Key) -> bool {
+    matches!(
+        key,
+        Key::Equals
+            | Key::Plus
+            | Key::Minus
+            | Key::Comma
+            | Key::Period
+            | Key::Colon
+            | Key::Semicolon
+            | Key::Slash
+            | Key::Backslash
+            | Key::Questionmark
+            | Key::Exclamationmark
+            | Key::Pipe
+            | Key::OpenBracket
+            | Key::CloseBracket
+            | Key::OpenCurlyBracket
+            | Key::CloseCurlyBracket
+            | Key::Backtick
+            | Key::Quote
+    )
+}
+
+/// Localized key chip text ("Ctrl+Shift+S", "Ctrl+=").
 pub fn chip(k: &str) -> String {
-    k.replace("Comma", ",").replace("Plus", "+").replace("Minus", "-").replace("Equals", "=")
+    k.split('+')
+        .map(|part| match Key::from_name(part) {
+            Some(Key::Minus) => "-".to_string(),
+            Some(Key::Quote) => "'".to_string(),
+            Some(key) if is_symbol(key) => key.symbol_or_name().to_string(),
+            _ => part.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("+")
 }
 
 #[cfg(test)]
@@ -414,7 +601,7 @@ mod tests {
     #[test]
     fn bindings_parse_and_resolve() {
         for i in ALL {
-            for k in i.keys {
+            for k in i.defaults {
                 if k.starts_with("Mouse") || k.contains("MouseWheel") || *k == "Apps" {
                     continue;
                 }
@@ -440,6 +627,94 @@ mod tests {
         assert_eq!(lookup(Key::Plus, ctrl_shift), Some(Cmd::FontSizeUp));
         // Letters keep telling Shift apart.
         assert_eq!(lookup(Key::S, ctrl_shift), Some(Cmd::SplitRight));
+    }
+
+    #[test]
+    fn default_keys_are_spelled_as_they_are_saved() {
+        for i in ALL {
+            for k in i.defaults.iter().filter(|k| !is_fixed(k)) {
+                assert_eq!(normalize(k).as_deref(), Some(*k), "{}", i.id);
+            }
+        }
+        assert_eq!(normalize("shift+ctrl+s").as_deref(), Some("Ctrl+Shift+S"));
+        assert_eq!(normalize("Ctrl+S+T"), None);
+        assert_eq!(normalize("Shift+Ctrl+S").as_deref(), Some("Ctrl+Shift+S"));
+        assert_eq!(normalize("Ctrl+"), None);
+        assert_eq!(normalize("Ctrl+MouseX1"), None);
+        assert_eq!(normalize("Ctrl+Nothing"), None);
+    }
+
+    #[test]
+    fn keys_set_by_the_user_replace_the_keyboard_keys_only() {
+        let ctrl = Modifiers { ctrl: true, ..Default::default() };
+        let mut map = BTreeMap::new();
+        // Back: Alt+Left and the mouse's back button by default.
+        add_key(&mut map, Cmd::Back, "Ctrl+J");
+        assert_eq!(keys_in(&map, Cmd::Back), ["Alt+Left", "Ctrl+J", "MouseX1"]);
+        assert_eq!(lookup_in(&map, Key::J, ctrl), Some(Cmd::Back));
+        remove_key(&mut map, Cmd::Back, "Alt+Left");
+        assert_eq!(keys_in(&map, Cmd::Back), ["Ctrl+J", "MouseX1"]);
+        assert_eq!(lookup_in(&map, Key::ArrowLeft, Modifiers::ALT), None);
+        // Back to the defaults: nothing kept for it.
+        remove_key(&mut map, Cmd::Back, "Ctrl+J");
+        add_key(&mut map, Cmd::Back, "Alt+Left");
+        assert!(map.is_empty());
+        // No keys at all is kept as such.
+        remove_key(&mut map, Cmd::Rename, "F2");
+        assert_eq!(map.get("rename"), Some(&Vec::new()));
+        assert_eq!(lookup_in(&map, Key::F2, Modifiers::NONE), None);
+        // Written by hand: keys that are not keys are left out, ids that are
+        // not commands do nothing.
+        let mut map = BTreeMap::new();
+        map.insert("refresh".to_string(), vec!["Ctrl+R".to_string(), "Nonsense".to_string(), "Ctrl+R".to_string()]);
+        map.insert("no_such_command".to_string(), vec!["F5".to_string()]);
+        assert_eq!(keys_in(&map, Cmd::Refresh), ["Ctrl+R"]);
+        assert_eq!(lookup_in(&map, Key::R, ctrl), Some(Cmd::Refresh));
+        assert_eq!(lookup_in(&map, Key::F5, Modifiers::NONE), None);
+    }
+
+    #[test]
+    fn a_key_of_another_command_is_a_conflict() {
+        let mut map = BTreeMap::new();
+        assert_eq!(conflicts_in(&map, "Ctrl+C", Cmd::Refresh), [Cmd::Copy]);
+        assert_eq!(conflicts_in(&map, "Ctrl+C", Cmd::Copy), []);
+        // "=" and "+" match with or without Shift.
+        assert_eq!(conflicts_in(&map, "Ctrl+Shift+Equals", Cmd::Refresh), [Cmd::SizeAllColumnsToFit]);
+        remove_key(&mut map, Cmd::Copy, "Ctrl+C");
+        assert!(conflicts_in(&map, "Ctrl+C", Cmd::Refresh).is_empty());
+    }
+
+    #[test]
+    fn key_presses_become_bindings() {
+        let shift = Modifiers::SHIFT;
+        let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Default::default() };
+        let name = |k, p, m| Binding::from_press(k, p, m).map(|b| b.name());
+        assert_eq!(name(Key::S, Some(Key::S), ctrl_shift).as_deref(), Some("Ctrl+Shift+S"));
+        // "+" typed with Shift on a Japanese keyboard: without Shift.
+        assert_eq!(name(Key::Plus, Some(Key::Semicolon), ctrl_shift).as_deref(), Some("Ctrl+Plus"));
+        // "!" is Shift+1: the key pressed.
+        assert_eq!(name(Key::Exclamationmark, Some(Key::Num1), ctrl_shift).as_deref(), Some("Ctrl+Shift+1"));
+        assert_eq!(name(Key::Escape, None, Modifiers::NONE), None);
+        assert_eq!(name(Key::Escape, None, shift).as_deref(), Some("Shift+Escape"));
+        let b = |s| parse_binding(s).unwrap();
+        assert!(b("J").types_text());
+        assert!(b("Shift+J").types_text());
+        assert!(!b("Ctrl+J").types_text());
+        assert!(!b("F6").types_text());
+        assert!(!b("Space").types_text());
+        assert!(b("Ctrl+Down").taken_by_listing());
+        assert!(!b("Alt+Down").taken_by_listing());
+        assert!(!b("Ctrl+PageDown").taken_by_listing());
+        assert!(!b("Shift+Escape").taken_by_listing());
+    }
+
+    #[test]
+    fn chips_show_symbols() {
+        assert_eq!(chip("Ctrl+Plus"), "Ctrl++");
+        assert_eq!(chip("Ctrl+Minus"), "Ctrl+-");
+        assert_eq!(chip("Ctrl+Comma"), "Ctrl+,");
+        assert_eq!(chip("Ctrl+Shift+Down"), "Ctrl+Shift+Down");
+        assert_eq!(chip("Ctrl+MouseWheelUp"), "Ctrl+MouseWheelUp");
     }
 
     #[test]

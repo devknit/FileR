@@ -181,6 +181,28 @@ pub struct Options {
     pub ignored_shell_extensions: Vec<String>,
     /// Id of the theme of the Markdown preview (`markdown::THEMES`).
     pub markdown_theme: String,
+    /// Keys set by the user, by command id, in place of the command's own
+    /// keyboard keys ("split_right": ["Ctrl+Shift+S", "F6"]).
+    #[serde(deserialize_with = "lenient_key_bindings")]
+    pub key_bindings: std::collections::BTreeMap<String, Vec<String>>,
+}
+
+/// The key bindings as written, or none when they are not a map of lists
+/// of text (a mistake made by hand must not take the other options away).
+fn lenient_key_bindings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::collections::BTreeMap<String, Vec<String>>, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    let mut out = std::collections::BTreeMap::new();
+    if let serde_json::Value::Object(m) = v {
+        for (id, list) in m {
+            let keys = match list {
+                serde_json::Value::Array(a) => a.into_iter().filter_map(|k| k.as_str().map(str::to_string)).collect(),
+                serde_json::Value::String(k) => vec![k],
+                _ => continue,
+            };
+            out.insert(id, keys);
+        }
+    }
+    Ok(out)
 }
 
 impl Default for Options {
@@ -223,6 +245,7 @@ impl Default for Options {
             sidebar_smooth_scroll: true,
             ignored_shell_extensions: Vec::new(),
             markdown_theme: "auto".into(),
+            key_bindings: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -532,6 +555,21 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn key_bindings_written_wrong_keep_the_other_options() {
+        let o: Options = serde_json::from_str(r#"{"font_size": 12.0, "key_bindings": {"refresh": ["Ctrl+R", 5], "rename": "F6", "copy": 3}}"#).unwrap();
+        assert_eq!(o.font_size, 12.0);
+        assert_eq!(o.key_bindings.get("refresh"), Some(&vec!["Ctrl+R".to_string()]));
+        assert_eq!(o.key_bindings.get("rename"), Some(&vec!["F6".to_string()]));
+        assert!(!o.key_bindings.contains_key("copy"));
+        let o: Options = serde_json::from_str(r#"{"font_size": 12.0, "key_bindings": "oops"}"#).unwrap();
+        assert_eq!(o.font_size, 12.0);
+        assert!(o.key_bindings.is_empty());
+        // Options saved before there were key bindings.
+        let o: Options = serde_json::from_str(r#"{"font_size": 12.0}"#).unwrap();
+        assert!(o.key_bindings.is_empty());
+    }
 
     #[test]
     fn only_the_options_changed_here_go_over_the_file() {
