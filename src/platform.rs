@@ -67,6 +67,15 @@ pub fn double_click_time() -> f64 {
     }
 }
 
+/// The system's double-click area (`SM_CXDOUBLECLK` × `SM_CYDOUBLECLK`),
+/// in physical pixels: the second press must be within half of it of the
+/// first.
+pub fn double_click_size() -> (f32, f32) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDOUBLECLK, SM_CYDOUBLECLK};
+    let (w, h) = unsafe { (GetSystemMetrics(SM_CXDOUBLECLK), GetSystemMetrics(SM_CYDOUBLECLK)) };
+    (if w > 0 { w as f32 } else { 4.0 }, if h > 0 { h as f32 } else { 4.0 })
+}
+
 /// How many lines Windows scrolls for a notch of the wheel (its mouse
 /// settings), or `None` when it is set to scroll a screen at a time.
 pub fn wheel_scroll_lines() -> Option<u32> {

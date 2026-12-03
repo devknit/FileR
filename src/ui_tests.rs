@@ -479,6 +479,57 @@ fn the_saved_session_stays_in_the_state_while_running() {
 }
 
 #[test]
+fn a_double_click_is_told_by_its_presses_as_in_windows() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_dblpress_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    for _ in 0..30 {
+        h.step(Vec::new());
+        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row = Pos2::new(r.left() + 60.0, top + h.app.row_h(16.0) * 0.5);
+    let limit = crate::platform::double_click_time();
+    let pause = |h: &mut Harness, secs: f64| {
+        for _ in 0..(secs * 60.0).ceil() as usize {
+            h.step(Vec::new());
+        }
+    };
+    // Two quick presses far apart on the same item: no double click.
+    h.move_to(row);
+    h.button(true);
+    h.button(false);
+    h.move_to(Pos2::new(row.x + 40.0, row.y));
+    h.button(true);
+    h.button(false);
+    h.app.panel_mut(id).unwrap().tab_mut().pending_rename = None;
+    pause(&mut h, limit + 0.1);
+    let tab = h.app.panel(id).unwrap().tab();
+    assert_eq!(tab.path, dir, "presses far apart are no double click");
+    assert!(tab.renaming.is_none());
+    // Two quick presses, the second held: the releases are further apart
+    // than the double-click time, the presses are not.
+    h.move_to(row);
+    h.button(true);
+    h.button(false);
+    h.button(true);
+    pause(&mut h, (limit + 0.05).min(0.7));
+    h.button(false);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("a"), "a double click opens");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn quick_clicks_on_two_items_do_not_open_the_second() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_dblclick_{}", std::process::id()));

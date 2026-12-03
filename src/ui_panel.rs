@@ -1386,14 +1386,12 @@ fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Re
         }
         tab.click(i, cx.mods.ctrl || cx.mods.command, cx.mods.shift);
     }
-    // A double click is two clicks on this same item within the system's
-    // double-click time (egui tells one by time alone, so clicks on two
-    // items in a row would open the second; a third would not count).
+    // A double click is two clicks on this same item, told as Windows does
+    // (see `widgets::double_clicked`).
     let mut double = false;
     if resp.clicked() && pick == Pick::Item {
-        let now = ui.input(|i| i.time);
-        double = tab.last_click.take().is_some_and(|(p, t)| p == e.path && now - t <= crate::platform::double_click_time());
-        tab.last_click = (!double).then(|| (e.path.clone(), now));
+        double = tab.last_click.take().is_some_and(|p| p == e.path) && widgets::double_clicked(&resp);
+        tab.last_click = (!double).then(|| e.path.clone());
     }
     let open = double || (cx.opts.single_click_open && pick == Pick::Item && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
     if open {
