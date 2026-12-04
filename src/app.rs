@@ -370,6 +370,10 @@ pub struct App {
     /// The window a popup, confirmation or toast belongs to.
     popup_vid: Option<egui::ViewportId>,
     confirm_vid: Option<egui::ViewportId>,
+    /// The window asking about a name already in the target folder.
+    pub clash_vid: Option<egui::ViewportId>,
+    /// "The same for the rest" is ticked in that dialog.
+    pub clash_all: bool,
     toast_vid: Option<egui::ViewportId>,
     /// The update check or download running in the background.
     update_rx: Option<std::sync::mpsc::Receiver<crate::update::Msg>>,
@@ -628,6 +632,8 @@ impl App {
             floating_hidden: false,
             popup_vid: None,
             confirm_vid: None,
+            clash_vid: None,
+            clash_all: false,
             toast_vid: None,
             update_rx: None,
             update_manual: false,
@@ -788,13 +794,21 @@ impl App {
     }
 
     fn poll_jobs(&mut self) {
+        if self.jobs.iter().any(|j| j.clash().is_some()) {
+            if self.clash_vid.is_none() {
+                self.clash_vid = Some(self.here());
+                self.clash_all = false;
+            }
+        } else {
+            self.clash_vid = None;
+        }
         let mut finished = Vec::new();
         self.jobs.retain(|j| {
             let p = j.progress.lock().unwrap();
             if p.finished {
                 let mut seen = std::collections::HashSet::new();
                 let called_off = p.busy.iter().filter(|b| b.cancel && seen.insert(b.item)).count();
-                finished.push((j.kind, j.count, p.errors.clone(), p.not_trashed.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed), called_off));
+                finished.push((j.kind, j.count, p.errors.clone(), p.not_trashed.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed), called_off, p.skipped));
                 false
             } else {
                 true
@@ -803,7 +817,7 @@ impl App {
         if finished.is_empty() {
             return;
         }
-        for (kind, count, errors, not_trashed, cancelled, called_off) in finished {
+        for (kind, count, errors, not_trashed, cancelled, called_off, skipped) in finished {
             // What the Recycle Bin refused: delete permanently instead? (as
             // Explorer asks)
             if let Some((_, why)) = not_trashed.first() {
@@ -821,6 +835,8 @@ impl App {
                 self.toast(trf("job.errors", &[("count", &errors.len()), ("first", first)]), true);
             } else if cancelled || called_off >= count {
                 self.toast(tr("job.cancelled"), false);
+            } else if skipped > 0 && called_off + skipped >= count {
+                self.toast(trf("job.skipped", &[("count", &skipped)]), false);
             } else {
                 // Items called off one by one are not counted as done.
                 let key = match kind {
@@ -829,9 +845,12 @@ impl App {
                     OpKind::Trash => "job.trashed",
                     OpKind::Delete => "job.deleted",
                 };
-                let mut msg = trf(key, &[("count", &(count - called_off))]);
+                let mut msg = trf(key, &[("count", &(count - called_off - skipped))]);
                 if called_off > 0 {
                     msg.push_str(&trf("job.and_cancelled", &[("count", &called_off)]));
+                }
+                if skipped > 0 {
+                    msg.push_str(&trf("job.and_skipped", &[("count", &skipped)]));
                 }
                 self.toast(msg, false);
             }
@@ -1256,7 +1275,7 @@ impl App {
     }
 
     fn dialog_open(&self) -> bool {
-        self.popup.is_some() || self.confirm.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+        self.popup.is_some() || self.confirm.is_some() || self.clash_vid.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
     }
 
     fn handle_keys(&mut self, ctx: &Context) {
@@ -2849,6 +2868,9 @@ impl App {
         }
         if self.confirm_vid.is_none_or(|v| v == vid) {
             self.draw_confirm(ctx);
+        }
+        if self.confirm.is_none() && self.clash_vid == Some(vid) {
+            self.draw_clash(ctx);
         }
         if self.cur == 0 && self.popup.is_none() && self.confirm.is_none() {
             self.draw_update(ctx);
