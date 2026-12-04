@@ -2285,6 +2285,8 @@ impl App {
                     Some(Cmd::CloseLeftTabs),
                     Some(Cmd::CloseRightTabs),
                     Some(Cmd::CloseAllTabs),
+                    None,
+                    Some(Cmd::ReopenClosedTab),
                 ];
                 let locks: Vec<bool> = self.panel(panel).map(|p| p.tabs.iter().map(|t| t.locked).collect()).unwrap_or_default();
                 let n = locks.len();
@@ -2303,6 +2305,7 @@ impl App {
                                 Cmd::CloseRightTabs => any_open(&|k| k > tab),
                                 Cmd::CloseOtherTabs => any_open(&|k| k != tab),
                                 Cmd::CloseAllTabs => any_open(&|_| true),
+                                Cmd::ReopenClosedTab => !self.closed_tabs.is_empty(),
                                 _ => true,
                             };
                             let d = DItem::cmd(*c).on(enabled);
@@ -2327,6 +2330,23 @@ impl App {
                         None
                     }
                     DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::TabMenu { panel, tab, pos, sel }),
+                }
+            }
+            Popup::StripMenu { panel, pos, mut sel } => {
+                let cmds = [Cmd::NewTab, Cmd::ReopenClosedTab];
+                let items: Vec<DItem> = cmds
+                    .iter()
+                    .map(|c| DItem::cmd(*c).on(*c != Cmd::ReopenClosedTab || !self.closed_tabs.is_empty()))
+                    .collect();
+                match self.dropdown(ctx, "stripmenu", pos, &mut sel, &items) {
+                    DResult::Close => None,
+                    DResult::Chose(i) => {
+                        self.active_panel = panel;
+                        self.side_focus = false;
+                        self.exec(cmds[i]);
+                        None
+                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::StripMenu { panel, pos, sel }),
                 }
             }
             Popup::TabList { panel, pos, mut sel } => {

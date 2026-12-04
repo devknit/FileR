@@ -592,6 +592,8 @@
   "cmd.close_right_tabs.desc": "現在のタブより右のタブを閉じます。",
   "cmd.close_all_tabs": "すべてのタブを閉じる",
   "cmd.close_all_tabs.desc": "パネル内のすべてのタブを閉じます。",
+  "cmd.reopen_closed_tab": "閉じたタブを開き直す",
+  "cmd.reopen_closed_tab.desc": "最後に閉じたタブを、元の場所に開き直します。",
   "cmd.goto": "移動",
   "cmd.goto.desc": "名前やパスでフォルダーを開きます。",
   "cmd.commands": "コマンド",

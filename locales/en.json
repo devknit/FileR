@@ -592,6 +592,8 @@
   "cmd.close_right_tabs.desc": "Close tabs to the right of the current one.",
   "cmd.close_all_tabs": "Close All Tabs",
   "cmd.close_all_tabs.desc": "Close every tab in the panel.",
+  "cmd.reopen_closed_tab": "Reopen Closed Tab",
+  "cmd.reopen_closed_tab.desc": "Open the tab closed last again, in its place.",
   "cmd.goto": "GoTo",
   "cmd.goto.desc": "Open or expand a folder by name or path.",
   "cmd.commands": "Commands",
