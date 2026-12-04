@@ -2542,8 +2542,15 @@ impl App {
                     DResult::Close => None,
                     DResult::Chose(i) => {
                         self.active_panel = panel;
-                        if let Some(c) = cmds[i] {
-                            self.exec(c);
+                        match cmds[i] {
+                            // A checkbox: on or off, never moved to the right as Space does.
+                            Some(Cmd::ToggleInspector) => {
+                                if let Some(p) = self.panel_mut(panel) {
+                                    p.show_or_hide_inspector();
+                                }
+                            }
+                            Some(c) => self.exec(c),
+                            None => {}
                         }
                         self.popup.take()
                     }

@@ -71,6 +71,17 @@ impl Panel {
         }
     }
 
+    /// Closes the inspector wherever it is, or opens it where it was last
+    /// (on the right the first time): the panel menu's checkbox.
+    pub fn show_or_hide_inspector(&mut self) {
+        if self.inspector.is_some() {
+            self.close_inspector();
+        } else {
+            let below = self.closed_inspector.as_ref().is_some_and(|i| i.below);
+            self.toggle_inspector(below);
+        }
+    }
+
     pub fn close_inspector(&mut self) {
         if let Some(mut i) = self.inspector.take() {
             i.clear();

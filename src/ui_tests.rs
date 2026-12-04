@@ -1882,6 +1882,31 @@ fn space_shows_the_inspector_on_the_right_and_shift_space_below() {
 }
 
 #[test]
+fn the_panel_menu_only_shows_or_hides_the_inspector() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    let below = |h: &Harness| h.app.active().inspector.as_ref().map(|i| i.below);
+    let choose = |h: &mut Harness| {
+        h.app.popup = Some(crate::app::Popup::PanelMenu { panel: id, pos: Pos2::new(200.0, 60.0), sel: 6 });
+        h.step(Vec::new());
+        h.key(Key::Enter, Modifiers::NONE);
+        h.step(Vec::new());
+        assert!(h.app.popup.is_none(), "the menu closes");
+    };
+    choose(&mut h);
+    assert_eq!(below(&h), Some(false), "opened on the right the first time");
+    choose(&mut h);
+    assert_eq!(below(&h), None, "closed");
+    h.key(Key::Space, Modifiers::SHIFT);
+    assert_eq!(below(&h), Some(true), "Shift+Space: below");
+    choose(&mut h);
+    assert_eq!(below(&h), None, "closed from below, not moved to the right");
+    choose(&mut h);
+    assert_eq!(below(&h), Some(true), "opened below again, where it was");
+}
+
+#[test]
 fn the_inspector_keeps_how_it_shows_images_when_closed() {
     let mut h = Harness::new();
     h.app.exec(Cmd::ToggleInspector);
