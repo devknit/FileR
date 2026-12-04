@@ -114,6 +114,8 @@ pub enum Popup {
     /// `sub`: the Google Drive menu beside it is open (its chosen item).
     Hamburger { pos: Pos2, sel: usize, sub: Option<usize> },
     TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
+    /// The menu of the tab strip's empty space.
+    StripMenu { panel: u64, pos: Pos2, sel: usize },
     /// The sidebar's menu: what a section shows, and which sections show.
     SidebarMenu { section: Option<&'static str>, pos: Pos2, sel: usize },
     /// The menu of a details column header.
@@ -134,6 +136,53 @@ pub enum Popup {
     /// Editing a bookmark: the name shown, the path and the arguments.
     BookmarkEdit { at: crate::bookmarks::BmPath, edit: BmEdit },
 }
+
+/// A tab closed, as it was, to open again: where it was (its panel and
+/// place) and what it showed.
+#[derive(Clone, Debug)]
+pub struct ClosedTab {
+    pub panel: u64,
+    pub index: usize,
+    pub path: PathBuf,
+    pub view: ViewMode,
+    pub zoom: u32,
+    pub sort: SortKey,
+    pub ascending: bool,
+    pub folder_order: crate::tab::FolderOrder,
+    pub back: Vec<PathBuf>,
+    pub forward: Vec<PathBuf>,
+}
+
+impl ClosedTab {
+    fn of(panel: u64, index: usize, t: &Tab) -> Self {
+        Self {
+            panel,
+            index,
+            path: t.path.clone(),
+            view: t.view,
+            zoom: t.zoom,
+            sort: t.sort,
+            ascending: t.ascending,
+            folder_order: t.folder_order,
+            back: t.back.clone(),
+            forward: t.forward.clone(),
+        }
+    }
+
+    fn open(&self, ctx: &Context) -> Tab {
+        let mut t = Tab::new(ctx, self.path.clone(), self.view);
+        t.zoom = self.zoom;
+        t.sort = self.sort;
+        t.ascending = self.ascending;
+        t.folder_order = self.folder_order;
+        t.back = self.back.clone();
+        t.forward = self.forward.clone();
+        t
+    }
+}
+
+/// How many closed tabs are kept to open again.
+const CLOSED_TABS: usize = 25;
 
 /// The fields of the bookmark dialog.
 #[derive(Clone, Debug, Default)]
@@ -386,6 +435,8 @@ pub struct App {
     /// The letters typed to jump to a name, and when the last came: as in
     /// Explorer, letters typed within a second add up.
     jump: (String, Instant),
+    /// Tabs closed, the last closed last (Ctrl+Shift+T opens it again).
+    pub closed_tabs: Vec<ClosedTab>,
     /// The folder the GoTo palette lists (read again each time it opens).
     pub goto_list: Option<GoList>,
     /// The job whose items are listed above its bar in the status bar.
@@ -658,6 +709,7 @@ impl App {
             side_origin: 0.0,
             side_focus: false,
             jump: (String::new(), Instant::now()),
+            closed_tabs: Vec::new(),
             goto_list: None,
             job_list: None,
             geometry: None,
@@ -1926,6 +1978,7 @@ impl App {
                     _ => self.close_tabs(id, |_| true),
                 }
             }
+            Cmd::ReopenClosedTab => self.reopen_closed_tab(),
             Cmd::ToggleTabLock => {
                 let t = self.tab_mut();
                 t.locked = !t.locked;
@@ -2085,7 +2138,9 @@ impl App {
     }
 
     pub fn close_panel(&mut self, id: u64) {
+        let closed: Vec<ClosedTab> = self.panel(id).map(|p| p.tabs.iter().enumerate().map(|(i, t)| ClosedTab::of(id, i, t)).collect()).unwrap_or_default();
         if self.root.remove(id) {
+            self.remember_closed(closed);
             self.panels.retain(|p| p.id != id);
             if self.active_panel == id {
                 let mut ids = Vec::new();
@@ -2108,17 +2163,49 @@ impl App {
         }
         if p.tabs.len() == 1 {
             if only_panel {
+                let closed = ClosedTab::of(panel, 0, &p.tabs[0]);
                 let home = dirs::home_dir().unwrap_or_default();
                 let view = p.tabs[0].view;
                 p.tabs[0] = Tab::new(&ctx, home, view);
+                self.remember_closed(vec![closed]);
             } else {
                 self.close_panel(panel);
             }
             return;
         }
-        p.tabs.remove(i);
+        let closed = ClosedTab::of(panel, i, &p.tabs.remove(i));
         if p.active >= p.tabs.len() || p.active > i {
             p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
+        }
+        self.remember_closed(vec![closed]);
+    }
+
+    /// Keeps `closed` (in the order closed) to open again, the oldest
+    /// going past `CLOSED_TABS`.
+    fn remember_closed(&mut self, closed: Vec<ClosedTab>) {
+        self.closed_tabs.extend(closed);
+        let over = self.closed_tabs.len().saturating_sub(CLOSED_TABS);
+        self.closed_tabs.drain(..over);
+    }
+
+    /// Opens again the tab closed last whose folder is still there: at its
+    /// place in its panel, or else after the active tab of the active
+    /// panel.
+    pub fn reopen_closed_tab(&mut self) {
+        let ctx = self.ctx.clone();
+        while let Some(c) = self.closed_tabs.pop() {
+            if !(fsutil::is_this_pc(&c.path) || c.path.is_dir()) {
+                continue;
+            }
+            let tab = c.open(&ctx);
+            let panel = if self.panel(c.panel).is_some() { c.panel } else { self.active_panel };
+            let Some(p) = self.panel_mut(panel) else { return };
+            let at = if panel == c.panel { c.index.min(p.tabs.len()) } else { (p.active + 1).min(p.tabs.len()) };
+            p.tabs.insert(at, tab);
+            p.active = at;
+            self.active_panel = panel;
+            self.side_focus = false;
+            return;
         }
     }
 
@@ -2136,9 +2223,11 @@ impl App {
             return;
         }
         let before = keep[..p.active.min(keep.len())].iter().filter(|k| **k).count();
+        let closed: Vec<ClosedTab> = p.tabs.iter().enumerate().filter(|(i, _)| !keep[*i]).map(|(i, t)| ClosedTab::of(panel, i, t)).collect();
         let mut it = keep.iter();
         p.tabs.retain(|_| *it.next().unwrap());
         p.active = before.min(p.tabs.len() - 1);
+        self.remember_closed(closed);
     }
 
     /// Locked tabs a panel holds.

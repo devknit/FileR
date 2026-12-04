@@ -157,6 +157,7 @@ pub enum Cmd {
     CloseLeftTabs,
     CloseRightTabs,
     CloseAllTabs,
+    ReopenClosedTab,
     SelectTab(u8),
     // GoTo
     GoTo,
@@ -282,6 +283,7 @@ pub static ALL: &[Info] = &[
     c!(Cmd::CloseLeftTabs, "close_left_tabs", Tabs, []),
     c!(Cmd::CloseRightTabs, "close_right_tabs", Tabs, []),
     c!(Cmd::CloseAllTabs, "close_all_tabs", Tabs, ["Ctrl+Shift+W"]),
+    c!(Cmd::ReopenClosedTab, "reopen_closed_tab", Tabs, ["Ctrl+Shift+T"]),
     c!(Cmd::SelectTab(1), "select_tab_1", Tabs, ["Ctrl+1"]),
     c!(Cmd::SelectTab(2), "select_tab_2", Tabs, ["Ctrl+2"]),
     c!(Cmd::SelectTab(3), "select_tab_3", Tabs, ["Ctrl+3"]),

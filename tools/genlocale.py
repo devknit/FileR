@@ -495,6 +495,7 @@ C = {
     "close_left_tabs": ("Close Left Tabs", "左のタブを閉じる", "Close tabs to the left of the current one.", "現在のタブより左のタブを閉じます。"),
     "close_right_tabs": ("Close Right Tabs", "右のタブを閉じる", "Close tabs to the right of the current one.", "現在のタブより右のタブを閉じます。"),
     "close_all_tabs": ("Close All Tabs", "すべてのタブを閉じる", "Close every tab in the panel.", "パネル内のすべてのタブを閉じます。"),
+    "reopen_closed_tab": ("Reopen Closed Tab", "閉じたタブを開き直す", "Open the tab closed last again, in its place.", "最後に閉じたタブを、元の場所に開き直します。"),
     "goto": ("GoTo", "移動", "Open or expand a folder by name or path.", "名前やパスでフォルダーを開きます。"),
     "commands": ("Commands", "コマンド", "Search and run commands.", "コマンドを検索して実行します。"),
     "new_window": ("New Window", "新しいウィンドウ", "Open a new window at the New Window Show location.", "「新しいウィンドウの場所」の設定に従って新しいウィンドウを開きます。"),

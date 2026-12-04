@@ -800,6 +800,72 @@ fn locked_tabs_stay_open_and_open_folders_in_new_tabs() {
 }
 
 #[test]
+fn closed_tabs_open_again_in_their_place_last_closed_first() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_reopen_{}", std::process::id()));
+    let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+    for d in [&a, &b, &c] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let ctx = h.ctx.clone();
+    let id = h.app.panels[0].id;
+    let p = h.app.panel_mut(id).unwrap();
+    p.tabs = [&dir, &a, &b, &c].iter().map(|d| crate::tab::Tab::new(&ctx, (*d).clone(), crate::settings::ViewMode::Details)).collect();
+    p.tabs[1].back = vec![dir.clone()];
+    p.active = 1;
+    h.step(Vec::new());
+    h.app.closed_tabs.clear();
+    // The tab closed last opens first, at its place, with its history.
+    h.app.exec(Cmd::CloseTab);
+    h.app.panel_mut(id).unwrap().active = 2;
+    h.app.exec(Cmd::CloseTab);
+    assert_eq!(tab_paths(&h, id), vec![dir.clone(), b.clone()]);
+    h.key(egui::Key::T, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(tab_paths(&h, id), vec![dir.clone(), b.clone(), c.clone()]);
+    assert_eq!(h.app.panel(id).unwrap().active, 2);
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, id), vec![dir.clone(), a.clone(), b.clone(), c.clone()]);
+    let p = h.app.panel(id).unwrap();
+    assert_eq!(p.active, 1);
+    assert_eq!(p.tabs[1].back, vec![dir.clone()], "the history comes back");
+    // Nothing left to open: nothing happens.
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, id).len(), 4);
+    // Tabs closed together open again one by one; a folder gone is passed.
+    h.app.exec(Cmd::CloseOtherTabs);
+    assert_eq!(tab_paths(&h, id), vec![a.clone()]);
+    std::fs::remove_dir(&c).unwrap();
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, id), vec![a.clone(), b.clone()]);
+    // The tabs of a panel closed open in the panel left.
+    h.app.exec(Cmd::SplitRight);
+    h.step(Vec::new());
+    let right = h.app.active_panel;
+    assert_ne!(right, id);
+    h.app.panel_mut(right).unwrap().tab_mut().navigate(dir.clone());
+    h.step(Vec::new());
+    h.app.exec(Cmd::ClosePanel);
+    assert_eq!(h.app.panels.len(), 1);
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(h.app.active_panel, id);
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    h.move_to(Pos2::new(r.center().x, r.top() + 20.0));
+    for pressed in [true, false] {
+        h.step(vec![Event::PointerButton { pos: h.pointer, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    h.step(Vec::new());
+    assert!(matches!(h.app.popup, Some(crate::app::Popup::StripMenu { panel, .. }) if panel == id));
+}
+
+#[test]
 fn double_clicking_a_tab_toggles_its_lock() {
     let mut h = Harness::new();
     let id = h.app.panels[0].id;
