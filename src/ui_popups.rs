@@ -2822,6 +2822,94 @@ impl App {
         }
     }
 
+    /// Asks what to do with an item whose name is already in the folder it
+    /// is copied or moved to: overwrite (merge a folder), keep both, skip,
+    /// or cancel the whole operation.
+    pub fn draw_clash(&mut self, ctx: &Context) {
+        let Some((job, c)) = self.jobs.iter().enumerate().find_map(|(i, j)| j.clash().map(|c| (i, c))) else { return };
+        let p = self.pal;
+        let name = fsutil::display_name(&c.target);
+        let dir = c.target.parent().map(fsutil::display_name).unwrap_or_default();
+        let msg = if c.src_dir && c.target_dir {
+            trf("clash.folder", &[("name", &name), ("dir", &dir)])
+        } else if c.can_overwrite() {
+            trf("clash.file", &[("name", &name), ("dir", &dir)])
+        } else {
+            trf("clash.other_kind", &[("name", &name), ("dir", &dir)])
+        };
+        let describe = |path: &Path| -> Option<String> {
+            let md = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
+            let time = md.modified().map(fsutil::format_time).unwrap_or_default();
+            Some(format!("{}  {}", fsutil::format_size(md.len()), time))
+        };
+        let details = [("clash.source", describe(&c.src)), ("clash.existing", describe(&c.target))];
+        let overwrite_label = tr(if c.src_dir && c.target_dir { "clash.merge" } else { "clash.overwrite" });
+        let mut result: Option<Option<crate::ops::Choice>> = None;
+        let mut all = self.clash_all;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("clash"))
+            .order(egui::Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, p.border))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
+                    .shadow(ctx.style().visuals.popup_shadow)
+                    .inner_margin(16.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width((screen.width() - 80.0).min(480.0));
+                        ui.label(egui::RichText::new(tr("clash.title")).color(p.text).size(self.font_px() * 1.15));
+                        ui.add_space(6.0);
+                        ui.label(&msg);
+                        for (key, d) in &details {
+                            if let Some(d) = d {
+                                ui.colored_label(p.text_dim, format!("{}: {d}", tr(key)));
+                            }
+                        }
+                        if c.more {
+                            ui.add_space(6.0);
+                            let label = ui.painter().layout_no_wrap(tr("clash.all"), FontId::proportional(self.font_px()), p.text);
+                            let (r, resp) = ui.allocate_exact_size(Vec2::new(label.size().x + 26.0, label.size().y.max(18.0) + 4.0), Sense::click());
+                            widgets::paint_check(ui, &p, Rect::from_center_size(Pos2::new(r.left() + 8.0, r.center().y), Vec2::splat(14.0)), all);
+                            ui.painter().galley(Pos2::new(r.left() + 24.0, r.center().y - label.size().y / 2.0), label, p.text);
+                            if resp.clicked() {
+                                all = !all;
+                            }
+                        }
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            let size = Vec2::new(90.0, 28.0);
+                            let overwrite = egui::Button::new(egui::RichText::new(&overwrite_label).color(Color32::WHITE)).fill(p.accent).min_size(size);
+                            if ui.add_enabled(c.can_overwrite(), overwrite).clicked() {
+                                result = Some(Some(crate::ops::Choice::Overwrite));
+                            }
+                            if ui.add(egui::Button::new(tr("clash.keep_both")).min_size(size)).clicked() {
+                                result = Some(Some(crate::ops::Choice::KeepBoth));
+                            }
+                            if ui.add(egui::Button::new(tr("clash.skip")).min_size(size)).clicked() {
+                                result = Some(Some(crate::ops::Choice::Skip));
+                            }
+                            if ui.add(egui::Button::new(tr("common.cancel")).min_size(size)).clicked() {
+                                result = Some(None);
+                            }
+                        });
+                    });
+            });
+        self.clash_all = all;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(None);
+        }
+        match result {
+            Some(Some(choice)) => self.jobs[job].answer(choice, all && c.more),
+            Some(None) => self.jobs[job].cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+            None => return,
+        }
+        // The next question starts unticked.
+        self.clash_all = false;
+        ctx.request_repaint();
+    }
+
     /// Edits a bookmark: the name shown (empty: the folder's or file's
     /// own), its path and the command-line arguments a file is opened with.
     fn bookmark_edit_dialog(&mut self, ctx: &Context, at: crate::bookmarks::BmPath, mut edit: crate::app::BmEdit) -> Option<Popup> {

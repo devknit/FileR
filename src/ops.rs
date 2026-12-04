@@ -1,6 +1,7 @@
 //! Background file operations (copy / move / recycle / delete) with progress
-//! reporting and cancellation. Name conflicts never overwrite: the target is
-//! renamed to `name (2)`, `name (3)`, ...
+//! reporting and cancellation. A name already in another folder is asked
+//! about (`Clash`): overwritten (folders merged), kept as `name (2)`, or
+//! skipped. Copies into the source's own folder are always `name (2)`, ...
 
 use crate::fsutil;
 use crate::i18n::tr;
@@ -36,6 +37,39 @@ pub struct Progress {
     /// its bytes: shown on the item in the listing, which takes no other
     /// operation meanwhile.
     pub busy: Vec<Busy>,
+    /// A name already in the target folder: the job waits for `answer`.
+    pub clash: Option<Clash>,
+    pub answer: Option<(Choice, bool)>,
+    /// The items chosen (and the job's sources) left out.
+    pub skipped: usize,
+}
+
+/// What to do with an item whose name is already in the target folder.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Choice {
+    /// Replace the file; merge a folder into the one there.
+    Overwrite,
+    /// Copy it as `name (2)`.
+    KeepBoth,
+    Skip,
+}
+
+/// An item whose name is already in the target folder.
+#[derive(Clone, Debug)]
+pub struct Clash {
+    pub src: PathBuf,
+    pub target: PathBuf,
+    pub src_dir: bool,
+    pub target_dir: bool,
+    /// More clashes may follow (offer to answer them all at once).
+    pub more: bool,
+}
+
+impl Clash {
+    /// A file and a folder: neither replaces the other.
+    pub fn can_overwrite(&self) -> bool {
+        self.src_dir == self.target_dir
+    }
 }
 
 /// What a busy item is to its job.
@@ -177,6 +211,20 @@ impl Job {
         !items.is_empty()
     }
 
+    /// The name the job is waiting on, if any.
+    pub fn clash(&self) -> Option<Clash> {
+        self.progress.lock().unwrap().clash.clone()
+    }
+
+    /// Answers the clash the job waits on; `all` answers the ones that
+    /// follow too.
+    pub fn answer(&self, choice: Choice, all: bool) {
+        let mut p = self.progress.lock().unwrap();
+        if p.clash.take().is_some() {
+            p.answer = Some((choice, all));
+        }
+    }
+
     pub fn fraction(&self) -> f32 {
         let p = self.progress.lock().unwrap();
         if p.total_bytes > 0 {
@@ -204,6 +252,8 @@ pub fn start(
         ctx,
         last_repaint: Instant::now(),
         current: Vec::new(),
+        policy: None,
+        kept: Vec::new(),
     };
     std::thread::spawn(move || {
         match kind {
@@ -234,6 +284,10 @@ struct Worker {
     last_repaint: Instant,
     /// Indices in `Progress::busy` of the item being worked on.
     current: Vec<usize>,
+    /// The answer given for every clash.
+    policy: Option<Choice>,
+    /// Sources inside a moved folder that were skipped: they stay.
+    kept: Vec<PathBuf>,
 }
 
 impl Worker {
@@ -331,6 +385,54 @@ impl Worker {
         self.tick();
     }
 
+    /// What to do with `src`, whose name `target` already has. None: the
+    /// job was cancelled while asking.
+    fn resolve(&mut self, src: &Path, target: &Path, more: bool) -> Option<Choice> {
+        let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
+        let clash = Clash { src: src.to_path_buf(), target: target.to_path_buf(), src_dir: is_dir(src), target_dir: is_dir(target), more };
+        let choice = match self.policy {
+            Some(c) => c,
+            None => {
+                {
+                    let mut p = self.progress.lock().unwrap();
+                    p.answer = None;
+                    p.clash = Some(clash.clone());
+                }
+                self.ctx.request_repaint();
+                loop {
+                    if self.cancelled() {
+                        self.progress.lock().unwrap().clash = None;
+                        return None;
+                    }
+                    let answer = self.progress.lock().unwrap().answer.take();
+                    if let Some((c, all)) = answer {
+                        if all {
+                            self.policy = Some(c);
+                        }
+                        self.ctx.request_repaint();
+                        break c;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+        };
+        // Overwriting for all: a file and a folder are kept both instead.
+        Some(if choice == Choice::Overwrite && !clash.can_overwrite() { Choice::KeepBoth } else { choice })
+    }
+
+    /// Counts a skipped item inside a folder as done.
+    fn skip_inside(&mut self, src: &Path) {
+        let bytes: u64 = walkdir::WalkDir::new(src)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.file_type().is_file())
+            .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
+            .sum();
+        self.add_bytes(bytes);
+        self.kept.push(src.to_path_buf());
+    }
+
     /// Counts what is to be copied; returns the bytes of each source.
     fn scan(&mut self, sources: &[PathBuf]) -> Vec<u64> {
         let (mut items, mut bytes) = (0u64, 0u64);
@@ -356,13 +458,14 @@ impl Worker {
     }
 
     fn transfer(&mut self, sources: &[PathBuf], dest: &Path, mv: bool) {
-        let mut pending: Vec<(PathBuf, PathBuf)> = Vec::new();
-        for src in sources {
+        let mut pending: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+        for (n, src) in sources.iter().enumerate() {
             if self.cancelled() {
                 return;
             }
             let Some(name) = src.file_name() else { continue };
-            if mv && src.parent() == Some(dest) {
+            let same = src.parent() == Some(dest);
+            if mv && same {
                 continue;
             }
             if dest.starts_with(src) {
@@ -372,25 +475,43 @@ impl Worker {
             let is_dir = fs::symlink_metadata(src)
                 .map(|m| fsutil::is_dir_md(&m))
                 .unwrap_or(false);
-            let target = fsutil::unique_target(dest, &name.to_string_lossy(), is_dir);
-            if mv && fs::rename(src, &target).is_ok() {
+            let first = dest.join(name);
+            let mut replace = false;
+            let target = if same || fs::symlink_metadata(&first).is_err() {
+                fsutil::unique_target(dest, &name.to_string_lossy(), is_dir)
+            } else {
+                match self.resolve(src, &first, is_dir || n + 1 < sources.len()) {
+                    None => return,
+                    Some(Choice::Skip) => {
+                        self.progress.lock().unwrap().skipped += 1;
+                        continue;
+                    }
+                    Some(Choice::KeepBoth) => fsutil::unique_target(dest, &name.to_string_lossy(), is_dir),
+                    Some(Choice::Overwrite) => {
+                        replace = true;
+                        first
+                    }
+                }
+            };
+            // A folder merged into one there is moved item by item.
+            if mv && !(replace && is_dir) && fs::rename(src, &target).is_ok() {
                 self.add_item();
                 continue;
             }
-            pending.push((src.clone(), target));
+            pending.push((src.clone(), target, replace));
         }
 
-        let srcs: Vec<PathBuf> = pending.iter().map(|(s, _)| s.clone()).collect();
+        let srcs: Vec<PathBuf> = pending.iter().map(|(s, _, _)| s.clone()).collect();
         let sizes = self.scan(&srcs);
         // Every item waits with an empty bar until its turn.
         let from = if mv { Role::MoveFrom } else { Role::CopyFrom };
         let ids: Vec<Vec<usize>> = pending
             .iter()
             .zip(sizes.iter().chain(std::iter::repeat(&0)))
-            .map(|((s, t), &n)| self.mark_busy(&[(s, from), (t, Role::Target)], n))
+            .map(|((s, t, _), &n)| self.mark_busy(&[(s, from), (t, Role::Target)], n))
             .collect();
 
-        for ((src, target), ids) in pending.into_iter().zip(ids) {
+        for ((src, target, replace), ids) in pending.into_iter().zip(ids) {
             if self.cancelled() {
                 return;
             }
@@ -401,11 +522,14 @@ impl Worker {
                 continue;
             }
             self.current = ids.clone();
-            let ok = self.copy_tree(&src, &target);
+            self.kept.clear();
+            let ok = self.copy_tree(&src, &target, replace);
             // Called off while copying: what was copied goes; the source
-            // stays.
+            // stays. What was there before (overwritten or merged into)
+            // stays too.
             if self.item_cancelled(None) {
                 let _ = match fs::symlink_metadata(&target) {
+                    _ if replace => Ok(()),
                     Ok(m) if m.is_dir() => fs::remove_dir_all(&target),
                     Ok(_) => fs::remove_file(&target),
                     Err(e) => Err(e),
@@ -420,6 +544,7 @@ impl Worker {
             // A move is done once the source is gone.
             if mv && ok && !self.cancelled() {
                 let r = match fs::symlink_metadata(&src) {
+                    Ok(m) if m.is_dir() && !self.kept.is_empty() => remove_except(&src, &self.kept),
                     Ok(m) if m.is_dir() => fs::remove_dir_all(&src),
                     _ => fs::remove_file(&src),
                 };
@@ -432,7 +557,9 @@ impl Worker {
         }
     }
 
-    fn copy_tree(&mut self, src: &Path, dst: &Path) -> bool {
+    /// Copies `src` to `dst`. With `replace`, `dst` may be there already: a
+    /// file is replaced, a folder merged into (its clashes asked about).
+    fn copy_tree(&mut self, src: &Path, dst: &Path, replace: bool) -> bool {
         if self.cancelled() || self.item_cancelled(None) {
             return false;
         }
@@ -449,9 +576,12 @@ impl Worker {
             return false;
         }
         if md.is_dir() {
-            if let Err(e) = fs::create_dir(dst) {
-                self.error(dst, e);
-                return false;
+            let merge = replace && fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
+            if !merge {
+                if let Err(e) = fs::create_dir(dst) {
+                    self.error(dst, e);
+                    return false;
+                }
             }
             self.add_item();
             let rd = match fs::read_dir(src) {
@@ -463,11 +593,43 @@ impl Worker {
             };
             let mut ok = true;
             for e in rd.flatten() {
-                if !self.copy_tree(&e.path(), &dst.join(e.file_name())) {
+                let child = e.path();
+                let mut target = dst.join(e.file_name());
+                let mut child_replace = false;
+                if merge && fs::symlink_metadata(&target).is_ok() {
+                    match self.resolve(&child, &target, true) {
+                        None => return false,
+                        Some(Choice::Skip) => {
+                            self.skip_inside(&child);
+                            continue;
+                        }
+                        Some(Choice::KeepBoth) => {
+                            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                            target = fsutil::unique_target(dst, &e.file_name().to_string_lossy(), is_dir);
+                        }
+                        Some(Choice::Overwrite) => child_replace = true,
+                    }
+                }
+                if !self.copy_tree(&child, &target, child_replace) {
                     ok = false;
                 }
             }
             ok
+        } else if replace && fs::symlink_metadata(dst).is_ok() {
+            // Written aside, then put in the old file's place: a copy
+            // called off or failing leaves the old file as it was.
+            let mut name = dst.file_name().unwrap_or_default().to_os_string();
+            name.push(".filer-tmp");
+            let tmp = fsutil::unique_target(dst.parent().unwrap_or(Path::new("")), &name.to_string_lossy(), false);
+            if !self.copy_file(src, &tmp, &md) {
+                return false;
+            }
+            if let Err(e) = fs::rename(&tmp, dst) {
+                let _ = fs::remove_file(&tmp);
+                self.error(dst, e);
+                return false;
+            }
+            true
         } else {
             self.copy_file(src, dst, &md)
         }
@@ -591,6 +753,27 @@ impl Worker {
     }
 }
 
+/// Removes the folder `dir` but for `keep` (and the folders holding them).
+fn remove_except(dir: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
+    for e in fs::read_dir(dir)?.flatten() {
+        let path = e.path();
+        if keep.contains(&path) {
+            continue;
+        }
+        if keep.iter().any(|k| k.starts_with(&path)) {
+            remove_except(&path, keep)?;
+        } else if e.file_type()?.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    match fs::remove_dir(dir) {
+        Err(_) if fs::read_dir(dir).is_ok_and(|mut d| d.next().is_some()) => Ok(()),
+        r => r,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -603,6 +786,131 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         panic!("job did not finish");
+    }
+
+    /// Waits for the job to ask about a clash.
+    fn next_clash(job: &Job) -> Clash {
+        for _ in 0..500 {
+            if let Some(c) = job.clash() {
+                return c;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the job did not ask");
+    }
+
+    /// Waits for the job to ask about a clash and answers it; returns it.
+    fn answer(job: &Job, choice: Choice, all: bool) -> Clash {
+        let c = next_clash(job);
+        job.answer(choice, all);
+        c
+    }
+
+    fn base(name: &str) -> PathBuf {
+        let base = std::env::temp_dir().join(format!("filer_ops_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("src")).unwrap();
+        fs::create_dir_all(base.join("dst")).unwrap();
+        base
+    }
+
+    #[test]
+    fn a_name_in_another_folder_is_asked_about() {
+        let base = base("clash");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::write(src.join("a.txt"), "new").unwrap();
+        fs::write(dst.join("a.txt"), "old").unwrap();
+        let ctx = egui::Context::default();
+
+        let job = start(OpKind::Copy, vec![src.join("a.txt")], Some(dst.clone()), ctx.clone());
+        let c = answer(&job, Choice::Skip, false);
+        assert_eq!(c.target, dst.join("a.txt"));
+        assert!(!c.more && c.can_overwrite());
+        wait(&job);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        assert_eq!(job.progress.lock().unwrap().skipped, 1);
+
+        let job = start(OpKind::Copy, vec![src.join("a.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "nothing is left aside");
+
+        // A copy into its own folder is not asked about.
+        let job = start(OpKind::Copy, vec![src.join("a.txt")], Some(src.clone()), ctx.clone());
+        wait(&job);
+        assert!(src.join("a (2).txt").exists());
+
+        // Moving over a file replaces it.
+        fs::write(dst.join("a.txt"), "old").unwrap();
+        let job = start(OpKind::Move, vec![src.join("a.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        wait(&job);
+        assert!(!src.join("a.txt").exists());
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+
+        // Cancelling while asked leaves everything as it was.
+        fs::write(src.join("a.txt"), "new").unwrap();
+        fs::write(dst.join("a.txt"), "old").unwrap();
+        let job = start(OpKind::Move, vec![src.join("a.txt")], Some(dst.clone()), ctx);
+        next_clash(&job);
+        job.cancel.store(true, Ordering::Relaxed);
+        wait(&job);
+        assert!(job.clash().is_none());
+        assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn overwriting_a_folder_merges_it() {
+        let base = base("merge");
+        let (src, dst) = (base.join("src").join("f"), base.join("dst"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(dst.join("f").join("sub")).unwrap();
+        fs::write(src.join("same.txt"), "new").unwrap();
+        fs::write(src.join("only_new.txt"), "n").unwrap();
+        fs::write(src.join("sub").join("skip.txt"), "new").unwrap();
+        fs::write(dst.join("f").join("same.txt"), "old").unwrap();
+        fs::write(dst.join("f").join("only_old.txt"), "o").unwrap();
+        fs::write(dst.join("f").join("sub").join("skip.txt"), "old").unwrap();
+        let ctx = egui::Context::default();
+
+        // Moved: the folder, then the clashes inside, one by one.
+        let job = start(OpKind::Move, vec![src.clone()], Some(dst.clone()), ctx.clone());
+        let first = answer(&job, Choice::Overwrite, false);
+        assert!(first.src_dir && first.target_dir && first.more);
+        let mut asked = Vec::new();
+        while job.progress.lock().unwrap().finished == false {
+            if let Some(c) = job.clash() {
+                job.answer(if c.src.ends_with("skip.txt") { Choice::Skip } else { Choice::Overwrite }, false);
+                asked.push(c.src.file_name().unwrap().to_string_lossy().into_owned());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        asked.sort();
+        assert_eq!(asked, ["same.txt", "skip.txt", "sub"]);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        let f = dst.join("f");
+        assert_eq!(fs::read_to_string(f.join("same.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(f.join("only_new.txt")).unwrap(), "n");
+        assert_eq!(fs::read_to_string(f.join("only_old.txt")).unwrap(), "o");
+        assert_eq!(fs::read_to_string(f.join("sub").join("skip.txt")).unwrap(), "old");
+        // The skipped file stays where it was; the rest has moved.
+        assert_eq!(fs::read_to_string(src.join("sub").join("skip.txt")).unwrap(), "new");
+        assert!(!src.join("same.txt").exists() && !src.join("only_new.txt").exists());
+
+        // Keeping both for all: no more questions.
+        fs::write(src.join("only_new.txt"), "n2").unwrap();
+        let job = start(OpKind::Copy, vec![src.clone()], Some(dst.clone()), ctx);
+        answer(&job, Choice::Overwrite, false);
+        answer(&job, Choice::KeepBoth, true);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(fs::read_to_string(f.join("only_new (2).txt")).unwrap(), "n2");
+        assert_eq!(fs::read_to_string(f.join("sub (2)").join("skip.txt")).unwrap(), "new");
+        fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]
@@ -626,8 +934,9 @@ mod tests {
         );
         assert_eq!(fs::metadata(dst.join("src").join("a.bin")).unwrap().len(), 3 * 1024 * 1024);
 
-        // Copying again must not overwrite: it creates "src (2)".
+        // Copying again asks; keeping both creates "src (2)".
         let job = start(OpKind::Copy, vec![src.clone()], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::KeepBoth, false);
         wait(&job);
         assert!(dst.join("src (2)").join("a.bin").exists());
 
