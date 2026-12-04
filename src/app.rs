@@ -1680,8 +1680,8 @@ impl App {
 
     fn filter_keys(&mut self, ctx: &Context) {
         let take = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
+        // Esc leaves the filter with its text: Esc in the listing clears it.
         if take(Modifiers::NONE, Key::Escape) {
-            self.tab_mut().set_filter(String::new());
             self.filter_focus = false;
             return;
         }

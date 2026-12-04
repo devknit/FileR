@@ -465,6 +465,8 @@ impl App {
         }
         if resp.gained_focus() {
             self.filter_focus = true;
+        } else if !self.filter_focus && id == self.active_panel && resp.has_focus() {
+            resp.surrender_focus();
         }
         if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
             self.filter_focus = false;

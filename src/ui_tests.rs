@@ -1444,14 +1444,21 @@ fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
     // Letters typed in a row add up.
     h.step(vec![Event::Text("e".into())]);
     assert_eq!(name(&h).as_deref(), Some("berry.txt"));
-    // Ctrl+F gives the filter the keys; Esc gives them back.
+    // Ctrl+F gives the filter the keys; Esc gives them back, keeping its
+    // text; Esc in the listing clears it.
     h.key(egui::Key::F, Modifiers::CTRL);
     assert!(h.app.filter_focus);
-    h.step(vec![Event::Text("ch".into())]);
+    h.step(vec![Event::Text("r".into())]);
     h.step(Vec::new());
-    assert_eq!(h.app.tab().filter, "ch");
+    assert_eq!(h.app.tab().filter, "r");
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(!h.app.filter_focus);
+    assert_eq!(h.app.tab().filter, "r");
+    h.step(vec![Event::Text("c".into())]);
+    h.step(Vec::new());
+    assert_eq!(h.app.tab().filter, "r", "letters go to the listing again");
+    assert!(!h.app.filter_focus);
+    h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(h.app.tab().filter.is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
