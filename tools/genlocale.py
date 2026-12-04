@@ -418,7 +418,7 @@ t("toast.menu_waiting", "Waiting for a shell extension to build the menu...", "�
 
 C = {
     "toggle_subfolders": ("Toggle Subfolders", "サブフォルダーを含める", "Include files and folders from subfolders in the current listing.", "サブフォルダー内のファイルとフォルダーも一覧に含めます。"),
-    "toggle_inspector": ("Toggle Inspector", "インスペクターの切り替え", "Toggle inspector in the currently active panel.", "アクティブなパネルのインスペクターを開閉します。"),
+    "toggle_inspector": ("Toggle Inspector", "インスペクターの切り替え", "Show the inspector to the right in the currently active panel, or close it when it is there.", "アクティブなパネルの右にインスペクターを表示します。右に表示中なら閉じます。"),
     "split_right": ("Split Right", "右に分割", "Split current panel to the right.", "現在のパネルを右に分割します。"),
     "split_bottom": ("Split Bottom", "下に分割", "Split current panel to the bottom.", "現在のパネルを下に分割します。"),
     "new_tab": ("Open New Tab", "新しいタブを開く", "Open a new tab based on the New Tab Show setting.", "「新しいタブの場所」の設定に従って新しいタブを開きます。"),
@@ -474,7 +474,7 @@ C = {
     "toggle_files": ("Toggle Files", "ファイルの表示切替", "Show or hide files in the current listing.", "現在の一覧でファイルを表示／非表示にします。"),
     "cycle_folders_order": ("Cycle Folders Sort Order", "フォルダーの並び順を切り替え", "Cycle how folders and files are sorted: folders first, files first or mixed together.", "フォルダーとファイルの並べ方を、フォルダーが先・ファイルが先・混在の順に切り替えます。"),
     "sort_reverse": ("Reverse Sort Order", "並び順を反転", "Switch between ascending and descending order.", "昇順と降順を切り替えます。"),
-    "toggle_inspector_layout": ("Toggle Inspector Layout", "インスペクターの配置切り替え", "Toggle inspector layout between horizontal and vertical.", "インスペクターの配置を右/下で切り替えます。"),
+    "toggle_inspector_layout": ("Toggle Inspector Below", "インスペクターを下に表示", "Show the inspector below the listing in the currently active panel, or close it when it is there.", "アクティブなパネルの下にインスペクターを表示します。下に表示中なら閉じます。"),
     "next_panel": ("Select Next Panel", "次のパネル", "Select the next panel.", "次のパネルを選択します。"),
     "prev_panel": ("Select Previous Panel", "前のパネル", "Select the previous panel.", "前のパネルを選択します。"),
     "panel_left": ("Select Left Panel", "左のパネル", "Select the panel to the left.", "左のパネルを選択します。"),

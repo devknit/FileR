@@ -49,6 +49,14 @@ pub struct MarkdownLook<'a> {
     pub serif: bool,
 }
 
+/// The widths of a table's columns and the heights of its rows (the header
+/// first), for the font size `font_px`.
+struct TableLayout {
+    font_px: f32,
+    widths: Vec<f32>,
+    heights: Vec<f32>,
+}
+
 /// A decoded image: unmultiplied RGBA, and which channels its file has.
 struct Decoded {
     size: [usize; 2],
@@ -84,8 +92,9 @@ pub struct Inspector {
     markdown_cache: egui_commonmark::CommonMarkCache,
     /// A CSV or TSV file shown as its text instead of the table.
     pub table_source: bool,
-    /// The widths of the table's columns, and the font size they are for.
-    table_widths: Option<(f32, Vec<f32>)>,
+    /// The sizes of the table's columns and rows, and the font size they are
+    /// for.
+    table_layout: Option<TableLayout>,
     /// The heading to scroll to (its anchor) once this file is shown.
     goto: Option<(PathBuf, String)>,
 }
@@ -112,7 +121,7 @@ impl Inspector {
             markdown_source: false,
             markdown_cache: egui_commonmark::CommonMarkCache::default(),
             table_source: false,
-            table_widths: None,
+            table_layout: None,
             goto: None,
         }
     }
@@ -151,22 +160,34 @@ impl Inspector {
     pub fn toggle_channel(&mut self, c: usize) {
         let Some((available, shown)) = self.channels() else { return };
         let src = self.source.as_ref().unwrap();
-        let mut next = self.channels;
+        let fallback = chosen_channels(self.channels, src.color, src.alpha).iter().all(|&on| !on);
+        let mut next = if fallback { shown } else { self.channels };
         next[c] = !shown[c];
-        if available[c] && shown_channels(next, src.color, src.alpha).iter().any(|&on| on) {
+        if available[c] && chosen_channels(next, src.color, src.alpha).iter().any(|&on| on) {
             self.channels = next;
         }
     }
 
-    fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
+    /// Lets go of the file shown, keeping how it is shown (channels, filter,
+    /// outline...) for the next time the inspector opens.
+    pub fn clear(&mut self) {
+        self.unload();
+        self.path = None;
+        self.content = Content::Empty;
+    }
+
+    fn unload(&mut self) {
         self.image = None;
         self.image_rx = None;
         self.source = None;
         self.uploaded = None;
-        self.channels = [true; 4];
         self.filter.clear();
-        self.table_widths = None;
+        self.table_layout = None;
         self.fit = true;
+    }
+
+    fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
+        self.unload();
         self.content = match e {
             None => Content::Empty,
             Some(e) if e.is_dir => match fsutil::read_dir(&e.path) {
@@ -410,20 +431,35 @@ impl Inspector {
             }
             Content::Text { encoding, truncated, table: Some(table), .. } if as_table => {
                 let font = FontId::proportional(font_px);
-                if self.table_widths.as_ref().is_none_or(|(px, _)| *px != font_px) {
+                if self.table_layout.as_ref().is_none_or(|l| l.font_px != font_px) {
+                    let painter = bui.painter();
                     let mut widths = vec![0.0_f32; table.cols];
                     for row in &table.rows {
                         for (w, f) in widths.iter_mut().zip(row) {
                             if f.is_empty() {
                                 continue;
                             }
-                            let tw = bui.painter().layout_no_wrap(crate::csv::one_line(f), font.clone(), p.text).size().x;
+                            let tw = painter.layout_no_wrap(crate::csv::cell_text(f), font.clone(), p.text).size().x;
                             *w = w.max(tw);
                         }
                     }
-                    self.table_widths = Some((font_px, widths.into_iter().map(|w| (w + 16.0).clamp(40.0, 320.0)).collect()));
+                    let widths: Vec<f32> = widths.into_iter().map(|w| (w + 16.0).clamp(40.0, 320.0)).collect();
+                    let heights = table
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            let text_h = row
+                                .iter()
+                                .zip(&widths)
+                                .filter(|(f, _)| !f.is_empty())
+                                .map(|(f, w)| painter.layout(crate::csv::cell_text(f), font.clone(), p.text, w - 16.0).size().y)
+                                .fold(font_px, f32::max);
+                            text_h.ceil() + 8.0
+                        })
+                        .collect();
+                    self.table_layout = Some(TableLayout { font_px, widths, heights });
                 }
-                let widths = &self.table_widths.as_ref().unwrap().1;
+                let TableLayout { widths, heights, .. } = self.table_layout.as_ref().unwrap();
                 let q = self.filter.to_lowercase();
                 let data = table.rows.get(1..).unwrap_or_default();
                 let shown: Vec<(usize, &Vec<String>)> = data
@@ -431,39 +467,54 @@ impl Inspector {
                     .enumerate()
                     .filter(|(_, r)| q.is_empty() || r.iter().any(|f| f.to_lowercase().contains(&q)))
                     .collect();
+                let mut tops = Vec::with_capacity(shown.len() + 1);
+                tops.push(0.0_f32);
+                for (n, _) in &shown {
+                    tops.push(tops[tops.len() - 1] + heights[n + 1]);
+                }
                 let gutter = if self.line_numbers {
                     let digits = data.len().max(1).to_string().len() as f32;
                     digits * font_px * 0.62 + 16.0
                 } else {
                     0.0
                 };
-                let row_h = font_px + 8.0;
                 let total_w = gutter + widths.iter().sum::<f32>();
-                let head = Rect::from_min_size(body.min, Vec2::new(body.width(), row_h));
+                let head_h = heights.first().copied().unwrap_or(font_px + 8.0).min(body.height() / 2.0);
+                let head = Rect::from_min_size(body.min, Vec2::new(body.width(), head_h));
                 let rows_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
                 let mut rui = bui.new_child(egui::UiBuilder::new().max_rect(rows_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                 rui.set_clip_rect(rows_rect);
                 let ln = self.line_numbers;
                 let paint_row = |ui: &Ui, r: Rect, n: Option<usize>, row: &[String]| {
                     if let Some(n) = n.filter(|_| ln) {
-                        ui.painter().text(Pos2::new(r.left() + gutter - 8.0, r.center().y), Align2::RIGHT_CENTER, n.to_string(), font.clone(), p.text_dim);
+                        ui.painter().text(Pos2::new(r.left() + gutter - 8.0, r.top() + 4.0), Align2::RIGHT_TOP, n.to_string(), font.clone(), p.text_dim);
                     }
                     let mut x = r.left() + gutter;
                     for (f, w) in row.iter().zip(widths) {
                         let cell = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, r.height()));
+                        x += w;
+                        if !ui.is_rect_visible(cell) {
+                            continue;
+                        }
                         ui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
                         if !f.is_empty() {
-                            let right = n.is_some() && crate::csv::is_number(f);
-                            widgets::paint_truncated(ui, cell.shrink2(Vec2::new(8.0, 0.0)), widgets::simple_job(&crate::csv::one_line(f), font.clone(), p.text), right);
+                            let galley = ui.painter().layout(crate::csv::cell_text(f), font.clone(), p.text, w - 16.0);
+                            let left = if n.is_some() && crate::csv::is_number(f) { cell.right() - 8.0 - galley.size().x } else { cell.left() + 8.0 };
+                            ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).galley(Pos2::new(left, cell.top() + 4.0), galley, p.text);
                         }
-                        x += w;
                     }
                 };
-                let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).show_rows(&mut rui, row_h, shown.len(), |ui, range| {
-                    for (n, row) in &shown[range] {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(total_w.max(ui.available_width()), row_h), Sense::hover());
+                let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).show_viewport(&mut rui, |ui, viewport| {
+                    ui.set_min_size(Vec2::new(total_w, tops[tops.len() - 1]));
+                    let origin = ui.min_rect().min;
+                    let first = tops.partition_point(|&t| t <= viewport.top()).saturating_sub(1);
+                    for (k, (n, row)) in shown.iter().enumerate().skip(first) {
+                        if tops[k] > viewport.bottom() {
+                            break;
+                        }
+                        let r = Rect::from_min_size(origin + Vec2::new(0.0, tops[k]), Vec2::new(total_w, tops[k + 1] - tops[k]));
                         if n % 2 == 1 {
-                            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(total_w, row_h)), 0.0, p.alt_row);
+                            ui.painter().rect_filled(r, 0.0, p.alt_row);
                         }
                         paint_row(ui, r, Some(n + 1), row);
                     }
@@ -472,7 +523,7 @@ impl Inspector {
                     let mut hui = bui.new_child(egui::UiBuilder::new().max_rect(head));
                     hui.set_clip_rect(head);
                     hui.painter().rect_filled(head, 0.0, p.chrome);
-                    let r = Rect::from_min_size(Pos2::new(head.left() - out.state.offset.x, head.top()), Vec2::new(total_w, row_h));
+                    let r = Rect::from_min_size(Pos2::new(head.left() - out.state.offset.x, head.top()), Vec2::new(total_w, heights[0]));
                     paint_row(&hui, r, None, header);
                 }
                 status.push(encoding.to_string());
@@ -644,7 +695,19 @@ fn dropdown_button(ui: &mut Ui, p: &Palette, round: bool, label: String, labels:
 /// The channels drawn for the chosen ones: a channel the image does not have
 /// is not drawn. A grayscale image has its gray in R, G and B together: shown
 /// unless none of them is chosen (its alpha alone).
+/// When none of the chosen is drawn (alpha alone for an image without it),
+/// every channel the image has is.
 fn shown_channels(chosen: [bool; 4], color: bool, alpha: bool) -> [bool; 4] {
+    let shown = chosen_channels(chosen, color, alpha);
+    if shown.iter().any(|&on| on) {
+        shown
+    } else {
+        [true, true, true, alpha]
+    }
+}
+
+/// The chosen channels that the image has.
+fn chosen_channels(chosen: [bool; 4], color: bool, alpha: bool) -> [bool; 4] {
     let gray = chosen[..3].iter().any(|&on| on);
     let rgb = |c: usize| if color { chosen[c] } else { gray };
     [rgb(0), rgb(1), rgb(2), chosen[3] && alpha]
@@ -712,5 +775,6 @@ mod tests {
         assert_eq!(shown_channels([true, false, false, true], false, true), [true; 4], "gray in R, G and B together");
         assert_eq!(shown_channels([false, false, false, true], false, true), [false, false, false, true], "the alpha of a gray image alone");
         assert_eq!(shown_channels([true, false, true, true], true, true), [true, false, true, true]);
+        assert_eq!(shown_channels([false, false, false, true], true, false), [true, true, true, false], "alpha alone, but no alpha: all it has");
     }
 }

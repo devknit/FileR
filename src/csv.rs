@@ -72,9 +72,9 @@ impl Table {
     }
 }
 
-/// The text of a field on one line: line breaks and tabs become spaces.
-pub fn one_line(field: &str) -> String {
-    field.replace(['\n', '\t'], " ")
+/// The text of a field as drawn: its line breaks kept, a tab as four spaces.
+pub fn cell_text(field: &str) -> String {
+    field.replace('\t', "    ")
 }
 
 /// A field drawn aligned to the right: a number.

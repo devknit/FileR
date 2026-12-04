@@ -1468,3 +1468,56 @@ fn a_new_item_whose_name_is_cancelled_stays() {
     assert!(made.is_file(), "the new file stays");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn space_shows_the_inspector_on_the_right_and_shift_space_below() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let below = |h: &Harness| h.app.active().inspector.as_ref().map(|i| i.below);
+    h.key(Key::Space, Modifiers::NONE);
+    assert_eq!(below(&h), Some(false), "Space: on the right");
+    h.key(Key::Space, Modifiers::SHIFT);
+    assert_eq!(below(&h), Some(true), "Shift+Space: moved below");
+    h.key(Key::Space, Modifiers::NONE);
+    assert_eq!(below(&h), Some(false), "Space while below: moved to the right");
+    h.key(Key::Space, Modifiers::NONE);
+    assert_eq!(below(&h), None, "Space while on the right: closed");
+    h.key(Key::Space, Modifiers::SHIFT);
+    assert_eq!(below(&h), Some(true), "Shift+Space: below");
+    h.key(Key::Space, Modifiers::SHIFT);
+    assert_eq!(below(&h), None, "Shift+Space while below: closed");
+}
+
+#[test]
+fn the_inspector_keeps_how_it_shows_images_when_closed() {
+    let mut h = Harness::new();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step(Vec::new());
+    let i = h.app.active_mut().inspector.as_mut().unwrap();
+    i.nearest = true;
+    i.outline = true;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step(Vec::new());
+    assert!(h.app.active().inspector.is_none());
+    h.app.exec(Cmd::ToggleInspectorLayout);
+    h.step(Vec::new());
+    let i = h.app.active().inspector.as_ref().unwrap();
+    assert!(i.nearest && i.outline, "the filter and the outline stay as they were");
+    assert!(i.below);
+}
+
+#[test]
+fn a_click_outside_the_filter_box_leaves_it_and_keeps_its_text() {
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "filter_leave", 3);
+    h.step(vec![Event::Text("f".into())]);
+    h.step(Vec::new());
+    assert!(h.app.filter_focus, "typing goes to the filter");
+    let r = h.app.panel_rect(id);
+    h.click(r.center());
+    assert!(!h.app.filter_focus, "a click on the listing leaves the filter");
+    assert_eq!(h.app.tab().filter, "f");
+    h.key(egui::Key::Space, Modifiers::NONE);
+    assert!(h.app.active().inspector.is_some(), "Space reaches the listing");
+    let _ = std::fs::remove_dir_all(&dir);
+}
