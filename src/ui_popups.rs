@@ -2744,6 +2744,46 @@ impl App {
 
     // ------------------------------------------------------------ dialogs
 
+    /// The keyboard focus among the buttons of the dialog `key` (`enabled`
+    /// each): it starts on `default`; Left/Right and Tab/Shift+Tab move it,
+    /// wrapping round, past disabled buttons. Returns it, and whether Enter
+    /// or Space pressed it.
+    fn dialog_focus(&mut self, ctx: &Context, key: egui::Id, enabled: &[bool], default: usize) -> (usize, bool) {
+        let pass = ctx.cumulative_pass_nr();
+        let mut at = match self.dialog_focus {
+            Some((k, at, last)) if k == key && last + 1 >= pass => at,
+            _ => default,
+        };
+        let n = enabled.len();
+        let step = |from: usize, back: bool| {
+            let mut i = from;
+            for _ in 0..n {
+                i = if back { (i + n - 1) % n } else { (i + 1) % n };
+                if enabled[i] {
+                    return i;
+                }
+            }
+            from
+        };
+        let (back, forward, press) = ctx.input_mut(|i| {
+            let back = i.consume_key(Modifiers::SHIFT, Key::Tab) | i.consume_key(Modifiers::NONE, Key::ArrowLeft);
+            let forward = i.consume_key(Modifiers::NONE, Key::Tab) | i.consume_key(Modifiers::NONE, Key::ArrowRight);
+            let press = i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::Space);
+            (back, forward, press)
+        });
+        if enabled.get(at) != Some(&true) {
+            at = step(at, false);
+        }
+        if back {
+            at = step(at, true);
+        }
+        if forward {
+            at = step(at, false);
+        }
+        self.dialog_focus = Some((key, at, pass));
+        (at, press && enabled.get(at) == Some(&true))
+    }
+
     pub fn draw_confirm(&mut self, ctx: &Context) {
         let Some(c) = &self.confirm else { return };
         ctx.request_repaint();
@@ -2771,6 +2811,11 @@ impl App {
         let permanent = c.permanent;
         let why = c.not_trashed.clone();
         let mut result = None;
+        let key = egui::Id::new(("confirm", c.paths.len(), c.paths.first().cloned(), c.bookmark.is_some()));
+        let (focus, press) = self.dialog_focus(ctx, key, &[true, true], 0);
+        if press {
+            result = Some(focus == 0);
+        }
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("confirm"))
             .order(egui::Order::Foreground)
@@ -2795,18 +2840,14 @@ impl App {
                         }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new(tr("common.ok")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
-                                result = Some(true);
-                            }
-                            if ui.add(egui::Button::new(tr("common.cancel")).min_size(Vec2::new(90.0, 28.0))).clicked() {
-                                result = Some(false);
+                            for (i, b) in [tr("common.ok"), tr("common.cancel")].iter().enumerate() {
+                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                                    result = Some(i == 0);
+                                }
                             }
                         });
                     });
             });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            result = Some(true);
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             result = Some(false);
         }
@@ -2844,7 +2885,19 @@ impl App {
         };
         let details = [("clash.source", describe(&c.src)), ("clash.existing", describe(&c.target))];
         let overwrite_label = tr(if c.src_dir && c.target_dir { "clash.merge" } else { "clash.overwrite" });
-        let mut result: Option<Option<crate::ops::Choice>> = None;
+        use crate::ops::Choice;
+        // The operation's only file: skipping it would be cancelling.
+        let mut buttons = vec![(overwrite_label, Some(Choice::Overwrite)), (tr("clash.keep_both"), Some(Choice::KeepBoth))];
+        if !c.alone {
+            buttons.push((tr("clash.skip"), Some(Choice::Skip)));
+        }
+        buttons.push((tr("common.cancel"), None));
+        let enabled: Vec<bool> = buttons.iter().map(|(_, choice)| *choice != Some(Choice::Overwrite) || c.can_overwrite()).collect();
+        let mut result: Option<Option<Choice>> = None;
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("clash", &c.target)), &enabled, 0);
+        if press {
+            result = Some(buttons[focus].1);
+        }
         let mut all = self.clash_all;
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("clash"))
@@ -2879,19 +2932,10 @@ impl App {
                         }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            let size = Vec2::new(90.0, 28.0);
-                            let overwrite = egui::Button::new(egui::RichText::new(&overwrite_label).color(Color32::WHITE)).fill(p.accent).min_size(size);
-                            if ui.add_enabled(c.can_overwrite(), overwrite).clicked() {
-                                result = Some(Some(crate::ops::Choice::Overwrite));
-                            }
-                            if ui.add(egui::Button::new(tr("clash.keep_both")).min_size(size)).clicked() {
-                                result = Some(Some(crate::ops::Choice::KeepBoth));
-                            }
-                            if ui.add(egui::Button::new(tr("clash.skip")).min_size(size)).clicked() {
-                                result = Some(Some(crate::ops::Choice::Skip));
-                            }
-                            if ui.add(egui::Button::new(tr("common.cancel")).min_size(size)).clicked() {
-                                result = Some(None);
+                            for (i, (label, choice)) in buttons.iter().enumerate() {
+                                if ui.add_enabled(enabled[i], dialog_button(&p, label, i == focus)).clicked() {
+                                    result = Some(*choice);
+                                }
                             }
                         });
                     });
@@ -3006,6 +3050,10 @@ impl App {
         let msg = trf("update.offer", &[("version", &rel.version), ("current", &crate::update::current())]);
         let page = rel.page.clone();
         let mut result = None;
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("update_offer", &rel.version)), &[true, true], 0);
+        if press {
+            result = Some(focus == 0);
+        }
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("update_offer"))
             .order(egui::Order::Foreground)
@@ -3027,18 +3075,14 @@ impl App {
                         }
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new(tr("update.now")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
-                                result = Some(true);
-                            }
-                            if ui.add(egui::Button::new(tr("update.later")).min_size(Vec2::new(90.0, 28.0))).clicked() {
-                                result = Some(false);
+                            for (i, b) in [tr("update.now"), tr("update.later")].iter().enumerate() {
+                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                                    result = Some(i == 0);
+                                }
                             }
                         });
                     });
             });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            result = Some(true);
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             result = Some(false);
         }
@@ -3062,6 +3106,12 @@ impl App {
             GdrivePrompt::Uninstall => (tr("gdrive.uninstall_confirm"), vec![tr("gdrive.uninstall"), tr("common.cancel")]),
         };
         let mut chosen = None;
+        // Uninstalling cannot be undone: the focus starts on Cancel.
+        let default = if prompt == GdrivePrompt::Uninstall { buttons.len() - 1 } else { 0 };
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("gdrive_prompt", &msg)), &vec![true; buttons.len()], default);
+        if press {
+            chosen = Some(focus);
+        }
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("gdrive_prompt"))
             .order(egui::Order::Foreground)
@@ -3081,23 +3131,13 @@ impl App {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             for (i, b) in buttons.iter().enumerate() {
-                                let button = if i == 0 {
-                                    let fill = if prompt == GdrivePrompt::Uninstall { p.danger } else { p.accent };
-                                    egui::Button::new(egui::RichText::new(b).color(Color32::WHITE)).fill(fill)
-                                } else {
-                                    egui::Button::new(b.as_str())
-                                };
-                                if ui.add(button.min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
                                     chosen = Some(i);
                                 }
                             }
                         });
                     });
             });
-        // Uninstalling cannot be undone: only its button does it.
-        if prompt != GdrivePrompt::Uninstall && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            chosen = Some(0);
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             chosen = Some(buttons.len() - 1);
         }
@@ -3132,6 +3172,10 @@ impl App {
         let msg = trf("close_locked.message", &[("count", &count)]);
         let buttons = [tr("close_locked.carry"), tr("close_locked.discard"), tr("common.cancel")];
         let mut chosen = None;
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("close_prompt", vid)), &[true; 3], 0);
+        if press {
+            chosen = Some(focus);
+        }
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("close_prompt"))
             .order(egui::Order::Foreground)
@@ -3151,21 +3195,13 @@ impl App {
                         ui.add_space(10.0);
                         ui.horizontal(|ui| {
                             for (i, b) in buttons.iter().enumerate() {
-                                let button = if i == 0 {
-                                    egui::Button::new(egui::RichText::new(b).color(Color32::WHITE)).fill(p.accent)
-                                } else {
-                                    egui::Button::new(b.as_str())
-                                };
-                                if ui.add(button.min_size(Vec2::new(90.0, 28.0))).clicked() {
+                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
                                     chosen = Some(i);
                                 }
                             }
                         });
                     });
             });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
-            chosen = Some(0);
-        }
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             chosen = Some(2);
         }
@@ -3291,3 +3327,13 @@ fn verb_keys(verb: &str) -> RowRight {
     }
 }
 
+/// A button of a dialog: the one with the keyboard focus (the one Enter
+/// presses) alone is filled with the accent color.
+fn dialog_button<'a>(p: &crate::theme::Palette, label: &str, focused: bool) -> egui::Button<'a> {
+    let button = if focused {
+        egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(p.accent)
+    } else {
+        egui::Button::new(label)
+    };
+    button.min_size(Vec2::new(90.0, 28.0))
+}

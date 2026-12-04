@@ -63,6 +63,8 @@ pub struct Clash {
     pub target_dir: bool,
     /// More clashes may follow (offer to answer them all at once).
     pub more: bool,
+    /// The operation's only item, a file: skipping it is cancelling.
+    pub alone: bool,
 }
 
 impl Clash {
@@ -387,9 +389,9 @@ impl Worker {
 
     /// What to do with `src`, whose name `target` already has. None: the
     /// job was cancelled while asking.
-    fn resolve(&mut self, src: &Path, target: &Path, more: bool) -> Option<Choice> {
+    fn resolve(&mut self, src: &Path, target: &Path, more: bool, alone: bool) -> Option<Choice> {
         let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
-        let clash = Clash { src: src.to_path_buf(), target: target.to_path_buf(), src_dir: is_dir(src), target_dir: is_dir(target), more };
+        let clash = Clash { src: src.to_path_buf(), target: target.to_path_buf(), src_dir: is_dir(src), target_dir: is_dir(target), more, alone };
         let choice = match self.policy {
             Some(c) => c,
             None => {
@@ -480,7 +482,7 @@ impl Worker {
             let target = if same || fs::symlink_metadata(&first).is_err() {
                 fsutil::unique_target(dest, &name.to_string_lossy(), is_dir)
             } else {
-                match self.resolve(src, &first, is_dir || n + 1 < sources.len()) {
+                match self.resolve(src, &first, is_dir || n + 1 < sources.len(), !is_dir && sources.len() == 1) {
                     None => return,
                     Some(Choice::Skip) => {
                         self.progress.lock().unwrap().skipped += 1;
@@ -597,7 +599,7 @@ impl Worker {
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
                 if merge && fs::symlink_metadata(&target).is_ok() {
-                    match self.resolve(&child, &target, true) {
+                    match self.resolve(&child, &target, true, false) {
                         None => return false,
                         Some(Choice::Skip) => {
                             self.skip_inside(&child);
@@ -825,7 +827,7 @@ mod tests {
         let job = start(OpKind::Copy, vec![src.join("a.txt")], Some(dst.clone()), ctx.clone());
         let c = answer(&job, Choice::Skip, false);
         assert_eq!(c.target, dst.join("a.txt"));
-        assert!(!c.more && c.can_overwrite());
+        assert!(!c.more && c.alone && c.can_overwrite());
         wait(&job);
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
         assert_eq!(job.progress.lock().unwrap().skipped, 1);
@@ -836,6 +838,16 @@ mod tests {
         assert!(job.progress.lock().unwrap().errors.is_empty());
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
         assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "nothing is left aside");
+
+        // Of two files, the last one asked about is not alone: skipping it
+        // still copies the other.
+        fs::write(src.join("b.txt"), "b").unwrap();
+        let job = start(OpKind::Copy, vec![src.join("b.txt"), src.join("a.txt")], Some(dst.clone()), ctx.clone());
+        let c = answer(&job, Choice::Skip, false);
+        assert!(!c.more && !c.alone);
+        wait(&job);
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "b");
+        assert_eq!(job.progress.lock().unwrap().skipped, 1);
 
         // A copy into its own folder is not asked about.
         let job = start(OpKind::Copy, vec![src.join("a.txt")], Some(src.clone()), ctx.clone());
@@ -880,7 +892,7 @@ mod tests {
         // Moved: the folder, then the clashes inside, one by one.
         let job = start(OpKind::Move, vec![src.clone()], Some(dst.clone()), ctx.clone());
         let first = answer(&job, Choice::Overwrite, false);
-        assert!(first.src_dir && first.target_dir && first.more);
+        assert!(first.src_dir && first.target_dir && first.more && !first.alone);
         let mut asked = Vec::new();
         while job.progress.lock().unwrap().finished == false {
             if let Some(c) = job.clash() {
