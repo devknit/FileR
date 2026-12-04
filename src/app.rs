@@ -1556,27 +1556,35 @@ impl App {
         use crate::inspector::Nav;
         let mut navs = Vec::new();
         let (all, esc, copy) = ctx.input_mut(|i| {
-            for (k, n) in [
-                (Key::ArrowUp, Nav::Up),
-                (Key::ArrowDown, Nav::Down),
-                (Key::ArrowLeft, Nav::Left),
-                (Key::ArrowRight, Nav::Right),
-                (Key::PageUp, Nav::PageUp),
-                (Key::PageDown, Nav::PageDown),
-                (Key::Home, Nav::Home),
-                (Key::End, Nav::End),
-            ] {
-                if crate::ui_chrome::take_move(i, true, k) {
-                    navs.push(n);
+            // The moving keys with Shift and Ctrl, in order; not with Alt
+            // (Alt+Left is Back), nor Ctrl+PageUp and Ctrl+PageDown (the tabs).
+            i.events.retain(|e| {
+                let Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
+                let ctrl = m.ctrl || m.command;
+                let n = match key {
+                    Key::ArrowUp => Nav::Up,
+                    Key::ArrowDown => Nav::Down,
+                    Key::ArrowLeft => Nav::Left,
+                    Key::ArrowRight => Nav::Right,
+                    Key::PageUp if !ctrl => Nav::PageUp,
+                    Key::PageDown if !ctrl => Nav::PageDown,
+                    Key::Home => Nav::Home,
+                    Key::End => Nav::End,
+                    _ => return true,
+                };
+                if m.alt {
+                    return true;
                 }
-            }
+                navs.push((n, m.shift, ctrl));
+                false
+            });
             let all = crate::ui_chrome::take_key(i, true, Key::A);
             let esc = crate::ui_chrome::take_key(i, false, Key::Escape);
             (all, esc, i.events.iter().any(|e| matches!(e, Event::Copy)))
         });
         let Some(insp) = self.active_mut().inspector.as_mut() else { return };
-        for n in navs {
-            insp.nav(n);
+        for (n, shift, ctrl) in navs {
+            insp.nav(n, shift, ctrl);
         }
         if all {
             insp.select_all();

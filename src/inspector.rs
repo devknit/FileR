@@ -58,7 +58,8 @@ struct TableLayout {
     heights: Vec<f32>,
 }
 
-/// A key for the inspector while it has the keys: it scrolls.
+/// A key for the inspector while it has the keys: it moves the caret in the
+/// text, the cell chosen in a table, or else scrolls.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Nav {
     Up,
@@ -127,13 +128,29 @@ pub struct Inspector {
     table_layout: Option<TableLayout>,
     /// The heading to scroll to (its anchor) once this file is shown.
     goto: Option<(PathBuf, String)>,
-    /// The keys pressed to scroll, done when drawn.
-    navs: Vec<Nav>,
-    /// The text chosen: where the choice began and where it ends.
+    /// The keys pressed (with Shift, with Ctrl), done when drawn.
+    navs: Vec<(Nav, bool, bool)>,
+    /// The text chosen: where the choice began and where it ends, the caret.
     text_sel: Option<(TextPos, TextPos)>,
     /// The cells chosen (the row in the table, the header being 0, and the
-    /// column): where the choice began and where it ends.
+    /// column): where the choice began and where it ends, the active cell.
     cell_sel: Option<((usize, usize), (usize, usize))>,
+    /// Part of the text of one cell chosen: its row and column, and the
+    /// characters from and to. It counts while that cell alone is chosen.
+    cell_text: Option<(usize, usize, usize, usize)>,
+    /// The caret or the active cell moved with the keys: it is scrolled into
+    /// view when drawn.
+    caret_scroll: bool,
+    /// When the caret last moved (it shows at once, then blinks).
+    caret_time: f64,
+    /// Where Up and Down keep the caret across the lines (from the left of
+    /// the text).
+    want_x: Option<f32>,
+    /// The first line of the text, or row of the table, drawn: the keys start
+    /// there while nothing is chosen.
+    first_drawn: usize,
+    /// The width the text was wrapped at.
+    wrap_w: f32,
     /// A drag choosing text or cells is on.
     drag: Option<Drag>,
     /// The scrolling of a drag gone past the view, done when drawn.
@@ -167,25 +184,58 @@ impl Inspector {
             navs: Vec::new(),
             text_sel: None,
             cell_sel: None,
+            cell_text: None,
+            caret_scroll: false,
+            caret_time: 0.0,
+            want_x: None,
+            first_drawn: 0,
+            wrap_w: 0.0,
             drag: None,
             drag_scroll: Vec2::ZERO,
         }
     }
 
-    /// Scrolls as the key `n` does, when drawn next.
-    pub fn nav(&mut self, n: Nav) {
-        self.navs.push(n);
+    /// Moves the caret or the active cell (or scrolls) as the key `n` does,
+    /// with Shift and Ctrl as given, when drawn next.
+    pub fn nav(&mut self, n: Nav, shift: bool, ctrl: bool) {
+        self.navs.push((n, shift, ctrl));
     }
 
-    /// Text or cells are chosen.
+    /// The text chosen past the caret: some text, more than one cell, or a
+    /// part of a cell's text.
     pub fn has_selection(&self) -> bool {
-        self.text_sel.is_some_and(|(a, b)| a != b) || self.cell_sel.is_some()
+        self.text_sel.is_some_and(|(a, b)| a != b) || self.cell_sel.is_some_and(|(a, b)| a != b) || self.chosen_cell_text().is_some()
     }
 
+    /// Lets go of the text chosen, keeping the caret and the active cell.
     pub fn clear_selection(&mut self) {
-        self.text_sel = None;
-        self.cell_sel = None;
+        self.text_sel = self.text_sel.map(|(_, b)| (b, b));
+        self.cell_sel = self.cell_sel.map(|(_, b)| (b, b));
+        self.cell_text = None;
         self.drag = None;
+    }
+
+    /// The caret: the line and the character before which it stands.
+    pub fn caret(&self) -> Option<TextPos> {
+        self.text_sel.map(|(_, b)| b)
+    }
+
+    /// The first line of the text, or row of the table, drawn.
+    #[cfg(test)]
+    pub fn first_drawn(&self) -> usize {
+        self.first_drawn
+    }
+
+    /// The active cell: its row (the header being 0) and its column.
+    pub fn active_cell(&self) -> Option<(usize, usize)> {
+        self.cell_sel.map(|(_, b)| b)
+    }
+
+    /// The part of a cell's text chosen, while that cell alone is chosen:
+    /// its row, column, and the characters from and to (in order).
+    fn chosen_cell_text(&self) -> Option<(usize, usize, usize, usize)> {
+        let (r, c, a, b) = self.cell_text.filter(|&(_, _, a, b)| a != b)?;
+        (self.cell_sel == Some(((r, c), (r, c)))).then_some((r, c, a.min(b), a.max(b)))
     }
 
     /// Chooses all the text shown (the lines the filter leaves), or all the
@@ -196,6 +246,7 @@ impl Inspector {
             Content::Text { table: Some(t), .. } if as_table => {
                 if t.cols > 0 && !t.rows.is_empty() {
                     self.cell_sel = Some(((0, 0), (t.rows.len() - 1, t.cols - 1)));
+                    self.cell_text = None;
                 }
             }
             Content::Text { lines, .. } if !preview => {
@@ -216,6 +267,10 @@ impl Inspector {
         let q = self.filter.to_lowercase();
         match &self.content {
             Content::Text { table: Some(t), .. } if self.shows_table() => {
+                if let Some((r, c, a, b)) = self.chosen_cell_text() {
+                    let f = crate::csv::cell_text(t.rows.get(r)?.get(c)?);
+                    return Some(f.chars().skip(a).take(b - a).collect());
+                }
                 let ((r0, c0), (r1, c1)) = ordered_cells(self.cell_sel?);
                 let rows: Vec<String> = (r0..=r1.min(t.rows.len().saturating_sub(1)))
                     .filter(|&r| r == 0 || row_shown(&t.rows[r], &q))
@@ -306,7 +361,12 @@ impl Inspector {
         self.table_layout = None;
         self.fit = true;
         self.navs.clear();
-        self.clear_selection();
+        self.text_sel = None;
+        self.cell_sel = None;
+        self.cell_text = None;
+        self.drag = None;
+        self.want_x = None;
+        self.first_drawn = 0;
     }
 
     fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
@@ -367,6 +427,7 @@ impl Inspector {
         round: bool,
         icons: &mut crate::icons::IconCache,
         md: &MarkdownLook,
+        focused: bool,
     ) -> Event {
         let path = entry.map(|e| e.path.clone());
         if path != self.path {
@@ -495,7 +556,11 @@ impl Inspector {
         let step = font_px + 4.0;
         let page = (body.height() - step * 2.0).max(step);
         let mut delta = std::mem::take(&mut self.drag_scroll);
-        for n in self.navs.drain(..) {
+        // In the text and the table the keys move the caret or the active
+        // cell, elsewhere they scroll.
+        let navs = std::mem::take(&mut self.navs);
+        let caret_keys = matches!(self.content, Content::Text { .. }) && !preview;
+        for (n, _, _) in navs.iter().filter(|_| !caret_keys) {
             match n {
                 Nav::Up => delta.y += step,
                 Nav::Down => delta.y -= step,
@@ -513,7 +578,7 @@ impl Inspector {
             }
         };
         let sel_fill = p.accent.gamma_multiply(0.4);
-        let (pressed, down, pointer, shift) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift));
+        let (pressed, down, pointer, shift, now) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift, i.time));
         if !down && !pressed {
             self.drag = None;
         }
@@ -634,11 +699,54 @@ impl Inspector {
                 let head_h = heights.first().copied().unwrap_or(font_px + 8.0).min((body.height() - letters.height()) / 2.0);
                 let head = Rect::from_min_size(letters.left_bottom(), Vec2::new(body.width(), head_h));
                 let rows_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
+                let ncols = widths.len();
+                // The keys move the active cell through the header and the rows
+                // shown (the k-th of them), Shift taking the cells on the way.
+                if ncols > 0 && !navs.is_empty() {
+                    let last_k = shown.len();
+                    let row_of = |k: usize| if k == 0 { 0 } else { shown[k - 1].0 + 1 };
+                    let k_of = |r: usize| if r == 0 { 0 } else { (shown.partition_point(|(m, _)| m + 1 < r) + 1).min(last_k) };
+                    let page_rows = if shown.is_empty() { 1 } else { ((rows_rect.height() * shown.len() as f32 / tops[shown.len()]).floor() as usize).saturating_sub(1).max(1) };
+                    for &(n, shift, ctrl) in &navs {
+                        let (anchor, (r, c)) = match self.cell_sel {
+                            Some(s) => s,
+                            None => {
+                                let start = (row_of(k_of(self.first_drawn)), 0);
+                                self.cell_sel = Some((start, start));
+                                self.cell_text = None;
+                                self.caret_scroll = true;
+                                if !(ctrl && matches!(n, Nav::Home | Nav::End)) {
+                                    continue;
+                                }
+                                (start, start)
+                            }
+                        };
+                        let (k, c) = (k_of(r), c.min(ncols - 1));
+                        let (k, c) = match n {
+                            Nav::Up => (if ctrl { 0 } else { k.saturating_sub(1) }, c),
+                            Nav::Down => (if ctrl { last_k } else { (k + 1).min(last_k) }, c),
+                            Nav::Left => (k, if ctrl { 0 } else { c.saturating_sub(1) }),
+                            Nav::Right => (k, if ctrl { ncols - 1 } else { (c + 1).min(ncols - 1) }),
+                            Nav::PageUp => (k.saturating_sub(page_rows), c),
+                            Nav::PageDown => ((k + page_rows).min(last_k), c),
+                            Nav::Home => (if ctrl { 0 } else { k }, 0),
+                            Nav::End => (if ctrl { last_k } else { k }, ncols - 1),
+                        };
+                        let to = (row_of(k), c);
+                        self.cell_sel = Some((if shift { anchor } else { to }, to));
+                        self.cell_text = None;
+                        self.caret_scroll = true;
+                    }
+                }
                 // Under the table and its scroll bars (added after it): a press
                 // or a drag on the cells, the column letters or the row numbers
                 // chooses cells, columns or rows.
                 let sel_resp = bui.interact(Rect::from_min_max(letters.min, body.max), bui.id().with("insp_table_sel"), Sense::click_and_drag());
-                let cells = self.cell_sel.map(ordered_cells);
+                let cells = self.cell_sel.filter(|(a, b)| a != b).map(ordered_cells);
+                let active = self.active_cell();
+                let part = self.chosen_cell_text();
+                let scroll_cell = if std::mem::take(&mut self.caret_scroll) { active } else { None };
+                let active_stroke = if focused { Stroke::new(2.0_f32, p.accent) } else { Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)) };
                 let mut rui = bui.new_child(egui::UiBuilder::new().max_rect(rows_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                 rui.set_clip_rect(rows_rect);
                 let ln = self.line_numbers;
@@ -660,16 +768,39 @@ impl Inspector {
                         }
                         ui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
                         if !f.is_empty() {
-                            let galley = ui.painter().layout(crate::csv::cell_text(f), font.clone(), p.text, w - 16.0);
-                            let left = if n.is_some() && crate::csv::is_number(f) { cell.right() - 8.0 - galley.size().x } else { cell.left() + 8.0 };
-                            ui.painter().with_clip_rect(cell.intersect(ui.clip_rect())).galley(Pos2::new(left, cell.top() + 4.0), galley, p.text);
+                            let (galley, at) = cell_galley(ui, f, &font, p.text, cell, n.is_some());
+                            let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
+                            if let Some((_, _, a, b)) = part.filter(|&(pr, pc, ..)| (pr, pc) == (ri, c)) {
+                                paint_text_selection(&painter, &galley, at, 0, TextPos { line: 0, ch: a }, TextPos { line: 0, ch: b }, sel_fill, 0.0);
+                            }
+                            painter.galley(at, galley, p.text);
+                        }
+                        if active == Some((ri, c)) {
+                            ui.painter().rect_stroke(cell, 0.0, active_stroke, egui::StrokeKind::Inside);
                         }
                     }
                 };
+                let mut first_row = self.first_drawn;
                 let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).drag_to_scroll(false).show_viewport(&mut rui, |ui, viewport| {
-                    ui.set_min_size(Vec2::new(total_w, tops[tops.len() - 1]));
+                    ui.set_min_size(Vec2::new(total_w, tops[tops.len() - 1]) + Vec2::splat(bar_room(ui)));
                     let origin = ui.min_rect().min;
+                    // The active cell moved with the keys comes into view (the
+                    // header's always is, above the rows).
+                    if let Some((r, c)) = scroll_cell {
+                        let left = origin.x + if c == 0 { 0.0 } else { gutter + widths[..c].iter().sum::<f32>() };
+                        let right = origin.x + gutter + widths[..=c].iter().sum::<f32>();
+                        let (top, bottom) = match shown.iter().position(|(m, _)| m + 1 == r) {
+                            Some(k) => (tops[k], tops[k + 1]),
+                            None => (viewport.top(), viewport.top()),
+                        };
+                        let target = Rect::from_x_y_ranges(left..=right, origin.y + top..=origin.y + bottom).expand(bar_room(ui));
+                        ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
+                    }
                     let first = tops.partition_point(|&t| t <= viewport.top()).saturating_sub(1);
+                    first_row = match shown.get(first) {
+                        Some((m, _)) if viewport.top() > 0.0 => m + 1,
+                        _ => 0,
+                    };
                     for (k, (n, row)) in shown.iter().enumerate().skip(first) {
                         if tops[k] > viewport.bottom() {
                             break;
@@ -704,8 +835,8 @@ impl Inspector {
                 }
                 // Where a point falls in the table: its column (none on the row
                 // numbers) and its row (the header above the rows).
+                self.first_drawn = first_row;
                 let off = out.state.offset;
-                let ncols = widths.len();
                 let last_row = table.rows.len().saturating_sub(1);
                 let col_at = |x: f32| -> Option<usize> {
                     let mut cx = x - body.left() + off.x - gutter;
@@ -727,6 +858,20 @@ impl Inspector {
                     let cy = y - rows_rect.top() + off.y;
                     let k = tops.partition_point(|t| *t <= cy).saturating_sub(1).min(shown.len() - 1);
                     shown[k].0 + 1
+                };
+                // The character of cell (`ri`, `c`) at a point, as its text is
+                // drawn.
+                let char_in = |ri: usize, c: usize, pos: Pos2| -> Option<usize> {
+                    let f = table.rows.get(ri)?.get(c)?;
+                    let left = rows_rect.left() - off.x + gutter + widths[..c].iter().sum::<f32>();
+                    let (top, h) = if ri == 0 {
+                        (head.top(), heights[0])
+                    } else {
+                        let k = shown.iter().position(|(m, _)| m + 1 == ri)?;
+                        (rows_rect.top() - off.y + tops[k], tops[k + 1] - tops[k])
+                    };
+                    let (galley, at) = cell_galley(&bui, f, &font, p.text, Rect::from_min_size(Pos2::new(left, top), Vec2::new(widths[c], h)), ri > 0);
+                    Some(galley.cursor_from_pos(pos - at).ccursor.index)
                 };
                 if let Some(pos) = pointer.filter(|_| ncols > 0) {
                     let to = |mode: Drag| {
@@ -750,13 +895,33 @@ impl Inspector {
                             Some((a, _)) if shift => (a, to(mode)),
                             _ => (from, to(mode)),
                         });
+                        // A press in a cell also puts the start of a choice of
+                        // its text there.
+                        self.cell_text = if mode == Drag::Cells && !shift { char_in(from.0, from.1, pos).map(|ch| (from.0, from.1, ch, ch)) } else { None };
                         self.drag = Some(mode);
                     } else if let Some(mode) = self.drag.filter(|_| down) {
+                        let t = to(mode);
                         if let Some(s) = self.cell_sel.as_mut() {
-                            s.1 = to(mode);
+                            s.1 = t;
+                        }
+                        if let Some(ct) = self.cell_text.as_mut().filter(|ct| (ct.0, ct.1) == t) {
+                            if let Some(ch) = char_in(t.0, t.1, pos) {
+                                ct.3 = ch;
+                            }
                         }
                         self.drag_scroll = drag_past(rows_rect, pos, step, true);
                         bui.ctx().request_repaint();
+                    }
+                    if sel_resp.double_clicked() && pos.y >= letters.bottom() {
+                        if let Some(c) = col_at(pos.x) {
+                            let r = row_at(pos.y);
+                            if let (Some(ch), Some(f)) = (char_in(r, c, pos), table.rows.get(r).and_then(|row| row.get(c))) {
+                                let (a, b) = word_at(&crate::csv::cell_text(f), ch);
+                                self.cell_sel = Some(((r, c), (r, c)));
+                                self.cell_text = Some((r, c, a, b));
+                                self.drag = None;
+                            }
+                        }
                     }
                 }
                 status.push(encoding.to_string());
@@ -778,10 +943,54 @@ impl Inspector {
                 let row_h = font_px + 4.0;
                 let wrap = self.wrap;
                 let ln = self.line_numbers;
+                let nums: Vec<usize> = shown.iter().map(|(n, _)| *n).collect();
+                if !nums.is_empty() && !navs.is_empty() {
+                    let wrap_w = if self.wrap_w > 0.0 { self.wrap_w } else { (body.width() - gutter).max(20.0) };
+                    let layout = |n: usize| -> Arc<egui::Galley> {
+                        if wrap {
+                            bui.painter().layout(lines[n].clone(), mono.clone(), p.text, wrap_w)
+                        } else {
+                            bui.painter().layout_no_wrap(lines[n].clone(), mono.clone(), p.text)
+                        }
+                    };
+                    let page_rows = ((body.height() / (row_h + bui.spacing().item_spacing.y)).floor() as usize).saturating_sub(1).max(1);
+                    for &(n, shift, ctrl) in &navs {
+                        let (anchor, caret) = match self.text_sel {
+                            Some(s) => s,
+                            None => {
+                                let line = nums[nums.partition_point(|&m| m < self.first_drawn).min(nums.len() - 1)];
+                                let start = TextPos { line, ch: 0 };
+                                self.text_sel = Some((start, start));
+                                self.caret_scroll = true;
+                                if !(ctrl && matches!(n, Nav::Home | Nav::End)) {
+                                    continue;
+                                }
+                                (start, start)
+                            }
+                        };
+                        let (lo, hi) = if anchor <= caret { (anchor, caret) } else { (caret, anchor) };
+                        let to = if !shift && !ctrl && lo != hi && matches!(n, Nav::Left | Nav::Right) {
+                            self.want_x = None;
+                            if n == Nav::Left {
+                                lo
+                            } else {
+                                hi
+                            }
+                        } else {
+                            caret_moved(caret, n, ctrl, page_rows, lines, &nums, &layout, &mut self.want_x)
+                        };
+                        self.text_sel = Some((if shift { anchor } else { to }, to));
+                        self.caret_scroll = true;
+                    }
+                    self.caret_time = now;
+                }
                 // Under the rows and the scroll bars (added after it): a press
                 // or a drag on the text chooses it.
                 let sel_resp = bui.interact(body, bui.id().with("insp_text_sel"), Sense::click_and_drag());
                 let sel = self.text_sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
+                let caret = self.caret();
+                let caret_on = caret.is_some() && caret_shown(&bui, focused, self.caret_time);
+                let scroll_caret = if std::mem::take(&mut self.caret_scroll) { caret } else { None };
                 let line_end_w = font_px * 0.4;
                 // The lines drawn: the line, its text, where the text is and the
                 // row it is in.
@@ -790,19 +999,33 @@ impl Inspector {
                     if ln {
                         ui.painter().text(Pos2::new(r.left() + gutter - 10.0, r.top() + row_h / 2.0), Align2::RIGHT_CENTER, (n + 1).to_string(), mono.clone(), p.text_dim);
                     }
-                    let at = Pos2::new(r.left() + gutter, r.top() + ((row_h - galley.rows.first().map_or(row_h, |w| w.rect.height())) / 2.0).max(0.0));
+                    let at = text_origin(&galley, r, gutter, row_h);
                     if let Some((a, b)) = sel {
-                        paint_text_selection(ui, &galley, at, n, a, b, sel_fill, line_end_w);
+                        paint_text_selection(ui.painter(), &galley, at, n, a, b, sel_fill, line_end_w);
                     }
                     ui.painter().galley(at, galley.clone(), p.text);
+                    if let Some(c) = caret.filter(|c| caret_on && c.line == n) {
+                        ui.painter().rect_filled(caret_rect(&galley, at, c.ch), 0.0, p.text);
+                    }
                     drawn.push((n, galley, at, r));
+                };
+                let to_caret = |ui: &Ui, cr: Rect, line: Rect| {
+                    let margin = step * 2.0;
+                    let left = if cr.left() - line.left() < gutter + margin * 2.0 { line.left() } else { cr.left() - margin };
+                    let target = Rect::from_x_y_ranges(left..=cr.right() + margin, line.y_range()).expand2(Vec2::new(0.0, bar_room(ui)));
+                    ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
                 };
                 if wrap {
                     egui::ScrollArea::vertical().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show(&mut bui, |ui| {
                         let w = (ui.available_width() - gutter).max(20.0);
+                        self.wrap_w = w;
                         for (n, l) in &shown {
                             let galley = ui.painter().layout(l.to_string(), mono.clone(), p.text, w);
                             let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + w, galley.size().y.max(row_h)), Sense::hover());
+                            if let Some(c) = scroll_caret.filter(|c| c.line == *n) {
+                                let cr = caret_rect(&galley, text_origin(&galley, r, gutter, row_h), c.ch);
+                                to_caret(ui, cr, cr);
+                            }
                             if ui.is_rect_visible(r) {
                                 draw_line(ui, *n, galley, r);
                             }
@@ -810,14 +1033,30 @@ impl Inspector {
                         scroll_by_keys(ui);
                     });
                 } else {
-                    egui::ScrollArea::both().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show_rows(&mut bui, row_h, shown.len(), |ui, range| {
-                        for (n, l) in &shown[range] {
+                    // A row more than the lines, empty, so the last line can
+                    // come out from under the scroll bar.
+                    egui::ScrollArea::both().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show_rows(&mut bui, row_h, shown.len() + 1, |ui, range| {
+                        // The caret's row, drawn or not: rows are as high as
+                        // `row_h` and the spacing.
+                        if let Some(c) = scroll_caret {
+                            let k = nums.partition_point(|&m| m < c.line);
+                            if nums.get(k) == Some(&c.line) {
+                                let y = ui.max_rect().top() + (k as f32 - range.start as f32) * (row_h + ui.spacing().item_spacing.y);
+                                let r = Rect::from_min_size(Pos2::new(ui.max_rect().left(), y), Vec2::new(gutter, row_h));
+                                let galley = ui.painter().layout_no_wrap(lines[c.line].clone(), mono.clone(), p.text);
+                                to_caret(ui, caret_rect(&galley, text_origin(&galley, r, gutter, row_h), c.ch), r);
+                            }
+                        }
+                        for (n, l) in &shown[range.start.min(shown.len())..range.end.min(shown.len())] {
                             let galley = ui.painter().layout_no_wrap(l.to_string(), mono.clone(), p.text);
                             let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + galley.size().x + 20.0, row_h), Sense::hover());
                             draw_line(ui, *n, galley, r);
                         }
                         scroll_by_keys(ui);
                     });
+                }
+                if let Some(d) = drawn.iter().find(|d| d.3.bottom() > body.top() + 1.0) {
+                    self.first_drawn = d.0;
                 }
                 // Where a point falls in the text: above the lines drawn, the
                 // start of the first; below them, the end of the last.
@@ -841,6 +1080,8 @@ impl Inspector {
                                 _ => (t, t),
                             });
                             self.drag = Some(Drag::Cells);
+                            self.want_x = None;
+                            self.caret_time = now;
                         }
                     } else if self.drag.is_some() && down {
                         if let (Some(t), Some(s)) = (hit(pos), self.text_sel.as_mut()) {
@@ -1027,7 +1268,7 @@ fn drag_past(view: Rect, pos: Pos2, step: f32, sideways: bool) -> Vec2 {
 /// chosen from `a` to `b`, with a little more past its end when the choice
 /// goes on to the next line.
 #[allow(clippy::too_many_arguments)]
-fn paint_text_selection(ui: &Ui, galley: &egui::Galley, at: Pos2, line: usize, a: TextPos, b: TextPos, fill: Color32, end_w: f32) {
+fn paint_text_selection(painter: &egui::Painter, galley: &egui::Galley, at: Pos2, line: usize, a: TextPos, b: TextPos, fill: Color32, end_w: f32) {
     if line < a.line || line > b.line {
         return;
     }
@@ -1044,9 +1285,170 @@ fn paint_text_selection(ui: &Ui, galley: &egui::Galley, at: Pos2, line: usize, a
         if s < e || (past && s <= shown) {
             let x0 = row.x_offset(s.min(shown));
             let x1 = row.x_offset(e.min(shown)) + if past { end_w } else { 0.0 };
-            ui.painter().rect_filled(Rect::from_min_max(at + Vec2::new(x0, row.rect.top()), at + Vec2::new(x1, row.rect.bottom())), 0.0, fill);
+            painter.rect_filled(Rect::from_min_max(at + Vec2::new(x0, row.rect.top()), at + Vec2::new(x1, row.rect.bottom())), 0.0, fill);
         }
         off += n;
+    }
+}
+
+/// Where the text of a line laid out in `galley` is drawn in its row `r`:
+/// past the line numbers, in the middle of the row's height.
+fn text_origin(galley: &egui::Galley, r: Rect, gutter: f32, row_h: f32) -> Pos2 {
+    Pos2::new(r.left() + gutter, r.top() + ((row_h - galley.rows.first().map_or(row_h, |w| w.rect.height())) / 2.0).max(0.0))
+}
+
+/// The row of `galley` (wrapped) holding character `ch`, and the character
+/// that row starts with. Where a line wraps, the caret goes on the next row.
+fn galley_row(galley: &egui::Galley, ch: usize) -> (usize, usize) {
+    let last = galley.rows.len().saturating_sub(1);
+    let mut off = 0;
+    for (k, row) in galley.rows.iter().enumerate() {
+        let n = row.char_count_including_newline();
+        if ch < off + n || k == last {
+            return (k, off);
+        }
+        off += n;
+    }
+    (0, 0)
+}
+
+/// The caret before character `ch` of the text laid out in `galley`, drawn
+/// at `at`.
+fn caret_rect(galley: &egui::Galley, at: Pos2, ch: usize) -> Rect {
+    let (k, off) = galley_row(galley, ch);
+    let Some(row) = galley.rows.get(k) else {
+        return Rect::from_min_size(at, Vec2::new(2.0, 0.0));
+    };
+    let x = at.x + row.x_offset(ch - off);
+    Rect::from_x_y_ranges(x - 0.5..=x + 1.5, at.y + row.rect.top()..=at.y + row.rect.bottom())
+}
+
+/// The room a scroll bar takes over the edge of a view: what is scrolled into
+/// view keeps that far from it.
+fn bar_room(ui: &Ui) -> f32 {
+    let s = &ui.spacing().scroll;
+    s.bar_width + s.bar_outer_margin + s.bar_inner_margin
+}
+
+/// The caret shows: it has the keys, and is on in its blinking (half a
+/// second on, half off, on from when it last moved, at `since`).
+fn caret_shown(ui: &Ui, focused: bool, since: f64) -> bool {
+    if !focused {
+        return false;
+    }
+    let phase = (ui.input(|i| i.time) - since).max(0.0) % 1.0;
+    let wait = if phase < 0.5 { 0.5 - phase } else { 1.0 - phase };
+    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.01)));
+    phase < 0.5
+}
+
+/// The text of the cell `f` laid out in `cell`, and where it is drawn: the
+/// numbers of the data rows to the right.
+fn cell_galley(ui: &Ui, f: &str, font: &FontId, color: Color32, cell: Rect, data: bool) -> (Arc<egui::Galley>, Pos2) {
+    let galley = ui.painter().layout(crate::csv::cell_text(f), font.clone(), color, cell.width() - 16.0);
+    let left = if data && crate::csv::is_number(f) { cell.right() - 8.0 - galley.size().x } else { cell.left() + 8.0 };
+    (galley, Pos2::new(left, cell.top() + 4.0))
+}
+
+/// The kind of a character, for the word keys: letters, digits and
+/// underscores (0), spaces (1), or others (2).
+fn char_kind(c: char) -> u8 {
+    if c.is_alphanumeric() || c == '_' {
+        0
+    } else if c.is_whitespace() {
+        1
+    } else {
+        2
+    }
+}
+
+/// Where Ctrl+Left goes from `at`: the start of the word before.
+fn word_left(chars: &[char], at: usize) -> usize {
+    let mut i = at.min(chars.len());
+    while i > 0 && char_kind(chars[i - 1]) == 1 {
+        i -= 1;
+    }
+    if i > 0 {
+        let k = char_kind(chars[i - 1]);
+        while i > 0 && char_kind(chars[i - 1]) == k {
+            i -= 1;
+        }
+    }
+    i
+}
+
+/// Where Ctrl+Right goes from `at`: past the word and the spaces after it.
+fn word_right(chars: &[char], at: usize) -> usize {
+    let mut i = at.min(chars.len());
+    if i < chars.len() && char_kind(chars[i]) != 1 {
+        let k = char_kind(chars[i]);
+        while i < chars.len() && char_kind(chars[i]) == k {
+            i += 1;
+        }
+    }
+    while i < chars.len() && char_kind(chars[i]) == 1 {
+        i += 1;
+    }
+    i
+}
+
+/// Where the key `n` (with Ctrl or not) takes the caret `c` in the text:
+/// `shown` the lines the filter leaves (in order), `layout` a line as drawn
+/// (wrapped or not), `page` the rows a page key goes by. Up and Down go by the
+/// rows drawn and keep the caret's x in `want_x`; the other keys let it go.
+#[allow(clippy::too_many_arguments)]
+fn caret_moved(c: TextPos, n: Nav, ctrl: bool, page: usize, lines: &[String], shown: &[usize], layout: &dyn Fn(usize) -> Arc<egui::Galley>, want_x: &mut Option<f32>) -> TextPos {
+    let len = |line: usize| lines[line].chars().count();
+    let k = shown.partition_point(|&m| m < c.line).min(shown.len() - 1);
+    let c = if shown[k] == c.line { TextPos { line: c.line, ch: c.ch.min(len(c.line)) } } else { TextPos { line: shown[k], ch: 0 } };
+    let rows = match n {
+        Nav::Up | Nav::Down => 1,
+        Nav::PageUp | Nav::PageDown => page,
+        _ => 0,
+    };
+    if rows > 0 {
+        let down = matches!(n, Nav::Down | Nav::PageDown);
+        let mut g = layout(c.line);
+        let (mut row, off) = galley_row(&g, c.ch);
+        let x = *want_x.get_or_insert_with(|| g.rows.get(row).map_or(0.0, |r| r.x_offset(c.ch - off)));
+        let mut k = k;
+        for _ in 0..rows {
+            if down {
+                if row + 1 < g.rows.len() {
+                    row += 1;
+                } else if k + 1 < shown.len() {
+                    k += 1;
+                    g = layout(shown[k]);
+                    row = 0;
+                } else {
+                    return TextPos { line: shown[k], ch: len(shown[k]) };
+                }
+            } else if row > 0 {
+                row -= 1;
+            } else if k > 0 {
+                k -= 1;
+                g = layout(shown[k]);
+                row = g.rows.len().saturating_sub(1);
+            } else {
+                return TextPos { line: shown[k], ch: 0 };
+            }
+        }
+        let start: usize = g.rows[..row].iter().map(|r| r.char_count_including_newline()).sum();
+        let ch = start + g.rows.get(row).map_or(0, |r| r.char_at(x));
+        return TextPos { line: shown[k], ch };
+    }
+    *want_x = None;
+    let chars: Vec<char> = lines[c.line].chars().collect();
+    match n {
+        Nav::Left if c.ch > 0 => TextPos { line: c.line, ch: if ctrl { word_left(&chars, c.ch) } else { c.ch - 1 } },
+        Nav::Left if k > 0 => TextPos { line: shown[k - 1], ch: len(shown[k - 1]) },
+        Nav::Right if c.ch < chars.len() => TextPos { line: c.line, ch: if ctrl { word_right(&chars, c.ch) } else { c.ch + 1 } },
+        Nav::Right if k + 1 < shown.len() => TextPos { line: shown[k + 1], ch: 0 },
+        Nav::Home if ctrl => TextPos { line: shown[0], ch: 0 },
+        Nav::Home => TextPos { line: c.line, ch: 0 },
+        Nav::End if ctrl => TextPos { line: shown[shown.len() - 1], ch: len(shown[shown.len() - 1]) },
+        Nav::End => TextPos { line: c.line, ch: chars.len() },
+        _ => c,
     }
 }
 
