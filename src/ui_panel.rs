@@ -51,7 +51,8 @@ struct Ctx<'a> {
 impl App {
     pub fn draw_panel(&mut self, ui: &mut Ui, id: u64, rect: Rect, left_reserve: bool, controls: bool) {
         let active = id == self.active_panel;
-        let pressed_here = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| rect.contains(p)));
+        let press = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
+        let pressed_here = press.is_some_and(|p| rect.contains(p));
         if pressed_here {
             self.side_focus = false;
         }
@@ -83,6 +84,9 @@ impl App {
             }
             None => (below, None),
         };
+        if pressed_here {
+            self.insp_focus = press.zip(insp_rect).is_some_and(|(p, r)| r.contains(p));
+        }
 
         let toolbar = Rect::from_min_size(main.min, Vec2::new(main.width(), TOOLBAR_H));
         let bottom_h = if active { BOTTOM_H } else { 0.0 };
@@ -149,8 +153,11 @@ impl App {
         if active && !self.side_focus {
             let mut ids = Vec::new();
             self.root.leaves(&mut ids);
-            if ids.len() > 1 {
-                focus_outline(ui, self.pal.accent, below, tab_rect, self.opts.round_corners);
+            match insp_rect {
+                Some(ir) if self.insp_focus => focus_outline(ui, self.pal.accent, ir, None, self.opts.round_corners),
+                Some(_) => focus_outline(ui, self.pal.accent, main, tab_rect, self.opts.round_corners),
+                None if ids.len() > 1 => focus_outline(ui, self.pal.accent, below, tab_rect, self.opts.round_corners),
+                None => {}
             }
         }
     }
@@ -2200,8 +2207,9 @@ fn busy_bar(ui: &Ui, cx: &mut Ctx, r: Rect, (fraction, role): (f32, crate::ops::
     room
 }
 
-/// The outline of the focused panel when there are several: around its
-/// active tab and the body below it, as one shape.
+/// The outline of what has the keys, when there are several places for
+/// them: around a panel's active tab and its listing below it, as one
+/// shape, or around an inspector.
 fn focus_outline(ui: &Ui, color: Color32, body: Rect, tab: Option<Rect>, round: bool) {
     let w = 1.5_f32;
     let h = w / 2.0;

@@ -917,6 +917,113 @@ fn tab_keeps_moving_between_panels_and_ctrl_tab_between_tabs() {
 }
 
 #[test]
+fn tab_reaches_each_open_inspector_after_its_listing() {
+    use egui::Key;
+    let mut h = Harness::new();
+    h.app.exec(Cmd::SplitRight);
+    h.step(Vec::new());
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let a = ids[0];
+    h.app.active_panel = a;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step(Vec::new());
+    let at = |h: &Harness| {
+        if h.app.side_focus {
+            "side".to_string()
+        } else {
+            format!("{}{}", if h.app.active_panel == a { "a" } else { "b" }, if h.app.insp_focus { "+i" } else { "" })
+        }
+    };
+    let mut seen = Vec::new();
+    for _ in 0..4 {
+        h.key(Key::Tab, Modifiers::NONE);
+        seen.push(at(&h));
+    }
+    assert_eq!(seen, ["a+i", "b", "side", "a"], "Tab");
+    seen.clear();
+    for _ in 0..4 {
+        h.key(Key::Tab, Modifiers::SHIFT);
+        seen.push(at(&h));
+    }
+    assert_eq!(seen, ["side", "b", "a+i", "a"], "Shift+Tab");
+    // Closed, the inspector gives the keys back to its listing.
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(at(&h), "a+i");
+    h.key(Key::Space, Modifiers::NONE);
+    assert!(h.app.active().inspector.is_none());
+    assert_eq!(at(&h), "a");
+}
+
+/// A folder with `name` holding `text`, shown in the first panel with the
+/// file under the cursor and the inspector open.
+fn file_in_inspector(h: &mut Harness, name: &str, text: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("filer_insp_{}_{}", name.replace('.', "_"), std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(name), text).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    h.app.tab_mut().move_cursor(0, false);
+    h.app.exec(Cmd::ToggleInspector);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    dir
+}
+
+#[test]
+fn the_inspector_text_is_chosen_with_the_pointer_and_the_keys() {
+    use crate::app::{inspector_extent, INSPECTOR_MIN_W, TITLE_H};
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.txt", "alpha beta\nsecond line\nthird");
+    let chosen = |h: &Harness| h.app.active().inspector.as_ref().unwrap().selected_text();
+    // Tab, then Ctrl+A chooses all the text; Esc lets go of it, then of the keys.
+    h.key(Key::Tab, Modifiers::NONE);
+    assert!(h.app.insp_focus);
+    h.app.tab_mut().clear_selection();
+    h.key(Key::A, Modifiers::CTRL);
+    assert_eq!(chosen(&h).as_deref(), Some("alpha beta\r\nsecond line\r\nthird"));
+    assert!(h.app.tab().selected.is_empty(), "Ctrl+A does not choose the files");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(chosen(&h), None);
+    assert!(h.app.insp_focus);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.insp_focus);
+
+    // A drag from the first line's start to past the second's end.
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    let area = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+    let left = area.right() - inspector_extent(area.width(), h.app.inspector_w, INSPECTOR_MIN_W);
+    let font_px = h.app.opts.inspector_font_size * 96.0 / 72.0;
+    let row = |k: f32| area.top() + 30.0 + (font_px + 6.0) * k + font_px / 2.0;
+    h.drag(Pos2::new(left + 8.0, row(0.0)), Pos2::new(area.right() - 30.0, row(1.0)));
+    assert!(h.app.insp_focus, "a press in the inspector gives it the keys");
+    assert_eq!(chosen(&h).as_deref(), Some("alpha beta\r\nsecond line"));
+
+    // A double click chooses a word.
+    let x = left + (2.0 + 1.0) * font_px * 0.62 + 22.0 + font_px;
+    h.click(Pos2::new(x, row(1.0)));
+    h.click(Pos2::new(x, row(1.0)));
+    assert_eq!(chosen(&h).as_deref(), Some("second"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn table_cells_are_copied_as_tab_separated_values() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "t.csv", "name,note\napple,\"say \"\"hi\"\"\"\n\"b,c\",\"two\nlines\"\n");
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::A, Modifiers::CTRL);
+    let chosen = h.app.active().inspector.as_ref().unwrap().selected_text();
+    assert_eq!(chosen.as_deref(), Some("name\tnote\r\napple\t\"say \"\"hi\"\"\"\r\nb,c\t\"two\nlines\""));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_sidebar_takes_the_keys_with_tab() {
     use crate::ui_chrome::{SideAct, SideKey};
     use egui::Key;
