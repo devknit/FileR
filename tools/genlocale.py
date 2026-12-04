@@ -173,6 +173,8 @@ t("inspector.filter_rows", "Filter {count} rows...", "{count} 行を絞り込み
 t("markdown.auto", "Auto", "自動")
 t("inspector.nearest", "Nearest", "Nearest")
 t("inspector.bilinear", "Bilinear", "Bilinear")
+t("inspector.outline", "Outline", "縁取り")
+t("inspector.outline_tip", "Draw a line around the image (not part of the image)", "画像の周りに線を描く（画像には含まれません）")
 t("newfolder.name", "New folder", "新しいフォルダー")
 t("job.copied", "Copied {count} items", "{count} 項目をコピーしました")
 t("place.gdrive", "Google Drive", "Google Drive")
