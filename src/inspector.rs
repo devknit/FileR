@@ -479,8 +479,9 @@ impl Inspector {
                     0.0
                 };
                 let total_w = gutter + widths.iter().sum::<f32>();
-                let head_h = heights.first().copied().unwrap_or(font_px + 8.0).min(body.height() / 2.0);
-                let head = Rect::from_min_size(body.min, Vec2::new(body.width(), head_h));
+                let letters = Rect::from_min_size(body.min, Vec2::new(body.width(), font_px + 8.0));
+                let head_h = heights.first().copied().unwrap_or(font_px + 8.0).min((body.height() - letters.height()) / 2.0);
+                let head = Rect::from_min_size(letters.left_bottom(), Vec2::new(body.width(), head_h));
                 let rows_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
                 let mut rui = bui.new_child(egui::UiBuilder::new().max_rect(rows_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                 rui.set_clip_rect(rows_rect);
@@ -525,6 +526,19 @@ impl Inspector {
                     hui.painter().rect_filled(head, 0.0, p.chrome);
                     let r = Rect::from_min_size(Pos2::new(head.left() - out.state.offset.x, head.top()), Vec2::new(total_w, heights[0]));
                     paint_row(&hui, r, None, header);
+                }
+                let mut lui = bui.new_child(egui::UiBuilder::new().max_rect(letters));
+                lui.set_clip_rect(letters);
+                lui.painter().rect_filled(letters, 0.0, p.bg);
+                let mut x = letters.left() - out.state.offset.x + gutter;
+                for (c, w) in widths.iter().enumerate() {
+                    let cell = Rect::from_min_size(Pos2::new(x, letters.top()), Vec2::new(*w, letters.height()));
+                    x += w;
+                    if !lui.is_rect_visible(cell) {
+                        continue;
+                    }
+                    lui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
+                    lui.painter().text(cell.center(), Align2::CENTER_CENTER, crate::csv::column_name(c), font.clone(), p.text_dim);
                 }
                 status.push(encoding.to_string());
                 status.push(trf("inspector.rows", &[("count", &data.len())]));
