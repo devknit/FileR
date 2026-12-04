@@ -383,6 +383,9 @@ pub struct App {
     /// The sidebar has the keys (clicked last, or reached with Tab): F2
     /// renames the chosen bookmark folder.
     pub side_focus: bool,
+    /// The letters typed to jump to a name, and when the last came: as in
+    /// Explorer, letters typed within a second add up.
+    jump: (String, Instant),
     /// The folder the GoTo palette lists (read again each time it opens).
     pub goto_list: Option<GoList>,
     /// The job whose items are listed above its bar in the status bar.
@@ -654,6 +657,7 @@ impl App {
             side_page: 10,
             side_origin: 0.0,
             side_focus: false,
+            jump: (String::new(), Instant::now()),
             goto_list: None,
             job_list: None,
             geometry: None,
@@ -1445,9 +1449,15 @@ impl App {
                     self.filter_focus = true;
                 }
                 crate::settings::CharKeyAction::JumpToName => {
-                    let q = typed.to_lowercase();
+                    if self.jump.1.elapsed() > Duration::from_secs(1) {
+                        self.jump.0.clear();
+                    }
+                    self.jump.0.push_str(&typed.to_lowercase());
+                    self.jump.1 = Instant::now();
+                    let q = self.jump.0.clone();
                     let t = self.tab_mut();
-                    if let Some(i) = t.rows.iter().position(|r| r.e.name.to_lowercase().starts_with(&q)) {
+                    let names: Vec<String> = t.rows.iter().map(|r| r.e.name.to_lowercase()).collect();
+                    if let Some(i) = jump_target(&names, t.cursor, &q) {
                         t.move_cursor(i as isize, false);
                     }
                 }
@@ -1680,6 +1690,10 @@ impl App {
             Cmd::Forward => self.tab_mut().go_forward(),
             Cmd::Up => self.tab_mut().go_up(),
             Cmd::AddressBar => self.open_address(self.active_panel),
+            Cmd::FocusFilter => {
+                self.side_focus = false;
+                self.filter_focus = true;
+            }
             Cmd::Properties => {
                 let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
                 self.menus.properties(target);
@@ -3136,6 +3150,23 @@ pub const INSPECTOR_MIN_H: f32 = 150.0;
 pub fn inspector_extent(total: f32, share: f32, min: f32) -> f32 {
     let lo = min.min(total / 2.0);
     (total * share).round().clamp(lo, (total - lo).max(lo))
+}
+
+/// Where typing `q` (lowercase) jumps among `names` (lowercase) with the
+/// cursor at `cursor`: the first name from the cursor on that starts with
+/// it; a letter alone, or typed again and again, goes on to the next name
+/// with it.
+pub(crate) fn jump_target(names: &[String], cursor: Option<usize>, q: &str) -> Option<usize> {
+    let mut chars = q.chars();
+    let first = chars.next()?;
+    let repeated = chars.all(|c| c == first);
+    let n = names.len();
+    let from = cursor.unwrap_or(0);
+    let find = |q: &str, skip: usize| (0..n).map(|k| (from + skip + k) % n).find(|&i| names[i].starts_with(q));
+    if repeated {
+        return find(&first.to_string(), 1);
+    }
+    find(q, 0)
 }
 
 /// Commands on the listing's cursor or selection (Delete and F2 also work

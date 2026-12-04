@@ -492,6 +492,8 @@
   "cmd.up.desc": "Open the parent of the current folder.",
   "cmd.address_bar": "Open Address Bar",
   "cmd.address_bar.desc": "Edit the current path.",
+  "cmd.focus_filter": "Filter",
+  "cmd.focus_filter.desc": "Type in the filter of the listing.",
   "cmd.properties": "Inspect",
   "cmd.properties.desc": "Open the system properties window for the selected items.",
   "cmd.context_menu": "Open Context Menu",

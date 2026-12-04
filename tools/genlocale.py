@@ -444,6 +444,7 @@ C = {
     "forward": ("Forward", "進む", "Go to the next folder in the history.", "履歴の次のフォルダーに進みます。"),
     "up": ("Up To Folder", "上のフォルダーへ", "Open the parent of the current folder.", "現在のフォルダーの親を開きます。"),
     "address_bar": ("Open Address Bar", "アドレスバーを編集", "Edit the current path.", "現在のパスを編集します。"),
+    "focus_filter": ("Filter", "絞り込み", "Type in the filter of the listing.", "一覧の絞り込みに入力します。"),
     "properties": ("Inspect", "プロパティ", "Open the system properties window for the selected items.", "選択した項目のプロパティを表示します。"),
     "context_menu": ("Open Context Menu", "コンテキスト メニューを開く", "Open the system context menu for the selected items.", "選択した項目のシステム コンテキスト メニューを開きます。"),
     "copy": ("Copy", "コピー", "Copy selected items to the clipboard.", "選択した項目をクリップボードにコピーします。"),

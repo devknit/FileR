@@ -1243,6 +1243,52 @@ fn ctrl_shift_1_shows_details_on_a_japanese_keyboard() {
 }
 
 /// A folder with `n` files in the first panel, loaded.
+#[test]
+fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_jump_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in ["apple.txt", "apricot.txt", "banana.txt", "berry.txt", "cherry.txt"] {
+        std::fs::write(dir.join(n), "x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 5);
+    let name = |h: &Harness| h.app.tab().cursor.map(|c| h.app.tab().rows[c].e.name.clone());
+    // A letter moves the cursor and leaves the keys with the listing.
+    h.step(vec![Event::Text("b".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("banana.txt"));
+    assert!(!h.app.filter_focus);
+    assert!(h.app.tab().filter.is_empty());
+    // Letters typed in a row add up.
+    h.step(vec![Event::Text("e".into())]);
+    assert_eq!(name(&h).as_deref(), Some("berry.txt"));
+    // Ctrl+F gives the filter the keys; Esc gives them back.
+    h.key(egui::Key::F, Modifiers::CTRL);
+    assert!(h.app.filter_focus);
+    h.step(vec![Event::Text("ch".into())]);
+    h.step(Vec::new());
+    assert_eq!(h.app.tab().filter, "ch");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(!h.app.filter_focus);
+    assert!(h.app.tab().filter.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_letter_again_goes_on_to_the_next_name_with_it() {
+    use crate::app::jump_target;
+    let names: Vec<String> = ["apple", "apricot", "banana", "avocado"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(jump_target(&names, None, "a"), Some(1), "a letter alone: the next name after the cursor");
+    assert_eq!(jump_target(&names, Some(1), "aa"), Some(3));
+    assert_eq!(jump_target(&names, Some(3), "aaa"), Some(0), "round to the top");
+    assert_eq!(jump_target(&names, Some(0), "ap"), Some(0), "the name under the cursor still matches");
+    assert_eq!(jump_target(&names, Some(0), "apr"), Some(1));
+    assert_eq!(jump_target(&names, Some(0), "z"), None);
+    assert_eq!(jump_target(&[], None, "a"), None);
+}
+
 fn files_in_panel(h: &mut Harness, tag: &str, n: usize) -> (u64, PathBuf) {
     let dir = std::env::temp_dir().join(format!("filer_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1510,6 +1556,7 @@ fn the_inspector_keeps_how_it_shows_images_when_closed() {
 fn a_click_outside_the_filter_box_leaves_it_and_keeps_its_text() {
     let mut h = Harness::new();
     let (id, dir) = files_in_panel(&mut h, "filter_leave", 3);
+    h.app.opts.char_key_action = crate::settings::CharKeyAction::TypeInFilter;
     h.step(vec![Event::Text("f".into())]);
     h.step(Vec::new());
     assert!(h.app.filter_focus, "typing goes to the filter");
