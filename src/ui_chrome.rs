@@ -405,6 +405,10 @@ impl App {
             if widgets::double_clicked(&dr) {
                 self.acts.push(Act::ToggleMaximize);
             }
+            if dr.secondary_clicked() {
+                let pos = dr.interact_pointer_pos().unwrap_or(drag.left_bottom());
+                self.acts.push(Act::Popup(Popup::StripMenu { panel: id, pos, sel: 0 }));
+            }
         }
         active_rect
     }
