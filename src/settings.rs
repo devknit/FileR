@@ -232,7 +232,7 @@ impl Default for Options {
             sidebar_single_click_open: true,
             double_click_parent: true,
             click_select: ClickSelect::Name,
-            char_key_action: CharKeyAction::TypeInFilter,
+            char_key_action: CharKeyAction::JumpToName,
             new_tab_show: NewTabShow::ThisPc,
             new_window_show: NewWindowShow::ThisPc,
             explorer_menu: false,
