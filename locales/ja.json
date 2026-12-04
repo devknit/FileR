@@ -163,6 +163,8 @@
   "markdown.auto": "自動",
   "inspector.nearest": "Nearest",
   "inspector.bilinear": "Bilinear",
+  "inspector.outline": "縁取り",
+  "inspector.outline_tip": "画像の周りに線を描く（画像には含まれません）",
   "newfolder.name": "新しいフォルダー",
   "job.copied": "{count} 項目をコピーしました",
   "place.gdrive": "Google Drive",

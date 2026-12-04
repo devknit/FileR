@@ -68,6 +68,8 @@ pub struct Inspector {
     channels: [bool; 4],
     /// Pixels drawn with the nearest filter instead of bilinear.
     pub nearest: bool,
+    /// A line drawn around the image, outside it, to show where it ends.
+    pub outline: bool,
     /// The channels and filter the texture was made with.
     uploaded: Option<([bool; 4], bool)>,
     fit: bool,
@@ -94,6 +96,7 @@ impl Inspector {
             source: None,
             channels: [true; 4],
             nearest: false,
+            outline: false,
             uploaded: None,
             fit: true,
             zoom: 1.0,
@@ -436,11 +439,15 @@ impl Inspector {
                     }
                     let z = if self.fit { fit_zoom } else { self.zoom };
                     let size = Vec2::new(w * z, h * z);
+                    let outline = self.outline;
                     egui::ScrollArea::both().id_salt("insp_img").auto_shrink([false, false]).show(&mut bui, |ui| {
                         let avail = ui.available_size();
                         let (r, _) = ui.allocate_exact_size(size.max(avail), Sense::hover());
                         let img_rect = Rect::from_center_size(r.center(), size);
                         ui.painter().image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                        if outline {
+                            ui.painter().rect_stroke(img_rect, 0.0, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Outside);
+                        }
                     });
                     status.push(format!("{} × {}", w as u32, h as u32));
                     zoom_label = Some(format!("{}%", (z * 100.0).round() as u32));
@@ -485,6 +492,18 @@ impl Inspector {
             let resp = dropdown_button(&mut fui, p, round, label, &[tr("inspector.nearest"), tr("inspector.bilinear")], tr("inspector.filter"));
             if resp.clicked() {
                 ev = Event::FilterMenu(resp.rect.left_top());
+            }
+            fui.add_space(10.0);
+            let font = FontId::proportional(12.0);
+            let label = fui.painter().layout_no_wrap(tr("inspector.outline"), font, p.text);
+            let (r, resp) = fui.allocate_exact_size(Vec2::new(label.size().x + 30.0, 24.0), Sense::click());
+            if resp.hovered() {
+                fui.painter().rect_filled(r, widgets::radius(round, 4), p.hover);
+            }
+            widgets::paint_check(&fui, p, Rect::from_center_size(Pos2::new(r.left() + 13.0, r.center().y), Vec2::splat(14.0)), self.outline);
+            fui.painter().galley(Pos2::new(r.left() + 26.0, r.center().y - label.size().y / 2.0), label, p.text);
+            if resp.on_hover_text(tr("inspector.outline_tip")).clicked() {
+                self.outline = !self.outline;
             }
         }
         fui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

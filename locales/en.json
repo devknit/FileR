@@ -163,6 +163,8 @@
   "markdown.auto": "Auto",
   "inspector.nearest": "Nearest",
   "inspector.bilinear": "Bilinear",
+  "inspector.outline": "Outline",
+  "inspector.outline_tip": "Draw a line around the image (not part of the image)",
   "newfolder.name": "New folder",
   "job.copied": "Copied {count} items",
   "place.gdrive": "Google Drive",
