@@ -4,6 +4,7 @@ mod app;
 mod bookmarks;
 mod columns;
 mod commands;
+mod csv;
 mod folder_stats;
 mod gdrive_desktop;
 mod fsutil;

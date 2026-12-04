@@ -18,6 +18,8 @@ enum Content {
         truncated: bool,
         /// The preview of a Markdown file.
         markdown: Option<crate::markdown::Doc>,
+        /// The table of a CSV or TSV file.
+        table: Option<crate::csv::Table>,
     },
     Image,
     Folder(Vec<Entry>),
@@ -78,6 +80,10 @@ pub struct Inspector {
     /// A Markdown file shown as its text instead of the preview.
     pub markdown_source: bool,
     markdown_cache: egui_commonmark::CommonMarkCache,
+    /// A CSV or TSV file shown as its text instead of the table.
+    pub table_source: bool,
+    /// The widths of the table's columns, and the font size they are for.
+    table_widths: Option<(f32, Vec<f32>)>,
     /// The heading to scroll to (its anchor) once this file is shown.
     goto: Option<(PathBuf, String)>,
 }
@@ -102,6 +108,8 @@ impl Inspector {
             filter: String::new(),
             markdown_source: false,
             markdown_cache: egui_commonmark::CommonMarkCache::default(),
+            table_source: false,
+            table_widths: None,
             goto: None,
         }
     }
@@ -109,6 +117,11 @@ impl Inspector {
     /// A Markdown file is shown as its preview.
     pub fn shows_markdown(&self) -> bool {
         matches!(self.content, Content::Text { markdown: Some(_), .. }) && !self.markdown_source
+    }
+
+    /// A CSV or TSV file is shown as its table.
+    pub fn shows_table(&self) -> bool {
+        matches!(self.content, Content::Text { table: Some(_), .. }) && !self.table_source
     }
 
     /// The image's channels R, G, B and A: whether its file has each, and
@@ -149,6 +162,7 @@ impl Inspector {
         self.uploaded = None;
         self.channels = [true; 4];
         self.filter.clear();
+        self.table_widths = None;
         self.fit = true;
         self.content = match e {
             None => Content::Empty,
@@ -187,6 +201,7 @@ impl Inspector {
                     encoding,
                     truncated,
                     markdown: crate::markdown::is_markdown(&e.ext).then(|| crate::markdown::prepare(&text)),
+                    table: crate::csv::delimiter(&e.ext).map(|d| crate::csv::Table::parse(&text, d)),
                 },
                 Ok(None) => Content::Binary,
                 Err(err) => Content::Error(err.to_string()),
@@ -264,8 +279,9 @@ impl Inspector {
         }
         hui.add_space(8.0);
         let preview = self.shows_markdown();
+        let as_table = self.shows_table();
         match &self.content {
-            Content::Text { markdown, .. } => {
+            Content::Text { markdown, table, .. } => {
                 if markdown.is_some()
                     && icon_button(&mut hui, p, glyph::EYE, 26.0, true, preview, round)
                         .on_hover_text(tr("inspector.markdown_preview"))
@@ -273,7 +289,14 @@ impl Inspector {
                 {
                     self.markdown_source = !self.markdown_source;
                 }
-                if !preview {
+                if table.is_some()
+                    && icon_button(&mut hui, p, glyph::EYE, 26.0, true, as_table, round)
+                        .on_hover_text(tr("inspector.table"))
+                        .clicked()
+                {
+                    self.table_source = !self.table_source;
+                }
+                if !preview && !as_table {
                     if icon_button(&mut hui, p, glyph::RETURN, 26.0, true, self.wrap, round)
                         .on_hover_text(tr("inspector.wrap"))
                         .clicked()
@@ -286,6 +309,12 @@ impl Inspector {
                     {
                         self.line_numbers = !self.line_numbers;
                     }
+                } else if as_table
+                    && icon_button(&mut hui, p, glyph::LIST, 26.0, true, self.line_numbers, round)
+                        .on_hover_text(tr("inspector.row_numbers"))
+                        .clicked()
+                {
+                    self.line_numbers = !self.line_numbers;
                 }
             }
             Content::Image => {
@@ -350,7 +379,7 @@ impl Inspector {
                 });
                 status.push(trf("inspector.items", &[("count", &list.len())]));
             }
-            Content::Text { lines, encoding, truncated, markdown: Some(doc) } if preview => {
+            Content::Text { lines, encoding, truncated, markdown: Some(doc), .. } if preview => {
                 let dir = entry.and_then(|e| e.path.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
                 let mut goto = self.goto.as_ref().filter(|(p, _)| Some(p) == self.path.as_ref()).map(|(_, a)| a.clone());
                 let had = goto.is_some();
@@ -372,6 +401,80 @@ impl Inspector {
                 }
                 status.push(encoding.to_string());
                 status.push(trf("inspector.lines", &[("count", &lines.len())]));
+                if *truncated {
+                    status.push(tr("inspector.truncated"));
+                }
+            }
+            Content::Text { encoding, truncated, table: Some(table), .. } if as_table => {
+                let font = FontId::proportional(font_px);
+                if self.table_widths.as_ref().is_none_or(|(px, _)| *px != font_px) {
+                    let mut widths = vec![0.0_f32; table.cols];
+                    for row in &table.rows {
+                        for (w, f) in widths.iter_mut().zip(row) {
+                            if f.is_empty() {
+                                continue;
+                            }
+                            let tw = bui.painter().layout_no_wrap(crate::csv::one_line(f), font.clone(), p.text).size().x;
+                            *w = w.max(tw);
+                        }
+                    }
+                    self.table_widths = Some((font_px, widths.into_iter().map(|w| (w + 16.0).clamp(40.0, 320.0)).collect()));
+                }
+                let widths = &self.table_widths.as_ref().unwrap().1;
+                let q = self.filter.to_lowercase();
+                let data = table.rows.get(1..).unwrap_or_default();
+                let shown: Vec<(usize, &Vec<String>)> = data
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| q.is_empty() || r.iter().any(|f| f.to_lowercase().contains(&q)))
+                    .collect();
+                let gutter = if self.line_numbers {
+                    let digits = data.len().max(1).to_string().len() as f32;
+                    digits * font_px * 0.62 + 16.0
+                } else {
+                    0.0
+                };
+                let row_h = font_px + 8.0;
+                let total_w = gutter + widths.iter().sum::<f32>();
+                let head = Rect::from_min_size(body.min, Vec2::new(body.width(), row_h));
+                let rows_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
+                let mut rui = bui.new_child(egui::UiBuilder::new().max_rect(rows_rect).layout(egui::Layout::top_down(egui::Align::Min)));
+                rui.set_clip_rect(rows_rect);
+                let ln = self.line_numbers;
+                let paint_row = |ui: &Ui, r: Rect, n: Option<usize>, row: &[String]| {
+                    if let Some(n) = n.filter(|_| ln) {
+                        ui.painter().text(Pos2::new(r.left() + gutter - 8.0, r.center().y), Align2::RIGHT_CENTER, n.to_string(), font.clone(), p.text_dim);
+                    }
+                    let mut x = r.left() + gutter;
+                    for (f, w) in row.iter().zip(widths) {
+                        let cell = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, r.height()));
+                        ui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
+                        if !f.is_empty() {
+                            let right = n.is_some() && crate::csv::is_number(f);
+                            widgets::paint_truncated(ui, cell.shrink2(Vec2::new(8.0, 0.0)), widgets::simple_job(&crate::csv::one_line(f), font.clone(), p.text), right);
+                        }
+                        x += w;
+                    }
+                };
+                let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).show_rows(&mut rui, row_h, shown.len(), |ui, range| {
+                    for (n, row) in &shown[range] {
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(total_w.max(ui.available_width()), row_h), Sense::hover());
+                        if n % 2 == 1 {
+                            ui.painter().rect_filled(Rect::from_min_size(r.min, Vec2::new(total_w, row_h)), 0.0, p.alt_row);
+                        }
+                        paint_row(ui, r, Some(n + 1), row);
+                    }
+                });
+                if let Some(header) = table.rows.first() {
+                    let mut hui = bui.new_child(egui::UiBuilder::new().max_rect(head));
+                    hui.set_clip_rect(head);
+                    hui.painter().rect_filled(head, 0.0, p.chrome);
+                    let r = Rect::from_min_size(Pos2::new(head.left() - out.state.offset.x, head.top()), Vec2::new(total_w, row_h));
+                    paint_row(&hui, r, None, header);
+                }
+                status.push(encoding.to_string());
+                status.push(trf("inspector.rows", &[("count", &data.len())]));
+                status.push(trf("inspector.columns", &[("count", &table.cols)]));
                 if *truncated {
                     status.push(tr("inspector.truncated"));
                 }
@@ -460,7 +563,11 @@ impl Inspector {
                 ev = Event::ThemeMenu(resp.rect.left_top());
             }
         } else if matches!(self.content, Content::Text { .. }) {
-            let line_count = if let Content::Text { lines, .. } = &self.content { lines.len() } else { 0 };
+            let hint = match &self.content {
+                Content::Text { table: Some(t), .. } if as_table => trf("inspector.filter_rows", &[("count", &t.rows.len().saturating_sub(1))]),
+                Content::Text { lines, .. } => trf("inspector.filter_lines", &[("count", &lines.len())]),
+                _ => String::new(),
+            };
             let fr = fui.allocate_exact_size(Vec2::new((footer.width() * 0.45).min(240.0), 26.0), Sense::hover()).0;
             fui.painter().rect_filled(fr, widgets::radius(round, 5), p.chrome);
             paint_glyph(&fui, Pos2::new(fr.left() + 14.0, fr.center().y), glyph::SEARCH, 12.0, p.text_dim);
@@ -468,7 +575,7 @@ impl Inspector {
             let te = child.add(
                 egui::TextEdit::singleline(&mut self.filter)
                     .frame(false)
-                    .hint_text(egui::RichText::new(trf("inspector.filter_lines", &[("count", &line_count)])).color(p.text_dim))
+                    .hint_text(egui::RichText::new(hint).color(p.text_dim))
                     .desired_width(fr.width() - 34.0),
             );
             widgets::edit_menu(&te, &mut self.filter, true);
