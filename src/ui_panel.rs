@@ -112,11 +112,12 @@ impl App {
             let pal = self.pal;
             let md_id = self.opts.markdown_theme.clone();
             let md = crate::inspector::MarkdownLook { theme: crate::markdown::theme(&md_id, self.dark), id: &md_id, serif: self.serif_fonts };
+            let focused = active && self.insp_focus;
             let App { panels, icons, .. } = self;
             let insp = panels[pi].inspector.as_mut().unwrap();
             let mut iui = ui.new_child(egui::UiBuilder::new().max_rect(ir).id_salt(("insp", id)));
             iui.set_clip_rect(ir);
-            let ev = insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons, &md);
+            let ev = insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons, &md, focused);
             if md.theme.serif && !self.serif_fonts && panels[pi].inspector.as_ref().is_some_and(|i| i.shows_markdown()) {
                 self.serif_fonts = true;
                 crate::theme::install_fonts(&self.ctx, &crate::i18n::current(), true);

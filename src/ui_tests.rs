@@ -1097,6 +1097,159 @@ fn table_cells_are_copied_as_tab_separated_values() {
 }
 
 #[test]
+fn the_keys_move_the_caret_in_the_inspector_text() {
+    use crate::inspector::TextPos;
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "c.txt", "alpha beta\nsecond line\nthird");
+    let insp = |h: &Harness| (h.app.active().inspector.as_ref().unwrap().caret(), h.app.active().inspector.as_ref().unwrap().selected_text());
+    let at = |line, ch| Some(TextPos { line, ch });
+    h.key(Key::Tab, Modifiers::NONE);
+    // The first key puts the caret at the start of the first line shown.
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(insp(&h), (at(0, 0), None));
+    for _ in 0..3 {
+        h.key(Key::ArrowRight, Modifiers::NONE);
+    }
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(insp(&h).0, at(1, 3), "Down keeps the column");
+    h.key(Key::End, Modifiers::SHIFT);
+    assert_eq!(insp(&h), (at(1, 11), Some("ond line".to_string())));
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(insp(&h), (at(1, 3), None), "Left goes to the start of the text chosen");
+    h.key(Key::ArrowRight, Modifiers::CTRL);
+    assert_eq!(insp(&h).0, at(1, 7), "Ctrl+Right goes past the word and the space");
+    h.key(Key::ArrowLeft, Modifiers::CTRL);
+    assert_eq!(insp(&h).0, at(1, 0));
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(insp(&h).0, at(0, 10), "Left at a line's start goes to the end of the one before");
+    h.key(Key::End, Modifiers::CTRL);
+    assert_eq!(insp(&h).0, at(2, 5));
+    h.key(Key::Home, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(insp(&h), (at(0, 0), Some("alpha beta\r\nsecond line\r\nthird".to_string())));
+    // Esc lets go of the text chosen and keeps the caret, then of the keys.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(insp(&h), (at(0, 0), None));
+    assert!(h.app.insp_focus);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(!h.app.insp_focus);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn up_and_down_go_by_the_wrapped_rows() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let long = "word ".repeat(60);
+    let dir = file_in_inspector(&mut h, "w.txt", &format!("{long}\nshort"));
+    h.app.active_mut().inspector.as_mut().unwrap().wrap = true;
+    h.step(Vec::new());
+    let caret = |h: &Harness| h.app.active().inspector.as_ref().unwrap().caret().map(|c| (c.line, c.ch));
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(caret(&h), Some((0, 0)));
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    let (line, ch) = caret(&h).unwrap();
+    assert!(line == 0 && ch > 0 && ch < 300, "Down goes to the next row of the same line: {line} {ch}");
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(caret(&h), Some((0, 0)));
+    h.key(Key::End, Modifiers::CTRL);
+    h.key(Key::ArrowUp, Modifiers::NONE);
+    let (line, ch) = caret(&h).unwrap();
+    assert!(line == 0 && ch > 200, "Up from the next line goes to the last row of the long one: {line} {ch}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_text_scrolls_to_follow_the_caret() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let text: String = (1..=300).map(|n| format!("line {n}\n")).collect();
+    let dir = file_in_inspector(&mut h, "long.txt", &text);
+    let insp = |h: &Harness| {
+        let i = h.app.active().inspector.as_ref().unwrap();
+        (i.caret().unwrap().line, i.first_drawn())
+    };
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::End, Modifiers::CTRL);
+    h.step(Vec::new());
+    let (line, first) = insp(&h);
+    assert_eq!(line, 299);
+    assert!(first > 250, "the end is in view: {first}");
+    h.key(Key::Home, Modifiers::CTRL);
+    h.step(Vec::new());
+    assert_eq!(insp(&h), (0, 0));
+    // Down past the bottom of the view scrolls by a line at a time.
+    h.key(Key::PageDown, Modifiers::NONE);
+    let (line, first) = insp(&h);
+    assert!(line > 5 && first == 0, "a page down stays in the view: {line} {first}");
+    for _ in 0..3 {
+        h.key(Key::ArrowDown, Modifiers::NONE);
+    }
+    h.step(Vec::new());
+    let (line2, first2) = insp(&h);
+    assert_eq!(line2, line + 3);
+    assert!(first2 > 0 && first2 <= 3, "the view follows the caret: {first2}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_keys_move_the_active_cell_of_a_table() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "k.csv", "a,b,c\n1,2,3\n4,5,6\n");
+    let insp = |h: &Harness| {
+        let i = h.app.active().inspector.as_ref().unwrap();
+        (i.active_cell(), i.selected_text())
+    };
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(insp(&h), (Some((0, 0)), Some("a".to_string())), "the first key starts at the top left");
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(insp(&h).0, Some((1, 1)));
+    h.key(Key::ArrowRight, Modifiers::SHIFT);
+    h.key(Key::ArrowDown, Modifiers::SHIFT);
+    assert_eq!(insp(&h), (Some((2, 2)), Some("2\t3\r\n5\t6".to_string())));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(insp(&h), (Some((2, 2)), Some("6".to_string())), "Esc keeps the active cell");
+    h.key(Key::Home, Modifiers::NONE);
+    assert_eq!(insp(&h).0, Some((2, 0)));
+    h.key(Key::Home, Modifiers::CTRL);
+    assert_eq!(insp(&h).0, Some((0, 0)));
+    h.key(Key::End, Modifiers::CTRL);
+    assert_eq!(insp(&h).0, Some((2, 2)));
+    h.key(Key::ArrowUp, Modifiers::CTRL);
+    assert_eq!(insp(&h).0, Some((0, 2)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn part_of_a_cell_is_chosen_with_the_pointer() {
+    use crate::app::{inspector_extent, INSPECTOR_MIN_W, TITLE_H};
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "p.csv", "hello world,x\n1,2\n");
+    let chosen = |h: &Harness| h.app.active().inspector.as_ref().unwrap().selected_text();
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    let area = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+    let left = area.right() - inspector_extent(area.width(), h.app.inspector_w, INSPECTOR_MIN_W);
+    let font_px = h.app.opts.inspector_font_size * 96.0 / 72.0;
+    // The header's first cell: past the row numbers, below the column letters.
+    let text_x = left + font_px * 0.62 + 16.0 + 8.0;
+    let y = area.top() + 30.0 + font_px + 8.0 + 8.0;
+    let at = Pos2::new(text_x + font_px * 0.6, y);
+    h.click(at);
+    h.click(at);
+    assert_eq!(chosen(&h).as_deref(), Some("hello"), "a double click chooses a word in the cell");
+    // A drag in the cell chooses its text, not the cell.
+    h.drag(Pos2::new(text_x - 4.0, y), Pos2::new(text_x + font_px * 3.5, y));
+    let part = chosen(&h).unwrap();
+    assert!(part.len() > 1 && "hello world".starts_with(&part) && part != "hello world", "{part:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_sidebar_takes_the_keys_with_tab() {
     use crate::ui_chrome::{SideAct, SideKey};
     use egui::Key;
