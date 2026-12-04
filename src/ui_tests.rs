@@ -800,6 +800,72 @@ fn locked_tabs_stay_open_and_open_folders_in_new_tabs() {
 }
 
 #[test]
+fn closed_tabs_open_again_in_their_place_last_closed_first() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_reopen_{}", std::process::id()));
+    let (a, b, c) = (dir.join("a"), dir.join("b"), dir.join("c"));
+    for d in [&a, &b, &c] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let ctx = h.ctx.clone();
+    let id = h.app.panels[0].id;
+    let p = h.app.panel_mut(id).unwrap();
+    p.tabs = [&dir, &a, &b, &c].iter().map(|d| crate::tab::Tab::new(&ctx, (*d).clone(), crate::settings::ViewMode::Details)).collect();
+    p.tabs[1].back = vec![dir.clone()];
+    p.active = 1;
+    h.step(Vec::new());
+    h.app.closed_tabs.clear();
+    // The tab closed last opens first, at its place, with its history.
+    h.app.exec(Cmd::CloseTab);
+    h.app.panel_mut(id).unwrap().active = 2;
+    h.app.exec(Cmd::CloseTab);
+    assert_eq!(tab_paths(&h, id), vec![dir.clone(), b.clone()]);
+    h.key(egui::Key::T, Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(tab_paths(&h, id), vec![dir.clone(), b.clone(), c.clone()]);
+    assert_eq!(h.app.panel(id).unwrap().active, 2);
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, id), vec![dir.clone(), a.clone(), b.clone(), c.clone()]);
+    let p = h.app.panel(id).unwrap();
+    assert_eq!(p.active, 1);
+    assert_eq!(p.tabs[1].back, vec![dir.clone()], "the history comes back");
+    // Nothing left to open: nothing happens.
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, id).len(), 4);
+    // Tabs closed together open again one by one; a folder gone is passed.
+    h.app.exec(Cmd::CloseOtherTabs);
+    assert_eq!(tab_paths(&h, id), vec![a.clone()]);
+    std::fs::remove_dir(&c).unwrap();
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, id), vec![a.clone(), b.clone()]);
+    // The tabs of a panel closed open in the panel left.
+    h.app.exec(Cmd::SplitRight);
+    h.step(Vec::new());
+    let right = h.app.active_panel;
+    assert_ne!(right, id);
+    h.app.panel_mut(right).unwrap().tab_mut().navigate(dir.clone());
+    h.step(Vec::new());
+    h.app.exec(Cmd::ClosePanel);
+    assert_eq!(h.app.panels.len(), 1);
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(h.app.active_panel, id);
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    h.move_to(Pos2::new(r.center().x, r.top() + 20.0));
+    for pressed in [true, false] {
+        h.step(vec![Event::PointerButton { pos: h.pointer, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+    }
+    h.step(Vec::new());
+    assert!(matches!(h.app.popup, Some(crate::app::Popup::StripMenu { panel, .. }) if panel == id));
+}
+
+#[test]
 fn double_clicking_a_tab_toggles_its_lock() {
     let mut h = Harness::new();
     let id = h.app.panels[0].id;
@@ -947,6 +1013,13 @@ fn tab_reaches_each_open_inspector_after_its_listing() {
         seen.push(at(&h));
     }
     assert_eq!(seen, ["side", "b", "a+i", "a"], "Shift+Tab");
+    // Ctrl+F goes from the inspector to the listing's filter.
+    h.key(Key::Tab, Modifiers::NONE);
+    assert_eq!(at(&h), "a+i");
+    h.key(Key::F, Modifiers::CTRL);
+    assert!(h.app.filter_focus && !h.app.insp_focus);
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(at(&h), "a");
     // Closed, the inspector gives the keys back to its listing.
     h.key(Key::Tab, Modifiers::NONE);
     assert_eq!(at(&h), "a+i");
@@ -1350,6 +1423,52 @@ fn ctrl_shift_1_shows_details_on_a_japanese_keyboard() {
 }
 
 /// A folder with `n` files in the first panel, loaded.
+#[test]
+fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_jump_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for n in ["apple.txt", "apricot.txt", "banana.txt", "berry.txt", "cherry.txt"] {
+        std::fs::write(dir.join(n), "x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 5);
+    let name = |h: &Harness| h.app.tab().cursor.map(|c| h.app.tab().rows[c].e.name.clone());
+    // A letter moves the cursor and leaves the keys with the listing.
+    h.step(vec![Event::Text("b".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("banana.txt"));
+    assert!(!h.app.filter_focus);
+    assert!(h.app.tab().filter.is_empty());
+    // Letters typed in a row add up.
+    h.step(vec![Event::Text("e".into())]);
+    assert_eq!(name(&h).as_deref(), Some("berry.txt"));
+    // Ctrl+F gives the filter the keys; Esc gives them back.
+    h.key(egui::Key::F, Modifiers::CTRL);
+    assert!(h.app.filter_focus);
+    h.step(vec![Event::Text("ch".into())]);
+    h.step(Vec::new());
+    assert_eq!(h.app.tab().filter, "ch");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(!h.app.filter_focus);
+    assert!(h.app.tab().filter.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_letter_again_goes_on_to_the_next_name_with_it() {
+    use crate::app::jump_target;
+    let names: Vec<String> = ["apple", "apricot", "banana", "avocado"].iter().map(|s| s.to_string()).collect();
+    assert_eq!(jump_target(&names, None, "a"), Some(1), "a letter alone: the next name after the cursor");
+    assert_eq!(jump_target(&names, Some(1), "aa"), Some(3));
+    assert_eq!(jump_target(&names, Some(3), "aaa"), Some(0), "round to the top");
+    assert_eq!(jump_target(&names, Some(0), "ap"), Some(0), "the name under the cursor still matches");
+    assert_eq!(jump_target(&names, Some(0), "apr"), Some(1));
+    assert_eq!(jump_target(&names, Some(0), "z"), None);
+    assert_eq!(jump_target(&[], None, "a"), None);
+}
+
 fn files_in_panel(h: &mut Harness, tag: &str, n: usize) -> (u64, PathBuf) {
     let dir = std::env::temp_dir().join(format!("filer_{tag}_{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1617,6 +1736,7 @@ fn the_inspector_keeps_how_it_shows_images_when_closed() {
 fn a_click_outside_the_filter_box_leaves_it_and_keeps_its_text() {
     let mut h = Harness::new();
     let (id, dir) = files_in_panel(&mut h, "filter_leave", 3);
+    h.app.opts.char_key_action = crate::settings::CharKeyAction::TypeInFilter;
     h.step(vec![Event::Text("f".into())]);
     h.step(Vec::new());
     assert!(h.app.filter_focus, "typing goes to the filter");
