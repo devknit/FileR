@@ -16,6 +16,21 @@ struct Harness {
 }
 
 impl Harness {
+    /// Steps until the panel lists `n` items (it lists in the background,
+    /// which takes a while on a busy machine), failing the test if it does
+    /// not within a few seconds.
+    fn wait_listed(&mut self, id: u64, n: usize) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(5) {
+            self.step(Vec::new());
+            if self.app.panel(id).unwrap().tab().rows.len() == n {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        panic!("the panel lists {} items, not {n}", self.app.panel(id).unwrap().tab().rows.len());
+    }
+
     fn new() -> Self {
         let guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         crate::i18n::init(None);
@@ -270,14 +285,7 @@ fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
     }
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 60 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert_eq!(h.app.panel(id).unwrap().tab().rows.len(), 60, "listed");
+    h.wait_listed(id, 60);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     // Scroll well down the list.
@@ -315,14 +323,7 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
     }
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 80 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert_eq!(h.app.panel(id).unwrap().tab().rows.len(), 80, "listed");
+    h.wait_listed(id, 80);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let at = Pos2::new(r.left() + 120.0, top + 60.0);
@@ -385,13 +386,7 @@ fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
         t.view = crate::settings::ViewMode::MediumIcons;
         t.zoom = 30;
     }
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 120 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 120);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H;
     h.move_to(Pos2::new(r.center().x, top + 150.0));
@@ -430,13 +425,7 @@ fn the_outlined_item_alone_is_not_a_target() {
     }
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 3 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 3);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     // A row clicked is selected and outlined; the empty part clears the
@@ -486,13 +475,7 @@ fn a_double_click_is_told_by_its_presses_as_in_windows() {
     std::fs::create_dir_all(dir.join("a")).unwrap();
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 1);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let row = Pos2::new(r.left() + 60.0, top + h.app.row_h(16.0) * 0.5);
@@ -538,13 +521,7 @@ fn quick_clicks_on_two_items_do_not_open_the_second() {
     }
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 2);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let row_h = h.app.row_h(16.0);
@@ -583,13 +560,7 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
     }
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 2);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let row_h = h.app.row_h(16.0);
@@ -651,13 +622,7 @@ fn only_the_checkbox_and_name_columns_choose_items() {
     assert!(h.app.opts.show_selection_boxes && h.app.opts.double_click_parent, "the defaults");
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 2);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let row_h = h.app.row_h(16.0);
@@ -705,13 +670,7 @@ fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
     h.app.state.sidebar.hidden_sections = h.app.state.sidebar.sections().iter().map(|s| s.to_string()).collect();
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 1);
     let r = h.app.panel_rect(id);
     let side = Pos2::new(r.left() / 2.0, r.bottom() - 100.0);
     let empty = Pos2::new(r.center().x, r.bottom() - 100.0);
@@ -1237,13 +1196,7 @@ fn right_opens_folders_only_in_the_tree_view() {
     std::fs::create_dir_all(dir.join("a").join("inner")).unwrap();
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 1);
     let folder = dir.join("a");
     h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Details);
     h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
@@ -1298,14 +1251,7 @@ fn files_in_panel(h: &mut Harness, tag: &str, n: usize) -> (u64, PathBuf) {
     }
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..50 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == n {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    assert_eq!(h.app.panel(id).unwrap().tab().rows.len(), n);
+    h.wait_listed(id, n);
     (id, dir)
 }
 
@@ -1389,13 +1335,7 @@ fn with_the_whole_row_option_any_column_chooses_the_item() {
     h.app.opts.click_select = crate::settings::ClickSelect::Row;
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 2 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 2);
     let r = h.app.panel_rect(id);
     let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
     let row_h = h.app.row_h(16.0);
@@ -1458,13 +1398,7 @@ fn escape_while_renaming_keeps_the_old_name() {
     std::fs::write(dir.join("file.txt"), b"x").unwrap();
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
-    for _ in 0..30 {
-        h.step(Vec::new());
-        if h.app.panel(id).unwrap().tab().rows.len() == 1 {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
+    h.wait_listed(id, 1);
     let tab = h.app.panel_mut(id).unwrap().tab_mut();
     tab.cursor = Some(0);
     tab.selected.insert(dir.join("file.txt"));
