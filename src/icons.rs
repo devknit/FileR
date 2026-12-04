@@ -17,10 +17,13 @@ pub enum IconKey {
     Ext(String),
     /// Generic folder icon.
     Dir,
-    /// Icon specific to one item (executables, shortcuts, custom folders, drives).
-    Item(String),
-    /// Thumbnail (falls back to the icon when no thumbnail handler exists).
-    Thumb(String),
+    /// Icon specific to one item (executables, shortcuts, custom folders,
+    /// drives), with the item's `stamp` so that another file taking the
+    /// name (two names swapped) is not shown with the old picture.
+    Item(String, u64),
+    /// Thumbnail (falls back to the icon when no thumbnail handler exists),
+    /// with the item's `stamp` as for `Item`.
+    Thumb(String, u64),
     /// Overlay image of the system image list (1-based overlay index).
     Overlay(u8),
 }
@@ -141,7 +144,7 @@ impl IconCache {
             match done {
                 Done::Image(key, img) => {
                     let tex = img.map(|img| texture(ctx, &format!("icon-{key:?}"), &img));
-                    if matches!(key.0, IconKey::Thumb(_)) {
+                    if matches!(key.0, IconKey::Thumb(..)) {
                         let bytes = tex.as_ref().map_or(0, |t| t.size()[0] * t.size()[1] * 4);
                         self.thumb_bytes += bytes;
                         if let Some((old, _)) = self.thumb_use.insert(key.clone(), (bytes, self.frame)) {
@@ -190,7 +193,7 @@ impl IconCache {
             }
             return t.as_ref().map(|t| t.id());
         }
-        let thumb = matches!(k.0, IconKey::Thumb(_));
+        let thumb = matches!(k.0, IconKey::Thumb(..));
         let overlay = matches!(k.0, IconKey::Overlay(_));
         self.textures.insert(k.clone(), None);
         let job = Job::Image { key: k, source: source.to_string(), thumb, need_alpha };
@@ -208,11 +211,11 @@ impl IconCache {
     pub fn entry_icon(&mut self, e: &Entry, px: u32) -> Option<TextureId> {
         let source = e.path.to_string_lossy();
         let key = if e.drive.is_some() || e.custom_icon {
-            IconKey::Item(source.to_string())
+            IconKey::Item(source.to_string(), stamp(e))
         } else if e.is_dir {
             IconKey::Dir
         } else if PER_ITEM_EXT.contains(&e.ext.as_str()) {
-            IconKey::Item(source.to_string())
+            IconKey::Item(source.to_string(), stamp(e))
         } else {
             IconKey::Ext(e.ext.clone())
         };
@@ -235,12 +238,12 @@ impl IconCache {
         }
         let source = e.path.to_string_lossy();
         let bucket = px.next_power_of_two().clamp(32, 256);
-        self.get_ex(IconKey::Thumb(source.to_string()), bucket, &source, e.is_dir)
+        self.get_ex(IconKey::Thumb(source.to_string(), stamp(e)), bucket, &source, e.is_dir)
     }
 
     /// Icon of any shell item (path or `::{CLSID}` parsing name).
     pub fn item_icon(&mut self, parsing_name: &str, px: u32) -> Option<TextureId> {
-        self.get(IconKey::Item(parsing_name.to_string()), px, parsing_name)
+        self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name)
     }
 
     /// Overlay (e.g. TortoiseGit state) to draw on top of an entry's icon.
@@ -287,6 +290,16 @@ impl Drop for IconCache {
     }
 }
 
+/// What tells one file under a name from another that takes the name later:
+/// renaming keeps the times and size, so after two names are swapped these
+/// differ though the path is the same (and they change when the file does).
+fn stamp(e: &Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (e.modified, e.created, e.size).hash(&mut h);
+    h.finish()
+}
+
 pub fn texture(ctx: &egui::Context, name: &str, img: &shell::Image) -> TextureHandle {
     let color = ColorImage::from_rgba_premultiplied([img.width, img.height], &img.rgba);
     ctx.load_texture(name, color, TextureOptions::LINEAR)
@@ -328,4 +341,21 @@ pub fn this_pc_parsing_name() -> &'static str {
 
 pub fn recycle_bin_parsing_name() -> &'static str {
     "::{645FF040-5081-101B-9F08-00AA002F954E}"
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn another_file_under_the_same_name_gets_another_stamp() {
+        let path = std::path::PathBuf::from(r"C:\x\a.png");
+        let mut a = Entry::share(path.clone());
+        a.size = 1700;
+        a.modified = Some(std::time::UNIX_EPOCH + Duration::from_secs(1_000));
+        let mut b = a.clone();
+        b.modified = Some(std::time::UNIX_EPOCH + Duration::from_secs(2_000));
+        assert_eq!(stamp(&a), stamp(&a.clone()));
+        assert_ne!(stamp(&a), stamp(&b));
+    }
 }
