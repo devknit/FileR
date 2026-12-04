@@ -374,6 +374,9 @@ pub struct App {
     pub clash_vid: Option<egui::ViewportId>,
     /// "The same for the rest" is ticked in that dialog.
     pub clash_all: bool,
+    /// The button of a dialog with the keyboard focus: the dialog, the
+    /// button, and the frame it was last drawn in.
+    pub dialog_focus: Option<(egui::Id, usize, u64)>,
     toast_vid: Option<egui::ViewportId>,
     /// The update check or download running in the background.
     update_rx: Option<std::sync::mpsc::Receiver<crate::update::Msg>>,
@@ -634,6 +637,7 @@ impl App {
             confirm_vid: None,
             clash_vid: None,
             clash_all: false,
+            dialog_focus: None,
             toast_vid: None,
             update_rx: None,
             update_manual: false,
@@ -1264,6 +1268,14 @@ impl App {
     /// that it wants the keys and none reach the listing. Only a text field
     /// keeps the focus (dialogs keep theirs).
     fn drop_widget_focus(&mut self, ctx: &Context) {
+        // A dialog of buttons keeps its own focus: egui's would take Enter
+        // and Space to a widget behind it.
+        if self.button_dialog_open() {
+            if let Some(id) = ctx.memory(|m| m.focused()) {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+            return;
+        }
         if self.dialog_open() {
             return;
         }
@@ -1272,6 +1284,10 @@ impl App {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }
+    }
+
+    fn button_dialog_open(&self) -> bool {
+        self.confirm.is_some() || self.clash_vid.is_some() || self.update_offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
     }
 
     fn dialog_open(&self) -> bool {
