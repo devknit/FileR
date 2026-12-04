@@ -1604,6 +1604,13 @@ fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
     h.step(vec![Event::Text("r".into())]);
     h.step(Vec::new());
     assert_eq!(h.app.tab().filter, "r");
+    // Ctrl+E takes in the subfolders while typing, and back.
+    h.key(egui::Key::E, Modifiers::CTRL);
+    assert!(h.app.tab().subfolders);
+    assert!(h.app.filter_focus);
+    assert_eq!(h.app.tab().filter, "r");
+    h.key(egui::Key::E, Modifiers::CTRL);
+    assert!(!h.app.tab().subfolders);
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(!h.app.filter_focus);
     assert_eq!(h.app.tab().filter, "r");

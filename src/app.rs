@@ -1709,6 +1709,16 @@ impl App {
         }
         let ctrl_enter = take(Modifiers::COMMAND, Key::Enter);
         let enter = take(Modifiers::NONE, Key::Enter);
+        // The key for the subfolders (Ctrl+E) changes what is filtered: it
+        // works while typing too.
+        let subfolders = ctx.input_mut(|i| {
+            let before = i.events.len();
+            i.events.retain(|e| !matches!(e, Event::Key { key, pressed: true, modifiers, .. } if commands::lookup(*key, *modifiers) == Some(Cmd::ToggleSubfolders)));
+            i.events.len() != before
+        });
+        if subfolders {
+            self.exec(Cmd::ToggleSubfolders);
+        }
         for m in moves {
             let t = self.tab_mut();
             let cur = t.cursor.map(|c| c as isize).unwrap_or(-1);
