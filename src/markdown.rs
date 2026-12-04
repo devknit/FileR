@@ -213,10 +213,11 @@ pub fn prepare(text: &str) -> Doc {
 
 /// Draws `doc` (the Markdown file in `dir`) filling `ui`, scrolling, in
 /// theme `t` at `font_px`. `serif` says whether the serif fonts are loaded.
-/// Scrolls to the heading of `goto` (an anchor) once drawn, taking it.
-/// Returns a local link clicked.
+/// Scrolls to the heading of `goto` (an anchor) once drawn, taking it, and
+/// by `delta` (as `Ui::scroll_with_delta`). The text can be chosen with the
+/// pointer and copied. Returns a local link clicked.
 #[allow(clippy::too_many_arguments)]
-pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc, dir: &Path, t: &Theme, font_px: f32, serif: bool, goto: &mut Option<String>) -> Option<String> {
+pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc, dir: &Path, t: &Theme, font_px: f32, serif: bool, goto: &mut Option<String>, delta: egui::Vec2) -> Option<String> {
     ui.painter().rect_filled(ui.max_rect(), 0.0, t.bg);
     let body = font_px * t.scale;
     let face = |size: f32| if t.serif && serif { crate::theme::serif_font(size) } else { FontId::proportional(size) };
@@ -230,6 +231,7 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
         (Monospace, FontId::monospace(body * 0.9)),
     ]
     .into();
+    style.interaction.selectable_labels = true;
     style.spacing.icon_width = (body * 0.95).round();
     style.spacing.icon_width_inner = (body * 0.55).round();
     let v = &mut style.visuals;
@@ -285,6 +287,11 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
                 }
             }
         });
+        // After the chunks: a scroll area in them (a wide code block) would
+        // take it first.
+        if delta != egui::Vec2::ZERO {
+            ui.scroll_with_delta(delta);
+        }
     });
     clicked
 }

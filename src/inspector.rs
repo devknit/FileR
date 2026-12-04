@@ -6,6 +6,7 @@ use crate::theme::{glyph, mono_font, Palette};
 use crate::widgets::{self, icon_button, paint_glyph};
 use egui::{Align2, Color32, ColorImage, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{channel, Receiver};
 
 const IMAGE_LIMIT: u64 = 96 * 1024 * 1024;
@@ -57,6 +58,35 @@ struct TableLayout {
     heights: Vec<f32>,
 }
 
+/// A key for the inspector while it has the keys: it scrolls.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Nav {
+    Up,
+    Down,
+    Left,
+    Right,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+}
+
+/// A place in the text: its line (in the file) and the character in it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Default)]
+pub struct TextPos {
+    pub line: usize,
+    pub ch: usize,
+}
+
+/// What a drag in a table chooses: cells, whole columns (from the column
+/// letters) or whole rows (from the row numbers).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Drag {
+    Cells,
+    Columns,
+    Rows,
+}
+
 /// A decoded image: unmultiplied RGBA, and which channels its file has.
 struct Decoded {
     size: [usize; 2],
@@ -97,6 +127,17 @@ pub struct Inspector {
     table_layout: Option<TableLayout>,
     /// The heading to scroll to (its anchor) once this file is shown.
     goto: Option<(PathBuf, String)>,
+    /// The keys pressed to scroll, done when drawn.
+    navs: Vec<Nav>,
+    /// The text chosen: where the choice began and where it ends.
+    text_sel: Option<(TextPos, TextPos)>,
+    /// The cells chosen (the row in the table, the header being 0, and the
+    /// column): where the choice began and where it ends.
+    cell_sel: Option<((usize, usize), (usize, usize))>,
+    /// A drag choosing text or cells is on.
+    drag: Option<Drag>,
+    /// The scrolling of a drag gone past the view, done when drawn.
+    drag_scroll: Vec2,
 }
 
 impl Inspector {
@@ -123,6 +164,86 @@ impl Inspector {
             table_source: false,
             table_layout: None,
             goto: None,
+            navs: Vec::new(),
+            text_sel: None,
+            cell_sel: None,
+            drag: None,
+            drag_scroll: Vec2::ZERO,
+        }
+    }
+
+    /// Scrolls as the key `n` does, when drawn next.
+    pub fn nav(&mut self, n: Nav) {
+        self.navs.push(n);
+    }
+
+    /// Text or cells are chosen.
+    pub fn has_selection(&self) -> bool {
+        self.text_sel.is_some_and(|(a, b)| a != b) || self.cell_sel.is_some()
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.text_sel = None;
+        self.cell_sel = None;
+        self.drag = None;
+    }
+
+    /// Chooses all the text shown (the lines the filter leaves), or all the
+    /// cells of the table.
+    pub fn select_all(&mut self) {
+        let (preview, as_table) = (self.shows_markdown(), self.shows_table());
+        match &self.content {
+            Content::Text { table: Some(t), .. } if as_table => {
+                if t.cols > 0 && !t.rows.is_empty() {
+                    self.cell_sel = Some(((0, 0), (t.rows.len() - 1, t.cols - 1)));
+                }
+            }
+            Content::Text { lines, .. } if !preview => {
+                let q = self.filter.to_lowercase();
+                let mut shown = (0..lines.len()).filter(|&n| line_shown(&lines[n], &q));
+                if let Some(first) = shown.next() {
+                    let last = shown.next_back().unwrap_or(first);
+                    self.text_sel = Some((TextPos { line: first, ch: 0 }, TextPos { line: last, ch: lines[last].chars().count() }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The text chosen, as it is copied: the lines shown in it, or the cells
+    /// as tab-separated values (as spreadsheets take them).
+    pub fn selected_text(&self) -> Option<String> {
+        let q = self.filter.to_lowercase();
+        match &self.content {
+            Content::Text { table: Some(t), .. } if self.shows_table() => {
+                let ((r0, c0), (r1, c1)) = ordered_cells(self.cell_sel?);
+                let rows: Vec<String> = (r0..=r1.min(t.rows.len().saturating_sub(1)))
+                    .filter(|&r| r == 0 || row_shown(&t.rows[r], &q))
+                    .map(|r| (c0..=c1).map(|c| tsv_field(t.rows[r].get(c).map(String::as_str).unwrap_or(""))).collect::<Vec<_>>().join("\t"))
+                    .collect();
+                Some(rows.join("\r\n"))
+            }
+            Content::Text { lines, .. } if !self.shows_markdown() => {
+                let (a, b) = self.text_sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b)?;
+                let parts: Vec<String> = (a.line..=b.line.min(lines.len().saturating_sub(1)))
+                    .filter(|&n| line_shown(&lines[n], &q))
+                    .map(|n| {
+                        let from = if n == a.line { a.ch } else { 0 };
+                        let to = if n == b.line { b.ch } else { usize::MAX };
+                        lines[n].chars().skip(from).take(to.saturating_sub(from)).collect()
+                    })
+                    .collect();
+                Some(parts.join("\r\n"))
+            }
+            _ => None,
+        }
+    }
+
+    /// Puts the text chosen on the clipboard (the Markdown preview copies
+    /// its own).
+    pub fn copy(&self, ctx: &egui::Context) {
+        if let Some(t) = self.selected_text().filter(|t| !t.is_empty()) {
+            ctx.copy_text(t);
         }
     }
 
@@ -184,6 +305,8 @@ impl Inspector {
         self.filter.clear();
         self.table_layout = None;
         self.fit = true;
+        self.navs.clear();
+        self.clear_selection();
     }
 
     fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
@@ -367,6 +490,33 @@ impl Inspector {
 
         let font_px = font_pt * 96.0 / 72.0;
         let mono = mono_font(font_px);
+        // The keys and a drag past the view scroll by this much (in egui,
+        // scrolling up and left is positive).
+        let step = font_px + 4.0;
+        let page = (body.height() - step * 2.0).max(step);
+        let mut delta = std::mem::take(&mut self.drag_scroll);
+        for n in self.navs.drain(..) {
+            match n {
+                Nav::Up => delta.y += step,
+                Nav::Down => delta.y -= step,
+                Nav::Left => delta.x += step * 2.0,
+                Nav::Right => delta.x -= step * 2.0,
+                Nav::PageUp => delta.y += page,
+                Nav::PageDown => delta.y -= page,
+                Nav::Home => delta.y += 1.0e9,
+                Nav::End => delta.y -= 1.0e9,
+            }
+        }
+        let scroll_by_keys = |ui: &Ui| {
+            if delta != Vec2::ZERO {
+                ui.scroll_with_delta(delta);
+            }
+        };
+        let sel_fill = p.accent.gamma_multiply(0.4);
+        let (pressed, down, pointer, shift) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift));
+        if !down && !pressed {
+            self.drag = None;
+        }
         let mut status: Vec<String> = Vec::new();
         let mut zoom_label: Option<String> = None;
         let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
@@ -400,6 +550,7 @@ impl Inspector {
                         }
                         ui.painter().text(Pos2::new(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, &e.name, FontId::proportional(font_px), p.text);
                     }
+                    scroll_by_keys(ui);
                 });
                 status.push(trf("inspector.items", &[("count", &list.len())]));
             }
@@ -407,7 +558,7 @@ impl Inspector {
                 let dir = entry.and_then(|e| e.path.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
                 let mut goto = self.goto.as_ref().filter(|(p, _)| Some(p) == self.path.as_ref()).map(|(_, a)| a.clone());
                 let had = goto.is_some();
-                let clicked = crate::markdown::show(&mut bui, &mut self.markdown_cache, doc, &dir, &md.theme, font_px, md.serif, &mut goto);
+                let clicked = crate::markdown::show(&mut bui, &mut self.markdown_cache, doc, &dir, &md.theme, font_px, md.serif, &mut goto, delta);
                 if had && goto.is_none() {
                     self.goto = None;
                 }
@@ -483,6 +634,11 @@ impl Inspector {
                 let head_h = heights.first().copied().unwrap_or(font_px + 8.0).min((body.height() - letters.height()) / 2.0);
                 let head = Rect::from_min_size(letters.left_bottom(), Vec2::new(body.width(), head_h));
                 let rows_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
+                // Under the table and its scroll bars (added after it): a press
+                // or a drag on the cells, the column letters or the row numbers
+                // chooses cells, columns or rows.
+                let sel_resp = bui.interact(Rect::from_min_max(letters.min, body.max), bui.id().with("insp_table_sel"), Sense::click_and_drag());
+                let cells = self.cell_sel.map(ordered_cells);
                 let mut rui = bui.new_child(egui::UiBuilder::new().max_rect(rows_rect).layout(egui::Layout::top_down(egui::Align::Min)));
                 rui.set_clip_rect(rows_rect);
                 let ln = self.line_numbers;
@@ -490,12 +646,17 @@ impl Inspector {
                     if let Some(n) = n.filter(|_| ln) {
                         ui.painter().text(Pos2::new(r.left() + gutter - 8.0, r.top() + 4.0), Align2::RIGHT_TOP, n.to_string(), font.clone(), p.text_dim);
                     }
+                    // The row in the table: the header is 0, the data from 1.
+                    let ri = n.unwrap_or(0);
                     let mut x = r.left() + gutter;
-                    for (f, w) in row.iter().zip(widths) {
+                    for (c, (f, w)) in row.iter().zip(widths).enumerate() {
                         let cell = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, r.height()));
                         x += w;
                         if !ui.is_rect_visible(cell) {
                             continue;
+                        }
+                        if cells.is_some_and(|((r0, c0), (r1, c1))| (r0..=r1).contains(&ri) && (c0..=c1).contains(&c)) {
+                            ui.painter().rect_filled(cell, 0.0, sel_fill);
                         }
                         ui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
                         if !f.is_empty() {
@@ -505,7 +666,7 @@ impl Inspector {
                         }
                     }
                 };
-                let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).show_viewport(&mut rui, |ui, viewport| {
+                let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).drag_to_scroll(false).show_viewport(&mut rui, |ui, viewport| {
                     ui.set_min_size(Vec2::new(total_w, tops[tops.len() - 1]));
                     let origin = ui.min_rect().min;
                     let first = tops.partition_point(|&t| t <= viewport.top()).saturating_sub(1);
@@ -519,6 +680,7 @@ impl Inspector {
                         }
                         paint_row(ui, r, Some(n + 1), row);
                     }
+                    scroll_by_keys(ui);
                 });
                 if let Some(header) = table.rows.first() {
                     let mut hui = bui.new_child(egui::UiBuilder::new().max_rect(head));
@@ -540,6 +702,63 @@ impl Inspector {
                     lui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
                     lui.painter().text(cell.center(), Align2::CENTER_CENTER, crate::csv::column_name(c), font.clone(), p.text_dim);
                 }
+                // Where a point falls in the table: its column (none on the row
+                // numbers) and its row (the header above the rows).
+                let off = out.state.offset;
+                let ncols = widths.len();
+                let last_row = table.rows.len().saturating_sub(1);
+                let col_at = |x: f32| -> Option<usize> {
+                    let mut cx = x - body.left() + off.x - gutter;
+                    if cx < 0.0 {
+                        return None;
+                    }
+                    for (c, w) in widths.iter().enumerate() {
+                        if cx < *w {
+                            return Some(c);
+                        }
+                        cx -= w;
+                    }
+                    Some(ncols.saturating_sub(1))
+                };
+                let row_at = |y: f32| -> usize {
+                    if y < head.bottom() || shown.is_empty() {
+                        return 0;
+                    }
+                    let cy = y - rows_rect.top() + off.y;
+                    let k = tops.partition_point(|t| *t <= cy).saturating_sub(1).min(shown.len() - 1);
+                    shown[k].0 + 1
+                };
+                if let Some(pos) = pointer.filter(|_| ncols > 0) {
+                    let to = |mode: Drag| {
+                        let c = col_at(pos.x).unwrap_or(0);
+                        match mode {
+                            Drag::Cells => (row_at(pos.y), c),
+                            Drag::Columns => (last_row, c),
+                            Drag::Rows => (row_at(pos.y), ncols - 1),
+                        }
+                    };
+                    if pressed && sel_resp.hovered() {
+                        let (mode, from) = if pos.y < letters.bottom() {
+                            (Drag::Columns, (0, col_at(pos.x).unwrap_or(0)))
+                        } else {
+                            match col_at(pos.x) {
+                                None => (Drag::Rows, (row_at(pos.y), 0)),
+                                Some(c) => (Drag::Cells, (row_at(pos.y), c)),
+                            }
+                        };
+                        self.cell_sel = Some(match self.cell_sel {
+                            Some((a, _)) if shift => (a, to(mode)),
+                            _ => (from, to(mode)),
+                        });
+                        self.drag = Some(mode);
+                    } else if let Some(mode) = self.drag.filter(|_| down) {
+                        if let Some(s) = self.cell_sel.as_mut() {
+                            s.1 = to(mode);
+                        }
+                        self.drag_scroll = drag_past(rows_rect, pos, step, true);
+                        bui.ctx().request_repaint();
+                    }
+                }
                 status.push(encoding.to_string());
                 status.push(trf("inspector.rows", &[("count", &data.len())]));
                 status.push(trf("inspector.columns", &[("count", &table.cols)]));
@@ -549,11 +768,7 @@ impl Inspector {
             }
             Content::Text { lines, encoding, truncated, .. } => {
                 let q = self.filter.to_lowercase();
-                let shown: Vec<(usize, &String)> = lines
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, l)| q.is_empty() || l.to_lowercase().contains(&q))
-                    .collect();
+                let shown: Vec<(usize, &String)> = lines.iter().enumerate().filter(|(_, l)| line_shown(l, &q)).collect();
                 let gutter = if self.line_numbers {
                     let digits = lines.len().max(1).to_string().len() as f32;
                     digits * font_px * 0.62 + 22.0
@@ -563,29 +778,84 @@ impl Inspector {
                 let row_h = font_px + 4.0;
                 let wrap = self.wrap;
                 let ln = self.line_numbers;
+                // Under the rows and the scroll bars (added after it): a press
+                // or a drag on the text chooses it.
+                let sel_resp = bui.interact(body, bui.id().with("insp_text_sel"), Sense::click_and_drag());
+                let sel = self.text_sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
+                let line_end_w = font_px * 0.4;
+                // The lines drawn: the line, its text, where the text is and the
+                // row it is in.
+                let mut drawn: Vec<(usize, Arc<egui::Galley>, Pos2, Rect)> = Vec::new();
+                let mut draw_line = |ui: &Ui, n: usize, galley: Arc<egui::Galley>, r: Rect| {
+                    if ln {
+                        ui.painter().text(Pos2::new(r.left() + gutter - 10.0, r.top() + row_h / 2.0), Align2::RIGHT_CENTER, (n + 1).to_string(), mono.clone(), p.text_dim);
+                    }
+                    let at = Pos2::new(r.left() + gutter, r.top() + ((row_h - galley.rows.first().map_or(row_h, |w| w.rect.height())) / 2.0).max(0.0));
+                    if let Some((a, b)) = sel {
+                        paint_text_selection(ui, &galley, at, n, a, b, sel_fill, line_end_w);
+                    }
+                    ui.painter().galley(at, galley.clone(), p.text);
+                    drawn.push((n, galley, at, r));
+                };
                 if wrap {
-                    egui::ScrollArea::vertical().id_salt("insp_text").auto_shrink([false, false]).show(&mut bui, |ui| {
+                    egui::ScrollArea::vertical().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show(&mut bui, |ui| {
+                        let w = (ui.available_width() - gutter).max(20.0);
                         for (n, l) in &shown {
-                            ui.horizontal_top(|ui| {
-                                let (r, _) = ui.allocate_exact_size(Vec2::new(gutter, row_h), Sense::hover());
-                                if ln {
-                                    ui.painter().text(Pos2::new(r.right() - 10.0, r.center().y), Align2::RIGHT_CENTER, (n + 1).to_string(), mono.clone(), p.text_dim);
-                                }
-                                ui.add(egui::Label::new(egui::RichText::new(l.as_str()).font(mono.clone()).color(p.text)).wrap());
-                            });
+                            let galley = ui.painter().layout(l.to_string(), mono.clone(), p.text, w);
+                            let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + w, galley.size().y.max(row_h)), Sense::hover());
+                            if ui.is_rect_visible(r) {
+                                draw_line(ui, *n, galley, r);
+                            }
                         }
+                        scroll_by_keys(ui);
                     });
                 } else {
-                    egui::ScrollArea::both().id_salt("insp_text").auto_shrink([false, false]).show_rows(&mut bui, row_h, shown.len(), |ui, range| {
+                    egui::ScrollArea::both().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show_rows(&mut bui, row_h, shown.len(), |ui, range| {
                         for (n, l) in &shown[range] {
                             let galley = ui.painter().layout_no_wrap(l.to_string(), mono.clone(), p.text);
                             let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + galley.size().x + 20.0, row_h), Sense::hover());
-                            if ln {
-                                ui.painter().text(Pos2::new(r.left() + gutter - 10.0, r.center().y), Align2::RIGHT_CENTER, (n + 1).to_string(), mono.clone(), p.text_dim);
-                            }
-                            ui.painter().galley(Pos2::new(r.left() + gutter, r.center().y - galley.size().y / 2.0), galley, p.text);
+                            draw_line(ui, *n, galley, r);
                         }
+                        scroll_by_keys(ui);
                     });
+                }
+                // Where a point falls in the text: above the lines drawn, the
+                // start of the first; below them, the end of the last.
+                let hit = |pos: Pos2| -> Option<TextPos> {
+                    let first = drawn.first()?;
+                    let last = drawn.last()?;
+                    if pos.y < first.3.top() {
+                        return Some(TextPos { line: first.0, ch: 0 });
+                    }
+                    if pos.y >= last.3.bottom() {
+                        return Some(TextPos { line: last.0, ch: last.1.text().chars().count() });
+                    }
+                    let (n, galley, at, _) = drawn.iter().find(|d| pos.y < d.3.bottom() + 2.0)?;
+                    Some(TextPos { line: *n, ch: galley.cursor_from_pos(pos - *at).ccursor.index })
+                };
+                if let Some(pos) = pointer {
+                    if pressed && sel_resp.hovered() {
+                        if let Some(t) = hit(pos) {
+                            self.text_sel = Some(match self.text_sel {
+                                Some((a, _)) if shift => (a, t),
+                                _ => (t, t),
+                            });
+                            self.drag = Some(Drag::Cells);
+                        }
+                    } else if self.drag.is_some() && down {
+                        if let (Some(t), Some(s)) = (hit(pos), self.text_sel.as_mut()) {
+                            s.1 = t;
+                        }
+                        self.drag_scroll = drag_past(body, pos, step, !wrap);
+                        bui.ctx().request_repaint();
+                    }
+                    if sel_resp.double_clicked() {
+                        if let Some(t) = hit(pos) {
+                            let (from, to) = word_at(&lines[t.line], t.ch);
+                            self.text_sel = Some((TextPos { line: t.line, ch: from }, TextPos { line: t.line, ch: to }));
+                            self.drag = None;
+                        }
+                    }
                 }
                 status.push(encoding.to_string());
                 status.push(trf("inspector.lines", &[("count", &lines.len())]));
@@ -616,6 +886,7 @@ impl Inspector {
                         if outline {
                             ui.painter().rect_stroke(img_rect, 0.0, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Outside);
                         }
+                        scroll_by_keys(ui);
                     });
                     status.push(format!("{} × {}", w as u32, h as u32));
                     zoom_label = Some(format!("{}%", (z * 100.0).round() as u32));
@@ -691,6 +962,91 @@ impl Inspector {
         });
         ui.painter().vline(rect.left(), rect.y_range(), Stroke::new(1.0_f32, p.chrome));
         ev
+    }
+}
+
+/// The line is shown with the filter `q` (lowercase).
+fn line_shown(line: &str, q: &str) -> bool {
+    q.is_empty() || line.to_lowercase().contains(q)
+}
+
+/// The row of a table is shown with the filter `q` (lowercase).
+fn row_shown(row: &[String], q: &str) -> bool {
+    q.is_empty() || row.iter().any(|f| f.to_lowercase().contains(q))
+}
+
+/// The cells from the top left corner to the bottom right one.
+fn ordered_cells(((r0, c0), (r1, c1)): ((usize, usize), (usize, usize))) -> ((usize, usize), (usize, usize)) {
+    ((r0.min(r1), c0.min(c1)), (r0.max(r1), c0.max(c1)))
+}
+
+/// A cell as tab-separated values hold it: quoted when it holds a tab, a
+/// line break or a quote.
+fn tsv_field(f: &str) -> String {
+    if f.contains(['\t', '\n', '\r', '"']) {
+        format!("\"{}\"", f.replace('"', "\"\""))
+    } else {
+        f.to_string()
+    }
+}
+
+/// The word around the character `ch` of `line` (its letters, digits and
+/// underscores, or else the character alone), as characters from and to.
+fn word_at(line: &str, ch: usize) -> (usize, usize) {
+    let chars: Vec<char> = line.chars().collect();
+    if chars.is_empty() {
+        return (0, 0);
+    }
+    let at = ch.min(chars.len() - 1);
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    if !word(chars[at]) {
+        return (at, at + 1);
+    }
+    let from = chars[..at].iter().rposition(|c| !word(*c)).map_or(0, |k| k + 1);
+    let to = chars[at..].iter().position(|c| !word(*c)).map_or(chars.len(), |k| at + k);
+    (from, to)
+}
+
+/// The scrolling of a drag at `pos` gone past `view`: more the farther it
+/// goes, up to a few steps a frame.
+fn drag_past(view: Rect, pos: Pos2, step: f32, sideways: bool) -> Vec2 {
+    let past = |v: f32, lo: f32, hi: f32| {
+        if v < lo {
+            (lo - v).min(step * 3.0)
+        } else if v > hi {
+            -(v - hi).min(step * 3.0)
+        } else {
+            0.0
+        }
+    };
+    let x = if sideways { past(pos.x, view.left(), view.right()) } else { 0.0 };
+    Vec2::new(x, past(pos.y, view.top(), view.bottom()))
+}
+
+/// Paints the part of line `line` (laid out in `galley`, drawn at `at`)
+/// chosen from `a` to `b`, with a little more past its end when the choice
+/// goes on to the next line.
+#[allow(clippy::too_many_arguments)]
+fn paint_text_selection(ui: &Ui, galley: &egui::Galley, at: Pos2, line: usize, a: TextPos, b: TextPos, fill: Color32, end_w: f32) {
+    if line < a.line || line > b.line {
+        return;
+    }
+    let start = if line == a.line { a.ch } else { 0 };
+    let end = if line == b.line { b.ch } else { usize::MAX };
+    let last = galley.rows.len().saturating_sub(1);
+    let mut off = 0;
+    for (k, row) in galley.rows.iter().enumerate() {
+        let n = row.char_count_including_newline();
+        let shown = row.char_count_excluding_newline();
+        let s = start.clamp(off, off + n) - off;
+        let e = end.clamp(off, off + n) - off;
+        let past = k == last && end > off + n;
+        if s < e || (past && s <= shown) {
+            let x0 = row.x_offset(s.min(shown));
+            let x1 = row.x_offset(e.min(shown)) + if past { end_w } else { 0.0 };
+            ui.painter().rect_filled(Rect::from_min_max(at + Vec2::new(x0, row.rect.top()), at + Vec2::new(x1, row.rect.bottom())), 0.0, fill);
+        }
+        off += n;
     }
 }
 

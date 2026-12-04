@@ -1365,7 +1365,7 @@ pub struct BmDrag(pub crate::bookmarks::BmPath);
 /// Takes the presses of `key` with Ctrl (or without), and without Shift
 /// and Alt: egui's `consume_key` also takes them with Shift or Alt (as
 /// Alt+Left, Back).
-fn take_key(i: &mut egui::InputState, ctrl: bool, key: egui::Key) -> bool {
+pub(crate) fn take_key(i: &mut egui::InputState, ctrl: bool, key: egui::Key) -> bool {
     let before = i.events.len();
     i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && (m.ctrl || m.command) == ctrl && !m.shift && !m.alt));
     i.events.len() != before
@@ -1373,7 +1373,7 @@ fn take_key(i: &mut egui::InputState, ctrl: bool, key: egui::Key) -> bool {
 
 /// Takes the presses of `key` without Alt (Alt+Left is Back), with or
 /// without Shift, and with or without Ctrl when `ctrl_too`.
-fn take_move(i: &mut egui::InputState, ctrl_too: bool, key: egui::Key) -> bool {
+pub(crate) fn take_move(i: &mut egui::InputState, ctrl_too: bool, key: egui::Key) -> bool {
     let before = i.events.len();
     i.events.retain(|e| !matches!(e, egui::Event::Key { key: k, pressed: true, modifiers: m, .. } if *k == key && !m.alt && (ctrl_too || !(m.ctrl || m.command))));
     i.events.len() != before

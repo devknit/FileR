@@ -432,6 +432,9 @@ pub struct App {
     /// The sidebar has the keys (clicked last, or reached with Tab): F2
     /// renames the chosen bookmark folder.
     pub side_focus: bool,
+    /// The inspector of the active panel has the keys (clicked last, or
+    /// reached with Tab): they scroll it and copy what is chosen in it.
+    pub insp_focus: bool,
     /// The letters typed to jump to a name, and when the last came: as in
     /// Explorer, letters typed within a second add up.
     jump: (String, Instant),
@@ -708,6 +711,7 @@ impl App {
             side_page: 10,
             side_origin: 0.0,
             side_focus: false,
+            insp_focus: false,
             jump: (String::new(), Instant::now()),
             closed_tabs: Vec::new(),
             goto_list: None,
@@ -1426,6 +1430,8 @@ impl App {
             return;
         }
         let side = self.side_focus && self.sidebar_visible;
+        self.insp_focus &= !side && self.active().inspector.is_some();
+        let insp = self.insp_focus;
         if apps_edge && focused && !side && !ctx.wants_keyboard_input() {
             self.exec(Cmd::ContextMenu);
         }
@@ -1434,6 +1440,9 @@ impl App {
         }
         if side {
             self.side_keys(ctx);
+        }
+        if insp {
+            self.insp_keys(ctx);
         }
 
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
@@ -1480,19 +1489,22 @@ impl App {
             self.last_paste = Instant::now();
             cmds.extend(commands::lookup(k, mods));
         }
-        // Consume handled keys so egui widgets do not react to them.
+        // Consume handled keys so egui widgets do not react to them. The
+        // copy goes on to the text chosen in a Markdown preview only while
+        // the inspector has the keys.
         ctx.input_mut(|i| {
-            i.events.retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)));
+            i.events.retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)) && (insp || !matches!(e, Event::Copy | Event::Cut)));
         });
-        // While the sidebar has the keys, nothing acts on the listing's items.
-        if side {
+        // While the sidebar or the inspector has the keys, nothing acts on
+        // the listing's items.
+        if side || insp {
             cmds.retain(|c| !acts_on_items(*c));
         }
         for c in cmds {
             self.exec(c);
         }
         let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
-        if !typed.is_empty() && !side {
+        if !typed.is_empty() && !side && !insp {
             match self.opts.char_key_action {
                 crate::settings::CharKeyAction::TypeInFilter => {
                     let t = self.tab_mut();
@@ -1514,6 +1526,69 @@ impl App {
                     }
                 }
                 crate::settings::CharKeyAction::Ignore => {}
+            }
+        }
+    }
+
+    /// Where Tab goes, in order: the sidebar (when shown), then each panel's
+    /// listing and its inspector (when open).
+    fn focus_stops(&self) -> Vec<FocusStop> {
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        let mut stops = Vec::new();
+        if self.sidebar_visible {
+            stops.push(FocusStop::Sidebar);
+        }
+        for id in ids {
+            stops.push(FocusStop::Listing(id));
+            if self.panel(id).is_some_and(|p| p.inspector.is_some()) {
+                stops.push(FocusStop::Inspector(id));
+            }
+        }
+        stops
+    }
+
+    /// The keys of the inspector: the arrows, the page keys, Home and End
+    /// scroll it; Ctrl+A chooses all its text and Ctrl+C copies what is
+    /// chosen; Esc lets go of what is chosen, then gives the keys back to
+    /// the listing.
+    fn insp_keys(&mut self, ctx: &Context) {
+        use crate::inspector::Nav;
+        let mut navs = Vec::new();
+        let (all, esc, copy) = ctx.input_mut(|i| {
+            for (k, n) in [
+                (Key::ArrowUp, Nav::Up),
+                (Key::ArrowDown, Nav::Down),
+                (Key::ArrowLeft, Nav::Left),
+                (Key::ArrowRight, Nav::Right),
+                (Key::PageUp, Nav::PageUp),
+                (Key::PageDown, Nav::PageDown),
+                (Key::Home, Nav::Home),
+                (Key::End, Nav::End),
+            ] {
+                if crate::ui_chrome::take_move(i, true, k) {
+                    navs.push(n);
+                }
+            }
+            let all = crate::ui_chrome::take_key(i, true, Key::A);
+            let esc = crate::ui_chrome::take_key(i, false, Key::Escape);
+            (all, esc, i.events.iter().any(|e| matches!(e, Event::Copy)))
+        });
+        let Some(insp) = self.active_mut().inspector.as_mut() else { return };
+        for n in navs {
+            insp.nav(n);
+        }
+        if all {
+            insp.select_all();
+        }
+        if copy {
+            insp.copy(ctx);
+        }
+        if esc {
+            if insp.has_selection() {
+                insp.clear_selection();
+            } else {
+                self.insp_focus = false;
             }
         }
     }
@@ -1744,6 +1819,7 @@ impl App {
             Cmd::AddressBar => self.open_address(self.active_panel),
             Cmd::FocusFilter => {
                 self.side_focus = false;
+                self.insp_focus = false;
                 self.filter_focus = true;
             }
             Cmd::Properties => {
@@ -1896,26 +1972,31 @@ impl App {
             }
             // The sidebar takes its turn before the first panel.
             Cmd::NextPanel | Cmd::PrevPanel => {
-                let mut ids = Vec::new();
-                self.root.leaves(&mut ids);
-                let next = cmd == Cmd::NextPanel;
-                if self.side_focus {
-                    self.side_focus = false;
-                    if let Some(&id) = if next { ids.first() } else { ids.last() } {
-                        self.active_panel = id;
-                    }
-                } else if let Some(i) = ids.iter().position(|&id| id == self.active_panel) {
-                    let wraps = if next { i + 1 == ids.len() } else { i == 0 };
-                    if wraps && self.sidebar_visible {
+                let stops = self.focus_stops();
+                let here = if self.side_focus {
+                    FocusStop::Sidebar
+                } else if self.insp_focus {
+                    FocusStop::Inspector(self.active_panel)
+                } else {
+                    FocusStop::Listing(self.active_panel)
+                };
+                let n = stops.len();
+                let i = stops.iter().position(|s| *s == here).unwrap_or(0);
+                let to = if cmd == Cmd::NextPanel { (i + 1) % n } else { (i + n - 1) % n };
+                match stops[to] {
+                    FocusStop::Sidebar => {
+                        self.insp_focus = false;
                         self.focus_sidebar();
-                    } else {
-                        let n = ids.len() as isize;
-                        let d = if next { 1 } else { -1 };
-                        self.active_panel = ids[((i as isize + d).rem_euclid(n)) as usize];
+                    }
+                    FocusStop::Listing(id) | FocusStop::Inspector(id) => {
+                        self.side_focus = false;
+                        self.insp_focus = matches!(stops[to], FocusStop::Inspector(_));
+                        self.active_panel = id;
                     }
                 }
             }
             Cmd::PanelLeft | Cmd::PanelRight | Cmd::PanelAbove | Cmd::PanelBelow => {
+                self.insp_focus = false;
                 let (dx, dy) = match cmd {
                     Cmd::PanelLeft => (-1, 0),
                     Cmd::PanelRight => (1, 0),
@@ -3239,6 +3320,15 @@ pub const INSPECTOR_MIN_H: f32 = 150.0;
 pub fn inspector_extent(total: f32, share: f32, min: f32) -> f32 {
     let lo = min.min(total / 2.0);
     (total * share).round().clamp(lo, (total - lo).max(lo))
+}
+
+/// Where Tab takes the keys: the sidebar, a panel's listing or its
+/// inspector.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FocusStop {
+    Sidebar,
+    Listing(u64),
+    Inspector(u64),
 }
 
 /// Where typing `q` (lowercase) jumps among `names` (lowercase) with the
