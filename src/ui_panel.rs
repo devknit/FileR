@@ -119,7 +119,7 @@ impl App {
             }
             let insp = panels[pi].inspector.as_mut().unwrap();
             match ev {
-                crate::inspector::Event::Close => panels[pi].inspector = None,
+                crate::inspector::Event::Close => panels[pi].close_inspector(),
                 crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
                 crate::inspector::Event::FilterMenu(anchor) => {
                     let sel = usize::from(!insp.nearest);
@@ -439,6 +439,13 @@ impl App {
                 .desired_width(te_rect.width()),
         );
         let menu_changed = widgets::edit_menu(&resp, &mut text, true);
+        // A press outside the filter box leaves it (its text stays): the
+        // keys go back to the listing.
+        let pressed_outside = ui.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|pos| !fb.contains(pos)));
+        if self.filter_focus && id == self.active_panel && pressed_outside && !widgets::edit_menu_open(ui.ctx()) {
+            self.filter_focus = false;
+            resp.surrender_focus();
+        }
         if self.filter_focus && id == self.active_panel {
             if !resp.has_focus() {
                 resp.request_focus();

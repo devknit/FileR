@@ -72,9 +72,22 @@ impl Table {
     }
 }
 
-/// The text of a field on one line: line breaks and tabs become spaces.
-pub fn one_line(field: &str) -> String {
-    field.replace(['\n', '\t'], " ")
+/// The text of a field as drawn: its line breaks kept, a tab as four spaces.
+pub fn cell_text(field: &str) -> String {
+    field.replace('\t', "    ")
+}
+
+/// The name of the column at `index` as in a spreadsheet: A to Z, then AA,
+/// AB and on.
+pub fn column_name(index: usize) -> String {
+    let mut n = index + 1;
+    let mut name = Vec::new();
+    while n > 0 {
+        n -= 1;
+        name.push(b'A' + (n % 26) as u8);
+        n /= 26;
+    }
+    name.iter().rev().map(|&b| b as char).collect()
 }
 
 /// A field drawn aligned to the right: a number.
@@ -85,7 +98,7 @@ pub fn is_number(field: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_number, Table};
+    use super::{column_name, is_number, Table};
 
     #[test]
     fn quoted_fields_hold_delimiters_quotes_and_line_breaks() {
@@ -114,5 +127,11 @@ mod tests {
         assert!(is_number("1,234"));
         assert!(!is_number(""));
         assert!(!is_number("abc"));
+    }
+
+    #[test]
+    fn columns_are_named_as_in_a_spreadsheet() {
+        let names: Vec<String> = [0, 1, 25, 26, 27, 51, 52, 701, 702].into_iter().map(column_name).collect();
+        assert_eq!(names, ["A", "B", "Z", "AA", "AB", "AZ", "BA", "ZZ", "AAA"]);
     }
 }

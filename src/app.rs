@@ -36,6 +36,9 @@ pub struct Panel {
     pub tabs: Vec<Tab>,
     pub active: usize,
     pub inspector: Option<Inspector>,
+    /// The inspector last closed: how it showed files, for when it opens
+    /// again.
+    closed_inspector: Option<Inspector>,
     /// Rows per column (list view) / columns per row (icon views) from the last frame.
     pub grid: (usize, usize),
     pub page_rows: usize,
@@ -48,8 +51,30 @@ impl Panel {
             tabs: vec![tab],
             active: 0,
             inspector: None,
+            closed_inspector: None,
             grid: (1, 1),
             page_rows: 20,
+        }
+    }
+
+    /// Shows the inspector below the listing or to its right; closes it when
+    /// it is there already.
+    pub fn toggle_inspector(&mut self, below: bool) {
+        match &mut self.inspector {
+            Some(i) if i.below == below => self.close_inspector(),
+            Some(i) => i.below = below,
+            None => {
+                let mut i = self.closed_inspector.take().unwrap_or_else(|| Inspector::new(below));
+                i.below = below;
+                self.inspector = Some(i);
+            }
+        }
+    }
+
+    pub fn close_inspector(&mut self) {
+        if let Some(mut i) = self.inspector.take() {
+            i.clear();
+            self.closed_inspector = Some(i);
         }
     }
 
@@ -1557,20 +1582,8 @@ impl App {
         let ctx = self.ctx.clone();
         match cmd {
             Cmd::ToggleSubfolders => self.tab_mut().toggle_subfolders(),
-            Cmd::ToggleInspector => {
-                let p = self.active_mut();
-                p.inspector = match p.inspector.take() {
-                    Some(_) => None,
-                    None => Some(Inspector::new(false)),
-                };
-            }
-            Cmd::ToggleInspectorLayout => {
-                let p = self.active_mut();
-                match &mut p.inspector {
-                    Some(i) => i.below = !i.below,
-                    None => p.inspector = Some(Inspector::new(true)),
-                }
-            }
+            Cmd::ToggleInspector => self.active_mut().toggle_inspector(false),
+            Cmd::ToggleInspectorLayout => self.active_mut().toggle_inspector(true),
             Cmd::SplitRight | Cmd::SplitBottom => {
                 let path = self.tab().path.clone();
                 self.split(path, cmd == Cmd::SplitBottom);
