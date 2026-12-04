@@ -1926,7 +1926,11 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
     let small = FontId::proportional(cx.font_px * 0.92);
     let body = area.shrink2(Vec2::new(PAD - 4.0, 6.0));
     let tile_w = (icon + 32.0).max(84.0);
-    let tile_h = icon + cx.font_px * 3.4 + 22.0;
+    // Two rows of the name (Japanese glyphs come from a fallback font, which
+    // may make a row taller than the font's own) and one of the size.
+    let name_h = ui.painter().layout_no_wrap("Ag\nあ".into(), font.clone(), Color32::WHITE).size().y;
+    let size_h = ui.painter().layout_no_wrap("Ag".into(), small.clone(), Color32::WHITE).size().y;
+    let tile_h = 8.0 + icon + 6.0 + name_h + 2.0 + size_h + 6.0 + 6.0;
     let per_row = ((body.width() - 12.0) / tile_w).floor().max(1.0) as usize;
     let n = tab.rows.len();
     let nrows = n.div_ceil(per_row);
@@ -1985,7 +1989,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                 if let Some((o, or)) = overlay_at(cx, &e, ir) {
                     ui.painter().image(o, or, UV, Color32::WHITE);
                 }
-                let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + cx.font_px * 2.6));
+                let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + name_h));
                 let busy = crate::ops::busy_info(&e.path);
                 if let Some(info) = busy {
                     // A bar along the bottom of the tile.
@@ -2007,7 +2011,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                     } else {
                         fsutil::format_size(e.size)
                     };
-                    ui.painter().text(Pos2::new(nr.center().x, r.bottom() - 8.0), Align2::CENTER_BOTTOM, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
+                    ui.painter().text(Pos2::new(nr.center().x, nr.bottom() + 2.0), Align2::CENTER_TOP, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
                 }
                 item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
             }
