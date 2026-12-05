@@ -466,11 +466,13 @@ impl Worker {
                 return;
             }
             let Some(name) = src.file_name() else { continue };
-            let same = src.parent() == Some(dest);
+            // The same place spelled otherwise is the same too: merged into
+            // itself, a folder would go when the source is removed.
+            let same = src.parent().is_some_and(|p| fsutil::same_place(p, dest));
             if mv && same {
                 continue;
             }
-            if dest.starts_with(src) {
+            if fsutil::is_within(dest, src) {
                 self.error(src, tr("error.into_itself"));
                 continue;
             }
@@ -872,6 +874,29 @@ mod tests {
         assert!(job.clash().is_none());
         assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "new");
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_same_place_spelled_otherwise_is_the_same() {
+        let base = base("case");
+        let src = base.join("src");
+        fs::create_dir_all(src.join("f").join("sub")).unwrap();
+        fs::write(src.join("f").join("a.txt"), "a").unwrap();
+        let upper = |p: &Path| PathBuf::from(p.to_string_lossy().to_uppercase());
+        let ctx = egui::Context::default();
+
+        // Moved into the folder it is in: nothing to do, nothing asked.
+        let job = start(OpKind::Move, vec![src.join("f")], Some(upper(&src)), ctx.clone());
+        wait(&job);
+        assert!(job.clash().is_none());
+        assert_eq!(fs::read_to_string(src.join("f").join("a.txt")).unwrap(), "a", "the folder stays");
+
+        // Copied into itself: refused, nothing made.
+        let job = start(OpKind::Copy, vec![src.join("f")], Some(upper(&src.join("f").join("sub"))), ctx);
+        wait(&job);
+        assert_eq!(job.progress.lock().unwrap().errors.len(), 1);
+        assert_eq!(fs::read_dir(src.join("f").join("sub")).unwrap().count(), 0);
         fs::remove_dir_all(&base).unwrap();
     }
 

@@ -130,7 +130,7 @@ pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp 
         DropOp::Link
     } else if ctrl {
         DropOp::Copy
-    } else if paths.first().is_some_and(|p| p.parent() == Some(dest)) {
+    } else if paths.first().is_some_and(|p| p.parent().is_some_and(|d| crate::fsutil::same_spelling(d, dest))) {
         DropOp::Nothing
     } else if mods.shift {
         DropOp::Move
