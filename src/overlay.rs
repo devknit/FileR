@@ -1,0 +1,132 @@
+//! What shows over the panels of a window: a popup (a palette, a menu, a
+//! dropdown), a confirmation, the question about a name already in the
+//! target folder, and a message; each in the window it opened in.
+
+use crate::app::{Confirm, Popup};
+use egui::ViewportId;
+use std::time::{Duration, Instant};
+
+/// A message shows this long.
+const TOAST_FOR: Duration = Duration::from_secs(6);
+
+#[derive(Default)]
+pub struct Overlay {
+    pub popup: Option<Popup>,
+    /// The kind of popup shown, and the frames it has been shown (it is
+    /// laid out over the first few).
+    pub popup_kind: Option<std::mem::Discriminant<Popup>>,
+    pub popup_age: u8,
+    pub confirm: Option<Confirm>,
+    /// A message: its text, whether it tells of an error, and when it came.
+    pub toast: Option<(String, bool, Instant)>,
+    /// The window a popup, confirmation or toast belongs to.
+    pub popup_vid: Option<ViewportId>,
+    pub confirm_vid: Option<ViewportId>,
+    pub toast_vid: Option<ViewportId>,
+    /// The window asking about a name already in the target folder.
+    pub clash_vid: Option<ViewportId>,
+    /// "The same for the rest" is ticked in that dialog.
+    pub clash_all: bool,
+    /// The button of a dialog with the keyboard focus: the dialog, the
+    /// button, and the frame it was last drawn in.
+    pub dialog_focus: Option<(egui::Id, usize, u64)>,
+}
+
+impl Overlay {
+    pub fn open_popup(&mut self, popup: Popup, at: ViewportId) {
+        self.popup = Some(popup);
+        self.popup_vid = Some(at);
+    }
+
+    pub fn open_confirm(&mut self, confirm: Confirm, at: ViewportId) {
+        self.confirm = Some(confirm);
+        self.confirm_vid = Some(at);
+    }
+
+    pub fn toast(&mut self, msg: String, error: bool, at: ViewportId) {
+        self.toast = Some((msg, error, Instant::now()));
+        self.toast_vid = Some(at);
+    }
+
+    /// The message goes once it has shown long enough.
+    pub fn expire_toast(&mut self) {
+        if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > TOAST_FOR) {
+            self.toast = None;
+        }
+    }
+
+    /// A job asks about a name already in the target folder (`asked`): the
+    /// question shows in window `at` (the one it first showed in while it
+    /// stays asked), "the same for the rest" not ticked.
+    pub fn clash_asked(&mut self, asked: bool, at: ViewportId) {
+        if asked {
+            if self.clash_vid.is_none() {
+                self.clash_vid = Some(at);
+                self.clash_all = false;
+            }
+        } else {
+            self.clash_vid = None;
+        }
+    }
+
+    /// The popup is drawn in window `vid` (one not yet placed, in any).
+    pub fn popup_in(&self, vid: ViewportId) -> bool {
+        self.popup_vid.is_none_or(|v| v == vid)
+    }
+
+    pub fn confirm_in(&self, vid: ViewportId) -> bool {
+        self.confirm_vid.is_none_or(|v| v == vid)
+    }
+
+    /// The question about a name already there, unless a confirmation shows.
+    pub fn clash_in(&self, vid: ViewportId) -> bool {
+        self.confirm.is_none() && self.clash_vid == Some(vid)
+    }
+
+    pub fn toast_in(&self, vid: ViewportId) -> bool {
+        self.toast_vid.is_none_or(|v| v == vid)
+    }
+
+    /// After window `vid` is drawn: popups and messages stay in the window
+    /// that opened them (those not yet placed, in this one); gone, they
+    /// belong to none.
+    pub fn stay_in(&mut self, vid: ViewportId) {
+        self.popup_vid = self.popup.as_ref().map(|_| self.popup_vid.unwrap_or(vid));
+        self.confirm_vid = self.confirm.as_ref().map(|_| self.confirm_vid.unwrap_or(vid));
+        self.toast_vid = self.toast.as_ref().map(|_| self.toast_vid.unwrap_or(vid));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Overlay;
+    use egui::ViewportId;
+
+    #[test]
+    fn a_message_stays_in_the_window_it_came_in() {
+        let (a, b) = (ViewportId::from_hash_of("a"), ViewportId::from_hash_of("b"));
+        let mut o = Overlay::default();
+        assert!(o.toast_in(a) && o.toast_in(b), "nothing placed: any window");
+        o.toast("x".into(), false, a);
+        o.stay_in(b);
+        assert!(o.toast_in(a) && !o.toast_in(b));
+        o.toast = None;
+        o.stay_in(b);
+        assert!(o.toast_vid.is_none(), "gone: in no window");
+    }
+
+    #[test]
+    fn the_question_about_a_name_keeps_its_window_while_asked() {
+        let (a, b) = (ViewportId::from_hash_of("a"), ViewportId::from_hash_of("b"));
+        let mut o = Overlay::default();
+        o.clash_asked(true, a);
+        o.clash_all = true;
+        o.clash_asked(true, b);
+        assert!(o.clash_in(a) && !o.clash_in(b));
+        assert!(o.clash_all, "still the same question");
+        o.clash_asked(false, b);
+        o.clash_asked(true, b);
+        assert!(o.clash_in(b));
+        assert!(!o.clash_all, "a new question starts unticked");
+    }
+}

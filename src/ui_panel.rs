@@ -56,7 +56,7 @@ impl App {
         if pressed_here {
             self.side_focus = false;
         }
-        if pressed_here && !active && self.popup.is_none() {
+        if pressed_here && !active && self.overlay.popup.is_none() {
             self.acts.push(Act::ActivatePanel(id));
         }
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TITLE_H));
@@ -357,7 +357,7 @@ impl App {
         let swap_id = self.panels[pi].id;
         self.swap_columns(swap_id);
         let volume_total = volume_total(&self.drives, &self.panels[pi].tab().path);
-        let menu_open = matches!(self.popup, Some(Popup::ColumnMenu { panel, .. }) if panel == self.panels[pi].id);
+        let menu_open = matches!(self.overlay.popup, Some(Popup::ColumnMenu { panel, .. }) if panel == self.panels[pi].id);
         let App { panels, icons, stats, acts, opts, cut_set, col_w, col_order, pal, .. } = self;
         let panel: &mut Panel = &mut panels[pi];
         let mut cx = Ctx {

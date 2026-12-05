@@ -419,7 +419,7 @@ impl App {
         let round = self.opts.round_corners;
         let menu = Rect::from_min_size(origin + Vec2::new(4.0, 5.0), Vec2::new(28.0, 26.0));
         let mr = ui.interact(menu, ui.id().with("hamburger"), Sense::click());
-        let open = matches!(self.popup, Some(Popup::Hamburger { .. }));
+        let open = matches!(self.overlay.popup, Some(Popup::Hamburger { .. }));
         paint_icon_button(ui, &p, menu, &mr, glyph::MENU, true, open, round);
         if mr.clicked() {
             self.acts.push(Act::Popup(Popup::Hamburger { pos: menu.left_bottom() + Vec2::new(0.0, 2.0), sel: 0, sub: None }));

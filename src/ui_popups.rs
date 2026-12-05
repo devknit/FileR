@@ -415,17 +415,17 @@ impl App {
     pub fn draw_popups(&mut self, ctx: &Context) {
         // egui skips painting an Area on its first (sizing) frame; keep
         // repainting briefly so a popup opened from the keyboard shows up.
-        let kind = self.popup.as_ref().map(std::mem::discriminant);
-        if kind != self.popup_kind {
-            self.popup_kind = kind;
-            self.popup_age = 0;
+        let kind = self.overlay.popup.as_ref().map(std::mem::discriminant);
+        if kind != self.overlay.popup_kind {
+            self.overlay.popup_kind = kind;
+            self.overlay.popup_age = 0;
         }
-        if kind.is_some() && self.popup_age < 4 {
-            self.popup_age += 1;
+        if kind.is_some() && self.overlay.popup_age < 4 {
+            self.overlay.popup_age += 1;
             ctx.request_repaint();
         }
-        let Some(popup) = self.popup.take() else { return };
-        self.popup = match popup {
+        let Some(popup) = self.overlay.popup.take() else { return };
+        self.overlay.popup = match popup {
             Popup::Commands { st, open_cat } => self.commands_palette(ctx, st, open_cat),
             Popup::GoTo { st, collapsed, nav } => self.goto_palette(ctx, st, collapsed, nav),
             Popup::Options { st, choice } => self.options_palette(ctx, st, choice),
@@ -444,7 +444,7 @@ impl App {
             Popup::BookmarkEdit { at, edit } => self.bookmark_edit_dialog(ctx, at, edit),
             other => self.dropdown_popup(ctx, other),
         };
-        if self.popup.is_none() {
+        if self.overlay.popup.is_none() {
             self.save_options();
         }
     }
@@ -523,7 +523,7 @@ impl App {
                 }
                 Some(Err(cmd)) => {
                     self.exec(cmd);
-                    return match self.popup.take() {
+                    return match self.overlay.popup.take() {
                         Some(p) => Some(p),
                         None => None,
                     };
@@ -2146,7 +2146,7 @@ impl App {
                             if let Some(act) = acts.get(i).copied().flatten() {
                                 self.gdrive_menu_act(act);
                             }
-                            return self.popup.take();
+                            return self.overlay.popup.take();
                         }
                         DResult::Close => sub = None,
                         _ => sub = (!left).then_some(ssel),
@@ -2167,7 +2167,7 @@ impl App {
                     DResult::Chose(i) => {
                         let Some(Some(cmd)) = cmds.get(i).copied() else { return None };
                         self.exec(cmd);
-                        self.popup.take()
+                        self.overlay.popup.take()
                     }
                     DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::Hamburger { pos, sel, sub }),
                 }
@@ -2546,7 +2546,7 @@ impl App {
                             Some(c) => self.exec(c),
                             None => {}
                         }
-                        self.popup.take()
+                        self.overlay.popup.take()
                     }
                     DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::PanelMenu { panel, pos, sel }),
                 }
@@ -2771,7 +2771,7 @@ impl App {
     /// or Space pressed it.
     fn dialog_focus(&mut self, ctx: &Context, key: egui::Id, enabled: &[bool], default: usize) -> (usize, bool) {
         let pass = ctx.cumulative_pass_nr();
-        let mut at = match self.dialog_focus {
+        let mut at = match self.overlay.dialog_focus {
             Some((k, at, last)) if k == key && last + 1 >= pass => at,
             _ => default,
         };
@@ -2801,12 +2801,12 @@ impl App {
         if forward {
             at = step(at, false);
         }
-        self.dialog_focus = Some((key, at, pass));
+        self.overlay.dialog_focus = Some((key, at, pass));
         (at, press && enabled.get(at) == Some(&true))
     }
 
     pub fn draw_confirm(&mut self, ctx: &Context) {
-        let Some(c) = &self.confirm else { return };
+        let Some(c) = &self.overlay.confirm else { return };
         let p = self.pal;
         let bm_node = c.bookmark.as_deref().and_then(|at| crate::bookmarks::get(self.bm_tree(), at)).cloned();
         let msg = if let Some(node) = &bm_node {
@@ -2873,7 +2873,7 @@ impl App {
         }
         if let Some(ok) = result {
             ctx.request_repaint();
-            let c = self.confirm.take().unwrap();
+            let c = self.overlay.confirm.take().unwrap();
             if let Some(at) = c.bookmark {
                 if ok {
                     self.bookmark_op(crate::app::BmOp::Remove(at));
@@ -2918,7 +2918,7 @@ impl App {
         if press {
             result = Some(buttons[focus].1);
         }
-        let mut all = self.clash_all;
+        let mut all = self.overlay.clash_all;
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("clash"))
             .order(egui::Order::Foreground)
@@ -2960,7 +2960,7 @@ impl App {
                         });
                     });
             });
-        self.clash_all = all;
+        self.overlay.clash_all = all;
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             result = Some(None);
         }
@@ -2970,7 +2970,7 @@ impl App {
             None => return,
         }
         // The next question starts unticked.
-        self.clash_all = false;
+        self.overlay.clash_all = false;
         ctx.request_repaint();
     }
 
@@ -3279,7 +3279,7 @@ impl App {
     }
 
     pub fn draw_toast(&mut self, ctx: &Context) {
-        let Some((msg, err, _)) = &self.toast else { return };
+        let Some((msg, err, _)) = &self.overlay.toast else { return };
         let p = self.pal;
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("toast"))

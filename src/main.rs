@@ -19,6 +19,7 @@ mod instance;
 mod layout;
 mod listing;
 mod ops;
+mod overlay;
 mod palette;
 mod persist;
 mod platform;

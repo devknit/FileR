@@ -360,13 +360,10 @@ pub struct App {
     pub inspector_h: f32,
     pub sidebar_filter: String,
     pub collapsed: HashSet<String>,
-    pub popup: Option<Popup>,
     pub acts: Vec<Act>,
     pub jobs: Vec<Job>,
     pub clipboard: Option<(Vec<PathBuf>, bool)>,
     pub cut_set: HashSet<PathBuf>,
-    pub toast: Option<(String, bool, Instant)>,
-    pub confirm: Option<Confirm>,
     pub fullscreen: bool,
     pub filter_focus: bool,
     /// Width of each detail column by id (see `columns`; the name column
@@ -376,13 +373,11 @@ pub struct App {
     pub col_order: Vec<usize>,
     /// Keys held and letters typed, as of the last frame.
     pub keys: crate::input::Keys,
-    pub popup_kind: Option<std::mem::Discriminant<Popup>>,
     /// Tab strip geometry of each panel from the last frame: (first tab x, tab width, count).
     pub strips: HashMap<u64, (f32, f32, usize)>,
     /// A tab strip too long for its panel scrolls: how far, by panel, with
     /// the active tab and the count it was last fitted to.
     pub tab_scroll: HashMap<u64, (f32, usize, usize)>,
-    pub popup_age: u8,
     applied: (String, f32, String),
     /// Round corners, animations, tooltips as last applied to the style.
     applied_misc: Option<(bool, bool, bool)>,
@@ -435,17 +430,9 @@ pub struct App {
     /// Where the main window is and how large, last seen not maximized or
     /// minimized (saved at exit).
     pub geometry: Option<crate::settings::WindowGeometry>,
-    /// The window a popup, confirmation or toast belongs to.
-    popup_vid: Option<egui::ViewportId>,
-    confirm_vid: Option<egui::ViewportId>,
-    /// The window asking about a name already in the target folder.
-    pub clash_vid: Option<egui::ViewportId>,
-    /// "The same for the rest" is ticked in that dialog.
-    pub clash_all: bool,
-    /// The button of a dialog with the keyboard focus: the dialog, the
-    /// button, and the frame it was last drawn in.
-    pub dialog_focus: Option<(egui::Id, usize, u64)>,
-    toast_vid: Option<egui::ViewportId>,
+    /// The popup, the confirmation, the question about a name already
+    /// there and the message shown, and the window each belongs to.
+    pub overlay: crate::overlay::Overlay,
     /// The update check and download, and the release offered.
     pub updater: crate::update::Updater,
     /// Google Drive for desktop: installed, running (looked at with the
@@ -638,22 +625,17 @@ impl App {
             inspector_h,
             sidebar_filter: String::new(),
             collapsed,
-            popup: None,
             acts: Vec::new(),
             jobs: Vec::new(),
             clipboard: None,
             cut_set: HashSet::new(),
-            toast: None,
-            confirm: None,
             fullscreen: false,
             filter_focus: false,
             col_w,
             col_order,
             keys: crate::input::Keys::new(),
-            popup_kind: None,
             strips: HashMap::new(),
             tab_scroll: HashMap::new(),
-            popup_age: 0,
             applied: (lang, font, scheme),
             applied_misc: None,
             applied_corners: None,
@@ -676,12 +658,7 @@ impl App {
             goto_list: None,
             job_list: None,
             geometry: None,
-            popup_vid: None,
-            confirm_vid: None,
-            clash_vid: None,
-            clash_all: false,
-            dialog_focus: None,
-            toast_vid: None,
+            overlay: crate::overlay::Overlay::default(),
             updater: crate::update::Updater::default(),
             gdrive_status,
             gdrive_prompt: None,
@@ -730,8 +707,8 @@ impl App {
     }
 
     pub fn toast(&mut self, msg: String, error: bool) {
-        self.toast = Some((msg, error, Instant::now()));
-        self.toast_vid = Some(self.here());
+        let here = self.here();
+        self.overlay.toast(msg, error, here);
     }
 
     /// The window a popup, a dialog or a message opened now belongs in: the
@@ -742,14 +719,14 @@ impl App {
     }
 
     pub fn open_popup(&mut self, popup: Popup) {
-        self.popup = Some(popup);
-        self.popup_vid = Some(self.here());
+        let here = self.here();
+        self.overlay.open_popup(popup, here);
     }
 
     pub(crate) fn open_confirm(&mut self, confirm: Confirm) {
-        self.confirm = Some(confirm);
-        self.confirm_vid = Some(self.here());
-        self.ctx.request_repaint_of(self.here());
+        let here = self.here();
+        self.overlay.open_confirm(confirm, here);
+        self.ctx.request_repaint_of(here);
     }
 
     pub fn font_px(&self) -> f32 {
@@ -832,20 +809,12 @@ impl App {
         self.poll_new_file();
         self.poll_jobs();
         self.poll_update();
-        if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > Duration::from_secs(6)) {
-            self.toast = None;
-        }
+        self.overlay.expire_toast();
     }
 
     fn poll_jobs(&mut self) {
-        if self.jobs.iter().any(|j| j.clash().is_some()) {
-            if self.clash_vid.is_none() {
-                self.clash_vid = Some(self.here());
-                self.clash_all = false;
-            }
-        } else {
-            self.clash_vid = None;
-        }
+        let here = self.here();
+        self.overlay.clash_asked(self.jobs.iter().any(|j| j.clash().is_some()), here);
         let mut finished = Vec::new();
         self.jobs.retain(|j| {
             let p = j.progress.lock().unwrap();
@@ -867,7 +836,7 @@ impl App {
             if let Some((_, why)) = not_trashed.first() {
                 let why = why.clone();
                 let paths: Vec<PathBuf> = not_trashed.into_iter().map(|(p, _)| p).collect();
-                if self.confirm.is_none() {
+                if self.overlay.confirm.is_none() {
                     self.open_confirm(Confirm { paths, permanent: true, bookmark: None, not_trashed: Some(why) });
                     continue;
                 }
@@ -1266,7 +1235,7 @@ impl App {
     }
 
     fn button_dialog_open(&self) -> bool {
-        self.confirm.is_some() || self.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+        self.overlay.confirm.is_some() || self.overlay.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
     }
 
     // ------------------------------------------------------------ commands
@@ -1912,7 +1881,7 @@ impl App {
                     walk(&self.ctx, &items, &mut Vec::new(), &mut icons);
                     self.open_popup(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons });
                     // In the window right-clicked, not the one handling the reply.
-                    self.popup_vid = Some(vid);
+                    self.overlay.popup_vid = Some(vid);
                     self.ctx.request_repaint_of(vid);
                 }
                 Reply::Failed { token, error } => {
@@ -2229,31 +2198,28 @@ impl App {
             .show(ctx, |ui| {
                 self.draw(ui);
             });
-        if self.popup_vid.is_none_or(|v| v == vid) {
+        if self.overlay.popup_in(vid) {
             self.draw_popups(ctx);
         }
-        if self.confirm_vid.is_none_or(|v| v == vid) {
+        if self.overlay.confirm_in(vid) {
             self.draw_confirm(ctx);
         }
-        if self.confirm.is_none() && self.clash_vid == Some(vid) {
+        if self.overlay.clash_in(vid) {
             self.draw_clash(ctx);
         }
-        if self.wins.cur == 0 && self.popup.is_none() && self.confirm.is_none() {
+        if self.wins.cur == 0 && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
             self.draw_update(ctx);
         }
-        if self.popup.is_none() && self.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
+        if self.overlay.popup.is_none() && self.overlay.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
             self.draw_gdrive_prompt(ctx);
         }
-        if self.toast_vid.is_none_or(|v| v == vid) {
+        if self.overlay.toast_in(vid) {
             self.draw_toast(ctx);
         }
         self.draw_drag(ctx);
         self.draw_file_cross(ctx);
         self.apply_acts();
-        // Popups and messages stay in the window that opened them.
-        self.popup_vid = self.popup.as_ref().map(|_| self.popup_vid.unwrap_or(vid));
-        self.confirm_vid = self.confirm.as_ref().map(|_| self.confirm_vid.unwrap_or(vid));
-        self.toast_vid = self.toast.as_ref().map(|_| self.toast_vid.unwrap_or(vid));
+        self.overlay.stay_in(vid);
 
         self.open_redirects();
         if self.close_prompt == Some(vid) {
