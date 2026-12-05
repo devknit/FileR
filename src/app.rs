@@ -345,7 +345,7 @@ pub struct App {
     /// Menu being built: token, anchor, target paths, request time.
     /// A shell menu being built: token, anchor, items, when asked, and the
     /// window it opens in.
-    pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
+    pub pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
     /// The "still waiting for the shell" notice was shown for this token.
     menu_wait_noted: u64,
     /// A file the shell's New menu is making: named once it turns up.
@@ -2198,7 +2198,9 @@ impl App {
         if self.overlay.clash_in(vid) {
             self.draw_clash(ctx);
         }
-        if self.wins.cur == 0 && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
+        // In the window last in the front: the one taking the keys, which
+        // wait for the answer in every window.
+        if self.wins.cur == self.focused_window() && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
             self.draw_update(ctx);
         }
         if self.overlay.popup.is_none() && self.overlay.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
