@@ -69,7 +69,7 @@ impl App {
     fn tab_drop_targets(&mut self, ui: &mut Ui) {
         use crate::tab::TabZone;
         let ctx = ui.ctx().clone();
-        let Some(drag) = self.tab_drag.map(|d| d.drag) else { return };
+        let Some(drag) = self.wins.tab_drag.map(|d| d.drag) else { return };
         // Only the window under the pointer shows where the tab would land.
         let Some(pos) = self.tab_drag_local(&ctx) else { return };
         let p = self.pal;
@@ -136,14 +136,14 @@ impl App {
             }
         }
         // Applied on release (see `tab_drag_tick`).
-        self.tab_drop = drop;
+        self.wins.tab_drop = drop;
     }
 
     /// The tab left out of its strip while it is dragged (panel, index):
     /// the strip shows where it would go, as for a tab from another window.
     /// Kept while it is copied, or while its window follows the pointer.
     fn dragged_tab_hidden(&self, ctx: &egui::Context) -> Option<(u64, usize)> {
-        let td = self.tab_drag?;
+        let td = self.wins.tab_drag?;
         let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         (td.floating.is_none() && !copy).then_some((td.drag.panel, td.drag.index))
     }
@@ -334,11 +334,11 @@ impl App {
                 close_resp
             };
             let resp = if narrow { resp.on_hover_text(title) } else { resp };
-            if resp.drag_started() && self.tab_drag.is_none() {
+            if resp.drag_started() && self.wins.tab_drag.is_none() {
                 // From the window's top-left corner, for a window that follows the pointer.
                 let grab = resp.interact_pointer_pos().map_or(Vec2::new(120.0, 20.0), |p| p.to_vec2());
                 let in_tab = resp.interact_pointer_pos().map_or(Vec2::new(40.0, 14.0), |p| p - tr_rect.min);
-                self.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None, in_tab });
+                self.wins.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None, in_tab });
             }
             if close_resp.is_some_and(|c| c.clicked()) || resp.middle_clicked() {
                 self.acts.push(Act::CloseTab(id, i));
