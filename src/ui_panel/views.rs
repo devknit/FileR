@@ -268,11 +268,11 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
         let (top, bottom) = (i as f32 * pitch, i as f32 * pitch + row_h);
         live.iter().any(|&(a, b)| band.intersects(Rect::from_min_max(Pos2::new(a, top), Pos2::new(b, bottom))))
     });
-    if let Some(rr) = rename_rect {
+    if rename_rect.is_some() {
         // Dim everything else while renaming.
         ui.painter().rect_filled(body, 0.0, p.bg.gamma_multiply(150.0 / 255.0));
-        rename_field(ui, cx, tab, rr, &font);
     }
+    rename_field(ui, cx, tab, rename_rect, &font);
 }
 
 pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f32) -> usize {
@@ -357,9 +357,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
         let (c, rr) = (i / rows_per_col, i % rows_per_col);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h)))
     });
-    if let Some(rr) = rename_rect {
-        rename_field(ui, cx, tab, rr, &font);
-    }
+    rename_field(ui, cx, tab, rename_rect, &font);
     rows_per_col
 }
 
@@ -457,9 +455,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
         let (row, c) = (i / per_row, i % per_row);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0)))
     });
-    if let Some(rr) = rename_rect {
-        rename_field(ui, cx, tab, rr, &font);
-    }
+    rename_field(ui, cx, tab, rename_rect, &font);
     per_row
 }
 
