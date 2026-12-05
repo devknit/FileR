@@ -1018,6 +1018,31 @@ mod tests {
         assert!(img.width >= 16 && img.rgba.len() == img.width * img.height * 4);
         assert!(item_image("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 16, false, false).is_some());
     }
+
+    #[test]
+    fn the_network_is_read_on_a_thread_that_is_kept() {
+        use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER, APTTYPE_MAINSTA, APTTYPE_STA};
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        // Each item found names the thread that read it.
+        fn read(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
+            for n in 0..2 {
+                let name = std::thread::current().name().unwrap_or_default().to_string();
+                found(NetItem { name, parsing: format!(r"\\PC{n}"), category: None });
+            }
+            Ok(())
+        }
+        let reader = std::thread::spawn(|| {
+            let mut seen = Vec::new();
+            let read = read_on_sta(read, |so_far| seen.push(so_far.len())).unwrap();
+            let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
+            let apartment = unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| kind);
+            (read.into_iter().map(|i| (i.name, i.parsing)).collect::<Vec<_>>(), seen, apartment)
+        });
+        let (read, seen, apartment) = reader.join().unwrap();
+        assert_eq!(read, [("shell-sta".to_string(), r"\\PC0".to_string()), ("shell-sta".to_string(), r"\\PC1".to_string())]);
+        assert_eq!(seen, [1, 2], "everything found so far, each time");
+        assert!(!matches!(apartment, Ok(APTTYPE_STA | APTTYPE_MAINSTA)), "the calling thread, which ends, took no COM: {apartment:?}");
+    }
 }
 
 // ---------------------------------------------------------------- network
@@ -1044,12 +1069,47 @@ pub fn network_items() -> std::io::Result<Vec<NetItem>> {
 /// As `network_items`, calling `found` with everything found so far each
 /// time an item turns up: the enumeration hands computers over within
 /// seconds but only ends when discovery times out (about 30 s).
-pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+/// Read on a thread of `spawn_sta`: the calling threads end once read, and
+/// COM would unload the shell's DLLs with them (#296).
+pub fn network_items_with(found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+    read_on_sta(read_network, found)
+}
+
+/// Runs `read` on a thread of `spawn_sta`, handing what it finds over to
+/// `found` on the calling thread.
+fn read_on_sta(read: fn(&mut dyn FnMut(NetItem)) -> std::io::Result<()>, mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+    enum Read {
+        Item(NetItem),
+        Done(std::io::Result<()>),
+    }
+    let (tx, rx) = std::sync::mpsc::channel();
+    spawn_sta(std::time::Duration::ZERO, move || {
+        let each = tx.clone();
+        let r = read(&mut |item| {
+            let _ = each.send(Read::Item(item));
+        });
+        let _ = tx.send(Read::Done(r));
+    });
+    let mut out = Vec::new();
+    loop {
+        match rx.recv() {
+            Ok(Read::Item(item)) => {
+                out.push(item);
+                found(&out);
+            }
+            Ok(Read::Done(r)) => return r.map(|()| out),
+            Err(_) => return Err(std::io::Error::other("the network was not read")),
+        }
+    }
+}
+
+/// Calls `found` with each item of the Network folder as it turns up; on a
+/// thread with COM.
+fn read_network(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
     use windows::Win32::UI::Shell::{IEnumShellItems, IShellItem, IShellItem2, BHID_EnumItems, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY};
     let io = |e: windows::core::Error| std::io::Error::other(e.message());
-    com_init();
     unsafe {
         let take = |p: PWSTR| {
             let s = p.to_string().unwrap_or_default();
@@ -1062,7 +1122,6 @@ pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<
         let mut key = PROPERTYKEY::default();
         let name = wide("System.Category");
         let with_category = PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key).is_ok();
-        let mut out = Vec::new();
         loop {
             let mut one: [Option<IShellItem>; 1] = [None];
             let mut fetched = 0u32;
@@ -1078,11 +1137,10 @@ pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<
                 None
             };
             if !parsing.is_empty() {
-                out.push(NetItem { name: display, parsing, category });
-                found(&out);
+                found(NetItem { name: display, parsing, category });
             }
         }
-        Ok(out)
+        Ok(())
     }
 }
 
