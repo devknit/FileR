@@ -400,15 +400,18 @@ impl Worker {
 
     /// What to do with `src`, whose name `target` already has. None: the
     /// job was cancelled while asking.
-    fn resolve(&mut self, src: &Path, target: &Path, more: bool, alone: bool) -> Option<Choice> {
-        self.resolve_as(src, target, None, more, alone)
+    /// With `each`, asked about whatever was answered for all.
+    fn resolve(&mut self, src: &Path, target: &Path, each: bool, more: bool, alone: bool) -> Option<Choice> {
+        self.resolve_as(src, target, None, each, more, alone)
     }
 
     /// `resolve`, with `target` to be what `chosen` is (another chosen item
     /// of the same name, to be copied there first). That is asked about
     /// each time: answered for all, it would overwrite one chosen item with
     /// another unasked.
-    fn resolve_as(&mut self, src: &Path, target: &Path, chosen: Option<&Path>, more: bool, alone: bool) -> Option<Choice> {
+    fn resolve_as(&mut self, src: &Path, target: &Path, chosen: Option<&Path>, each: bool, more: bool, alone: bool) -> Option<Choice> {
+        let each = each || chosen.is_some();
+        let more = more && !each;
         let existing = chosen.unwrap_or(target);
         let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
         let file = |p: &Path| fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (m.len(), m.modified().ok()));
@@ -422,7 +425,7 @@ impl Worker {
             target_file: file(existing),
             chosen: chosen.map(Path::to_path_buf),
         };
-        let choice = match self.policy.filter(|_| chosen.is_none()) {
+        let choice = match self.policy.filter(|_| !each) {
             Some(c) => c,
             None => {
                 {
@@ -438,7 +441,7 @@ impl Worker {
                     }
                     let answer = self.progress.lock().unwrap().answer.take();
                     if let Some((c, all)) = answer {
-                        if all && chosen.is_none() {
+                        if all && !each {
                             self.policy = Some(c);
                         }
                         self.ctx.request_repaint();
@@ -490,7 +493,8 @@ impl Worker {
     }
 
     fn transfer(&mut self, sources: &[PathBuf], dest: &Path, mv: bool) {
-        let mut pending: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
+        // (source, target, replace, merged into another chosen item)
+        let mut pending: Vec<(PathBuf, PathBuf, bool, bool)> = Vec::new();
         // An item of another folder may have the name of one before it, not
         // copied yet: its name is taken as if it were there. By the name in
         // lower case, as `fsutil::same_spelling` compares (all go to `dest`).
@@ -523,8 +527,8 @@ impl Worker {
             let target = if same || (before.is_none() && fs::symlink_metadata(&first).is_err()) {
                 unique(&taken)
             } else {
-                let more = before.is_none() && (is_dir || n + 1 < sources.len());
-                match self.resolve_as(src, &first, before.as_deref(), more, !is_dir && sources.len() == 1) {
+                let more = is_dir || n + 1 < sources.len();
+                match self.resolve_as(src, &first, before.as_deref(), false, more, !is_dir && sources.len() == 1) {
                     None => return,
                     Some(Choice::Skip) => {
                         self.progress.lock().unwrap().skipped += 1;
@@ -555,20 +559,20 @@ impl Worker {
                 }
             }
             taken.insert(key(&target), src.clone());
-            pending.push((src.clone(), target, replace));
+            pending.push((src.clone(), target, replace, replace && before.is_some()));
         }
 
-        let srcs: Vec<PathBuf> = pending.iter().map(|(s, _, _)| s.clone()).collect();
+        let srcs: Vec<PathBuf> = pending.iter().map(|(s, ..)| s.clone()).collect();
         let sizes = self.scan(&srcs);
         // Every item waits with an empty bar until its turn.
         let from = if mv { Role::MoveFrom } else { Role::CopyFrom };
         let ids: Vec<Vec<usize>> = pending
             .iter()
             .zip(sizes.iter().chain(std::iter::repeat(&0)))
-            .map(|((s, t, _), &n)| self.mark_busy(&[(s, from), (t, Role::Target)], n))
+            .map(|((s, t, ..), &n)| self.mark_busy(&[(s, from), (t, Role::Target)], n))
             .collect();
 
-        for ((src, target, replace), ids) in pending.into_iter().zip(ids) {
+        for ((src, target, replace, each), ids) in pending.into_iter().zip(ids) {
             if self.cancelled() {
                 return;
             }
@@ -580,7 +584,7 @@ impl Worker {
             }
             self.current = ids.clone();
             self.kept.clear();
-            let ok = self.copy_tree(&src, &target, replace);
+            let ok = self.copy_tree(&src, &target, replace, each);
             // Called off while copying (the item or the whole job): what
             // was copied goes; the source stays. What was there before
             // (overwritten or merged into) stays too.
@@ -611,8 +615,10 @@ impl Worker {
     }
 
     /// Copies `src` to `dst`. With `replace`, `dst` may be there already: a
-    /// file is replaced, a folder merged into (its clashes asked about).
-    fn copy_tree(&mut self, src: &Path, dst: &Path, replace: bool) -> bool {
+    /// file is replaced, a folder merged into (its clashes asked about;
+    /// with `each`, whatever was answered for all: it is another of the
+    /// items chosen).
+    fn copy_tree(&mut self, src: &Path, dst: &Path, replace: bool, each: bool) -> bool {
         if self.cancelled() || self.item_cancelled(None) {
             return false;
         }
@@ -650,7 +656,7 @@ impl Worker {
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
                 if merge && fs::symlink_metadata(&target).is_ok() {
-                    match self.resolve(&child, &target, true, false) {
+                    match self.resolve(&child, &target, each, true, false) {
                         None => return false,
                         Some(Choice::Skip) => {
                             self.skip_inside(&child);
@@ -663,7 +669,7 @@ impl Worker {
                         Some(Choice::Overwrite) => child_replace = true,
                     }
                 }
-                if !self.copy_tree(&child, &target, child_replace) {
+                if !self.copy_tree(&child, &target, child_replace, each) {
                     ok = false;
                 }
             }
@@ -1108,6 +1114,30 @@ mod tests {
         for n in ["a.txt", "a (2).txt", "b.txt"] {
             fs::remove_file(dst.join(n)).unwrap();
         }
+
+        // Merging the chosen folders asks about what is in both too,
+        // whatever was answered for all before.
+        fs::write(src.join("x").join("f").join("c.txt"), "x").unwrap();
+        fs::write(src.join("y").join("f").join("c.txt"), "y").unwrap();
+        let mut three = vec![src.join("b.txt")];
+        three.extend(both("f"));
+        fs::write(src.join("b.txt"), "new").unwrap();
+        fs::write(dst.join("b.txt"), "old").unwrap();
+        let job = start(OpKind::Copy, three, Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, true);
+        let c = answer(&job, Choice::Overwrite, false);
+        assert!(c.chosen.is_some() && c.src_dir && c.target_dir);
+        let c = answer(&job, Choice::Skip, false);
+        assert_eq!(c.target, dst.join("f").join("c.txt"));
+        assert!(!c.more && c.chosen.is_none());
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(fs::read_to_string(dst.join("f").join("c.txt")).unwrap(), "x");
+        assert!(dst.join("f").join("y.txt").exists());
+        fs::remove_dir_all(dst.join("f")).unwrap();
+        fs::remove_file(dst.join("b.txt")).unwrap();
+        fs::remove_file(src.join("x").join("f").join("c.txt")).unwrap();
+        fs::remove_file(src.join("y").join("f").join("c.txt")).unwrap();
 
         // Folders: merged into the first.
         let job = start(OpKind::Copy, both("f"), Some(dst.clone()), ctx.clone());
