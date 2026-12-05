@@ -351,15 +351,7 @@ impl MenuService {
 
     /// The Properties dialog, from a thread of its own.
     pub fn properties(&mut self, path: PathBuf) {
-        let _ = std::thread::Builder::new().name("shell-properties".into()).spawn(move || {
-            shell::com_init();
-            crate::platform::show_properties(&path);
-            let until = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < until {
-                shell::pump_messages();
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        });
+        shell::spawn_sta("shell-properties", Duration::from_secs(2), move || crate::platform::show_properties(&path));
     }
 
     fn unwant(&mut self, token: u64) {

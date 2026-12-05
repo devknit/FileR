@@ -1299,16 +1299,10 @@ impl App {
         let ctx = self.ctx.clone();
         let path = path.to_path_buf();
         let args = args.to_string();
-        let _ = std::thread::Builder::new().name("shell-open".into()).spawn(move || {
-            crate::shell::com_init();
+        crate::shell::spawn_sta("shell-open", Duration::from_secs(2), move || {
             let r = platform::shell_open(&path, &args);
             let _ = tx.send((path, r));
             ctx.request_repaint();
-            let until = std::time::Instant::now() + Duration::from_secs(2);
-            while std::time::Instant::now() < until {
-                crate::shell::pump_messages();
-                std::thread::sleep(Duration::from_millis(20));
-            }
         });
     }
 
@@ -2009,16 +2003,10 @@ impl App {
                     // work and can take a while), kept a little for handlers
                     // that finish their work through messages.
                     let (tx, ctx) = (self.opened.0.clone(), self.ctx.clone());
-                    let _ = std::thread::Builder::new().name("drop-on-file".into()).spawn(move || {
-                        crate::shell::com_init();
+                    crate::shell::spawn_sta("drop-on-file", Duration::from_secs(10), move || {
                         let r = crate::shell::drop_on(&target, &files, mods.ctrl || mods.command, mods.shift, mods.alt).map(|_| ()).map_err(|e| e.message());
                         let _ = tx.send((target, r));
                         ctx.request_repaint();
-                        let until = std::time::Instant::now() + Duration::from_secs(10);
-                        while std::time::Instant::now() < until {
-                            crate::shell::pump_messages();
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
                     });
                 }
                 Act::CancelBusy(p) => {

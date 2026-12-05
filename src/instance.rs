@@ -9,6 +9,8 @@ use std::path::PathBuf;
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
 use std::time::Duration;
 
+use crate::win::wide;
+
 /// Waits for that process to end first (the FileR restarting after an update).
 pub const WAIT_PID_ARG: &str = "--wait-pid";
 
@@ -125,10 +127,6 @@ fn folder_arg(a: &OsStr) -> PathBuf {
         }
     }
     PathBuf::from(OsString::from_wide(&w))
-}
-
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
 /// Per user and logon session: other users and sessions run their own.

@@ -91,6 +91,7 @@ mod ui_popups;
 mod update;
 mod views;
 mod widgets;
+mod win;
 mod wins;
 
 use std::path::PathBuf;

@@ -3,17 +3,12 @@
 //! for folders, drives, a folder's background and the desktop's background.
 //! Windows 11 lists them under "Show more options".
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
+use crate::win::wide;
 
 /// Where the verb goes, under `Software\Classes`.
 const PLACES: [&str; 4] = [r"Directory\shell", r"Directory\Background\shell", r"Drive\shell", r"DesktopBackground\Shell"];
 /// The verb's key (also its name for `InvokeVerb`).
 const VERB: &str = "FileR";
-
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
-}
 
 /// Adds the verb, titled `label`, starting this executable on the folder;
 /// `enabled` false removes it.
@@ -46,19 +41,18 @@ fn command_line(exe: &str) -> String {
 }
 
 fn set_value(key: &str, name: Option<&str>, value: &str) -> Result<(), String> {
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ};
+    use windows_sys::Win32::System::Registry::{RegCreateKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ};
     let k = wide(key);
     let mut h: HKEY = std::ptr::null_mut();
     let err = unsafe { RegCreateKeyExW(HKEY_CURRENT_USER, k.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_WRITE, std::ptr::null(), &mut h, std::ptr::null_mut()) };
     if err != 0 {
         return Err(format!("{key}: {}", std::io::Error::from_raw_os_error(err as i32)));
     }
+    let h = unsafe { crate::win::Owned::new(windows::Win32::System::Registry::HKEY(h)) };
     let n = name.map(wide);
     let v = wide(value);
-    let err = unsafe { RegSetValueExW(h, n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32) };
-    unsafe {
-        RegCloseKey(h);
-    }
+    let err = unsafe { RegSetValueExW((*h).0, n.as_ref().map_or(std::ptr::null(), |n| n.as_ptr()), 0, REG_SZ, v.as_ptr() as *const u8, (v.len() * 2) as u32) };
+    drop(h);
     if err != 0 {
         return Err(format!("{key}: {}", std::io::Error::from_raw_os_error(err as i32)));
     }

@@ -1,8 +1,6 @@
 //! Windows Shell integration through COM: file icons and thumbnails, and the
 //! system context menu (enumerated so it can be drawn with our own UI).
 
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
@@ -23,20 +21,18 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::Foundation::{ERROR_SUCCESS, S_OK};
 use windows::Win32::Storage::FileSystem::GetFileAttributesW;
 use windows::Win32::System::Com::{CLSIDFromString, CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ};
+use windows::Win32::System::Registry::{RegEnumKeyExW, RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 use windows::Win32::UI::Shell::{IShellIconOverlayIdentifier, ISIOI_ICONFILE, ISIOI_ICONINDEX};
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO};
+use windows::Win32::UI::WindowsAndMessaging::{GetIconInfo, PrivateExtractIconsW, HICON, ICONINFO};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
+    CreatePopupMenu, GetMenuItemCount, GetMenuItemInfoW, HMENU, MENUITEMINFOW,
     MFS_DISABLED, MFT_OWNERDRAW, MFT_SEPARATOR, MIIM_BITMAP, MIIM_FTYPE, MIIM_ID, MIIM_STATE,
     MIIM_STRING, MIIM_SUBMENU, SW_SHOWNORMAL, WM_INITMENUPOPUP,
 };
 
-const CMIC_MASK_UNICODE: u32 = 0x4000;
+use crate::win::{open_key, wide, Owned};
 
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(Some(0)).collect()
-}
+const CMIC_MASK_UNICODE: u32 = 0x4000;
 
 /// Dispatches pending window messages of the calling thread (shell
 /// extensions living on an STA thread rely on it).
@@ -71,6 +67,21 @@ pub fn com_init() {
     }
     // Ignored shell extensions are kept out of every thread that talks to the shell.
     crate::shell_block::register_on_this_thread();
+}
+
+/// Runs `work` on a thread of its own, named `name`, with COM. Then keeps
+/// dispatching the thread's messages for `linger`: shell extensions may
+/// finish their work through them.
+pub fn spawn_sta(name: &str, linger: std::time::Duration, work: impl FnOnce() + Send + 'static) {
+    let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+        com_init();
+        work();
+        let until = std::time::Instant::now() + linger;
+        while std::time::Instant::now() < until {
+            pump_messages();
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    });
 }
 
 /// RGBA pixels with premultiplied alpha.
@@ -136,7 +147,7 @@ unsafe fn bitmap_to_image(hbmp: HBITMAP) -> Option<(Image, bool)> {
 /// parsing name (e.g. `::{20D04FE0-...}` for This PC), `size` in pixels.
 pub fn item_image(path: &str, size: u32, thumbnail: bool, need_alpha: bool) -> Option<Image> {
     unsafe {
-        let w = wide(OsStr::new(path));
+        let w = wide(path);
         let factory: IShellItemImageFactory =
             SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).ok()?;
         let flags: SIIGBF = if thumbnail {
@@ -180,16 +191,14 @@ impl Overlays {
     pub fn load() -> Self {
         let mut handlers = Vec::new();
         unsafe {
-            let key = wide(OsStr::new(OVERLAY_KEY));
-            let mut hkey = HKEY::default();
-            if RegOpenKeyExW(HKEY_LOCAL_MACHINE, PCWSTR(key.as_ptr()), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+            let Some(hkey) = open_key(HKEY_LOCAL_MACHINE, OVERLAY_KEY) else {
                 return Self { handlers };
-            }
+            };
             let mut names = Vec::new();
             for i in 0.. {
                 let mut buf = [0u16; 256];
                 let mut len = buf.len() as u32;
-                if RegEnumKeyExW(hkey, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None) != ERROR_SUCCESS {
+                if RegEnumKeyExW(*hkey, i, PWSTR(buf.as_mut_ptr()), &mut len, None, PWSTR::null(), None, None) != ERROR_SUCCESS {
                     break;
                 }
                 names.push(buf[..len as usize].to_vec());
@@ -199,7 +208,7 @@ impl Overlays {
                 sub.push(0);
                 let mut data = [0u16; 64];
                 let mut size = (data.len() * 2) as u32;
-                if RegGetValueW(hkey, PCWSTR(sub.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(data.as_mut_ptr() as *mut _), Some(&mut size)) != ERROR_SUCCESS {
+                if RegGetValueW(*hkey, PCWSTR(sub.as_ptr()), PCWSTR::null(), RRF_RT_REG_SZ, None, Some(data.as_mut_ptr() as *mut _), Some(&mut size)) != ERROR_SUCCESS {
                     continue;
                 }
                 let Ok(clsid) = CLSIDFromString(PCWSTR(data.as_ptr())) else { continue };
@@ -217,7 +226,6 @@ impl Overlays {
                 let priority = obj.GetPriority().unwrap_or(100);
                 handlers.push(OverlayHandler { obj, priority, file, index });
             }
-            let _ = RegCloseKey(hkey);
         }
         Self { handlers }
     }
@@ -229,7 +237,7 @@ impl Overlays {
 
     /// 1-based handler number of the overlay to show on `path`, 0 for none.
     pub fn index_for(&self, path: &str) -> u8 {
-        let w = wide(OsStr::new(path));
+        let w = wide(path);
         let attrs = unsafe { GetFileAttributesW(PCWSTR(w.as_ptr())) };
         if attrs == u32::MAX {
             return 0;
@@ -256,11 +264,8 @@ impl Overlays {
         if got == 0 || got == u32::MAX || icons[0].is_invalid() {
             return None;
         }
-        let img = unsafe { icon_to_image(icons[0]) };
-        unsafe {
-            let _ = DestroyIcon(icons[0]);
-        }
-        img
+        let icon = unsafe { Owned::new(icons[0]) };
+        unsafe { icon_to_image(*icon) }
     }
 }
 
@@ -293,18 +298,10 @@ pub struct MenuItem {
 
 /// A live shell context menu. Must be used and dropped on the thread that made it.
 pub struct ShellMenu {
+    hmenu: Owned<HMENU>,
     cm: IContextMenu,
-    hmenu: HMENU,
     pub items: Vec<MenuItem>,
     dir: PathBuf,
-}
-
-impl Drop for ShellMenu {
-    fn drop(&mut self) {
-        unsafe {
-            let _ = DestroyMenu(self.hmenu);
-        }
-    }
 }
 
 struct Pidls(Vec<*mut ITEMIDLIST>);
@@ -317,8 +314,28 @@ impl Drop for Pidls {
     }
 }
 
+/// The shell's `T` for `paths` (a context menu, a data object, a drop
+/// target), asked of the first one's folder, after their item IDs: kept
+/// until the object is released. The others must be in the same folder, or
+/// the folder takes them for its own items of the same names.
+unsafe fn ui_object<T: Interface>(hwnd: HWND, paths: &[&Path]) -> windows::core::Result<(Pidls, T)> {
+    let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+    let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+    let parent: IShellFolder = SHBindToParent(first, None)?;
+    let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
+    let object = parent.GetUIObjectOf(hwnd, &children, None)?;
+    Ok((pidls, object))
+}
+
+/// The items of `paths` in the first one's folder (as a drag from Explorer
+/// carries them).
+fn in_first_folder(paths: &[PathBuf]) -> Vec<&Path> {
+    let parent_dir = paths.first().and_then(|p| p.parent());
+    paths.iter().filter(|p| p.parent() == parent_dir).map(PathBuf::as_path).collect()
+}
+
 fn parse(path: &Path) -> windows::core::Result<*mut ITEMIDLIST> {
-    let w = wide(path.as_os_str());
+    let w = wide(path);
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)? };
     Ok(pidl)
@@ -461,7 +478,7 @@ impl ShellMenu {
     pub fn keep_extensions(self) {
         let this = std::mem::ManuallyDrop::new(self);
         unsafe {
-            let _ = DestroyMenu(this.hmenu);
+            drop(std::ptr::read(&this.hmenu));
             std::mem::forget(std::ptr::read(&this.cm));
             drop(std::ptr::read(&this.items));
             drop(std::ptr::read(&this.dir));
@@ -470,13 +487,10 @@ impl ShellMenu {
 
     fn build(cm: IContextMenu, dir: PathBuf) -> windows::core::Result<Self> {
         unsafe {
-            let hmenu = CreatePopupMenu()?;
-            if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME) {
-                let _ = DestroyMenu(hmenu);
-                return Err(e);
-            }
+            let hmenu = Owned::new(CreatePopupMenu()?);
+            cm.QueryContextMenu(*hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)?;
             let cm2: Option<IContextMenu2> = cm.cast().ok();
-            let items = read_menu(&cm, cm2.as_ref(), hmenu, 0);
+            let items = read_menu(&cm, cm2.as_ref(), *hmenu, 0);
             Ok(Self { cm, hmenu, items, dir })
         }
     }
@@ -489,12 +503,8 @@ impl ShellMenu {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());
         }
         unsafe {
-            let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
-            let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
-            let parent: IShellFolder = SHBindToParent(first, None)?;
-            let children: Vec<*const ITEMIDLIST> =
-                pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
-            let cm: IContextMenu = parent.GetUIObjectOf(HWND(hwnd as *mut _), &children, None)?;
+            let items: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+            let (_pidls, cm) = ui_object::<IContextMenu>(HWND(hwnd as *mut _), &items)?;
             let dir = paths[0].parent().map(Path::to_path_buf).unwrap_or_default();
             Self::build(cm, dir)
         }
@@ -516,7 +526,7 @@ impl ShellMenu {
     }
 
     pub fn invoke(&self, hwnd: isize, id: u32) -> windows::core::Result<()> {
-        let dir_w = wide(self.dir.as_os_str());
+        let dir_w = wide(&self.dir);
         let ici = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
             fMask: CMIC_MASK_UNICODE,
@@ -560,7 +570,7 @@ pub fn read_shortcut(lnk: &Path) -> Option<Shortcut> {
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
         let file: IPersistFile = link.cast().ok()?;
-        let l = wide(lnk.as_os_str());
+        let l = wide(lnk);
         file.Load(PCWSTR(l.as_ptr()), STGM_READ).ok()?;
         let flags = link.cast::<IShellLinkDataList>().ok().and_then(|d| d.GetFlags().ok()).unwrap_or(0);
         if flags & SLDF_HAS_DARWINID.0 as u32 != 0 {
@@ -592,14 +602,14 @@ pub fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-        let t = wide(target.as_os_str());
+        let t = wide(target);
         link.SetPath(PCWSTR(t.as_ptr()))?;
         if let Some(dir) = target.parent() {
-            let d = wide(dir.as_os_str());
+            let d = wide(dir);
             let _ = link.SetWorkingDirectory(PCWSTR(d.as_ptr()));
         }
         let file: IPersistFile = link.cast()?;
-        let l = wide(lnk.as_os_str());
+        let l = wide(lnk);
         file.Save(PCWSTR(l.as_ptr()), true)
     }
 }
@@ -660,13 +670,7 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>, texts: &D
     use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
     use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
     unsafe {
-        let parent_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
-        let same: Vec<&PathBuf> = paths.iter().filter(|p| p.parent().map(Path::to_path_buf) == parent_dir).collect();
-        let pidls = Pidls(same.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
-        let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
-        let parent: IShellFolder = SHBindToParent(first, None)?;
-        let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
-        let data: IDataObject = parent.GetUIObjectOf(HWND(hwnd as *mut _), &children, None)?;
+        let (_pidls, data) = ui_object::<IDataObject>(HWND(hwnd as *mut _), &in_first_folder(paths))?;
         if let Some(img) = image {
             if let (Ok(helper), Some(hbmp)) = (
                 CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER),
@@ -787,7 +791,7 @@ impl windows::Win32::System::Ole::IDropSource_Impl for DragSourceRef_Impl {
 }
 
 fn clip_format(name: &str) -> u16 {
-    let w = wide(OsStr::new(name));
+    let w = wide(name);
     unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(PCWSTR(w.as_ptr())) as u16 }
 }
 
@@ -798,15 +802,11 @@ fn hglobal_format(name: &str) -> windows::Win32::System::Com::FORMATETC {
 
 /// Reads an HGLOBAL format of the data object as bytes.
 fn data_bytes(data: &windows::Win32::System::Com::IDataObject, name: &str) -> Option<Vec<u8>> {
-    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
     use windows::Win32::System::Ole::ReleaseStgMedium;
     unsafe {
         let fmt = hglobal_format(name);
         let mut medium = data.GetData(&fmt).ok()?;
-        let h = medium.u.hGlobal;
-        let p = GlobalLock(h) as *const u8;
-        let out = (!p.is_null()).then(|| std::slice::from_raw_parts(p, GlobalSize(h)).to_vec());
-        let _ = GlobalUnlock(h);
+        let out = crate::win::Locked::new(medium.u.hGlobal).map(|l| l.bytes().to_vec());
         ReleaseStgMedium(&mut medium);
         out
     }
@@ -835,27 +835,19 @@ fn drop_description(data: &windows::Win32::System::Com::IDataObject) -> Option<(
 
 fn set_drop_description(data: &windows::Win32::System::Com::IDataObject, kind: i32, message: &str) {
     use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
-    use windows::Win32::Foundation::GlobalFree;
-    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
     use windows::Win32::UI::Shell::{DROPDESCRIPTION, DROPIMAGETYPE};
     let mut d = DROPDESCRIPTION { r#type: DROPIMAGETYPE(kind), szMessage: [0; 260], szInsert: [0; 260] };
     for (i, c) in message.encode_utf16().take(259).enumerate() {
         d.szMessage[i] = c;
     }
     unsafe {
-        let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, std::mem::size_of::<DROPDESCRIPTION>()) else { return };
-        let p = GlobalLock(h) as *mut DROPDESCRIPTION;
-        if p.is_null() {
-            let _ = GlobalFree(h);
-            return;
-        }
-        std::ptr::write_unaligned(p, d);
-        let _ = GlobalUnlock(h);
+        let bytes = std::slice::from_raw_parts(&d as *const DROPDESCRIPTION as *const u8, std::mem::size_of::<DROPDESCRIPTION>());
+        let Some(h) = crate::win::global_from_bytes(bytes) else { return };
         let fmt = hglobal_format("DropDescription");
-        let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+        let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: *h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
         // With fRelease the data object takes the memory.
-        if data.SetData(&fmt, &medium, true).is_err() {
-            let _ = GlobalFree(h);
+        if data.SetData(&fmt, &medium, true).is_ok() {
+            crate::win::hand_over(h);
         }
     }
 }
@@ -947,11 +939,11 @@ pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<
             CoTaskMemFree(Some(p.0 as *const _));
             s
         };
-        let w = wide(OsStr::new(NETWORK));
+        let w = wide(NETWORK);
         let folder: IShellItem = SHCreateItemFromParsingName(PCWSTR(w.as_ptr()), None).map_err(io)?;
         let items: IEnumShellItems = folder.BindToHandler(None, &BHID_EnumItems).map_err(io)?;
         let mut key = PROPERTYKEY::default();
-        let name = wide(OsStr::new("System.Category"));
+        let name = wide("System.Category");
         let with_category = PSGetPropertyKeyFromName(PCWSTR(name.as_ptr()), &mut key).is_ok();
         let mut out = Vec::new();
         loop {
@@ -1003,7 +995,7 @@ pub fn open_item(parsing: &Path) -> Result<(), String> {
 pub fn has_drop_handler(ext: &str) -> bool {
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
-    use windows::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ};
+    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT};
     use windows::Win32::UI::Shell::{AssocQueryKeyW, ASSOCF_NONE, ASSOCKEY_CLASS};
     static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
     let ext = ext.to_lowercase();
@@ -1011,39 +1003,17 @@ pub fn has_drop_handler(ext: &str) -> bool {
     if let Some(v) = cache.lock().ok().and_then(|c| c.get(&ext).copied()) {
         return v;
     }
-    let sub = wide(OsStr::new("shellex\\DropHandler"));
-    let has = |root: HKEY| unsafe {
-        let mut k = HKEY::default();
-        let ok = RegOpenKeyExW(root, PCWSTR(sub.as_ptr()), 0, KEY_READ, &mut k) == ERROR_SUCCESS;
-        if ok {
-            let _ = RegCloseKey(k);
-        }
-        ok
-    };
-    let dotted = wide(OsStr::new(&format!(".{ext}")));
+    let has = |root: HKEY| open_key(root, "shellex\\DropHandler").is_some();
+    let dotted = wide(format!(".{ext}"));
     let v = !ext.is_empty()
         && unsafe {
             // The kind's class, then the extension's own key and the
             // association shared by every program for it.
-            let class = AssocQueryKeyW(ASSOCF_NONE, ASSOCKEY_CLASS, PCWSTR(dotted.as_ptr()), PCWSTR::null()).ok();
-            let by_class = class.is_some_and(|k| {
-                let r = has(k);
-                let _ = RegCloseKey(k);
-                r
-            });
-            let open = |path: String| {
-                let w = wide(OsStr::new(&path));
-                let mut k = HKEY::default();
-                (RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(w.as_ptr()), 0, KEY_READ, &mut k) == ERROR_SUCCESS).then_some(k)
-            };
-            by_class
-                || [format!(".{ext}"), format!("SystemFileAssociations\\.{ext}")].into_iter().any(|p| {
-                    open(p).is_some_and(|k| {
-                        let r = has(k);
-                        let _ = RegCloseKey(k);
-                        r
-                    })
-                })
+            let class = AssocQueryKeyW(ASSOCF_NONE, ASSOCKEY_CLASS, PCWSTR(dotted.as_ptr()), PCWSTR::null()).ok().map(|k| Owned::new(k));
+            class.is_some_and(|k| has(*k))
+                || [format!(".{ext}"), format!("SystemFileAssociations\\.{ext}")]
+                    .into_iter()
+                    .any(|p| open_key(HKEY_CLASSES_ROOT, &p).is_some_and(|k| has(*k)))
         };
     if let Ok(mut c) = cache.lock() {
         c.insert(ext, v);
@@ -1064,18 +1034,9 @@ pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: b
     unsafe {
         // What is dropped: the items of the first one's folder (as a drag
         // from Explorer carries them).
-        let parent_dir = paths.first().and_then(|p| p.parent()).map(Path::to_path_buf);
-        let same: Vec<&PathBuf> = paths.iter().filter(|p| p.parent().map(Path::to_path_buf) == parent_dir).collect();
-        let pidls = Pidls(same.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
-        let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
-        let source: IShellFolder = SHBindToParent(first, None)?;
-        let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
-        let data: IDataObject = source.GetUIObjectOf(HWND::default(), &children, None)?;
+        let (_pidls, data) = ui_object::<IDataObject>(HWND::default(), &in_first_folder(paths))?;
         // Where it is dropped: the file's drop handler.
-        let tp = Pidls(vec![parse(target)?]);
-        let tparent: IShellFolder = SHBindToParent(tp.0[0], None)?;
-        let tchild = [ILFindLastID(tp.0[0]) as *const ITEMIDLIST];
-        let drop_target: IDropTarget = tparent.GetUIObjectOf(HWND::default(), &tchild, None)?;
+        let (_tp, drop_target) = ui_object::<IDropTarget>(HWND::default(), &[target])?;
         let mut keys = 0u32;
         if ctrl {
             keys |= MK_CONTROL.0;
