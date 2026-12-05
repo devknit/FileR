@@ -323,7 +323,7 @@ impl App {
                         pos: sr.left_bottom(),
                         sel: 0,
                         items: if fsutil::is_this_pc(&s.path) {
-                            crate::platform::list_drives().into_iter().map(|d| d.root).collect()
+                            crate::platform::drive_roots()
                         } else {
                             fsutil::list_subdirs(&s.path, self.opts.show_hidden)
                         },

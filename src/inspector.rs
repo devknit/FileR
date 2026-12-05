@@ -26,6 +26,37 @@ enum Content {
     Folder(Vec<Entry>),
     Binary,
     Error(String),
+    /// Being read off the UI thread (a slow drive would stall it), since.
+    Loading(std::time::Instant),
+}
+
+/// How long reading may take before "Loading..." is shown.
+const LOADING_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
+
+/// What a folder or a file (other than an image) shows; read off the UI
+/// thread.
+fn read_content(path: &std::path::Path, is_dir: bool, ext: &str) -> Content {
+    if is_dir {
+        return match fsutil::read_dir(path) {
+            Ok(mut list) => {
+                list.retain(|x| !x.hidden);
+                list.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| fsutil::natural_cmp(&a.name, &b.name)));
+                Content::Folder(list)
+            }
+            Err(err) => Content::Error(err.to_string()),
+        };
+    }
+    match crate::textload::load_text(path) {
+        Ok(Some((text, truncated, encoding))) => Content::Text {
+            lines: text.lines().map(|l| l.replace('\t', "    ")).collect(),
+            encoding,
+            truncated,
+            markdown: crate::markdown::is_markdown(ext).then(|| crate::markdown::prepare(&text)),
+            table: crate::csv::delimiter(ext).map(|d| crate::csv::Table::parse(&text, d)),
+        },
+        Ok(None) => Content::Binary,
+        Err(err) => Content::Error(err.to_string()),
+    }
 }
 
 pub enum Event {
@@ -104,6 +135,7 @@ pub struct Inspector {
     image: Option<TextureHandle>,
     image_size: [usize; 2],
     image_rx: Option<Receiver<Option<Decoded>>>,
+    content_rx: Option<Receiver<Content>>,
     source: Option<Decoded>,
     /// R, G, B and A as chosen (see `shown_channels` for those drawn).
     channels: [bool; 4],
@@ -166,6 +198,7 @@ impl Inspector {
             image: None,
             image_size: [0, 0],
             image_rx: None,
+            content_rx: None,
             source: None,
             channels: [true; 4],
             nearest: false,
@@ -227,6 +260,12 @@ impl Inspector {
     }
 
     /// The active cell: its row (the header being 0) and its column.
+    /// Still reading what it shows (off the UI thread).
+    #[cfg(test)]
+    pub fn is_loading(&self) -> bool {
+        self.content_rx.is_some() || self.image_rx.is_some()
+    }
+
     pub fn active_cell(&self) -> Option<(usize, usize)> {
         self.cell_sel.map(|(_, b)| b)
     }
@@ -355,6 +394,7 @@ impl Inspector {
     fn unload(&mut self) {
         self.image = None;
         self.image_rx = None;
+        self.content_rx = None;
         self.source = None;
         self.uploaded = None;
         self.filter.clear();
@@ -373,14 +413,7 @@ impl Inspector {
         self.unload();
         self.content = match e {
             None => Content::Empty,
-            Some(e) if e.is_dir => match fsutil::read_dir(&e.path) {
-                Ok(mut list) => {
-                    list.retain(|x| !x.hidden);
-                    list.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| fsutil::natural_cmp(&a.name, &b.name)));
-                    Content::Folder(list)
-                }
-                Err(err) => Content::Error(err.to_string()),
-            },
+            Some(e) if e.is_dir => self.read_later(ctx, e),
             Some(e) if fsutil::is_image(e) && e.size <= IMAGE_LIMIT => {
                 let (tx, rx) = channel();
                 let path = e.path.clone();
@@ -402,18 +435,21 @@ impl Inspector {
                 self.image_rx = Some(rx);
                 Content::Image
             }
-            Some(e) => match crate::textload::load_text(&e.path) {
-                Ok(Some((text, truncated, encoding))) => Content::Text {
-                    lines: text.lines().map(|l| l.replace('\t', "    ")).collect(),
-                    encoding,
-                    truncated,
-                    markdown: crate::markdown::is_markdown(&e.ext).then(|| crate::markdown::prepare(&text)),
-                    table: crate::csv::delimiter(&e.ext).map(|d| crate::csv::Table::parse(&text, d)),
-                },
-                Ok(None) => Content::Binary,
-                Err(err) => Content::Error(err.to_string()),
-            },
+            Some(e) => self.read_later(ctx, e),
         };
+    }
+
+    /// Reads a folder or a file off the UI thread; `Loading` until then.
+    fn read_later(&mut self, ctx: &egui::Context, e: &Entry) -> Content {
+        let (tx, rx) = channel();
+        let (path, is_dir, ext) = (e.path.clone(), e.is_dir, e.ext.clone());
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(read_content(&path, is_dir, &ext));
+            ctx.request_repaint();
+        });
+        self.content_rx = Some(rx);
+        Content::Loading(std::time::Instant::now())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -444,6 +480,12 @@ impl Inspector {
                     }
                     None => self.content = Content::Binary,
                 }
+            }
+        }
+        if let Some(rx) = &self.content_rx {
+            if let Ok(content) = rx.try_recv() {
+                self.content_rx = None;
+                self.content = content;
             }
         }
         if let Some(src) = &self.source {
@@ -592,6 +634,14 @@ impl Inspector {
             }
             Content::Error(err) => {
                 bui.painter().text(body.center(), Align2::CENTER_CENTER, err, FontId::proportional(12.0), p.danger);
+            }
+            Content::Loading(since) => {
+                // Said only when it takes a while (no flicker otherwise).
+                if since.elapsed() >= LOADING_SHOWN_AFTER {
+                    bui.painter().text(body.center(), Align2::CENTER_CENTER, tr("palette.loading"), FontId::proportional(12.0), p.text_dim);
+                } else {
+                    bui.ctx().request_repaint_after(LOADING_SHOWN_AFTER - since.elapsed());
+                }
             }
             Content::Binary => {
                 if let Some(e) = entry {
@@ -1548,5 +1598,26 @@ mod tests {
         assert_eq!(shown_channels([false, false, false, true], false, true), [false, false, false, true], "the alpha of a gray image alone");
         assert_eq!(shown_channels([true, false, true, true], true, true), [true, false, true, true]);
         assert_eq!(shown_channels([false, false, false, true], true, false), [true, true, true, false], "alpha alone, but no alpha: all it has");
+    }
+
+    #[test]
+    fn folders_and_text_are_read_for_the_inspector() {
+        use super::{read_content, Content};
+        let dir = std::env::temp_dir().join(format!("filer_insp_read_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("b_folder")).unwrap();
+        std::fs::write(dir.join("a.md"), "# Title\nline\tx").unwrap();
+        match read_content(&dir, true, "") {
+            Content::Folder(list) => assert_eq!(list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["b_folder", "a.md"]),
+            _ => panic!("not a folder"),
+        }
+        match read_content(&dir.join("a.md"), false, "md") {
+            Content::Text { lines, markdown, .. } => {
+                assert_eq!(lines, ["# Title", "line    x"]);
+                assert!(markdown.is_some());
+            }
+            _ => panic!("not text"),
+        }
+        assert!(matches!(read_content(&dir.join("gone.txt"), false, "txt"), Content::Error(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

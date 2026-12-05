@@ -780,7 +780,7 @@ impl App {
                 let path = PathBuf::from(r"\\wsl.localhost");
                 all.push(SideEntry { key: "place:linux".into(), label: tr("place.linux"), icon: path.to_string_lossy().into_owned(), path, used: None, tip: None });
             }
-            for (key, path) in fsutil::known_folders() {
+            for (key, path) in fsutil::known_folders().into_iter().filter(|(_, p)| self.probe.may_exist(p)) {
                 let label = key.map(tr).unwrap_or_else(|| fsutil::display_name(&path));
                 let icon = if key == Some("place.recycle_bin") { icons::recycle_bin_parsing_name().to_string() } else { path.to_string_lossy().into_owned() };
                 let k = format!("place:{}", key.map(str::to_string).unwrap_or_else(|| "home".into()));
@@ -878,7 +878,7 @@ impl App {
         }
         // Items dropped on a bookmarked folder go into it (asked only while
         // something is dragged over it).
-        if resp.dnd_hover_payload::<DragPaths>().is_some() && p.is_dir() {
+        if resp.dnd_hover_payload::<DragPaths>().is_some() && self.probe.kind(p) == Some(crate::probe::Kind::Folder) {
             self.place_drop(&resp, p, mods);
         }
         let (acts, at) = (&mut self.acts, at.to_vec());

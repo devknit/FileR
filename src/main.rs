@@ -19,6 +19,7 @@ mod listing;
 mod ops;
 mod palette;
 mod platform;
+mod probe;
 mod settings;
 mod shell;
 mod shell_block;

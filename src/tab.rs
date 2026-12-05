@@ -7,7 +7,7 @@ use crate::settings::ViewMode;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -181,6 +181,17 @@ struct LoadResult {
     mtime: Option<SystemTime>,
     /// What was found so far; more follows (the network).
     partial: bool,
+    /// The expanded tree folders asked for, and those read.
+    tree_asked: Vec<PathBuf>,
+    children: Vec<(PathBuf, Vec<Entry>)>,
+}
+
+/// Folders of the tree read off the UI thread when one is expanded.
+struct TreeRead {
+    top: PathBuf,
+    /// Expanded too (the folders in `top`, when expanding all).
+    expand: Vec<PathBuf>,
+    read: Vec<(PathBuf, Vec<Entry>)>,
 }
 
 /// Background recursive listing used by "include subfolders".
@@ -264,8 +275,12 @@ pub struct Tab {
     pub load_started: Instant,
     dir_mtime: Option<SystemTime>,
     last_check: Instant,
+    /// The folder's time of change being asked (off the UI thread).
+    mtime_rx: Option<Receiver<(PathBuf, Option<SystemTime>)>>,
     pub expanded: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Entry>>,
+    tree_tx: Sender<TreeRead>,
+    tree_rx: Receiver<TreeRead>,
     pub scroll_to_cursor: bool,
     select_after_load: Option<PathBuf>,
     rename_after_load: Option<PathBuf>,
@@ -316,6 +331,7 @@ pub struct Band {
 
 impl Tab {
     pub fn new(ctx: &egui::Context, path: PathBuf, view: ViewMode) -> Self {
+        let (tree_tx, tree_rx) = channel();
         let mut t = Tab {
             id: next_id(),
             path,
@@ -355,8 +371,11 @@ impl Tab {
             load_started: Instant::now(),
             dir_mtime: None,
             last_check: Instant::now(),
+            mtime_rx: None,
             expanded: HashSet::new(),
             children: HashMap::new(),
+            tree_tx,
+            tree_rx,
             scroll_to_cursor: false,
             select_after_load: None,
             rename_after_load: None,
@@ -407,6 +426,8 @@ impl Tab {
         let ctx = self.ctx.clone();
         let (tx, rx) = channel();
         self.loading = Some(rx);
+        // Expanded tree folders are read again with the folder.
+        let tree_asked: Vec<PathBuf> = self.expanded.iter().cloned().collect();
         // Reading the network again (F5) keeps what was found before:
         // devices do not turn up on every search.
         let found_before: Vec<Entry> = if fsutil::is_network(&path) { self.entries.iter().filter(|e| e.kind.is_some()).map(|e| (**e).clone()).collect() } else { Vec::new() };
@@ -430,7 +451,7 @@ impl Tab {
                 };
                 let (tx2, ctx2) = (tx.clone(), ctx.clone());
                 let r = crate::shell::network_items_with(|so_far| {
-                    let _ = tx2.send(LoadResult { gen, result: Ok(merged(so_far)), mtime: None, partial: true });
+                    let _ = tx2.send(LoadResult { gen, result: Ok(merged(so_far)), mtime: None, partial: true, tree_asked: Vec::new(), children: Vec::new() });
                     ctx2.request_repaint();
                 });
                 match r {
@@ -441,7 +462,8 @@ impl Tab {
             } else {
                 fsutil::read_dir(&path).map_err(|e| e.to_string())
             };
-            let _ = tx.send(LoadResult { gen, result, mtime, partial: false });
+            let children = tree_asked.iter().filter_map(|p| fsutil::read_dir(p).ok().map(|c| (p.clone(), c))).collect();
+            let _ = tx.send(LoadResult { gen, result, mtime, partial: false, tree_asked, children });
             ctx.request_repaint();
         });
         if self.subfolders {
@@ -771,16 +793,42 @@ impl Tab {
                 self.grown = true;
             }
         }
+        // Asked off the UI thread (a drive that does not answer would stall
+        // it), and again only once answered.
+        if let Some(rx) = &self.mtime_rx {
+            match rx.try_recv() {
+                Ok((path, m)) => {
+                    self.mtime_rx = None;
+                    if path == self.path && self.loading.is_none() && self.renaming.is_none() && m != self.dir_mtime {
+                        self.reload();
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.mtime_rx = None,
+            }
+        }
         if watch
             && self.loading.is_none()
             && self.renaming.is_none()
+            && self.mtime_rx.is_none()
             && !fsutil::is_this_pc(&self.path)
             && self.last_check.elapsed() > Duration::from_millis(1000)
         {
             self.last_check = Instant::now();
-            let m = std::fs::metadata(&self.path).and_then(|m| m.modified()).ok();
-            if m != self.dir_mtime {
-                self.reload();
+            let (tx, rx) = channel();
+            let (path, ctx) = (self.path.clone(), self.ctx.clone());
+            std::thread::spawn(move || {
+                let m = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let _ = tx.send((path, m));
+                ctx.request_repaint();
+            });
+            self.mtime_rx = Some(rx);
+        }
+        while let Ok(t) = self.tree_rx.try_recv() {
+            if self.expanded.contains(&t.top) {
+                self.children.extend(t.read);
+                self.expanded.extend(t.expand);
+                self.dirty = true;
             }
         }
         let lo = (opts.show_hidden, opts.show_system);
@@ -811,13 +859,12 @@ impl Tab {
             }
         }
         self.data_gen += 1;
-        // Refresh expanded tree folders as well.
-        let expanded: Vec<PathBuf> = self.expanded.iter().cloned().collect();
-        self.children.clear();
-        for p in expanded {
-            if let Ok(c) = fsutil::read_dir(&p) {
-                self.children.insert(p, c);
-            }
+        // Expanded tree folders, read again with the folder (those
+        // expanded meanwhile keep what they have).
+        if !res.partial {
+            let asked: HashSet<&PathBuf> = res.tree_asked.iter().collect();
+            self.children.retain(|p, _| !asked.contains(p));
+            self.children.extend(res.children);
         }
         let (keep, select) = match self.select_after_load.take() {
             Some(p) => (Some(p), true),
@@ -1044,23 +1091,31 @@ impl Tab {
         self.expanded.contains(p)
     }
 
+    /// The folder's items are read off the UI thread and shown once read.
     pub fn expand(&mut self, p: &Path, recursive: bool) {
-        if !self.expanded.contains(p) {
-            let kids = fsutil::read_dir(p).unwrap_or_default();
-            self.children.insert(p.to_path_buf(), kids);
-            self.expanded.insert(p.to_path_buf());
-        }
-        if recursive {
-            let dirs: Vec<PathBuf> = self
-                .children
-                .get(p)
-                .map(|k| k.iter().filter(|e| e.is_dir).map(|e| e.path.clone()).collect())
-                .unwrap_or_default();
-            for d in dirs.into_iter().take(200) {
-                self.expand(&d, false);
-            }
-        }
+        let known = self.expanded.contains(p);
+        self.expanded.insert(p.to_path_buf());
         self.dirty = true;
+        if known && !recursive {
+            return;
+        }
+        let (top, tx, ctx) = (p.to_path_buf(), self.tree_tx.clone(), self.ctx.clone());
+        std::thread::spawn(move || {
+            let mut t = TreeRead { top, expand: Vec::new(), read: Vec::new() };
+            if let Ok(kids) = fsutil::read_dir(&t.top) {
+                if recursive {
+                    t.expand = kids.iter().filter(|e| e.is_dir).map(|e| e.path.clone()).take(200).collect();
+                }
+                t.read.push((t.top.clone(), kids));
+                for d in &t.expand {
+                    if let Ok(k) = fsutil::read_dir(d) {
+                        t.read.push((d.clone(), k));
+                    }
+                }
+            }
+            let _ = tx.send(t);
+            ctx.request_repaint();
+        });
     }
 
     pub fn collapse(&mut self, p: &Path) {
@@ -1201,6 +1256,36 @@ mod tests {
         assert!(crate::views::snapshot().0.is_empty());
         crate::views::clear();
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn tree_folders_are_read_off_the_ui_thread() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_tree_{}", std::process::id()));
+        let (sub, inner) = (base.join("sub"), base.join("sub").join("inner"));
+        std::fs::create_dir_all(&inner).unwrap();
+        std::fs::write(sub.join("a.txt"), "x").unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Tree);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.expand(&sub, true);
+        assert!(t.is_expanded(&sub), "shown open at once");
+        let start = Instant::now();
+        while !t.children.contains_key(&inner) && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let names: Vec<&str> = t.children.get(&sub).map(|k| k.iter().map(|e| e.name.as_str()).collect()).unwrap_or_default();
+        assert!(names.contains(&"a.txt") && names.contains(&"inner"), "{names:?}");
+        assert!(t.is_expanded(&inner), "expanding all opens the folders inside");
+        // Closed before its items came: it stays closed.
+        t.collapse(&sub);
+        t.expand(&inner, false);
+        t.collapse(&inner);
+        std::thread::sleep(Duration::from_millis(200));
+        t.poll(&opts, false);
+        assert!(!t.is_expanded(&inner));
+        std::fs::remove_dir_all(&base).unwrap();
     }
 
     #[test]

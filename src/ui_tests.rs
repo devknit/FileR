@@ -1042,6 +1042,13 @@ fn file_in_inspector(h: &mut Harness, name: &str, text: &str) -> PathBuf {
     for _ in 0..3 {
         h.step(Vec::new());
     }
+    // The file is read in the background.
+    let start = std::time::Instant::now();
+    while h.app.active().inspector.as_ref().is_some_and(|i| i.is_loading()) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
     dir
 }
 
