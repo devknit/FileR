@@ -6,9 +6,11 @@
 //! token`, or GH_TOKEN / GITHUB_TOKEN) is used instead; no token is built
 //! into the executable.
 
+use crate::i18n::{tr, trf};
 use sha2::{Digest, Sha256};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, TryRecvError};
 use std::time::Duration;
 
 const REPO: &str = "devknit/FileR";
@@ -51,6 +53,105 @@ pub enum Error {
 pub enum Msg {
     Checked(Result<Checked, Error>),
     Installed(Result<PathBuf, Error>),
+}
+
+/// A message for the app to show: its text, and whether it tells of an
+/// error.
+pub type Note = (String, bool);
+
+/// The update check or download running in the background, and what came
+/// of it: a release to offer, or the new executable to restart with.
+#[derive(Default)]
+pub struct Updater {
+    rx: Option<Receiver<Msg>>,
+    /// The running check was asked for (its outcome is always told).
+    manual: bool,
+    /// A newer release offered in a dialog.
+    pub offer: Option<Release>,
+    /// The new executable is in place: FileR restarts once no job runs.
+    restart: Option<PathBuf>,
+}
+
+impl Updater {
+    /// Looks for a newer release in the background. A check asked for tells
+    /// its outcome; the one at startup speaks only of a newer release.
+    pub fn check(&mut self, ctx: &egui::Context, manual: bool) -> Option<Note> {
+        if self.rx.is_some() || self.restart.is_some() {
+            return manual.then(|| (tr("update.busy"), false));
+        }
+        self.manual = manual;
+        self.rx = Some(in_background(ctx, || Msg::Checked(check())));
+        manual.then(|| (tr("update.checking"), false))
+    }
+
+    /// Downloads `rel` and puts it in place, in the background.
+    pub fn start(&mut self, ctx: &egui::Context, rel: Release) -> Option<Note> {
+        if self.rx.is_some() {
+            return None;
+        }
+        let note = (trf("update.downloading", &[("version", &rel.version)]), false);
+        self.rx = Some(in_background(ctx, move || Msg::Installed(install(&rel))));
+        Some(note)
+    }
+
+    /// The new executable to restart with, once it is in place and no job
+    /// runs (`idle`).
+    pub fn restart_due(&mut self, idle: bool) -> Option<PathBuf> {
+        if idle {
+            self.restart.take()
+        } else {
+            None
+        }
+    }
+
+    /// Takes in what the background work reported, if it has; `idle`: no
+    /// job runs.
+    pub fn poll(&mut self, idle: bool) -> Option<Note> {
+        let rx = self.rx.as_ref()?;
+        let msg = match rx.try_recv() {
+            Ok(m) => m,
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Disconnected) => Msg::Checked(Err(Error::Failed(String::new()))),
+        };
+        self.rx = None;
+        let manual = self.manual;
+        let error = |e: Error| match e {
+            Error::NoAccess => tr("update.no_access"),
+            Error::NoAsset => tr("update.no_asset"),
+            Error::Mismatch => tr("update.mismatch"),
+            Error::ReadOnly(_) => tr("update.read_only"),
+            Error::Failed(s) => trf("update.failed", &[("error", &s)]),
+        };
+        match msg {
+            Msg::Checked(Ok(Checked::Newer(rel))) => {
+                self.offer = Some(rel);
+                None
+            }
+            Msg::Checked(Ok(Checked::Latest)) if manual => Some((trf("update.latest", &[("version", &current())]), false)),
+            Msg::Checked(Ok(Checked::NoRelease)) if manual => Some((tr("update.no_release"), false)),
+            Msg::Checked(Err(e)) if manual => Some((error(e), true)),
+            Msg::Checked(_) => None,
+            Msg::Installed(Ok(exe)) => {
+                self.restart = Some(exe);
+                (!idle).then(|| (tr("update.after_jobs"), false))
+            }
+            Msg::Installed(Err(Error::ReadOnly(page))) => {
+                open_page(&page);
+                Some((tr("update.read_only"), true))
+            }
+            Msg::Installed(Err(e)) => Some((error(e), true)),
+        }
+    }
+}
+
+fn in_background(ctx: &egui::Context, work: impl FnOnce() -> Msg + Send + 'static) -> Receiver<Msg> {
+    let (tx, rx) = channel();
+    let ctx = ctx.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(work());
+        ctx.request_repaint();
+    });
+    rx
 }
 
 pub fn current() -> &'static str {
@@ -333,5 +434,35 @@ mod tests {
         assert!(swap(&exe, &new).is_err());
         assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An updater whose background work reports `msg`.
+    fn reporting(msg: Msg, manual: bool) -> Updater {
+        let (tx, rx) = channel();
+        tx.send(msg).unwrap();
+        Updater { rx: Some(rx), manual, ..Updater::default() }
+    }
+
+    #[test]
+    fn the_outcome_of_a_check_is_told_only_when_asked_for() {
+        assert!(reporting(Msg::Checked(Ok(Checked::Latest)), false).poll(true).is_none());
+        let told = reporting(Msg::Checked(Ok(Checked::Latest)), true).poll(true);
+        assert!(told.is_some_and(|(_, error)| !error));
+        let told = reporting(Msg::Checked(Err(Error::NoAccess)), true).poll(true);
+        assert!(told.is_some_and(|(_, error)| error));
+        let mut u = Updater { rx: Some(channel().1), manual: true, ..Updater::default() };
+        assert!(u.poll(true).is_some_and(|(_, error)| error), "the work gone without a word is a failure");
+        assert!(u.rx.is_none());
+    }
+
+    #[test]
+    fn the_new_executable_waits_for_the_jobs() {
+        let mut u = reporting(Msg::Installed(Ok(PathBuf::from("new.exe"))), false);
+        assert!(u.poll(false).is_some(), "told it waits for the jobs");
+        assert!(u.restart_due(false).is_none());
+        assert_eq!(u.restart_due(true), Some(PathBuf::from("new.exe")));
+        assert!(u.restart_due(true).is_none());
+        let mut u = reporting(Msg::Installed(Ok(PathBuf::from("new.exe"))), false);
+        assert!(u.poll(true).is_none());
     }
 }
