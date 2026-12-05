@@ -1938,6 +1938,19 @@ fn the_panel_menu_only_shows_or_hides_the_inspector() {
 }
 
 #[test]
+fn space_chooses_the_item_of_a_menu_as_enter_does() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.overlay.popup = Some(crate::app::Popup::PanelMenu { panel: id, pos: Pos2::new(200.0, 60.0), sel: 6 });
+    h.step(Vec::new());
+    h.key(Key::Space, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "the menu closes");
+    assert_eq!(h.app.active().inspector.as_ref().map(|i| i.below), Some(false), "the inspector item was chosen");
+}
+
+#[test]
 fn the_inspector_keeps_how_it_shows_images_when_closed() {
     let mut h = Harness::new();
     h.app.exec(Cmd::ToggleInspector);
