@@ -1632,7 +1632,7 @@ fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
 
 #[test]
 fn a_letter_again_goes_on_to_the_next_name_with_it() {
-    use crate::app::jump_target;
+    use crate::input::jump_target;
     let names: Vec<String> = ["apple", "apricot", "banana", "avocado"].iter().map(|s| s.to_string()).collect();
     assert_eq!(jump_target(&names, None, "a"), Some(1), "a letter alone: the next name after the cursor");
     assert_eq!(jump_target(&names, Some(1), "aa"), Some(3));

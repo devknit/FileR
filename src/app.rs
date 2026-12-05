@@ -1,4 +1,4 @@
-//! Application state, command execution and keyboard handling.
+//! Application state; commands run in `exec`, the keyboard in `input`.
 //! Rendering lives in `ui_chrome`, `ui_panel` and `ui_popups`.
 
 use crate::commands::{self, Cmd};
@@ -16,7 +16,7 @@ use crate::widgets;
 use crate::shell_menu::{MenuService, Reply, Target};
 use crate::tab::{ListOptions, SortKey, Tab};
 use crate::theme::{self, Palette};
-use egui::{Context, Event, Key, Modifiers, Pos2, Rect};
+use egui::{Context, Modifiers, Pos2, Rect};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -29,7 +29,6 @@ pub const BOTTOM_H: f32 = 36.0;
 pub const VK_V: i32 = 0x56;
 pub const VK_INSERT: i32 = 0x2D;
 pub const VK_DELETE: i32 = 0x2E;
-const VK_APPS: i32 = 0x5D;
 
 pub struct Panel {
     pub id: u64,
@@ -375,9 +374,8 @@ pub struct App {
     pub col_w: [f32; crate::columns::COUNT],
     /// The detail columns shown, in order.
     pub col_order: Vec<usize>,
-    paste_key_down: bool,
-    insert_key_down: bool,
-    apps_key_down: bool,
+    /// Keys held and letters typed, as of the last frame.
+    pub keys: crate::input::Keys,
     pub popup_kind: Option<std::mem::Discriminant<Popup>>,
     /// Tab strip geometry of each panel from the last frame: (first tab x, tab width, count).
     pub strips: HashMap<u64, (f32, f32, usize)>,
@@ -385,7 +383,6 @@ pub struct App {
     /// the active tab and the count it was last fitted to.
     pub tab_scroll: HashMap<u64, (f32, usize, usize)>,
     pub popup_age: u8,
-    last_paste: Instant,
     applied: (String, f32, String),
     /// Round corners, animations, tooltips as last applied to the style.
     applied_misc: Option<(bool, bool, bool)>,
@@ -429,9 +426,6 @@ pub struct App {
     /// The inspector of the active panel has the keys (clicked last, or
     /// reached with Tab): they scroll it and copy what is chosen in it.
     pub insp_focus: bool,
-    /// The letters typed to jump to a name, and when the last came: as in
-    /// Explorer, letters typed within a second add up.
-    jump: (String, Instant),
     /// Tabs closed, the last closed last (Ctrl+Shift+T opens it again).
     pub closed_tabs: Vec<ClosedTab>,
     /// The folder the GoTo palette lists (read again each time it opens).
@@ -655,14 +649,11 @@ impl App {
             filter_focus: false,
             col_w,
             col_order,
-            paste_key_down: false,
-            insert_key_down: false,
-            apps_key_down: false,
+            keys: crate::input::Keys::new(),
             popup_kind: None,
             strips: HashMap::new(),
             tab_scroll: HashMap::new(),
             popup_age: 0,
-            last_paste: Instant::now(),
             applied: (lang, font, scheme),
             applied_misc: None,
             applied_corners: None,
@@ -681,7 +672,6 @@ impl App {
             side_origin: 0.0,
             side_focus: false,
             insp_focus: false,
-            jump: (String::new(), Instant::now()),
             closed_tabs: Vec::new(),
             goto_list: None,
             job_list: None,
@@ -756,7 +746,7 @@ impl App {
         self.popup_vid = Some(self.here());
     }
 
-    fn open_confirm(&mut self, confirm: Confirm) {
+    pub(crate) fn open_confirm(&mut self, confirm: Confirm) {
         self.confirm = Some(confirm);
         self.confirm_vid = Some(self.here());
         self.ctx.request_repaint_of(self.here());
@@ -791,7 +781,7 @@ impl App {
         self.save_state();
     }
 
-    fn new_tab_path(&self) -> PathBuf {
+    pub(crate) fn new_tab_path(&self) -> PathBuf {
         match self.opts.new_tab_show {
             NewTabShow::Current => self.tab().path.clone(),
             NewTabShow::Home => dirs::home_dir().unwrap_or_default(),
@@ -975,7 +965,7 @@ impl App {
     /// The state of Google Drive for desktop looked at now (the one kept is
     /// up to five seconds old: just after the app quits it can still look
     /// running).
-    fn gdrive_status_now(&mut self) -> crate::gdrive_desktop::Status {
+    pub(crate) fn gdrive_status_now(&mut self) -> crate::gdrive_desktop::Status {
         let drives = self.drives.lock().unwrap().clone();
         let status = crate::gdrive_desktop::status(&drives);
         *self.gdrive_status.lock().unwrap() = status.clone();
@@ -1279,778 +1269,10 @@ impl App {
         self.confirm.is_some() || self.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
     }
 
-    fn dialog_open(&self) -> bool {
-        self.popup.is_some() || self.confirm.is_some() || self.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
-    }
-
-    fn handle_keys(&mut self, ctx: &Context) {
-        let focused = ctx.input(|i| i.focused);
-        let v = platform::key_down(VK_V);
-        let ins = platform::key_down(VK_INSERT);
-        let v_edge = v && !self.paste_key_down;
-        let ins_edge = ins && !self.insert_key_down;
-        self.paste_key_down = v;
-        self.insert_key_down = ins;
-        let apps = platform::key_down(VK_APPS);
-        let apps_edge = apps && !self.apps_key_down;
-        self.apps_key_down = apps;
-
-        // Keys go to an open dialog (Enter, Escape), not to the listing.
-        if self.dialog_open() {
-            return;
-        }
-
-        // Escape while renaming drops the new name. egui takes the focus from
-        // the field before it is drawn (the field would see no Escape, as
-        // the listing below takes the key, and keep the name).
-        let renaming = self.panels.iter().any(|p| p.tab().renaming.is_some()) || self.bm_renaming.is_some();
-        if renaming && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            for p in &mut self.panels {
-                p.tab_mut().renaming = None;
-            }
-            self.bm_renaming = None;
-            return;
-        }
-
-        // Mouse side buttons: back / forward in the hovered panel.
-        let (x1, x2, hover) = ctx.input(|i| {
-            (
-                i.pointer.button_pressed(egui::PointerButton::Extra1),
-                i.pointer.button_pressed(egui::PointerButton::Extra2),
-                i.pointer.hover_pos(),
-            )
-        });
-        if x1 || x2 {
-            if let Some(pos) = hover {
-                if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
-                    self.active_panel = *id;
-                }
-            }
-            self.exec(if x1 { Cmd::Back } else { Cmd::Forward });
-        }
-
-        if self.filter_focus {
-            self.filter_keys(ctx);
-            return;
-        }
-        let side = self.side_focus && self.sidebar_visible;
-        self.insp_focus &= !side && self.active().inspector.is_some();
-        let insp = self.insp_focus;
-        if apps_edge && focused && !side && !ctx.wants_keyboard_input() {
-            self.exec(Cmd::ContextMenu);
-        }
-        if ctx.wants_keyboard_input() {
-            return;
-        }
-        if side {
-            self.side_keys(ctx);
-        }
-        if insp {
-            self.insp_keys(ctx);
-        }
-
-        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
-        let mut cmds = Vec::new();
-        let mut typed = String::new();
-        let mut skip_text = false;
-        for ev in &events {
-            match ev {
-                Event::Key { key, physical_key, pressed: true, modifiers, .. } => {
-                    skip_text = modifiers.ctrl || modifiers.alt || modifiers.command;
-                    // The key is the character typed (Shift+1 is "!" on many
-                    // keyboards): without a command for it, the key pressed.
-                    let c = self.key_command(*key, *modifiers).or_else(|| physical_key.filter(|p| p != key).and_then(|p| commands::lookup(p, *modifiers)));
-                    if let Some(c) = c {
-                        cmds.push(c);
-                        skip_text = true;
-                    }
-                }
-                Event::Text(t) if !skip_text => typed.push_str(t),
-                Event::Text(_) => skip_text = false,
-                // egui turns these keys into clipboard events (with Shift
-                // or Alt too): the command is the one bound to the key.
-                Event::Copy => cmds.extend(commands::lookup(if ins { Key::Insert } else { Key::C }, mods)),
-                Event::Cut => cmds.extend(commands::lookup(if platform::key_down(VK_DELETE) { Key::Delete } else { Key::X }, mods)),
-                Event::Paste(_) => {
-                    if self.last_paste.elapsed() > Duration::from_millis(200) {
-                        self.last_paste = Instant::now();
-                        cmds.extend(commands::lookup(if ins { Key::Insert } else { Key::V }, mods));
-                    }
-                }
-                _ => {}
-            }
-        }
-        // Without text on the clipboard egui sends no paste: the keys are
-        // read here.
-        let paste_key = if v_edge && (mods.ctrl || mods.command) {
-            Some(Key::V)
-        } else if ins_edge && mods.shift {
-            Some(Key::Insert)
-        } else {
-            None
-        };
-        if let Some(k) = paste_key.filter(|_| focused && self.last_paste.elapsed() > Duration::from_millis(200)) {
-            self.last_paste = Instant::now();
-            cmds.extend(commands::lookup(k, mods));
-        }
-        // Consume handled keys so egui widgets do not react to them. The
-        // copy goes on to the text chosen in a Markdown preview only while
-        // the inspector has the keys.
-        ctx.input_mut(|i| {
-            i.events.retain(|e| !matches!(e, Event::Key { pressed: true, .. } | Event::Text(_)) && (insp || !matches!(e, Event::Copy | Event::Cut)));
-        });
-        // While the sidebar or the inspector has the keys, nothing acts on
-        // the listing's items.
-        if side || insp {
-            cmds.retain(|c| !acts_on_items(*c));
-        }
-        for c in cmds {
-            self.exec(c);
-        }
-        let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
-        if !typed.is_empty() && !side && !insp {
-            match self.opts.char_key_action {
-                crate::settings::CharKeyAction::TypeInFilter => {
-                    let t = self.tab_mut();
-                    let f = format!("{}{}", t.filter, typed);
-                    t.set_filter(f);
-                    self.filter_focus = true;
-                }
-                crate::settings::CharKeyAction::JumpToName => {
-                    if self.jump.1.elapsed() > Duration::from_secs(1) {
-                        self.jump.0.clear();
-                    }
-                    self.jump.0.push_str(&typed.to_lowercase());
-                    self.jump.1 = Instant::now();
-                    let q = self.jump.0.clone();
-                    let t = self.tab_mut();
-                    let names: Vec<String> = t.rows.iter().map(|r| r.e.name.to_lowercase()).collect();
-                    if let Some(i) = jump_target(&names, t.cursor, &q) {
-                        t.move_cursor(i as isize, false);
-                    }
-                }
-                crate::settings::CharKeyAction::Ignore => {}
-            }
-        }
-    }
-
-    /// Where Tab goes, in order: the sidebar (when shown), then each panel's
-    /// listing and its inspector (when open).
-    fn focus_stops(&self) -> Vec<FocusStop> {
-        let mut ids = Vec::new();
-        self.root.leaves(&mut ids);
-        let mut stops = Vec::new();
-        if self.sidebar_visible {
-            stops.push(FocusStop::Sidebar);
-        }
-        for id in ids {
-            stops.push(FocusStop::Listing(id));
-            if self.panel(id).is_some_and(|p| p.inspector.is_some()) {
-                stops.push(FocusStop::Inspector(id));
-            }
-        }
-        stops
-    }
-
-    /// The keys of the inspector: the arrows, the page keys, Home and End
-    /// scroll it; Ctrl+A chooses all its text and Ctrl+C copies what is
-    /// chosen; Esc lets go of what is chosen, then gives the keys back to
-    /// the listing.
-    fn insp_keys(&mut self, ctx: &Context) {
-        use crate::inspector::Nav;
-        let mut navs = Vec::new();
-        let (all, esc, copy) = ctx.input_mut(|i| {
-            // The moving keys with Shift and Ctrl, in order; not with Alt
-            // (Alt+Left is Back), nor Ctrl+PageUp and Ctrl+PageDown (the tabs).
-            i.events.retain(|e| {
-                let Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
-                let ctrl = m.ctrl || m.command;
-                let n = match key {
-                    Key::ArrowUp => Nav::Up,
-                    Key::ArrowDown => Nav::Down,
-                    Key::ArrowLeft => Nav::Left,
-                    Key::ArrowRight => Nav::Right,
-                    Key::PageUp if !ctrl => Nav::PageUp,
-                    Key::PageDown if !ctrl => Nav::PageDown,
-                    Key::Home => Nav::Home,
-                    Key::End => Nav::End,
-                    _ => return true,
-                };
-                if m.alt {
-                    return true;
-                }
-                navs.push((n, m.shift, ctrl));
-                false
-            });
-            let all = crate::ui_chrome::take_key(i, true, Key::A);
-            let esc = crate::ui_chrome::take_key(i, false, Key::Escape);
-            (all, esc, i.events.iter().any(|e| matches!(e, Event::Copy)))
-        });
-        let Some(insp) = self.active_mut().inspector.as_mut() else { return };
-        for (n, shift, ctrl) in navs {
-            insp.nav(n, shift, ctrl);
-        }
-        if all {
-            insp.select_all();
-        }
-        if copy {
-            insp.copy(ctx);
-        }
-        if esc {
-            if insp.has_selection() {
-                insp.clear_selection();
-            } else {
-                self.insp_focus = false;
-            }
-        }
-    }
-
-    /// Plain navigation keys first, then the command table.
-    fn key_command(&mut self, key: Key, m: Modifiers) -> Option<Cmd> {
-        let view = self.tab().view;
-        let plain = !m.ctrl && !m.alt && !m.command;
-        let (rows_per_col, cols_per_row) = self.active().grid;
-        let cur = self.tab().cursor.map(|c| c as isize).unwrap_or(-1);
-        let step: Option<isize> = match (key, view) {
-            (Key::ArrowDown, v) if v.is_icons() => Some(cols_per_row as isize),
-            (Key::ArrowUp, v) if v.is_icons() => Some(-(cols_per_row as isize)),
-            (Key::ArrowRight, v) if v.is_icons() => Some(1),
-            (Key::ArrowLeft, v) if v.is_icons() => Some(-1),
-            (Key::ArrowRight, ViewMode::List) => Some(rows_per_col as isize),
-            (Key::ArrowLeft, ViewMode::List) => Some(-(rows_per_col as isize)),
-            (Key::ArrowDown, _) => Some(1),
-            (Key::ArrowUp, _) => Some(-1),
-            _ => None,
-        };
-        if let Some(s) = step {
-            if plain || m.ctrl || m.command {
-                let target = if cur < 0 { 0 } else { (cur + s).max(0) };
-                let t = self.tab_mut();
-                if m.ctrl || m.command {
-                    let n = t.rows.len() as isize;
-                    if n > 0 {
-                        t.cursor = Some(target.clamp(0, n - 1) as usize);
-                        t.scroll_to_cursor = true;
-                    }
-                } else {
-                    t.move_cursor(target, m.shift);
-                }
-                return None;
-            }
-        }
-        // Home, End and the page keys as in Explorer: Shift chooses from the
-        // anchor, Ctrl moves the cursor alone (with the page keys, Ctrl
-        // switches and moves tabs).
-        let page = self.active().page_rows.max(1) as isize;
-        let n = self.tab().rows.len() as isize;
-        let jump = match key {
-            Key::Home => Some(0),
-            Key::End => Some(n - 1),
-            Key::PageUp => Some(cur.max(0) - page),
-            Key::PageDown => Some(cur.max(0) + page),
-            _ => None,
-        };
-        let ctrl = m.ctrl || m.command;
-        let page_key = matches!(key, Key::PageUp | Key::PageDown);
-        if let Some(target) = jump.filter(|_| n > 0 && !m.alt && !(page_key && ctrl)) {
-            let t = self.tab_mut();
-            if m.shift {
-                t.move_cursor(target.max(0), true);
-                return None;
-            }
-            if ctrl {
-                t.cursor = Some(target.clamp(0, n - 1) as usize);
-                t.scroll_to_cursor = true;
-                return None;
-            }
-        }
-        if key == Key::F10 && plain {
-            let pos = Pos2::new(8.0, TITLE_H);
-            self.open_popup(Popup::Hamburger { pos, sel: 0, sub: None });
-            return None;
-        }
-        if key == Key::Escape && plain {
-            let t = self.tab_mut();
-            if !t.filter.is_empty() {
-                t.set_filter(String::new());
-            } else if t.subfolders {
-                t.toggle_subfolders();
-            } else {
-                t.clear_selection();
-            }
-            return None;
-        }
-        if key == Key::Backspace && plain && !self.tab().filter.is_empty() {
-            let t = self.tab_mut();
-            let mut f = t.filter.clone();
-            f.pop();
-            t.set_filter(f);
-            return None;
-        }
-        commands::lookup(key, m)
-    }
-
-    fn filter_keys(&mut self, ctx: &Context) {
-        let take = |m: Modifiers, k: Key| ctx.input_mut(|i| i.consume_key(m, k));
-        // Esc leaves the filter with its text: Esc in the listing clears it.
-        if take(Modifiers::NONE, Key::Escape) {
-            self.filter_focus = false;
-            return;
-        }
-        let mut moves: Vec<isize> = Vec::new();
-        if take(Modifiers::NONE, Key::ArrowDown) {
-            moves.push(1);
-        }
-        if take(Modifiers::NONE, Key::ArrowUp) {
-            moves.push(-1);
-        }
-        let page = self.active().page_rows as isize;
-        if take(Modifiers::NONE, Key::PageDown) {
-            moves.push(page);
-        }
-        if take(Modifiers::NONE, Key::PageUp) {
-            moves.push(-page);
-        }
-        let ctrl_enter = take(Modifiers::COMMAND, Key::Enter);
-        let enter = take(Modifiers::NONE, Key::Enter);
-        // The key for the subfolders (Ctrl+E) changes what is filtered: it
-        // works while typing too.
-        let subfolders = ctx.input_mut(|i| {
-            let before = i.events.len();
-            i.events.retain(|e| !matches!(e, Event::Key { key, pressed: true, modifiers, .. } if commands::lookup(*key, *modifiers) == Some(Cmd::ToggleSubfolders)));
-            i.events.len() != before
-        });
-        if subfolders {
-            self.exec(Cmd::ToggleSubfolders);
-        }
-        for m in moves {
-            let t = self.tab_mut();
-            let cur = t.cursor.map(|c| c as isize).unwrap_or(-1);
-            t.move_cursor((cur + m).max(0), false);
-        }
-        if ctrl_enter {
-            self.exec(Cmd::OpenInNewTab);
-        } else if enter {
-            self.exec(Cmd::Activate);
-        }
-    }
-
     // ------------------------------------------------------------ commands
 
-    pub fn exec(&mut self, cmd: Cmd) {
-        let ctx = self.ctx.clone();
-        match cmd {
-            Cmd::ToggleSubfolders => self.tab_mut().toggle_subfolders(),
-            Cmd::ToggleInspector => self.active_mut().toggle_inspector(false),
-            Cmd::ToggleInspectorLayout => self.active_mut().toggle_inspector(true),
-            Cmd::SplitRight | Cmd::SplitBottom => {
-                let path = self.tab().path.clone();
-                self.split(path, cmd == Cmd::SplitBottom);
-            }
-            Cmd::NewTab => {
-                let path = self.new_tab_path();
-                let view = self.tab().view;
-                let p = self.active_mut();
-                let at = (p.active + 1).min(p.tabs.len());
-                p.tabs.insert(at, Tab::new(&ctx, path, view));
-                p.active = at;
-            }
-            Cmd::CloseTab => {
-                let (id, i) = (self.active_panel, self.active().active);
-                self.close_tab(id, i);
-            }
-            Cmd::Options => self.open_popup(Popup::Options { st: PaletteState::default(), choice: None }),
-            Cmd::OpenFileExplorer => {
-                let p = self.tab().path.clone();
-                platform::open_in_explorer(&p);
-            }
-            Cmd::OpenConsole => {
-                let p = self.tab().path.clone();
-                if !fsutil::is_this_pc(&p) {
-                    platform::open_terminal(&p);
-                }
-            }
-            Cmd::ToggleExtensions => self.opts.show_extensions = !self.opts.show_extensions,
-            Cmd::ToggleHidden => self.opts.show_hidden = !self.opts.show_hidden,
-            Cmd::ToggleSystem => self.opts.show_system = !self.opts.show_system,
-            Cmd::Activate => self.activate_targets(),
-            Cmd::ToggleCursorSelection => self.tab_mut().toggle_cursor_selection(),
-            Cmd::OpenInNewTab => {
-                for e in self.tab().target_entries() {
-                    let dir = if e.is_dir { e.path.clone() } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
-                    self.open_tab_in(self.active_panel, dir);
-                }
-            }
-            Cmd::OpenInRightSplit | Cmd::OpenInBottomSplit => {
-                let dirs: Vec<PathBuf> = self
-                    .tab()
-                    .target_entries()
-                    .into_iter()
-                    .map(|e| if e.is_dir { e.path } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() })
-                    .collect();
-                for d in dirs {
-                    self.split(d, cmd == Cmd::OpenInBottomSplit);
-                }
-            }
-            Cmd::OpenInNewWindow => {
-                for e in self.tab().target_entries() {
-                    let dir = if e.is_dir { e.path } else { e.path.parent().map(Path::to_path_buf).unwrap_or_default() };
-                    self.open_window(dir);
-                }
-            }
-            // Folders open and close in the tree view only (no other view
-            // turns into it).
-            Cmd::TreeOpen | Cmd::TreeOpenAll | Cmd::TreeClose if self.tab().view != ViewMode::Tree => {}
-            Cmd::TreeOpen | Cmd::TreeOpenAll => {
-                if let Some(e) = self.tab().cursor_entry().cloned() {
-                    if e.is_dir {
-                        self.tab_mut().expand(&e.path, cmd == Cmd::TreeOpenAll);
-                    }
-                }
-            }
-            Cmd::TreeClose => {
-                if let Some(e) = self.tab().cursor_entry().cloned() {
-                    let t = self.tab_mut();
-                    if e.is_dir && t.is_expanded(&e.path) {
-                        t.collapse(&e.path);
-                    } else if let Some(parent) = e.path.parent() {
-                        if t.is_expanded(parent) {
-                            let parent = parent.to_path_buf();
-                            t.collapse(&parent);
-                            if let Some(i) = t.index_of(&parent) {
-                                t.move_cursor(i as isize, false);
-                            }
-                        }
-                    }
-                }
-            }
-            Cmd::FolderDropdown => {
-                let dir = self.tab().path.clone();
-                let rect = self.panel_rect(self.active_panel);
-                let pos = rect.left_top() + egui::vec2(160.0, TITLE_H + TOOLBAR_H);
-                self.open_folder_dropdown(self.active_panel, dir, pos);
-            }
-            Cmd::TypesDropdown => {
-                let rect = self.panel_rect(self.active_panel);
-                let pos = Pos2::new(rect.center().x, rect.top() + TITLE_H + TOOLBAR_H + HEADER_H);
-                self.open_popup(Popup::Types { panel: self.active_panel, pos, sel: 0 });
-            }
-            Cmd::Back => self.tab_mut().go_back(),
-            Cmd::Forward => self.tab_mut().go_forward(),
-            Cmd::Up => self.tab_mut().go_up(),
-            Cmd::AddressBar => self.open_address(self.active_panel),
-            Cmd::FocusFilter => {
-                self.side_focus = false;
-                self.insp_focus = false;
-                self.filter_focus = true;
-            }
-            Cmd::Properties => {
-                let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
-                self.menus.properties(target);
-            }
-            Cmd::ContextMenu => {
-                let bg = self.tab().targets().is_empty();
-                self.open_context_menu(self.active_panel, bg);
-            }
-            Cmd::Copy | Cmd::Cut => {
-                let paths = self.tab().targets();
-                self.set_clipboard(paths, cmd == Cmd::Cut);
-            }
-            Cmd::Paste => {
-                let dir = self.tab().path.clone();
-                if !fsutil::is_this_pc(&dir) && !self.tab().subfolders {
-                    self.paste(dir);
-                }
-            }
-            // Delete in the sidebar removes the chosen bookmark or folder
-            // (with what it holds, as "Delete Folder" in its menu).
-            Cmd::Delete | Cmd::DeletePermanently if self.side_focus => {
-                if let Some(at) = self.bm_selected() {
-                    self.ask_remove_bookmark(at);
-                }
-            }
-            Cmd::Delete | Cmd::DeletePermanently => {
-                let paths = self.tab().targets();
-                let permanent = cmd == Cmd::DeletePermanently;
-                if paths.is_empty() || fsutil::is_this_pc(&self.tab().path) {
-                    return;
-                }
-                if permanent || self.opts.confirm_delete {
-                    self.open_confirm(Confirm { paths, permanent, bookmark: None, not_trashed: None });
-                } else {
-                    self.start_job(OpKind::Trash, paths, None);
-                }
-            }
-            Cmd::Rename if self.side_focus => {
-                if let Some(at) = self.bm_selected() {
-                    self.bookmark_op(BmOp::StartRename(at));
-                }
-            }
-            Cmd::Rename => self.tab_mut().start_rename(),
-            Cmd::NewFolder => {
-                let dir = self.tab().path.clone();
-                if fsutil::is_this_pc(&dir) {
-                    return;
-                }
-                let target = fsutil::unique_target(&dir, &tr("newfolder.name"), true);
-                match std::fs::create_dir(&target) {
-                    Ok(()) => self.tab_mut().reload_and_select(target, true),
-                    Err(e) => self.toast(trf("error.create_folder", &[("error", &e)]), true),
-                }
-            }
-            Cmd::SelectAll => self.tab_mut().select_all(),
-            Cmd::CopyPath => {
-                let mut paths = self.tab().targets();
-                if paths.is_empty() {
-                    paths.push(self.tab().path.clone());
-                }
-                let text = paths.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\r\n");
-                self.ctx.copy_text(text);
-                self.toast(trf("status.path_copied", &[("count", &paths.len())]), false);
-            }
-            Cmd::ToggleBookmark => {
-                let p = self.tab().path.clone();
-                self.toggle_bookmark(p);
-            }
-            // The chosen folders and files (those already there stay where
-            // they are).
-            Cmd::BookmarkSelection => {
-                let paths = self.tab().targets();
-                if !paths.is_empty() {
-                    self.bookmark_op(BmOp::AddPaths(paths, None, crate::bookmarks::Place::After));
-                }
-            }
-            Cmd::Refresh => {
-                self.stats.clear();
-                self.icons.clear();
-                for p in &mut self.panels {
-                    for t in &mut p.tabs {
-                        t.refresh();
-                    }
-                }
-            }
-            Cmd::ViewDetails => self.tab_mut().set_view(ViewMode::Details),
-            Cmd::ViewTree => self.tab_mut().set_view(ViewMode::Tree),
-            Cmd::ViewList => self.tab_mut().set_view(ViewMode::List),
-            Cmd::ViewMediumIcons => self.tab_mut().set_view(ViewMode::MediumIcons),
-            Cmd::ViewLargeIcons => self.tab_mut().set_view(ViewMode::LargeIcons),
-            Cmd::ViewXlIcons => self.tab_mut().set_view(ViewMode::XlIcons),
-            Cmd::ZoomIn | Cmd::ZoomOut => self.tab_mut().zoom_step(cmd == Cmd::ZoomIn),
-            Cmd::CycleFoldersOrder => {
-                let t = self.tab_mut();
-                let next = t.folder_order.next();
-                t.set_folder_order(next);
-            }
-            Cmd::ToggleFolders => self.tab_mut().toggle_hide_dirs(),
-            Cmd::ToggleFiles => self.tab_mut().toggle_hide_files(),
-            Cmd::SizeAllColumnsToFit => {
-                let panel = self.active_panel;
-                self.swap_columns(panel);
-                self.fit_columns(panel, None);
-                self.swap_columns(panel);
-            }
-            Cmd::ResetView => {
-                let v = crate::views::default_view();
-                self.tab_mut().apply_view(&v);
-                self.tab_mut().remember_view();
-            }
-            Cmd::SetDefaultView => {
-                let v = self.tab().current_view();
-                crate::views::set_default(v);
-                self.store_views();
-                self.save_state();
-                self.toast(tr("view.default_set"), false);
-            }
-            Cmd::ResetDefaultView => {
-                let before = crate::views::default_view();
-                crate::views::reset_default();
-                let after = crate::views::default_view();
-                // Tabs shown as the default view go on with the new one.
-                for p in &mut self.panels {
-                    for t in &mut p.tabs {
-                        if crate::views::resolve(&t.path).1 == crate::views::Source::Default && t.current_view().same(&before) {
-                            t.apply_view(&after);
-                        }
-                    }
-                }
-                self.store_views();
-                self.save_state();
-                self.toast(tr("view.default_reset"), false);
-            }
-            Cmd::ClearFolderViews => {
-                crate::views::clear();
-                self.store_views();
-                self.save_state();
-                self.toast(tr("fv.cleared"), false);
-            }
-            Cmd::SortName => self.sort_by(SortKey::Name),
-            Cmd::SortType => self.sort_by(SortKey::Type),
-            Cmd::SortModified => self.sort_by(SortKey::Modified),
-            Cmd::SortSize => self.sort_by(SortKey::Size),
-            Cmd::SortReverse => {
-                let t = self.tab_mut();
-                let (k, a) = (t.sort, t.ascending);
-                t.set_sort(k, !a);
-            }
-            // The sidebar takes its turn before the first panel.
-            Cmd::NextPanel | Cmd::PrevPanel => {
-                let stops = self.focus_stops();
-                let here = if self.side_focus {
-                    FocusStop::Sidebar
-                } else if self.insp_focus {
-                    FocusStop::Inspector(self.active_panel)
-                } else {
-                    FocusStop::Listing(self.active_panel)
-                };
-                let n = stops.len();
-                let i = stops.iter().position(|s| *s == here).unwrap_or(0);
-                let to = if cmd == Cmd::NextPanel { (i + 1) % n } else { (i + n - 1) % n };
-                match stops[to] {
-                    FocusStop::Sidebar => {
-                        self.insp_focus = false;
-                        self.focus_sidebar();
-                    }
-                    FocusStop::Listing(id) | FocusStop::Inspector(id) => {
-                        self.side_focus = false;
-                        self.insp_focus = matches!(stops[to], FocusStop::Inspector(_));
-                        self.active_panel = id;
-                    }
-                }
-            }
-            Cmd::PanelLeft | Cmd::PanelRight | Cmd::PanelAbove | Cmd::PanelBelow => {
-                self.insp_focus = false;
-                let (dx, dy) = match cmd {
-                    Cmd::PanelLeft => (-1, 0),
-                    Cmd::PanelRight => (1, 0),
-                    Cmd::PanelAbove => (0, -1),
-                    _ => (0, 1),
-                };
-                if let Some(id) = crate::layout::neighbor(&self.panel_rects, self.active_panel, dx, dy) {
-                    self.active_panel = id;
-                }
-            }
-            Cmd::ClosePanel => {
-                let id = self.active_panel;
-                if self.panel_locked(id) {
-                    self.close_tabs(id, |_| true);
-                    self.toast(tr("tab.locked"), false);
-                } else {
-                    self.close_panel(id);
-                }
-            }
-            Cmd::NextTab | Cmd::PrevTab => {
-                let p = self.active_mut();
-                let n = p.tabs.len() as isize;
-                let d = if cmd == Cmd::NextTab { 1 } else { -1 };
-                p.active = ((p.active as isize + d).rem_euclid(n)) as usize;
-            }
-            Cmd::ShiftTabLeft | Cmd::ShiftTabRight => {
-                let p = self.active_mut();
-                let i = p.active;
-                let j = if cmd == Cmd::ShiftTabLeft { i.checked_sub(1) } else { (i + 1 < p.tabs.len()).then_some(i + 1) };
-                if let Some(j) = j {
-                    p.tabs.swap(i, j);
-                    p.active = j;
-                }
-            }
-            Cmd::TabMenu => {
-                let rect = self.panel_rect(self.active_panel);
-                let pos = rect.left_top() + egui::vec2(20.0 + 180.0 * self.active().active as f32, TITLE_H);
-                self.open_popup(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0 });
-            }
-            Cmd::DuplicateTab => {
-                let p = self.active_mut();
-                let dup = p.tab().duplicate();
-                p.tabs.insert(p.active + 1, dup);
-                p.active += 1;
-            }
-            Cmd::NewWindow => {
-                let path = self.new_window_path();
-                self.open_window(path);
-            }
-            Cmd::DuplicateTabNewWindow => {
-                let path = self.tab().path.clone();
-                self.open_window(path);
-            }
-            Cmd::CloseOtherTabs | Cmd::CloseLeftTabs | Cmd::CloseRightTabs | Cmd::CloseAllTabs => {
-                let (id, i) = (self.active_panel, self.active().active);
-                match cmd {
-                    Cmd::CloseOtherTabs => self.close_tabs(id, |k| k != i),
-                    Cmd::CloseLeftTabs => self.close_tabs(id, |k| k < i),
-                    Cmd::CloseRightTabs => self.close_tabs(id, |k| k > i),
-                    _ => self.close_tabs(id, |_| true),
-                }
-            }
-            Cmd::ReopenClosedTab => self.reopen_closed_tab(),
-            Cmd::ToggleTabLock => {
-                let t = self.tab_mut();
-                t.locked = !t.locked;
-            }
-            Cmd::SelectTab(n) => {
-                let p = self.active_mut();
-                let i = (n as usize).saturating_sub(1);
-                if i < p.tabs.len() {
-                    p.active = i;
-                }
-            }
-            Cmd::GoTo => {
-                self.goto_list = None;
-                self.open_popup(Popup::GoTo { st: PaletteState::default(), collapsed: HashSet::new(), nav: GoNav::default() })
-            }
-            Cmd::Commands => {
-                self.open_popup(Popup::Commands { st: PaletteState::default(), open_cat: Some(commands::Cat::Quick) })
-            }
-            Cmd::CloseWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
-            // As "Close all windows" on the taskbar: every window is saved.
-            Cmd::Quit => {
-                let ctx = self.ctx.clone();
-                self.quit(&ctx);
-            }
-            Cmd::MinimizeWindow => self.ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true)),
-            Cmd::ToggleFullscreen => {
-                self.fullscreen = !self.fullscreen;
-                self.ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(self.fullscreen));
-            }
-            Cmd::ToggleQuickAccess => {
-                self.sidebar_visible = !self.sidebar_visible;
-                self.side_focus &= self.sidebar_visible;
-            }
-            Cmd::OpenConfigFolder => {
-                if let Some(d) = crate::settings::config_dir() {
-                    let _ = std::fs::create_dir_all(d.join("locales"));
-                    crate::scheme::prepare_folder(&d.join("themes"));
-                    platform::open_in_explorer(&d);
-                }
-            }
-            Cmd::CheckUpdates => self.check_for_update(true),
-            Cmd::GoogleDrive => self.google_drive(),
-            Cmd::QuitGoogleDrive => self.quit_google_drive(),
-            Cmd::UninstallGoogleDrive => {
-                if self.gdrive_status_now().exe.is_some() {
-                    self.gdrive_prompt = Some((GdrivePrompt::Uninstall, self.ctx.viewport_id()));
-                } else {
-                    self.toast(tr("gdrive.not_installed_short"), false);
-                }
-            }
-            Cmd::ResetFontSize => self.opts.font_size = Options::default().font_size,
-            Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(20.0),
-            Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(7.0),
-            Cmd::ScrollSelectUp | Cmd::ScrollSelectDown => {
-                let page = self.active().page_rows.max(1) as isize;
-                let t = self.tab_mut();
-                let cur = t.cursor.map(|c| c as isize).unwrap_or(0);
-                let d = if cmd == Cmd::ScrollSelectDown { page } else { -page };
-                t.move_cursor((cur + d).max(0), false);
-            }
-            Cmd::SelectFirst => self.tab_mut().move_cursor(0, false),
-            Cmd::SelectLast => {
-                let n = self.tab().rows.len() as isize;
-                self.tab_mut().move_cursor(n - 1, false);
-            }
-        }
-    }
 
-    fn sort_by(&mut self, key: SortKey) {
+    pub(crate) fn sort_by(&mut self, key: SortKey) {
         let t = self.tab_mut();
         let asc = if t.sort == key { !t.ascending } else { true };
         t.set_sort(key, asc);
@@ -2064,7 +1286,7 @@ impl App {
             .unwrap_or_else(|| self.ctx.screen_rect())
     }
 
-    fn activate_targets(&mut self) {
+    pub(crate) fn activate_targets(&mut self) {
         // Shortcuts to folders go to their folders, as the folders do.
         let targets: Vec<(PathBuf, bool)> = self
             .tab()
@@ -2495,7 +1717,7 @@ impl App {
         }
     }
 
-    fn set_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
+    pub(crate) fn set_clipboard(&mut self, paths: Vec<PathBuf>, cut: bool) {
         if paths.is_empty() || fsutil::is_this_pc(&self.tab().path) {
             return;
         }
@@ -2509,7 +1731,7 @@ impl App {
         self.toast(trf(if cut { "status.cut" } else { "status.copied" }, &[("count", &n)]), false);
     }
 
-    fn paste(&mut self, dest: PathBuf) {
+    pub(crate) fn paste(&mut self, dest: PathBuf) {
         let (paths, cut) = match platform::clipboard_get_files() {
             Some((paths, sys_cut)) if !paths.is_empty() => {
                 let internal = matches!(&self.clipboard, Some((p, true)) if *p == paths);
@@ -3190,58 +2412,4 @@ pub const INSPECTOR_MIN_H: f32 = 150.0;
 pub fn inspector_extent(total: f32, share: f32, min: f32) -> f32 {
     let lo = min.min(total / 2.0);
     (total * share).round().clamp(lo, (total - lo).max(lo))
-}
-
-/// Where Tab takes the keys: the sidebar, a panel's listing or its
-/// inspector.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum FocusStop {
-    Sidebar,
-    Listing(u64),
-    Inspector(u64),
-}
-
-/// Where typing `q` (lowercase) jumps among `names` (lowercase) with the
-/// cursor at `cursor`: the first name from the cursor on that starts with
-/// it; a letter alone, or typed again and again, goes on to the next name
-/// with it.
-pub(crate) fn jump_target(names: &[String], cursor: Option<usize>, q: &str) -> Option<usize> {
-    let mut chars = q.chars();
-    let first = chars.next()?;
-    let repeated = chars.all(|c| c == first);
-    let n = names.len();
-    let from = cursor.unwrap_or(0);
-    let find = |q: &str, skip: usize| (0..n).map(|k| (from + skip + k) % n).find(|&i| names[i].starts_with(q));
-    if repeated {
-        return find(&first.to_string(), 1);
-    }
-    find(q, 0)
-}
-
-/// Commands on the listing's cursor or selection (Delete and F2 also work
-/// on the sidebar's bookmarks, so they are not here).
-fn acts_on_items(c: Cmd) -> bool {
-    matches!(
-        c,
-        Cmd::Activate
-            | Cmd::ToggleCursorSelection
-            | Cmd::OpenInNewTab
-            | Cmd::OpenInRightSplit
-            | Cmd::OpenInBottomSplit
-            | Cmd::OpenInNewWindow
-            | Cmd::TreeOpen
-            | Cmd::TreeClose
-            | Cmd::TreeOpenAll
-            | Cmd::Properties
-            | Cmd::ContextMenu
-            | Cmd::Copy
-            | Cmd::Cut
-            | Cmd::SelectAll
-            | Cmd::CopyPath
-            | Cmd::BookmarkSelection
-            | Cmd::SelectFirst
-            | Cmd::SelectLast
-            | Cmd::ScrollSelectUp
-            | Cmd::ScrollSelectDown
-    )
 }
