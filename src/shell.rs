@@ -471,7 +471,10 @@ impl ShellMenu {
     fn build(cm: IContextMenu, dir: PathBuf) -> windows::core::Result<Self> {
         unsafe {
             let hmenu = CreatePopupMenu()?;
-            cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)?;
+            if let Err(e) = cm.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME) {
+                let _ = DestroyMenu(hmenu);
+                return Err(e);
+            }
             let cm2: Option<IContextMenu2> = cm.cast().ok();
             let items = read_menu(&cm, cm2.as_ref(), hmenu, 0);
             Ok(Self { cm, hmenu, items, dir })
@@ -526,6 +529,16 @@ impl ShellMenu {
         };
         unsafe { self.cm.InvokeCommand(&ici as *const _ as *const CMINVOKECOMMANDINFO) }
     }
+}
+
+/// What to tell the user about a failed menu command: nothing when the
+/// user cancelled it (a dialog of the command dismissed).
+pub fn invoke_error(e: &windows::core::Error) -> Option<String> {
+    if e.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult() {
+        return None;
+    }
+    let message = e.message().trim().to_string();
+    Some(if message.is_empty() { format!("{:#010X}", e.code().0) } else { message })
 }
 
 /// What a shortcut (.lnk) starts.

@@ -2809,6 +2809,7 @@ impl App {
                     self.state.extension_items.insert(clsid, items);
                 }
                 Reply::ProbeDone => self.ext_probing = false,
+                Reply::Invoked { .. } => {}
             }
         }
         if let Some(rx) = &self.ext_scan_rx {
