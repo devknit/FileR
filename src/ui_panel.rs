@@ -1712,29 +1712,25 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             // Only the checkbox and name columns choose the item: the row is
             // lit only over them.
             let over_item = resp.hovered() && ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|q| cols.pick(q.x) != Pick::Empty);
-            let mut filled = true;
-            if selected {
-                ui.painter().rect_filled(row, rad, p.accent);
+            let lit = if selected {
+                Lit::None
             } else if resp.dnd_hover_payload::<DragPaths>().is_some() && e.is_dir {
-                ui.painter().rect_filled(row, rad, p.accent.gamma_multiply(0.5));
+                Lit::Drop
             } else if over_item {
-                hover_row(ui, &p, row, rad);
+                Lit::Hover
             } else if cx.opts.alternating_rows && i % 2 == 1 {
-                ui.painter().rect_filled(row, rad, p.alt_row);
+                Lit::Alt
             } else {
-                filled = false;
-            }
-            if filled {
+                Lit::None
+            };
+            if item_fill(ui, &p, row, rad, selected, lit) {
                 shade_dead(ui, &dead, row, rad, shade);
             }
-            if tab.cursor == Some(i) && !selected && cx.keys {
-                ui.painter().rect_stroke(row, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
-            }
-            let text_color = if selected { p.on_accent() } else { p.text };
+            item_cursor(ui, cx, tab, i, row, rad, selected);
             let dim = if selected { p.on_accent().gamma_multiply(0.85) } else { p.text_dim };
             let busy = crate::ops::busy_info(&e.path);
             let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
-            let text_color = if faded { text_color.gamma_multiply(0.55) } else { text_color };
+            let text_color = name_color(&p, selected, faded);
             let mut busy_room = 0.0;
             if let Some(info) = busy {
                 let bar = Rect::from_min_max(Pos2::new(cols.name().0, r.top() + 2.0), Pos2::new(cols.name().1 - 2.0, r.bottom() - 2.0));
@@ -1778,9 +1774,7 @@ fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect, cols: &Col
             if let Some(t) = tex {
                 ui.painter().image(t, ir, UV, if faded { Color32::from_white_alpha(130) } else { Color32::WHITE });
             }
-            if let Some((o, or)) = overlay_at(cx, &e, ir) {
-                ui.painter().image(o, or, UV, Color32::WHITE);
-            }
+            item_overlay(ui, cx, &e, ir);
             x += icon + 8.0;
             // Room for the percentage (or ×) at the end of a busy item's bar.
             let name_end = cols.name().1 - if busy.is_some() { busy_room + 8.0 } else { 6.0 };
@@ -1891,22 +1885,14 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 let e = tab.rows[i].e.clone();
                 let selected = tab.selected.contains(&e.path);
                 let rad = widgets::radius(cx.opts.round_corners, 4);
-                if selected {
-                    ui.painter().rect_filled(r, rad, p.accent);
-                } else if resp.hovered() {
-                    hover_row(ui, &p, r, rad);
-                }
-                if tab.cursor == Some(i) && !selected && cx.keys {
-                    ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
-                }
+                item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
+                item_cursor(ui, cx, tab, i, r, rad, selected);
                 let px = (icon * cx.ppp).round() as u32;
                 let ir = Rect::from_center_size(Pos2::new(r.left() + 6.0 + icon / 2.0, r.center().y), Vec2::splat(icon));
                 if let Some(t) = cx.icons.entry_icon(&e, px) {
                     ui.painter().image(t, ir, UV, Color32::WHITE);
                 }
-                if let Some((o, or)) = overlay_at(cx, &e, ir) {
-                    ui.painter().image(o, or, UV, Color32::WHITE);
-                }
+                item_overlay(ui, cx, &e, ir);
                 let busy = crate::ops::busy_info(&e.path);
                 let room = match busy {
                     Some(info) => busy_bar(ui, cx, r.shrink2(Vec2::new(0.0, 2.0)), info, rad, &e.path, ui.rect_contains_pointer(r), font.clone()) + 8.0,
@@ -1916,8 +1902,7 @@ fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f3
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(nr);
                 } else {
-                    let color = if selected { p.on_accent() } else { p.text };
-                    let color = if busy.is_some() { color.gamma_multiply(0.55) } else { color };
+                    let color = name_color(&p, selected, busy.is_some());
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
@@ -1985,14 +1970,8 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                 let e = tab.rows[i].e.clone();
                 let selected = tab.selected.contains(&e.path);
                 let rad = widgets::radius(cx.opts.round_corners, 6);
-                if selected {
-                    ui.painter().rect_filled(r, rad, p.accent);
-                } else if resp.hovered() {
-                    hover_row(ui, &p, r, rad);
-                }
-                if tab.cursor == Some(i) && !selected && cx.keys {
-                    ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
-                }
+                item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
+                item_cursor(ui, cx, tab, i, r, rad, selected);
                 let ir = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 8.0 + icon / 2.0), Vec2::splat(icon));
                 let tex = if icon > 40.0 { cx.icons.entry_thumb(&e, px) } else { None }.or_else(|| cx.icons.entry_icon(&e, px.min(256)));
                 if let Some(t) = tex {
@@ -2003,9 +1982,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                         ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, Color32::WHITE);
                     }
                 }
-                if let Some((o, or)) = overlay_at(cx, &e, ir) {
-                    ui.painter().image(o, or, UV, Color32::WHITE);
-                }
+                item_overlay(ui, cx, &e, ir);
                 let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + name_h));
                 let busy = crate::ops::busy_info(&e.path);
                 if let Some(info) = busy {
@@ -2016,8 +1993,7 @@ fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(Rect::from_min_size(nr.min, Vec2::new(nr.width(), cx.font_px + 8.0)));
                 } else {
-                    let color = if selected { p.on_accent() } else { p.text };
-                    let color = if busy.is_some() { color.gamma_multiply(0.55) } else { color };
+                    let color = name_color(&p, selected, busy.is_some());
                     let mut job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     job.wrap = egui::text::TextWrapping { max_width: nr.width(), max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
                     job.halign = egui::Align::Center;
@@ -2238,6 +2214,60 @@ fn focus_outline(ui: &Ui, color: Color32, body: Rect, tab: Option<Rect>, round: 
 
 /// A row under the pointer (File Pilot's look): a light accent tint with a
 /// 1 px accent outline.
+/// What lights an item that is not chosen.
+#[derive(Clone, Copy)]
+enum Lit {
+    None,
+    /// Dragged items would go into it.
+    Drop,
+    /// Under the pointer.
+    Hover,
+    /// Every other row, with alternating rows.
+    Alt,
+}
+
+/// The background of an item in `r`, the same in every view: the accent
+/// when chosen, else as `lit` says. Whether anything was painted.
+fn item_fill(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius, selected: bool, lit: Lit) -> bool {
+    match lit {
+        _ if selected => {
+            ui.painter().rect_filled(r, rad, p.accent);
+        }
+        Lit::Drop => {
+            ui.painter().rect_filled(r, rad, p.accent.gamma_multiply(0.5));
+        }
+        Lit::Hover => hover_row(ui, p, r, rad),
+        Lit::Alt => {
+            ui.painter().rect_filled(r, rad, p.alt_row);
+        }
+        Lit::None => return false,
+    }
+    true
+}
+
+/// The outline of the keyboard's cursor, on item `i` in `r` (not on a
+/// chosen one, and only while the listing has the keys).
+fn item_cursor(ui: &Ui, cx: &Ctx, tab: &Tab, i: usize, r: Rect, rad: CornerRadius, selected: bool) {
+    if tab.cursor == Some(i) && !selected && cx.keys {
+        ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
+    }
+}
+
+/// The overlay of an item (version control state, shortcuts...) over its
+/// icon at `ir`, if it has one.
+fn item_overlay(ui: &Ui, cx: &mut Ctx, e: &Entry, ir: Rect) {
+    if let Some((o, or)) = overlay_at(cx, e, ir) {
+        ui.painter().image(o, or, UV, Color32::WHITE);
+    }
+}
+
+/// The color of an item's name: on the accent when chosen, faded while it
+/// is cut, hidden or being worked on.
+fn name_color(p: &Palette, selected: bool, faded: bool) -> Color32 {
+    let c = if selected { p.on_accent() } else { p.text };
+    if faded { c.gamma_multiply(0.55) } else { c }
+}
+
 fn hover_row(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius) {
     ui.painter().rect(r, rad, p.accent.gamma_multiply(0.35), Stroke::new(1.0_f32, p.accent), StrokeKind::Inside);
 }
