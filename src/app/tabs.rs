@@ -1,0 +1,224 @@
+//! Tabs and panels: opening, splitting, closing (and opening again),
+//! and moving tabs between panels and windows.
+
+use super::*;
+
+impl App {
+    pub fn open_tab_in(&mut self, panel: u64, path: PathBuf) {
+        let ctx = self.ctx.clone();
+        let view = self.tab().view;
+        if let Some(p) = self.panel_mut(panel) {
+            let at = (p.active + 1).min(p.tabs.len());
+            p.tabs.insert(at, Tab::new(&ctx, path, view));
+            p.active = at;
+        }
+    }
+
+    pub fn split(&mut self, path: PathBuf, below: bool) {
+        let view = self.tab().view;
+        let panel = Panel::new(Tab::new(&self.ctx, path, view));
+        let new_id = panel.id;
+        self.panels.push(panel);
+        self.root.split(self.active_panel, new_id, below);
+        self.active_panel = new_id;
+    }
+
+    pub fn close_panel(&mut self, id: u64) {
+        let closed: Vec<ClosedTab> = self.panel(id).map(|p| p.tabs.iter().enumerate().map(|(i, t)| ClosedTab::of(id, i, t)).collect()).unwrap_or_default();
+        if self.root.remove(id) {
+            self.remember_closed(closed);
+            self.panels.retain(|p| p.id != id);
+            if self.active_panel == id {
+                let mut ids = Vec::new();
+                self.root.leaves(&mut ids);
+                self.active_panel = ids[0];
+            }
+        }
+    }
+
+    pub fn close_tab(&mut self, panel: u64, i: usize) {
+        let ctx = self.ctx.clone();
+        // The only panel of this window (other windows have panels too).
+        let only_panel = matches!(self.root, Node::Leaf(_));
+        let Some(p) = self.panel_mut(panel) else { return };
+        if i >= p.tabs.len() {
+            return;
+        }
+        if p.tabs[i].locked {
+            self.toast(tr("tab.locked"), false);
+            return;
+        }
+        if p.tabs.len() == 1 {
+            if only_panel {
+                let closed = ClosedTab::of(panel, 0, &p.tabs[0]);
+                let home = dirs::home_dir().unwrap_or_default();
+                let view = p.tabs[0].view;
+                p.tabs[0] = Tab::new(&ctx, home, view);
+                self.remember_closed(vec![closed]);
+            } else {
+                self.close_panel(panel);
+            }
+            return;
+        }
+        let closed = ClosedTab::of(panel, i, &p.tabs.remove(i));
+        if p.active >= p.tabs.len() || p.active > i {
+            p.active = p.active.saturating_sub(1).min(p.tabs.len() - 1);
+        }
+        self.remember_closed(vec![closed]);
+    }
+
+    /// Keeps `closed` (in the order closed) to open again, the oldest
+    /// going past `CLOSED_TABS`.
+    fn remember_closed(&mut self, closed: Vec<ClosedTab>) {
+        self.closed_tabs.extend(closed);
+        let over = self.closed_tabs.len().saturating_sub(CLOSED_TABS);
+        self.closed_tabs.drain(..over);
+    }
+
+    /// Opens again the tab closed last whose folder is still there: at its
+    /// place in its panel when that panel is in this window, or else after
+    /// the active tab of the active panel.
+    pub fn reopen_closed_tab(&mut self) {
+        let ctx = self.ctx.clone();
+        let mut here = Vec::new();
+        self.root.leaves(&mut here);
+        while let Some(c) = self.closed_tabs.pop() {
+            if !(fsutil::is_this_pc(&c.path) || c.path.is_dir()) {
+                continue;
+            }
+            let tab = c.open(&ctx);
+            let panel = if here.contains(&c.panel) { c.panel } else { self.active_panel };
+            let Some(p) = self.panel_mut(panel) else { return };
+            let at = if panel == c.panel { c.index.min(p.tabs.len()) } else { (p.active + 1).min(p.tabs.len()) };
+            p.tabs.insert(at, tab);
+            p.active = at;
+            self.active_panel = panel;
+            self.side_focus = false;
+            return;
+        }
+    }
+
+    /// Closes the tabs of a panel that `pick` chooses (by place), leaving the
+    /// locked ones. The active tab stays active while it is left.
+    pub fn close_tabs(&mut self, panel: u64, pick: impl Fn(usize) -> bool) {
+        let Some(p) = self.panel_mut(panel) else { return };
+        let keep: Vec<bool> = p.tabs.iter().enumerate().map(|(i, t)| t.locked || !pick(i)).collect();
+        if !keep.contains(&true) {
+            // Every tab goes: as closing them one by one (the panel closes,
+            // or the last one shows the home folder).
+            for _ in 0..keep.len() {
+                self.close_tab(panel, 0);
+            }
+            return;
+        }
+        let before = keep[..p.active.min(keep.len())].iter().filter(|k| **k).count();
+        let closed: Vec<ClosedTab> = p.tabs.iter().enumerate().filter(|(i, _)| !keep[*i]).map(|(i, t)| ClosedTab::of(panel, i, t)).collect();
+        let mut it = keep.iter();
+        p.tabs.retain(|_| *it.next().unwrap());
+        p.active = before.min(p.tabs.len() - 1);
+        self.remember_closed(closed);
+    }
+
+    /// Locked tabs a panel holds.
+    pub fn panel_locked(&self, panel: u64) -> bool {
+        self.panel(panel).is_some_and(|p| p.tabs.iter().any(|t| t.locked))
+    }
+
+    /// Opens, next to each locked tab, a new tab making the moves asked of
+    /// it.
+    pub fn open_redirects(&mut self) {
+        for p in &mut self.panels {
+            let mut i = 0;
+            while i < p.tabs.len() {
+                if p.tabs[i].redirect.is_empty() {
+                    i += 1;
+                    continue;
+                }
+                let navs = std::mem::take(&mut p.tabs[i].redirect);
+                let mut t = p.tabs[i].duplicate();
+                for n in navs {
+                    t.apply_nav(n);
+                }
+                p.tabs.insert(i + 1, t);
+                p.active = i + 1;
+                i += 2;
+            }
+        }
+    }
+
+    /// A tab dropped away from the guides: it opens in a window of its own
+    /// at the pointer, and leaves this one unless copied. The last tab of
+    /// the window stays.
+    pub fn tear_off_tab(&mut self, from: u64, index: usize, copy: bool) {
+        let Some(w) = self.window_of(from) else { return };
+        let last = matches!(self.in_window(w, |s| s.root.clone()), Node::Leaf(_)) && self.panel(from).is_some_and(|p| p.tabs.len() == 1);
+        if last && !copy {
+            return;
+        }
+        let Some(tab) = self.take_tab(from, index, copy) else { return };
+        let at = self.ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
+        let (x, y) = platform::cursor_pos();
+        let ppp = self.ctx.pixels_per_point();
+        let screen = if cfg!(test) { at } else { Pos2::new(x as f32 / ppp, y as f32 / ppp) };
+        // The new window's tab under the pointer.
+        self.new_window(tab, screen - self.first_tab_offset() - egui::Vec2::new(40.0, 14.0));
+        if !copy {
+            self.remove_if_empty(from);
+        }
+    }
+
+    /// Moves (or copies) a dragged tab into a strip, a panel, or a new split.
+    pub fn drop_tab(&mut self, from: u64, index: usize, to: u64, zone: crate::tab::TabZone, copy: bool) {
+        use crate::tab::TabZone;
+        let Some(src) = self.panel(from) else { return };
+        if index >= src.tabs.len() || self.panel(to).is_none() {
+            return;
+        }
+        let Some(tw) = self.window_of(to) else { return };
+        let splitting = !matches!(zone, TabZone::Strip(_));
+        let only_tab = src.tabs.len() == 1;
+        let window_side = matches!(zone, TabZone::WindowLeft | TabZone::WindowRight | TabZone::WindowTop | TabZone::WindowBottom);
+        let panels_there = {
+            let mut ids = Vec::new();
+            self.in_window(tw, |s| s.root.leaves(&mut ids));
+            ids.len()
+        };
+        if from == to && only_tab && !copy && !(window_side && panels_there > 1) {
+            return; // nothing would change (or the panel would split with itself)
+        }
+        let Some(tab) = self.take_tab(from, index, copy) else { return };
+        self.in_window(tw, |s| {
+            if splitting {
+                let (vertical, new_first) = match zone {
+                    TabZone::Left | TabZone::WindowLeft => (false, true),
+                    TabZone::Right | TabZone::WindowRight => (false, false),
+                    TabZone::Top | TabZone::WindowTop => (true, true),
+                    _ => (true, false),
+                };
+                let panel = Panel::new(tab);
+                let new_id = panel.id;
+                s.panels.push(panel);
+                if window_side {
+                    s.root.wrap(new_id, vertical, new_first);
+                } else {
+                    s.root.split_side(to, new_id, vertical, new_first);
+                }
+                s.active_panel = new_id;
+            } else if let Some(p) = s.panel_mut(to) {
+                let at = match zone {
+                    TabZone::Strip(i) => {
+                        let i = if from == to && !copy && i > index { i - 1 } else { i };
+                        i.min(p.tabs.len())
+                    }
+                    _ => p.tabs.len(),
+                };
+                p.tabs.insert(at, tab);
+                p.active = at;
+                s.active_panel = to;
+            }
+        });
+        if !copy {
+            self.remove_if_empty(from);
+        }
+    }
+}
