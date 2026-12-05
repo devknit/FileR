@@ -286,7 +286,7 @@ pub fn wsl_installed() -> bool {
 
 /// The volume a path is on (its mount point: `C:\`, a folder a drive is
 /// mounted in, `\\server\share\`), lower-case without the last `\`.
-fn volume_of(path: &Path) -> String {
+pub fn volume_of(path: &Path) -> String {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let w = wide(path);
     let mut buf = [0u16; 1024];
@@ -298,11 +298,6 @@ fn volume_of(path: &Path) -> String {
         path.components().take(2).collect::<PathBuf>().to_string_lossy().into_owned()
     };
     s.trim_end_matches(['\\', '/']).to_lowercase()
-}
-
-/// Both paths are on the same volume (a move there only renames).
-pub fn same_volume(a: &Path, b: &Path) -> bool {
-    volume_of(a) == volume_of(b)
 }
 
 /// The drive a path is on is a disk of this PC (not a network share).

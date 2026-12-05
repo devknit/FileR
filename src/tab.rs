@@ -146,8 +146,17 @@ pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp 
 /// Some of `paths` are on another volume than `dest`. The volume is asked
 /// for one item of each folder only: this runs every frame of a drag.
 fn on_another_volume(paths: &[PathBuf], dest: &Path) -> bool {
+    let dest_volume = crate::platform::volume_of(dest);
     let mut folders = HashSet::new();
-    paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && !crate::platform::same_volume(p, dest))
+    paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && crate::platform::volume_of(p) != dest_volume)
+}
+
+/// The items a drop into `dest` (not of shortcuts) copies or moves: those
+/// already in `dest` are left out, but for a copy asked for with Ctrl, which
+/// makes a duplicate there as in Explorer.
+pub fn drop_sources(paths: Vec<PathBuf>, dest: &Path, mods: egui::Modifiers) -> Vec<PathBuf> {
+    let duplicate = mods.ctrl || mods.command;
+    paths.into_iter().filter(|p| duplicate || !p.parent().is_some_and(|d| crate::fsutil::same_place(d, dest))).collect()
 }
 
 /// Takes dropped paths if (and only if) the payload being released is a
@@ -1240,6 +1249,11 @@ mod tests {
         let drives = [PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"E:\y\b.txt")];
         assert_eq!(drop_op(&drives, Path::new(r"C:\z"), none), DropOp::Copy, "b.txt is on another drive");
         assert_eq!(drop_op(&drives, Path::new(r"C:\z"), egui::Modifiers::SHIFT), DropOp::Move);
+        let into_one = vec![PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"E:\y\b.txt")];
+        assert_eq!(drop_op(&into_one, Path::new(r"C:\x"), none), DropOp::Copy);
+        assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), none), [PathBuf::from(r"E:\y\b.txt")], "aaa is not duplicated");
+        assert_eq!(drop_sources(mixed.to_vec(), Path::new(r"C:\x"), none), [PathBuf::from(r"C:\x\sub\b.txt")]);
+        assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), egui::Modifiers::CTRL), into_one, "Ctrl duplicates");
     }
 
     #[test]

@@ -1748,7 +1748,7 @@ impl App {
             self.toast(tr("error.into_itself"), true);
             return;
         }
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| copy || !p.parent().is_some_and(|d| fsutil::same_place(d, &dest))).collect();
+        let paths = crate::tab::drop_sources(paths, &dest, mods);
         self.start_job(if copy { OpKind::Copy } else { OpKind::Move }, paths, Some(dest));
     }
 
