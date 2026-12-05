@@ -16,7 +16,6 @@ pub struct Selection {
 }
 
 /// An item and its row among the rows shown.
-#[derive(Clone)]
 struct Spot {
     path: PathBuf,
     row: usize,
