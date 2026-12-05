@@ -409,6 +409,10 @@ pub struct App {
     pub(crate) bm_rename_window: Option<egui::ViewportId>,
     /// Whether the sidebar drew the field of `bm_renaming` in this frame.
     pub(crate) bm_field_drawn: bool,
+    /// The parts of the window drawn in this frame that work as its title
+    /// bar (the empty space dragging it, the window buttons): they take
+    /// clicks while a dialog asks too.
+    pub(crate) title_rects: Vec<Rect>,
     /// The sidebar row the keys move through (the one last clicked).
     pub side_cursor: Option<crate::ui_chrome::SideKey>,
     /// The sidebar's rows as drawn in the last frame, top to bottom.
@@ -470,14 +474,49 @@ pub struct App {
     persist: crate::persist::Persist,
 }
 
-/// While a dialog asks, the window behind it takes no clicks (as Windows
-/// disables the owner of a modal dialog), and an egui context menu open
-/// there closes: the dialog takes the keys, and what is behind would act
-/// unasked.
-fn block_behind_dialog(ctx: &Context) {
-    egui::Area::new(egui::Id::new("dialog_blocker")).order(egui::Order::Middle).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
-        ui.allocate_rect(ctx.screen_rect(), egui::Sense::click_and_drag());
-    });
+/// While a dialog asks, the window behind it takes no clicks but on its
+/// title bar (`open`: moved, minimized or closed as ever), and an egui
+/// context menu open there closes: the dialog takes the keys, and what is
+/// behind would act unasked.
+fn block_behind_dialog(ctx: &Context, open: &[Rect]) {
+    let screen = ctx.screen_rect();
+    // The screen but `open`, in bands between their edges.
+    let edges = |a: f32, b: f32, f: &dyn Fn(&Rect) -> [f32; 2]| {
+        let mut v: Vec<f32> = open.iter().flat_map(f).map(|x| x.clamp(a, b)).chain([a, b]).collect();
+        v.sort_by(f32::total_cmp);
+        v.dedup();
+        v
+    };
+    let ys = edges(screen.top(), screen.bottom(), &|r| [r.top(), r.bottom()]);
+    let xs = edges(screen.left(), screen.right(), &|r| [r.left(), r.right()]);
+    let mut cover = Vec::new();
+    for y in ys.windows(2) {
+        let mut from: Option<f32> = None;
+        for x in xs.windows(2) {
+            let cell = Rect::from_min_max(Pos2::new(x[0], y[0]), Pos2::new(x[1], y[1]));
+            let hole = open.iter().any(|r| r.contains_rect(cell));
+            match (hole, from) {
+                (false, None) => from = Some(x[0]),
+                (true, Some(f)) => {
+                    cover.push(Rect::from_min_max(Pos2::new(f, y[0]), Pos2::new(x[0], y[1])));
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(f) = from {
+            cover.push(Rect::from_min_max(Pos2::new(f, y[0]), Pos2::new(screen.right(), y[1])));
+        }
+    }
+    // An area each, kept to its part: egui finds the layer under the
+    // pointer by the areas' rectangles (one over the whole screen, or one
+    // grown past its part, would cover `open` too).
+    for (i, r) in cover.into_iter().enumerate() {
+        egui::Area::new(egui::Id::new(("dialog_blocker", i))).order(egui::Order::Middle).fixed_pos(r.min).constrain(false).show(ctx, |ui| {
+            ui.set_max_size(r.size());
+            ui.allocate_exact_size(r.size(), egui::Sense::click_and_drag());
+        });
+    }
     // egui keeps its one context menu under this id (`egui::menu`).
     ctx.data_mut(|d| d.remove::<egui::menu::BarState>(egui::Id::new("__egui::context_menu")));
 }
@@ -683,6 +722,7 @@ impl App {
             bm_renaming: None,
             bm_rename_window: None,
             bm_field_drawn: false,
+            title_rects: Vec::new(),
             side_cursor: None,
             side_rows: Vec::new(),
             side_scroll: false,
@@ -2317,6 +2357,7 @@ impl App {
         // the row not shown) ends: the keys would wait for the field.
         let bm_renaming = self.bm_renaming.is_some() && self.bm_rename_here();
         self.bm_field_drawn = false;
+        self.title_rects.clear();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(self.pal.bg))
             .show(ctx, |ui| {
@@ -2326,7 +2367,7 @@ impl App {
             self.bm_renaming = None;
         }
         if self.button_dialog_open() {
-            block_behind_dialog(ctx);
+            block_behind_dialog(ctx, &self.title_rects);
         }
         if self.front_dialog() == Some(Dialog::Popup) && self.overlay.popup_in(vid) {
             self.draw_popups(ctx);

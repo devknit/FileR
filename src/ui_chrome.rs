@@ -399,6 +399,7 @@ impl App {
         let drag = Rect::from_min_max(Pos2::new(plus.right() + 4.0, rect.top()), Pos2::new(list_btn.left() - 4.0, rect.bottom()));
         if drag.width() > 4.0 {
             let dr = ui.interact(drag, ui.id().with(("drag", id)), Sense::click_and_drag());
+            self.title_rects.push(drag);
             if dr.drag_started() {
                 self.acts.push(Act::StartDrag);
             }
@@ -444,6 +445,7 @@ impl App {
         for (g, k) in items {
             let r = Rect::from_min_size(Pos2::new(rect.left() + CONTROL_W * k as f32, rect.top()), Vec2::new(CONTROL_W, rect.height()));
             let resp = ui.interact(r, ui.id().with(("wc", k)), Sense::click());
+            self.title_rects.push(r);
             if resp.hovered() {
                 let fill = if k == 2 { Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { p.hover };
                 ui.painter().rect_filled(r, 0.0, fill);
@@ -531,6 +533,7 @@ impl App {
         self.chrome_buttons(ui, side.min, false);
         let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + TITLE_H));
         let dr = ui.interact(drag, ui.id().with("side_drag"), Sense::click_and_drag());
+        self.title_rects.push(drag);
         if dr.drag_started() {
             self.acts.push(Act::StartDrag);
         }

@@ -13,6 +13,8 @@ struct Harness {
     time: f64,
     mods: Modifiers,
     pointer: Pos2,
+    /// The commands the main window was sent, in every frame stepped.
+    commands: Vec<egui::ViewportCommand>,
 }
 
 impl Harness {
@@ -56,7 +58,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new() };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -73,7 +75,10 @@ impl Harness {
             ..Default::default()
         };
         let app = &mut self.app;
-        let _ = self.ctx.run(raw, |ctx| app.frame(ctx));
+        let out = self.ctx.run(raw, |ctx| app.frame(ctx));
+        if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.commands.extend(v.commands.iter().cloned());
+        }
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -2599,5 +2604,38 @@ fn no_menu_opens_behind_a_dialog_asking() {
     assert_eq!(h.app.side_cursor, None, "the click does not reach the sidebar");
     h.key(Key::Enter, Modifiers::NONE);
     assert!(progress.lock().unwrap().answer.is_some(), "the question still takes the keys");
+    h.app.jobs.clear();
+}
+
+#[test]
+fn the_title_bar_takes_clicks_while_a_dialog_asks() {
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::ViewportCommand;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let target = std::env::temp_dir().join("filer_dialog_title").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    // The window buttons: the three on the right of the title bar.
+    let mut title = h.app.title_rects.clone();
+    title.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    let buttons = &title[title.len() - 3..];
+    assert!(buttons.iter().all(|r| r.top() == 0.0 && (r.right() - 1100.0).abs() < 50.0 * 3.0), "{buttons:?}");
+    let (minimize, close) = (buttons[0], buttons[2]);
+    h.commands.clear();
+    h.click(minimize.center());
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::Minimized(true))), "minimized: {:?}", h.commands);
+    h.commands.clear();
+    h.click(close.center());
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::Close)), "closing: {:?}", h.commands);
+    // The empty space drags the window.
+    let drag = title.iter().find(|r| r.width() > 100.0).copied().expect("the space dragging the window");
+    h.commands.clear();
+    h.drag(drag.center(), drag.center() + Vec2::new(40.0, 20.0));
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "dragged: {:?}", h.commands);
+    assert!(h.app.jobs[0].clash().is_some(), "the question still asks");
     h.app.jobs.clear();
 }
