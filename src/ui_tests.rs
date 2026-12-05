@@ -1867,7 +1867,8 @@ fn shift_goes_on_from_the_rubber_band_as_in_explorer() {
     let row_h = h.app.row_h(16.0);
     let y = |k: f32| top + row_h * k;
     let name_x = r.left() + 120.0;
-    h.app.panel_mut(id).unwrap().tab_mut().click(7, false, false);
+    h.click(Pos2::new(name_x, y(5.5)));
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor, Some(5), "the row clicked");
     h.drag(Pos2::new(r.right() - 40.0, y(0.3)), Pos2::new(name_x, y(2.5)));
     assert_eq!(h.app.panel(id).unwrap().tab().cursor, Some(2));
     // From the last row the band chose, not the row clicked before.

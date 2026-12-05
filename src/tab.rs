@@ -247,13 +247,15 @@ pub struct Tab {
     data_gen: u64,
     /// The cursor when the rows were asked for.
     asked_cursor: Option<PathBuf>,
+    /// The anchor when the rows were asked for.
+    asked_anchor: Option<PathBuf>,
     after_load: Option<AfterLoad>,
     last_list_opts: (bool, bool),
     pub selected: HashSet<PathBuf>,
     pub cursor: Option<usize>,
     /// Where Shift chooses from. Kept by its item when the rows are built
     /// again; with the item gone, Shift chooses from the cursor.
-    pub anchor: Option<usize>,
+    anchor: Option<usize>,
     pub sort: SortKey,
     pub ascending: bool,
     pub folder_order: FolderOrder,
@@ -351,6 +353,7 @@ impl Tab {
             building: false,
             data_gen: 0,
             asked_cursor: None,
+            asked_anchor: None,
             after_load: None,
             last_list_opts: (false, false),
             selected: HashSet::new(),
@@ -896,6 +899,7 @@ impl Tab {
             children: self.children.iter().map(|(k, v)| (k.clone(), v.iter().cloned().map(Arc::new).collect())).collect(),
         });
         self.asked_cursor = self.cursor_path();
+        self.asked_anchor = self.anchor_path();
         let after = self.after_load.as_ref();
         self.worker.send(crate::listing::Request {
             gen: self.gen,
@@ -911,7 +915,12 @@ impl Tab {
                 hide_files: self.hide_files,
             },
             tree,
-            find: vec![self.asked_cursor.clone(), after.and_then(|a| a.keep.clone()), after.and_then(|a| a.rename.clone())],
+            find: vec![
+                self.asked_cursor.clone(),
+                after.and_then(|a| a.keep.clone()),
+                after.and_then(|a| a.rename.clone()),
+                self.asked_anchor.clone(),
+            ],
         });
         self.building = true;
         self.dirty = false;
@@ -931,19 +940,15 @@ impl Tab {
         }
         self.building = false;
         let cur = self.cursor_path();
-        let anchor = self.anchor.and_then(|a| self.rows.get(a)).map(|r| r.e.path.clone());
+        let anchor = self.anchor_path();
         let old = std::mem::replace(&mut self.rows, b.rows);
         // Freeing millions of rows takes a while too.
         if old.len() > SMALL_LISTING {
             std::thread::spawn(move || drop(old));
         }
         self.counts = b.counts;
-        self.cursor = if cur == self.asked_cursor { b.found[0] } else { cur.as_ref().and_then(|p| self.index_of(p)) };
-        self.anchor = match anchor {
-            Some(a) if Some(&a) == cur.as_ref() => self.cursor,
-            Some(a) => self.index_of(&a),
-            None => None,
-        };
+        self.cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
+        self.anchor = if anchor == self.asked_anchor { b.found[3] } else { anchor.and_then(|p| self.index_of(&p)) };
         let query = !self.filter.trim().is_empty();
         if self.cursor.is_none() && !query && !self.rows.is_empty() {
             self.cursor = Some(0);
@@ -980,6 +985,10 @@ impl Tab {
 
     pub fn index_of(&self, p: &Path) -> Option<usize> {
         self.rows.iter().position(|r| r.e.path == p)
+    }
+
+    fn anchor_path(&self) -> Option<PathBuf> {
+        self.anchor.and_then(|a| self.rows.get(a)).map(|r| r.e.path.clone())
     }
 
     pub fn cursor_path(&self) -> Option<PathBuf> {
@@ -1050,6 +1059,12 @@ impl Tab {
         if !self.selected.remove(&path) {
             self.selected.insert(path);
         }
+        self.cursor = Some(i);
+        self.anchor = Some(i);
+    }
+
+    /// Moves the cursor to row `i` and makes it where Shift chooses from.
+    pub fn move_cursor_and_anchor(&mut self, i: usize) {
         self.cursor = Some(i);
         self.anchor = Some(i);
     }
