@@ -296,6 +296,9 @@ pub struct Tab {
     next_walk: Option<Walk>,
     /// The folder was read again while a walk was under way.
     walk_again: bool,
+    /// Items below chosen when the folder was read again with the walk
+    /// started over: chosen again once the walk finds them.
+    reselect: HashSet<PathBuf>,
     pub error: Option<String>,
     loading: Option<Receiver<LoadResult>>,
     load_gen: u64,
@@ -395,6 +398,7 @@ impl Tab {
             walk: None,
             next_walk: None,
             walk_again: false,
+            reselect: HashSet::new(),
             error: None,
             loading: None,
             load_gen: 0,
@@ -512,6 +516,14 @@ impl Tab {
             if keep_walk && self.walk.is_some() {
                 self.renew_walk();
             } else {
+                if self.walk.is_some() {
+                    let path = self.path.clone();
+                    let below: Vec<PathBuf> = self.selected.iter().filter(|p| p.parent() != Some(path.as_path())).cloned().collect();
+                    for p in below {
+                        self.selected.remove(&p);
+                        self.reselect.insert(p);
+                    }
+                }
                 self.start_walk();
             }
         }
@@ -557,6 +569,7 @@ impl Tab {
         self.walk = None;
         self.next_walk = None;
         self.walk_again = false;
+        self.reselect.clear();
         self.select_after_load = select;
         self.rename_after_load = None;
         self.dir_mtime = None;
@@ -768,6 +781,7 @@ impl Tab {
 
     pub fn toggle_subfolders(&mut self) {
         self.subfolders = !self.subfolders;
+        self.reselect.clear();
         if self.subfolders {
             self.start_walk();
         } else {
@@ -876,10 +890,16 @@ impl Tab {
         }
         // What the walk found so far joins the listing.
         if let Some(w) = &mut self.walk {
+            let done = w.done.load(Ordering::Acquire);
             let batch = std::mem::take(&mut *w.results.lock().unwrap());
             if !batch.is_empty() {
                 w.found.push(Arc::new(batch));
                 self.grown = true;
+            }
+            if done && !self.reselect.is_empty() {
+                let found: HashSet<&PathBuf> = w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
+                let back: Vec<PathBuf> = self.reselect.drain().filter(|p| found.contains(p)).collect();
+                self.selected.extend(back);
             }
         }
         self.take_next_walk();
@@ -1480,7 +1500,7 @@ mod tests {
         t.toggle_subfolders();
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
-            while !(until(t) && !t.is_loading()) && start.elapsed() < Duration::from_secs(5) {
+            while !(until(t) && !t.is_loading() && t.reselect.is_empty()) && start.elapsed() < Duration::from_secs(5) {
                 t.poll(&opts, false);
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1514,7 +1534,9 @@ mod tests {
         settle(&mut t, &|t| t.index_of(&sub.join("late.txt")).is_some());
         assert!(t.index_of(&sub.join("late.txt")).is_some());
         assert!(!t.walk_again && t.next_walk.is_none());
-        // F5 (or the end of an operation): what is gone below goes at once.
+        // F5 (or the end of an operation): what is gone below goes at once;
+        // what is still there is chosen again once found.
+        t.selected = HashSet::from([deep.clone(), sub.join("d01.txt"), base.join("new.txt")]);
         std::fs::remove_file(sub.join("d01.txt")).unwrap();
         t.reload();
         let start = Instant::now();
@@ -1529,6 +1551,8 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(t.index_of(&sub.join("d01.txt")).is_none());
+        settle(&mut t, &|_| true);
+        assert_eq!(t.selected, HashSet::from([deep.clone(), base.join("new.txt")]));
         // Left while walked again: that walk is called off.
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
@@ -1539,6 +1563,16 @@ mod tests {
         assert!(t.next_walk.is_none() && !t.walk_again);
         settle(&mut t, &|_| true);
         assert!(t.rows.iter().all(|r| r.e.path.starts_with(&other)), "nothing of the folder left");
+        // Left after F5: what was chosen below is not chosen again.
+        t.go_back();
+        settle(&mut t, &|t| t.index_of(&deep).is_some());
+        t.selected = HashSet::from([deep.clone()]);
+        t.reload();
+        assert!(t.reselect.contains(&deep));
+        t.navigate(other.clone());
+        assert!(t.reselect.is_empty());
+        settle(&mut t, &|_| true);
+        assert!(t.selected.is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
