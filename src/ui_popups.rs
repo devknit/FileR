@@ -292,6 +292,17 @@ const OPTS: [Opt; 39] = [
 
 const CLICK_SELECT: [ClickSelect; 2] = [ClickSelect::Name, ClickSelect::Row];
 
+/// The choice `d` steps from the one at `at` (the first, when the value
+/// is none of them), going round past either end.
+fn step_choice(n: usize, at: Option<usize>, d: i32) -> usize {
+    ((at.unwrap_or(0) as i32 + d).rem_euclid(n as i32)) as usize
+}
+
+/// The value `d` steps from `cur` among `all`, going round.
+fn next_choice<T: Copy + PartialEq>(all: &[T], cur: T, d: i32) -> T {
+    all[step_choice(all.len(), all.iter().position(|a| *a == cur), d)]
+}
+
 fn click_select_key(c: ClickSelect) -> &'static str {
     match c {
         ClickSelect::Name => "opt.click_select.name",
@@ -825,9 +836,8 @@ impl App {
             Opt::Language => {
                 let mut codes: Vec<String> = vec!["auto".into()];
                 codes.extend(i18n::languages().into_iter().map(|(c, _)| c));
-                let i = codes.iter().position(|c| *c == o_.language).unwrap_or(0) as i32;
-                let n = codes.len() as i32;
-                o_.language = codes[((i + d).rem_euclid(n)) as usize].clone();
+                let at = codes.iter().position(|c| *c == o_.language);
+                o_.language = codes[step_choice(codes.len(), at, d)].clone();
                 i18n::set_language(&o_.language);
             }
             Opt::FontSize => o_.font_size = (o_.font_size + d as f32).clamp(7.0, 20.0),
@@ -844,8 +854,8 @@ impl App {
             Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
                 let all = crate::scheme::list();
-                let i = all.iter().position(|a| a.0.eq_ignore_ascii_case(&o_.color_scheme)).unwrap_or(0) as i32;
-                o_.color_scheme = all[((i + d).rem_euclid(all.len() as i32)) as usize].0.clone();
+                let at = all.iter().position(|a| a.0.eq_ignore_ascii_case(&o_.color_scheme));
+                o_.color_scheme = all[step_choice(all.len(), at, d)].0.clone();
             }
             Opt::AlternatingRows => o_.alternating_rows = !o_.alternating_rows,
             Opt::ShowExtensions => o_.show_extensions = !o_.show_extensions,
@@ -856,14 +866,8 @@ impl App {
                 o_.folder_sizes = !o_.folder_sizes;
                 self.stats.clear();
             }
-            Opt::Thumbnails => {
-                let i = THUMBS.iter().position(|a| *a == o_.thumbnails).unwrap_or(0) as i32;
-                o_.thumbnails = THUMBS[((i + d).rem_euclid(3)) as usize];
-            }
-            Opt::StoreRecents => {
-                let i = RECENTS.iter().position(|a| *a == o_.store_recents).unwrap_or(0) as i32;
-                o_.store_recents = RECENTS[((i + d).rem_euclid(3)) as usize];
-            }
+            Opt::Thumbnails => o_.thumbnails = next_choice(&THUMBS, o_.thumbnails, d),
+            Opt::StoreRecents => o_.store_recents = next_choice(&RECENTS, o_.store_recents, d),
             Opt::CacheSize => {
                 // Doubling or halving, within the bounds.
                 let v = if d > 0 { o_.cache_mb.saturating_mul(2) } else { o_.cache_mb / 2 };
@@ -873,28 +877,19 @@ impl App {
             Opt::SingleClick => o_.single_click_open = !o_.single_click_open,
             Opt::SidebarSingleClick => o_.sidebar_single_click_open = !o_.sidebar_single_click_open,
             Opt::DoubleClickParent => o_.double_click_parent = !o_.double_click_parent,
-            Opt::ClickSelect => {
-                let i = CLICK_SELECT.iter().position(|a| *a == o_.click_select).unwrap_or(0) as i32;
-                o_.click_select = CLICK_SELECT[((i + d).rem_euclid(CLICK_SELECT.len() as i32)) as usize];
-            }
+            Opt::ClickSelect => o_.click_select = next_choice(&CLICK_SELECT, o_.click_select, d),
             Opt::CharKey => {
                 let all = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore];
-                let i = all.iter().position(|a| *a == o_.char_key_action).unwrap_or(0) as i32;
-                o_.char_key_action = all[((i + d).rem_euclid(3)) as usize];
+                o_.char_key_action = next_choice(&all, o_.char_key_action, d);
             }
             Opt::NewTab => {
                 let all = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc];
-                let i = all.iter().position(|a| *a == o_.new_tab_show).unwrap_or(0) as i32;
-                o_.new_tab_show = all[((i + d).rem_euclid(3)) as usize];
+                o_.new_tab_show = next_choice(&all, o_.new_tab_show, d);
             }
-            Opt::NewWindow => {
-                let i = NEW_WINDOW.iter().position(|a| *a == o_.new_window_show).unwrap_or(0) as i32;
-                o_.new_window_show = NEW_WINDOW[((i + d).rem_euclid(NEW_WINDOW.len() as i32)) as usize];
-            }
+            Opt::NewWindow => o_.new_window_show = next_choice(&NEW_WINDOW, o_.new_window_show, d),
             Opt::Startup => {
                 let all = [Startup::LastSession, Startup::Home, Startup::ThisPc];
-                let i = all.iter().position(|a| *a == o_.startup).unwrap_or(0) as i32;
-                o_.startup = all[((i + d).rem_euclid(3)) as usize];
+                o_.startup = next_choice(&all, o_.startup, d);
             }
             Opt::ExplorerMenu => o_.explorer_menu = !o_.explorer_menu,
             Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
@@ -2797,37 +2792,26 @@ impl App {
             result = Some(focus == 0);
         }
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("confirm"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.popup)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 80.0).min(460.0));
-                        ui.label(egui::RichText::new(tr("confirm.title")).color(p.text).size(self.font_px() * 1.15));
-                        ui.add_space(6.0);
-                        ui.label(&msg);
-                        if let Some(why) = &why {
-                            ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
+        dialog_frame(ctx, "confirm", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("confirm.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                if let Some(why) = &why {
+                    ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
+                }
+                if permanent {
+                    ui.colored_label(p.danger, tr("confirm.irreversible"));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in [tr("common.ok"), tr("common.cancel")].iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            result = Some(i == 0);
                         }
-                        if permanent {
-                            ui.colored_label(p.danger, tr("confirm.irreversible"));
-                        }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            for (i, b) in [tr("common.ok"), tr("common.cancel")].iter().enumerate() {
-                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                                    result = Some(i == 0);
-                                }
-                            }
-                        });
-                    });
-            });
+                    }
+                });
+        });
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             result = Some(false);
         }
@@ -2880,46 +2864,35 @@ impl App {
         }
         let mut all = self.overlay.clash_all;
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("clash"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.popup)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 80.0).min(480.0));
-                        ui.label(egui::RichText::new(tr("clash.title")).color(p.text).size(self.font_px() * 1.15));
-                        ui.add_space(6.0);
-                        ui.label(&msg);
-                        for (key, d) in &details {
-                            if let Some(d) = d {
-                                ui.colored_label(p.text_dim, format!("{}: {d}", tr(key)));
-                            }
+        dialog_frame(ctx, "clash", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(480.0));
+                ui.label(egui::RichText::new(tr("clash.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                for (key, d) in &details {
+                    if let Some(d) = d {
+                        ui.colored_label(p.text_dim, format!("{}: {d}", tr(key)));
+                    }
+                }
+                if c.more {
+                    ui.add_space(6.0);
+                    let label = ui.painter().layout_no_wrap(tr("clash.all"), FontId::proportional(self.font_px()), p.text);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(label.size().x + 26.0, label.size().y.max(18.0) + 4.0), Sense::click());
+                    widgets::paint_check(ui, &p, Rect::from_center_size(Pos2::new(r.left() + 8.0, r.center().y), Vec2::splat(14.0)), all);
+                    ui.painter().galley(Pos2::new(r.left() + 24.0, r.center().y - label.size().y / 2.0), label, p.text);
+                    if resp.clicked() {
+                        all = !all;
+                    }
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, (label, choice)) in buttons.iter().enumerate() {
+                        if ui.add_enabled(enabled[i], dialog_button(&p, label, i == focus)).clicked() {
+                            result = Some(*choice);
                         }
-                        if c.more {
-                            ui.add_space(6.0);
-                            let label = ui.painter().layout_no_wrap(tr("clash.all"), FontId::proportional(self.font_px()), p.text);
-                            let (r, resp) = ui.allocate_exact_size(Vec2::new(label.size().x + 26.0, label.size().y.max(18.0) + 4.0), Sense::click());
-                            widgets::paint_check(ui, &p, Rect::from_center_size(Pos2::new(r.left() + 8.0, r.center().y), Vec2::splat(14.0)), all);
-                            ui.painter().galley(Pos2::new(r.left() + 24.0, r.center().y - label.size().y / 2.0), label, p.text);
-                            if resp.clicked() {
-                                all = !all;
-                            }
-                        }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            for (i, (label, choice)) in buttons.iter().enumerate() {
-                                if ui.add_enabled(enabled[i], dialog_button(&p, label, i == focus)).clicked() {
-                                    result = Some(*choice);
-                                }
-                            }
-                        });
-                    });
-            });
+                    }
+                });
+        });
         self.overlay.clash_all = all;
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             result = Some(None);
@@ -2941,64 +2914,53 @@ impl App {
         let screen = ctx.screen_rect();
         let mut result = None;
         let width = (screen.width() - 80.0).clamp(280.0, 460.0);
-        egui::Area::new(egui::Id::new("bookmark_edit"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.popup)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_width(width);
-                        ui.label(egui::RichText::new(tr("bookmarks.edit_title")).color(p.text).size(self.font_px() * 1.15));
-                        ui.add_space(8.0);
-                        let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str| {
-                            ui.label(egui::RichText::new(label).color(p.text_dim));
-                            let te = ui.add(
-                                egui::TextEdit::singleline(text)
-                                    .hint_text(egui::RichText::new(hint).color(p.text_dim))
-                                    .background_color(p.bg)
-                                    .margin(egui::Margin::symmetric(6, 4))
-                                    .desired_width(width),
-                            );
-                            widgets::edit_menu(&te, text, true);
-                            ui.add_space(6.0);
-                            te
-                        };
-                        // Empty: the folder's or file's own name (shown as
-                        // the hint), which follows the path.
-                        let own = fsutil::display_name(std::path::Path::new(edit.path.trim().trim_matches('"')));
-                        let name = field(ui, &tr("bookmarks.edit_name"), &mut edit.name, &own);
-                        if edit.focus {
-                            // The whole name is chosen, as when renaming.
-                            name.request_focus();
-                            let id = name.id;
-                            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
-                                let n = edit.name.chars().count();
-                                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
-                                state.store(ui.ctx(), id);
-                            }
-                            edit.focus = false;
-                        }
-                        ui.add_space(-4.0);
-                        ui.label(egui::RichText::new(tr("bookmarks.edit_name_note")).color(p.text_dim).size(self.font_px() * 0.85));
-                        ui.add_space(6.0);
-                        field(ui, &tr("bookmarks.edit_path"), &mut edit.path, "");
-                        field(ui, &tr("bookmarks.edit_args"), &mut edit.args, &tr("bookmarks.edit_args_hint"));
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new(tr("common.ok")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
-                                result = Some(true);
-                            }
-                            if ui.add(egui::Button::new(tr("common.cancel")).min_size(Vec2::new(90.0, 28.0))).clicked() {
-                                result = Some(false);
-                            }
-                        });
-                    });
-            });
+        dialog_frame(ctx, "bookmark_edit", &p, self.opts.round_corners, |ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new(tr("bookmarks.edit_title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(8.0);
+                let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str| {
+                    ui.label(egui::RichText::new(label).color(p.text_dim));
+                    let te = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text(egui::RichText::new(hint).color(p.text_dim))
+                            .background_color(p.bg)
+                            .margin(egui::Margin::symmetric(6, 4))
+                            .desired_width(width),
+                    );
+                    widgets::edit_menu(&te, text, true);
+                    ui.add_space(6.0);
+                    te
+                };
+                // Empty: the folder's or file's own name (shown as
+                // the hint), which follows the path.
+                let own = fsutil::display_name(std::path::Path::new(edit.path.trim().trim_matches('"')));
+                let name = field(ui, &tr("bookmarks.edit_name"), &mut edit.name, &own);
+                if edit.focus {
+                    // The whole name is chosen, as when renaming.
+                    name.request_focus();
+                    let id = name.id;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                        let n = edit.name.chars().count();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                        state.store(ui.ctx(), id);
+                    }
+                    edit.focus = false;
+                }
+                ui.add_space(-4.0);
+                ui.label(egui::RichText::new(tr("bookmarks.edit_name_note")).color(p.text_dim).size(self.font_px() * 0.85));
+                ui.add_space(6.0);
+                field(ui, &tr("bookmarks.edit_path"), &mut edit.path, "");
+                field(ui, &tr("bookmarks.edit_args"), &mut edit.args, &tr("bookmarks.edit_args_hint"));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new(tr("common.ok")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                        result = Some(true);
+                    }
+                    if ui.add(egui::Button::new(tr("common.cancel")).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                        result = Some(false);
+                    }
+                });
+        });
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
             result = Some(true);
         }
@@ -3035,34 +2997,23 @@ impl App {
             result = Some(focus == 0);
         }
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("update_offer"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.popup)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 80.0).min(460.0));
-                        ui.label(egui::RichText::new(tr("update.title")).color(p.text).size(self.font_px() * 1.15));
-                        ui.add_space(6.0);
-                        ui.label(&msg);
-                        if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
-                            crate::update::open_page(&page);
+        dialog_frame(ctx, "update_offer", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("update.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
+                    crate::update::open_page(&page);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in [tr("update.now"), tr("update.later")].iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            result = Some(i == 0);
                         }
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            for (i, b) in [tr("update.now"), tr("update.later")].iter().enumerate() {
-                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                                    result = Some(i == 0);
-                                }
-                            }
-                        });
-                    });
-            });
+                    }
+                });
+        });
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             result = Some(false);
         }
@@ -3093,31 +3044,20 @@ impl App {
             chosen = Some(focus);
         }
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("gdrive_prompt"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.popup)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 80.0).min(460.0));
-                        ui.label(egui::RichText::new(tr("place.gdrive")).color(p.text).size(self.font_px() * 1.15));
-                        ui.add_space(6.0);
-                        ui.label(&msg);
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            for (i, b) in buttons.iter().enumerate() {
-                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                                    chosen = Some(i);
-                                }
-                            }
-                        });
-                    });
-            });
+        dialog_frame(ctx, "gdrive_prompt", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("place.gdrive")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in buttons.iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+        });
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             chosen = Some(buttons.len() - 1);
         }
@@ -3157,31 +3097,20 @@ impl App {
             chosen = Some(focus);
         }
         let screen = ctx.screen_rect();
-        egui::Area::new(egui::Id::new("close_prompt"))
-            .order(egui::Order::Foreground)
-            .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-            .show(ctx, |ui| {
-                egui::Frame::new()
-                    .fill(p.popup)
-                    .stroke(Stroke::new(1.0_f32, p.border))
-                    .corner_radius(widgets::radius(self.opts.round_corners, 8))
-                    .shadow(ctx.style().visuals.popup_shadow)
-                    .inner_margin(16.0)
-                    .show(ui, |ui| {
-                        ui.set_max_width((screen.width() - 80.0).min(460.0));
-                        ui.label(egui::RichText::new(tr("close_locked.title")).color(p.text).size(self.font_px() * 1.15));
-                        ui.add_space(6.0);
-                        ui.label(&msg);
-                        ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            for (i, b) in buttons.iter().enumerate() {
-                                if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                                    chosen = Some(i);
-                                }
-                            }
-                        });
-                    });
-            });
+        dialog_frame(ctx, "close_prompt", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("close_locked.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in buttons.iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+        });
         if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
             chosen = Some(2);
         }
@@ -3331,6 +3260,25 @@ fn verb_keys(verb: &str) -> RowRight {
 
 /// A button of a dialog: the one with the keyboard focus (the one Enter
 /// presses) alone is filled with the accent color.
+/// A dialog over the middle of the window, in its frame; `add` draws what
+/// is in it.
+fn dialog_frame<R>(ctx: &Context, id: &str, p: &crate::theme::Palette, round: bool, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    egui::Area::new(egui::Id::new(id))
+        .order(egui::Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(p.popup)
+                .stroke(Stroke::new(1.0_f32, p.border))
+                .corner_radius(widgets::radius(round, 8))
+                .shadow(ctx.style().visuals.popup_shadow)
+                .inner_margin(16.0)
+                .show(ui, add)
+                .inner
+        })
+        .inner
+}
+
 fn dialog_button<'a>(p: &crate::theme::Palette, label: &str, focused: bool) -> egui::Button<'a> {
     let button = if focused {
         egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(p.accent)
@@ -3346,6 +3294,16 @@ mod tests {
 
     fn folder(names: &[String]) -> Vec<(PathBuf, bool)> {
         names.iter().map(|n| (PathBuf::from(format!("C:/dir/{n}")), false)).collect()
+    }
+
+    #[test]
+    fn a_choice_steps_round_past_either_end() {
+        use super::{next_choice, step_choice};
+        assert_eq!(step_choice(3, Some(2), 1), 0);
+        assert_eq!(step_choice(3, Some(0), -1), 2);
+        assert_eq!(step_choice(3, None, 1), 1, "unknown: from the first");
+        assert_eq!(next_choice(&['a', 'b', 'c'], 'b', 1), 'c');
+        assert_eq!(next_choice(&['a', 'b', 'c'], 'z', -1), 'c');
     }
 
     #[test]
