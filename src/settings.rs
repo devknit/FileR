@@ -545,14 +545,16 @@ impl Options {
 
 /// `disk` with what differs between `mine` and `base` taken from `mine`.
 /// Recents changed here go first, followed by those only in the file.
-/// Recents kept for the session only are not in the file: this one's stay.
+/// Recents kept for the session only are not in the file: this one's stay
+/// (and are saved when they come to be kept across runs).
 pub fn merge_state(disk: &State, mine: &State, base: &State) -> State {
     let (Ok(mut disk_v), Ok(mine_v), Ok(base_v)) = (serde_json::to_value(disk), serde_json::to_value(mine), serde_json::to_value(base)) else {
         return mine.clone();
     };
     merge_value(&mut disk_v, &mine_v, &base_v);
     let mut merged: State = serde_json::from_value(disk_v).unwrap_or_else(|_| mine.clone());
-    if mine.recents != base.recents && !mine.recents.is_empty() {
+    let now_in_file = base.store_recents != StoreRecents::Persistent && mine.store_recents == StoreRecents::Persistent;
+    if (mine.recents != base.recents || now_in_file) && !mine.recents.is_empty() {
         let mut list = mine.recents.clone();
         for r in &disk.recents {
             if !list.contains(r) {
@@ -724,6 +726,11 @@ mod tests {
         let merged = merge_state(&disk, &mine, &base);
         assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")], "the recents of this session stay");
         assert_eq!(merged.pinned_commands, vec!["x".to_string()]);
+        // Turned to keep them across runs, without going anywhere: saved.
+        let base = merged.clone();
+        let mine = State { store_recents: StoreRecents::Persistent, ..merged.clone() };
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")], "the recents of this session are saved");
     }
 
     #[test]
