@@ -446,7 +446,7 @@ fn the_outlined_item_alone_is_not_a_target() {
     h.app.exec(Cmd::Delete);
     h.app.exec(Cmd::Copy);
     assert!(h.app.tab().renaming.is_none(), "no rename");
-    assert!(h.app.confirm.is_none(), "no delete");
+    assert!(h.app.overlay.confirm.is_none(), "no delete");
     assert!(h.app.clipboard.is_none(), "nothing copied");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -700,16 +700,16 @@ fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
 fn the_google_drive_submenu_opens_and_takes_clicks() {
     use crate::app::Popup;
     let mut h = Harness::new();
-    h.app.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 0, sub: None });
+    h.app.overlay.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 0, sub: None });
     for _ in 0..3 {
         h.step(Vec::new());
     }
     // Choosing Google Drive opens its menu beside the main one.
-    h.app.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 7, sub: Some(0) });
+    h.app.overlay.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 7, sub: Some(0) });
     for _ in 0..3 {
         h.step(Vec::new());
     }
-    assert!(matches!(h.app.popup, Some(Popup::Hamburger { sub: Some(_), .. })), "the submenu is open");
+    assert!(matches!(h.app.overlay.popup, Some(Popup::Hamburger { sub: Some(_), .. })), "the submenu is open");
     // A press while it is open (this froze FileR once: a lock taken twice).
     h.move_to(Pos2::new(900.0, 600.0));
     h.button(true);
@@ -717,7 +717,7 @@ fn the_google_drive_submenu_opens_and_takes_clicks() {
     for _ in 0..3 {
         h.step(Vec::new());
     }
-    assert!(h.app.popup.is_none(), "a click outside closes the menus");
+    assert!(h.app.overlay.popup.is_none(), "a click outside closes the menus");
 }
 
 #[test]
@@ -862,7 +862,7 @@ fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
         h.step(vec![Event::PointerButton { pos: h.pointer, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
     }
     h.step(Vec::new());
-    assert!(matches!(h.app.popup, Some(crate::app::Popup::StripMenu { panel, .. }) if panel == id));
+    assert!(matches!(h.app.overlay.popup, Some(crate::app::Popup::StripMenu { panel, .. }) if panel == id));
 }
 
 #[test]
@@ -1465,8 +1465,8 @@ fn sidebar_headers_and_bookmark_folders_fold_as_the_sidebar_single_click_option_
     // The recent items' header still opens its list with a click.
     quick_click(&mut h, &SideKey::Header("recents"));
     settle(&mut h);
-    assert!(matches!(h.app.popup, Some(Popup::Recents { .. })), "a click opens the recent items");
-    h.app.popup = None;
+    assert!(matches!(h.app.overlay.popup, Some(Popup::Recents { .. })), "a click opens the recent items");
+    h.app.overlay.popup = None;
     settle(&mut h);
 
     // On: a click folds them.
@@ -1895,11 +1895,11 @@ fn the_panel_menu_only_shows_or_hides_the_inspector() {
     let id = h.app.panels[0].id;
     let below = |h: &Harness| h.app.active().inspector.as_ref().map(|i| i.below);
     let choose = |h: &mut Harness| {
-        h.app.popup = Some(crate::app::Popup::PanelMenu { panel: id, pos: Pos2::new(200.0, 60.0), sel: 6 });
+        h.app.overlay.popup = Some(crate::app::Popup::PanelMenu { panel: id, pos: Pos2::new(200.0, 60.0), sel: 6 });
         h.step(Vec::new());
         h.key(Key::Enter, Modifiers::NONE);
         h.step(Vec::new());
-        assert!(h.app.popup.is_none(), "the menu closes");
+        assert!(h.app.overlay.popup.is_none(), "the menu closes");
     };
     choose(&mut h);
     assert_eq!(below(&h), Some(false), "opened on the right the first time");
