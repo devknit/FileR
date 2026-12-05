@@ -288,14 +288,12 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
     let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
     widgets::edit_menu(&resp, &mut rn.text, true);
     // The focus is given in a frame without an arrow (see
-    // `widgets::arrow_pressed`), the listing taking no keys meanwhile (see
+    // `widgets::give_focus`), the listing taking no keys meanwhile (see
     // `handle_keys`).
     if rn.first {
-        if widgets::arrow_pressed(ui.ctx()) {
+        if !widgets::give_focus(&resp, &mut rn.first) {
             return;
         }
-        rn.first = false;
-        resp.request_focus();
         let is_dir = rn.path.is_dir();
         let n = if is_dir {
             rn.text.chars().count()
@@ -313,5 +311,7 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
         if !cancel {
             cx.acts.push(Act::Rename(cx.panel, path, text));
         }
+    } else {
+        widgets::give_focus(&resp, &mut rn.first);
     }
 }

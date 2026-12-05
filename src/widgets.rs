@@ -268,12 +268,34 @@ pub fn paint_more(ui: &Ui, center: egui::Pos2, color: Color32) {
 
 const EDIT_MENU_PASS: &str = "edit_menu_pass";
 
-/// Whether an arrow key was pressed in this frame. egui moves the focus
-/// with one in the frame the focus is given (to a widget beside the
-/// field): a field just shown takes it in a frame without one.
+/// Whether an arrow key was pressed in this frame.
 pub fn arrow_pressed(ctx: &egui::Context) -> bool {
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
     ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: ArrowUp | ArrowDown | ArrowLeft | ArrowRight, pressed: true, .. })))
+}
+
+/// Gives the focus to the field of `resp` while `give` is set (a field just
+/// shown), in a frame without an arrow. egui moves the focus with an arrow
+/// (to a widget beside the field) in the frame it is given and in the next,
+/// before the field keeps the arrows to itself: an arrow in the next frame
+/// has it given again. Returns whether it was given in this frame.
+pub fn give_focus(resp: &egui::Response, give: &mut bool) -> bool {
+    let ctx = &resp.ctx;
+    let given = resp.id.with("focus_given");
+    let pass = ctx.cumulative_pass_nr();
+    if !*give {
+        if arrow_pressed(ctx) && resp.has_focus() && ctx.data(|d| d.get_temp::<u64>(given)) == Some(pass.wrapping_sub(1)) {
+            *give = true;
+        }
+        return false;
+    }
+    if arrow_pressed(ctx) {
+        return false;
+    }
+    *give = false;
+    resp.request_focus();
+    ctx.data_mut(|d| d.insert_temp(given, pass));
+    true
 }
 
 /// Whether the menu of a text field was open in this frame (an item may have

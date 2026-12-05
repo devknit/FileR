@@ -1654,6 +1654,57 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
 }
 
 #[test]
+fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // egui moves the focus with an arrow in the frame after it is given
+    // too (to a widget beside the field).
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(Vec::new());
+    let field = h.ctx.memory(|m| m.focused());
+    assert!(field.is_some(), "the bookmark's field has the focus");
+    h.key(egui::Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the bookmark's field keeps the focus");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "the sidebar's cursor stays");
+    h.step(vec![Event::Text("z".into())]);
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "typed in the bookmark's field");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // The same for an item of the listing.
+    let dir = std::env::temp_dir().join(format!("filer_rename_arrow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    h.app.side_focus = false;
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    let field = Some(egui::Id::new(("rename", h.app.tab().id)));
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field has the focus");
+    h.key(egui::Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field keeps the focus");
+    assert_eq!(h.app.tab().cursor, Some(1), "the cursor stays");
+    h.step(vec![Event::Text("z".into())]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("z".to_string()), "typed in the item's field");
+    h.app.tab_mut().renaming = None;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();
