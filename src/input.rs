@@ -31,7 +31,7 @@ impl Keys {
 
 impl App {
     pub(crate) fn dialog_open(&self) -> bool {
-        self.overlay.popup.is_some() || self.overlay.confirm.is_some() || self.overlay.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+        self.front_dialog().is_some()
     }
 
     pub(crate) fn handle_keys(&mut self, ctx: &Context) {

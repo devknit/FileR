@@ -13,6 +13,8 @@ struct Harness {
     time: f64,
     mods: Modifiers,
     pointer: Pos2,
+    /// The commands the main window was sent, in every frame stepped.
+    commands: Vec<egui::ViewportCommand>,
 }
 
 impl Harness {
@@ -56,7 +58,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new() };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -73,7 +75,10 @@ impl Harness {
             ..Default::default()
         };
         let app = &mut self.app;
-        let _ = self.ctx.run(raw, |ctx| app.frame(ctx));
+        let out = self.ctx.run(raw, |ctx| app.frame(ctx));
+        if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.commands.extend(v.commands.iter().cloned());
+        }
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -739,6 +744,40 @@ fn only_the_checkbox_and_name_columns_choose_items() {
 }
 
 #[test]
+fn a_click_between_two_rows_chooses_the_nearer_one() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_row_gap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let gap = h.ctx.style().spacing.item_spacing.y;
+    assert!(gap > 1.0, "the rows are apart");
+    let pitch = row_h + gap;
+    let name_x = r.left() + 120.0;
+    let wait = |h: &mut Harness| {
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+    };
+    // Just below the second row: still the second.
+    h.click(Pos2::new(name_x, top + pitch + row_h + gap * 0.25));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "the upper row");
+    // Just above the third row: the third.
+    h.click(Pos2::new(name_x, top + 2.0 * pitch - gap * 0.25));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("c")], "the lower row");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_dbl_area_{}", std::process::id()));
@@ -1013,6 +1052,53 @@ fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
     }
     h.step(Vec::new());
     assert_eq!(goto(&h).1, 1);
+}
+
+#[test]
+fn tab_and_ctrl_enter_in_the_goto_palette_take_folders_only() {
+    let mut h = Harness::new();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("filer_goto_file_{}", std::process::id()));
+    let _remove = Remove(dir.clone());
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    let query = format!("{}\\", dir.display());
+    let mut st = crate::palette::PaletteState::default();
+    st.query = query.clone();
+    h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+    let start = std::time::Instant::now();
+    while h.app.goto_list.as_ref().is_none_or(|g| g.slot.lock().unwrap().is_none()) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
+    let choose = |h: &mut Harness, i: usize| {
+        if let Some(crate::app::Popup::GoTo { st, .. }) = &mut h.app.overlay.popup {
+            st.select(i);
+        }
+        h.step(Vec::new());
+    };
+    let query_now = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::GoTo { st, .. }) => st.query.clone(),
+        _ => panic!("the palette is open"),
+    };
+    // The file (folders first): neither browses into it nor opens a panel.
+    let panels = h.app.panels.len();
+    choose(&mut h, 1);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), query, "Tab on a file");
+    h.key(egui::Key::Enter, Modifiers::COMMAND);
+    assert_eq!(query_now(&h), query, "Ctrl+Enter on a file");
+    assert_eq!(h.app.panels.len(), panels, "no panel for a file");
+    // The folder: Tab browses into it.
+    choose(&mut h, 0);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), format!("{}\\", dir.join("a").display()));
 }
 
 #[test]
@@ -1812,6 +1898,96 @@ fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
 }
 
 #[test]
+fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_rename_scrolled_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 80);
+    h.app.side_focus = false;
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let field = egui::Id::new(("rename", h.app.tab().id));
+    let shown = |h: &Harness| h.ctx.read_response(field).is_some_and(|f| f.interact_rect.is_positive());
+    let away = |h: &mut Harness| {
+        h.move_to(Pos2::new(r.left() + 120.0, top + 60.0));
+        for _ in 0..20 {
+            h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field has the focus");
+    assert!(shown(&h), "the field is shown");
+    // Scrolled out of view: the rename and the focus stay.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("f01.txt")), "still renaming");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    // A letter typed goes into it, and the item is scrolled back.
+    h.step(vec![Event::Text("z".into())]);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("z.txt".to_string()), "typed in the field");
+    assert!(shown(&h), "the item is scrolled back");
+    // Scrolled away again, a click elsewhere ends it with the name typed.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view again");
+    h.click(Pos2::new(r.left() + 120.0, top + 100.0));
+    assert!(h.app.tab().renaming.is_none(), "a click elsewhere ends it");
+    assert!(dir.join("z.txt").exists() && !dir.join("f01.txt").exists(), "renamed");
+    // Out of view, the IME stays on (egui turns it off for a field not
+    // seen) and what it gives goes into the field.
+    {
+        let t = h.app.tab_mut();
+        let first = t.rows[0].e.path.clone();
+        t.cursor = Some(0);
+        t.selected = std::collections::HashSet::from([first]);
+        t.scroll_to_cursor = true;
+        t.start_rename();
+    }
+    for _ in 0..4 {
+        h.step(Vec::new());
+    }
+    assert!(shown(&h), "the field is shown");
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    h.time += 1.0 / 60.0;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+    let app = &mut h.app;
+    let out = h.ctx.run(raw, |ctx| app.frame(ctx));
+    let ime = out.platform_output.ime.expect("the IME stays on");
+    assert!(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0)).contains_rect(ime.rect), "its window on the screen: {:?}", ime.rect);
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled)]);
+    h.step(vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("あ.txt".to_string()), "the IME's letters go into it");
+    // The item gone from the listing (read again), the rename ends.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    let gone = h.app.tab().renaming.as_ref().unwrap().path.clone();
+    std::fs::remove_file(&gone).unwrap();
+    h.app.tab_mut().reload();
+    h.wait_listed(id, 79);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.tab().renaming.is_none(), "the item gone, the rename ends");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
     use crate::app::BmOp;
     use crate::bookmarks::Bm;
@@ -2511,4 +2687,251 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
         assert!(h.app.gdrive_prompt.is_none(), "the Google Drive question answered");
         assert!(!h.app.dialog_open(), "the keys reach the listing again");
     }
+}
+
+#[test]
+fn only_the_dialog_in_front_takes_the_keys() {
+    use crate::app::GdrivePrompt;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::{Id, Key, LayerId, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let target = std::env::temp_dir().join("filer_dialog_front").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+    // Asked while the job waits (uninstalling: its focus starts on Cancel).
+    h.app.gdrive_prompt = Some((GdrivePrompt::Uninstall, egui::ViewportId::ROOT));
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
+    assert!(shown(&h, "clash"));
+    assert!(!shown(&h, "gdrive_prompt"), "one dialog at a time");
+    // The keys go to the one shown, its focus kept from frame to frame.
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
+    assert!(h.app.gdrive_prompt.is_some(), "the one waiting is not answered");
+    // Answered, the one waiting shows and takes them.
+    assert!(shown(&h, "gdrive_prompt"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.gdrive_prompt.is_none());
+    h.app.jobs.clear();
+}
+
+#[test]
+fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
+    use crate::app::Popup;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::{Id, Key, LayerId, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let ask = |h: &mut Harness| {
+        let target = std::env::temp_dir().join("filer_dialog_palette").join("a.txt");
+        let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+        progress
+    };
+    let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
+    h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(matches!(h.app.overlay.popup, Some(Popup::Commands { .. })), "the palette opens");
+    // A name already there, from the job in the background: the palette
+    // closes, and the question takes the keys.
+    let progress = ask(&mut h);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "the palette closes");
+    assert!(shown(&h, "clash"));
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    // While it asks, neither the keys nor a click (a command run) open one.
+    let progress = ask(&mut h);
+    h.step(Vec::new());
+    h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(h.app.overlay.popup.is_none(), "no palette over the question");
+    h.app.exec(Cmd::Commands);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "nor from a click");
+    assert!(shown(&h, "clash"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.jobs[0].cancel.load(std::sync::atomic::Ordering::Relaxed), "the question took Escape");
+    assert!(progress.lock().unwrap().answer.is_none());
+    h.app.jobs.clear();
+}
+
+#[test]
+fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    let ask = |h: &mut Harness| {
+        let target = std::env::temp_dir().join("filer_dialog_bm_edit").join("a.txt");
+        let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    };
+    let typed = |h: &mut Harness| {
+        h.app.bookmark_op(BmOp::Edit(vec![0]));
+        h.step(Vec::new());
+        let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
+        edit.name = "typed".into();
+        edit.args = "--typed".into();
+    };
+    typed(&mut h);
+    // A name already there: the editor closes, the question takes the keys.
+    ask(&mut h);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none());
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.jobs[0].clash().is_none(), "the question answered");
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    let Some(Popup::BookmarkEdit { at, edit }) = &h.app.overlay.popup else { panic!("the editor comes back") };
+    assert_eq!((at.as_slice(), edit.name.as_str(), edit.args.as_str()), (&[0][..], "typed", "--typed"));
+    assert!(h.app.held_bm_edit.is_none());
+    // The bookmark gone meanwhile: not opened again.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.popup.is_none());
+    typed(&mut h);
+    ask(&mut h);
+    h.step(Vec::new());
+    assert!(h.app.held_bm_edit.is_some());
+    h.app.bm_tree_mut().remove(0);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "nothing to edit");
+    assert!(h.app.held_bm_edit.is_none());
+}
+
+#[test]
+fn no_menu_opens_behind_a_dialog_asking() {
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use crate::ui_chrome::SideKey;
+    use egui::{Key, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let menus = |h: &Harness| h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == Order::Foreground && l.id != egui::Id::new("clash")).count());
+    let right_click = |h: &mut Harness| {
+        let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).expect("the bookmark's row");
+        h.move_to(r.center());
+        for pressed in [true, false] {
+            h.step(vec![Event::PointerButton { pos: r.center(), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    // Its menu opens; a click away closes it.
+    right_click(&mut h);
+    assert!(menus(&h) > 0, "the bookmark's menu opens");
+    h.click(Pos2::new(700.0, 600.0));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(menus(&h), 0);
+    // A name already there: the bookmark's menu does not open behind it.
+    let target = std::env::temp_dir().join("filer_dialog_menu").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    right_click(&mut h);
+    assert_eq!(menus(&h), 0, "no menu behind the question");
+    // Nor a click on the row behind it chooses it.
+    h.app.side_cursor = None;
+    let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).unwrap();
+    h.click(r.center());
+    assert_eq!(h.app.side_cursor, None, "the click does not reach the sidebar");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(progress.lock().unwrap().answer.is_some(), "the question still takes the keys");
+    h.app.jobs.clear();
+}
+
+#[test]
+fn the_title_bar_takes_clicks_while_a_dialog_asks() {
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::ViewportCommand;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let target = std::env::temp_dir().join("filer_dialog_title").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    // The window buttons: the three on the right of the title bar.
+    let mut title = h.app.title_rects.clone();
+    title.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    let buttons = &title[title.len() - 3..];
+    assert!(buttons.iter().all(|r| r.top() == 0.0 && (r.right() - 1100.0).abs() < 50.0 * 3.0), "{buttons:?}");
+    let (minimize, close) = (buttons[0], buttons[2]);
+    h.commands.clear();
+    h.click(minimize.center());
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::Minimized(true))), "minimized: {:?}", h.commands);
+    h.commands.clear();
+    h.click(close.center());
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::Close)), "closing: {:?}", h.commands);
+    // The empty space drags the window.
+    let drag = title.iter().find(|r| r.width() > 100.0).copied().expect("the space dragging the window");
+    h.commands.clear();
+    h.drag(drag.center(), drag.center() + Vec2::new(40.0, 20.0));
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "dragged: {:?}", h.commands);
+    assert!(h.app.jobs[0].clash().is_some(), "the question still asks");
+    h.app.jobs.clear();
+}
+
+#[test]
+fn a_bookmark_edit_opened_again_takes_the_letters_where_it_left_off() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    let name = |h: &Harness| match &h.app.overlay.popup {
+        Some(Popup::BookmarkEdit { edit, .. }) => Some(edit.name.clone()),
+        _ => None,
+    };
+    h.app.bookmark_op(BmOp::Edit(vec![0]));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // The whole name chosen: the letters take its place.
+    h.step(vec![Event::Text("ab".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("ab"));
+    let target = std::env::temp_dir().join("filer_dialog_bm_focus").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.step(Vec::new());
+    assert_eq!(name(&h), None, "closed for the question");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.jobs.clear();
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // Opened again, the name takes the letters typed, after those before.
+    h.step(vec![Event::Text("c".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("abc"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(name(&h), None);
 }

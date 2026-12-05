@@ -282,13 +282,36 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
     }
 }
 
-pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId) {
+/// The field renaming an item, in `r` (the item's name). With `r` `None`
+/// (the item scrolled out of view) it is kept, unseen: it keeps the focus
+/// and the letters typed, a click elsewhere ends it, and a letter typed
+/// scrolls the item back into view (as in Explorer). With the item gone
+/// from the listing, the rename ends.
+pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<Rect>, font: &FontId) {
+    if r.is_none() && tab.settled() && tab.renaming.as_ref().is_some_and(|rn| tab.index_of(&rn.path).is_none()) {
+        tab.renaming = None;
+    }
     let Some(rn) = tab.renaming.as_mut() else { return };
     let id = egui::Id::new(("rename", tab.id));
-    ui.painter().rect(r, CornerRadius::same(3), cx.pal.bg, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
+    let hidden = r.is_none();
+    let r = r.unwrap_or_else(|| Rect::from_min_size(ui.max_rect().min, Vec2::new(200.0, font.size + 8.0)));
+    if !hidden {
+        ui.painter().rect(r, CornerRadius::same(3), cx.pal.bg, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 1.0))));
+    if hidden {
+        // Drawn nowhere, and never under the pointer: any press ends it.
+        child.set_clip_rect(Rect::NOTHING);
+    }
     let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
     widgets::edit_menu(&resp, &mut rn.text, true);
+    if hidden && resp.has_focus() {
+        // egui keeps the IME on only for a field seen: kept on, its window
+        // at the top left of the listing.
+        let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+        let cursor = Rect::from_min_size(r.left_top(), Vec2::new(1.0, r.height()));
+        ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * r, cursor_rect: to_global * cursor }));
+    }
     // The focus is given in a frame without an arrow (see
     // `widgets::give_focus`), the listing taking no keys meanwhile (see
     // `handle_keys`).
@@ -307,6 +330,7 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
             state.store(ui.ctx(), id);
         }
     }
+    let typed = (hidden && resp.changed()).then(|| rn.path.clone());
     if pending {
         if unfocused {
             widgets::take_typed(&resp, &mut rn.text);
@@ -318,5 +342,9 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
         if !cancel {
             cx.acts.push(Act::Rename(cx.panel, path, text));
         }
+    }
+    if let Some(i) = typed.and_then(|p| tab.index_of(&p)) {
+        tab.cursor = Some(i);
+        tab.scroll_to_cursor = true;
     }
 }

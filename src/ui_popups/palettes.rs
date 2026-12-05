@@ -7,11 +7,7 @@ impl App {
 
     pub(super) fn commands_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut open_cat: Option<Cat>) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let pinned: Vec<String> = if self.state.pinned_commands.is_empty() {
-            commands::DEFAULT_QUICK.iter().map(|s| s.to_string()).collect()
-        } else {
-            self.state.pinned_commands.clone()
-        };
+        let pinned: Vec<String> = self.state.quick_commands();
         let mut rows: Rows<Result<Cat, Cmd>> = Rows::default();
         let cmd_row = |info: &commands::Info, hl: Vec<(usize, usize)>, cat_label: bool| -> PRow {
             let title = tr(&format!("cmd.{}", info.id));
@@ -95,6 +91,7 @@ impl App {
                         list.push(id);
                     }
                     self.state.pinned_commands = list;
+                    self.state.pinned_chosen = true;
                     self.save_state();
                 }
             }
@@ -241,11 +238,14 @@ impl App {
                 }
                 Some(GoTarget::Nothing) | None => {}
             },
-            PEvent::Tab(i) => {
-                if let Some(GoTarget::Path(p)) = rows.get(i) {
+            // Tab browses into a folder and Ctrl+Enter opens it in a panel:
+            // a file has neither.
+            PEvent::Tab(i) => match rows.get(i) {
+                Some(GoTarget::Path(p)) if fsutil::is_folder(p) => {
                     nav.go(&mut st.query, format!("{}\\", p.display().to_string().trim_end_matches('\\')));
                 }
-            }
+                _ => {}
+            },
             PEvent::NavUp => {
                 if let Some((parent, from)) = up_to {
                     nav.go(&mut st.query, format!("{}\\", parent.display().to_string().trim_end_matches('\\')));
@@ -262,13 +262,14 @@ impl App {
                     nav.back.push(std::mem::replace(&mut st.query, q));
                 }
             }
-            PEvent::CtrlEnter(i) => {
-                if let Some(GoTarget::Path(p)) = rows.get(i) {
+            PEvent::CtrlEnter(i) => match rows.get(i) {
+                Some(GoTarget::Path(p)) if fsutil::is_folder(p) => {
                     let p = p.clone();
                     self.split(p, false);
                     return None;
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         Some(Popup::GoTo { st, collapsed, nav })
