@@ -285,8 +285,12 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
 /// The field renaming an item, in `r` (the item's name). With `r` `None`
 /// (the item scrolled out of view) it is kept, unseen: it keeps the focus
 /// and the letters typed, a click elsewhere ends it, and a letter typed
-/// scrolls the item back into view (as in Explorer).
+/// scrolls the item back into view (as in Explorer). With the item gone
+/// from the listing, the rename ends.
 pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<Rect>, font: &FontId) {
+    if r.is_none() && !tab.is_loading() && tab.renaming.as_ref().is_some_and(|rn| tab.index_of(&rn.path).is_none()) {
+        tab.renaming = None;
+    }
     let Some(rn) = tab.renaming.as_mut() else { return };
     let id = egui::Id::new(("rename", tab.id));
     let hidden = r.is_none();
@@ -301,6 +305,13 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<R
     }
     let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
     widgets::edit_menu(&resp, &mut rn.text, true);
+    if hidden && resp.has_focus() {
+        // egui keeps the IME on only for a field seen: kept on, its window
+        // at the top left of the listing.
+        let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+        let cursor = Rect::from_min_size(r.left_top(), Vec2::new(1.0, r.height()));
+        ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * r, cursor_rect: to_global * cursor }));
+    }
     // The focus is given in a frame without an arrow (see
     // `widgets::give_focus`), the listing taking no keys meanwhile (see
     // `handle_keys`).

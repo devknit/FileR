@@ -1861,6 +1861,43 @@ fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
     h.click(Pos2::new(r.left() + 120.0, top + 100.0));
     assert!(h.app.tab().renaming.is_none(), "a click elsewhere ends it");
     assert!(dir.join("z.txt").exists() && !dir.join("f01.txt").exists(), "renamed");
+    // Out of view, the IME stays on (egui turns it off for a field not
+    // seen) and what it gives goes into the field.
+    {
+        let t = h.app.tab_mut();
+        let first = t.rows[0].e.path.clone();
+        t.cursor = Some(0);
+        t.selected = std::collections::HashSet::from([first]);
+        t.scroll_to_cursor = true;
+        t.start_rename();
+    }
+    for _ in 0..4 {
+        h.step(Vec::new());
+    }
+    assert!(shown(&h), "the field is shown");
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    h.time += 1.0 / 60.0;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+    let app = &mut h.app;
+    let out = h.ctx.run(raw, |ctx| app.frame(ctx));
+    let ime = out.platform_output.ime.expect("the IME stays on");
+    assert!(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0)).contains_rect(ime.rect), "its window on the screen: {:?}", ime.rect);
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled)]);
+    h.step(vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("あ.txt".to_string()), "the IME's letters go into it");
+    // The item gone from the listing (read again), the rename ends.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    let gone = h.app.tab().renaming.as_ref().unwrap().path.clone();
+    std::fs::remove_file(&gone).unwrap();
+    h.app.tab_mut().reload();
+    h.wait_listed(id, 79);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.tab().renaming.is_none(), "the item gone, the rename ends");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
