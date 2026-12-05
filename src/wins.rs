@@ -524,8 +524,11 @@ impl App {
                 }
             }
             if let Some(v) = td.floating {
-                // In that window's points: egui puts it in pixels by its own.
-                let at = at * (ctx.pixels_per_point() / ctx.input_for(v, |i| i.pixels_per_point));
+                // In that window's points: egui puts it in pixels by its own
+                // (not known before it is first drawn: as it is).
+                let ppp = ctx.pixels_per_point();
+                let theirs = ctx.input_for(v, |i| i.viewport().native_pixels_per_point.map(|_| i.pixels_per_point)).unwrap_or(ppp);
+                let at = at * (ppp / theirs);
                 ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
                 // Over another window the tab is shown there as a tab, as
                 // in a browser; the window following the pointer turns
