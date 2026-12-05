@@ -5,7 +5,7 @@
 use crate::shell::{self, MenuItem, ShellMenu};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -133,13 +133,49 @@ fn build(target: &Target, hwnd: isize) -> windows::core::Result<ShellMenu> {
 /// in the PS5 SDK's ProsperoTargetManagerx64.dll. So the new thread waits
 /// at `BuildGate` until the build before it ends, or has run for
 /// `STUCK_AFTER` and is taken to be blocked for good.
+///
+/// The threads never end, as those of `shell::spawn_sta`: COM would unload
+/// the shell extensions a thread loaded while their threads still run
+/// (#279, #294). A replaced thread that is no longer busy is used again at
+/// the next replacement.
 struct Worker {
     tx: Sender<Job>,
+    /// Jobs sent and not yet done: a thread blocked in a build keeps some.
+    jobs: Arc<AtomicUsize>,
+    /// Gone once the thread ends.
+    #[cfg(test)]
+    alive: std::sync::Weak<()>,
+}
+
+/// Counts a job done when dropped.
+struct Done<'a>(&'a AtomicUsize);
+
+impl Drop for Done<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 impl Worker {
+    fn send(&self, job: Job) {
+        self.jobs.fetch_add(1, Ordering::SeqCst);
+        if self.tx.send(job).is_err() {
+            self.jobs.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.jobs.load(Ordering::SeqCst) == 0
+    }
+
     fn spawn(replies: Sender<Reply>, ctx: egui::Context, keep: Arc<AtomicBool>, gate: Arc<BuildGate>) -> Self {
         let (tx, rx) = channel::<Job>();
+        let jobs = Arc::new(AtomicUsize::new(0));
+        let counter = jobs.clone();
+        #[cfg(test)]
+        let alive = Arc::new(());
+        #[cfg(test)]
+        let watch = Arc::downgrade(&alive);
         let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || {
             shell::com_init();
             let mut menus: HashMap<u64, ShellMenu> = HashMap::new();
@@ -153,8 +189,23 @@ impl Worker {
                     drop(m);
                 }
             };
+            let settle = |finishing: &mut Vec<(std::time::Instant, ShellMenu)>| {
+                if finishing.iter().any(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
+                    // Clipboard data put by a command belongs to this thread.
+                    shell::flush_own_clipboard();
+                    let (done, rest): (Vec<_>, Vec<_>) = std::mem::take(finishing).into_iter().partition(|(at, _)| at.elapsed() > Duration::from_secs(1));
+                    *finishing = rest;
+                    for (_, m) in done {
+                        release(m);
+                    }
+                }
+            };
+            #[cfg(test)]
+            let _alive = alive;
             loop {
-                match rx.recv_timeout(Duration::from_millis(30)) {
+                let job = rx.recv_timeout(Duration::from_millis(30));
+                let _done = job.is_ok().then(|| Done(&counter));
+                match job {
                     Ok(Job::Build { id, hwnd, target, wanted }) => {
                         let menu = {
                             let Some(_pass) = gate.enter(STUCK_AFTER, &wanted) else {
@@ -230,18 +281,26 @@ impl Worker {
                     Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
                 shell::pump_messages();
-                if finishing.iter().any(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
-                    // Clipboard data put by a command belongs to this thread.
-                    shell::flush_own_clipboard();
-                    let (done, rest): (Vec<_>, Vec<_>) = finishing.into_iter().partition(|(at, _)| at.elapsed() > Duration::from_secs(1));
-                    finishing = rest;
-                    for (_, m) in done {
-                        release(m);
-                    }
-                }
+                settle(&mut finishing);
+            }
+            // The service is gone: no more work, but the thread does not end
+            // (see above). Commands still finishing are released as before.
+            drop((replies, ctx));
+            for (_, m) in menus.drain() {
+                release(m);
+            }
+            loop {
+                std::thread::sleep(Duration::from_millis(30));
+                shell::pump_messages();
+                settle(&mut finishing);
             }
         });
-        Self { tx }
+        Self {
+            tx,
+            jobs,
+            #[cfg(test)]
+            alive: watch,
+        }
     }
 }
 
@@ -262,6 +321,8 @@ const MAX_ATTEMPTS: usize = 3;
 
 pub struct MenuService {
     worker: std::rc::Rc<Worker>,
+    /// Threads replaced while a build blocked them; used again once idle.
+    replaced: Vec<std::rc::Rc<Worker>>,
     /// Attempt id -> (menu token, the worker that holds it).
     attempts: HashMap<u64, (u64, std::rc::Rc<Worker>)>,
     /// Menu token -> the attempt that answered.
@@ -286,6 +347,7 @@ impl MenuService {
         let gate = Arc::new(BuildGate::default());
         Self {
             worker: std::rc::Rc::new(Worker::spawn(replies_tx.clone(), ctx.clone(), keep.clone(), gate.clone())),
+            replaced: Vec::new(),
             attempts: HashMap::new(),
             shown: HashMap::new(),
             invoking: HashMap::new(),
@@ -318,7 +380,7 @@ impl MenuService {
         let Some(p) = self.pending.get_mut(&token) else { return };
         p.attempts += 1;
         p.last = std::time::Instant::now();
-        let _ = self.worker.tx.send(Job::Build { id, hwnd: p.hwnd, target: p.target.clone(), wanted: p.wanted.clone() });
+        self.worker.send(Job::Build { id, hwnd: p.hwnd, target: p.target.clone(), wanted: p.wanted.clone() });
         self.attempts.insert(id, (token, self.worker.clone()));
     }
 
@@ -327,13 +389,13 @@ impl MenuService {
     pub fn probe(&mut self, hwnd: isize, target: Target, clsids: Vec<String>) {
         self.probe_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
         self.probe_cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let _ = self.worker.tx.send(Job::Probe { hwnd, target, clsids, cancel: self.probe_cancel.clone() });
+        self.worker.send(Job::Probe { hwnd, target, clsids, cancel: self.probe_cancel.clone() });
     }
 
     pub fn invoke(&mut self, token: u64, hwnd: isize, cmd: u32) {
         if let Some(id) = self.shown.remove(&token) {
             if let Some((_, w)) = self.attempts.remove(&id) {
-                let _ = w.tx.send(Job::Invoke { id, hwnd, cmd });
+                w.send(Job::Invoke { id, hwnd, cmd });
                 self.invoking.insert(id, token);
             }
         }
@@ -342,7 +404,7 @@ impl MenuService {
     pub fn close(&mut self, token: u64) {
         if let Some(id) = self.shown.remove(&token) {
             if let Some((_, w)) = self.attempts.remove(&id) {
-                let _ = w.tx.send(Job::Close { id });
+                w.send(Job::Close { id });
             }
         }
         // Attempts still running are closed when they answer.
@@ -393,7 +455,7 @@ impl MenuService {
                 Reply::Ready { .. } => {
                     // A late answer for a menu shown or dismissed already.
                     self.attempts.remove(&id);
-                    let _ = worker.tx.send(Job::Close { id });
+                    worker.send(Job::Close { id });
                 }
                 Reply::Invoked { .. } | Reply::Probed { .. } | Reply::ProbeDone => {}
                 Reply::Failed { error, .. } => {
@@ -416,7 +478,11 @@ impl MenuService {
             .collect();
         if !slow.is_empty() {
             self.keep.store(true, std::sync::atomic::Ordering::SeqCst);
-            self.worker = std::rc::Rc::new(Worker::spawn(self.replies_tx.clone(), self.ctx.clone(), self.keep.clone(), self.gate.clone()));
+            let next = match self.replaced.iter().position(|w| w.idle()) {
+                Some(i) => self.replaced.swap_remove(i),
+                None => std::rc::Rc::new(Worker::spawn(self.replies_tx.clone(), self.ctx.clone(), self.keep.clone(), self.gate.clone())),
+            };
+            self.replaced.push(std::mem::replace(&mut self.worker, next));
             for t in slow {
                 self.attempt(t);
             }
@@ -502,6 +568,67 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(s.invoking.is_empty(), "forgotten once the command ended");
+    }
+
+    #[test]
+    fn replaced_threads_are_used_again_and_do_not_end() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let mut s = MenuService::new(&ctx);
+        let dir = std::env::temp_dir().join(format!("filer_svc_replaced_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let start = Instant::now();
+        let mut threads: Vec<std::sync::Weak<()>> = Vec::new();
+        let gate = s.gate.clone();
+        for _ in 0..3 {
+            let current = std::rc::Rc::downgrade(&s.worker);
+            // A build that does not answer within a second: the gate is
+            // held here, so the thread waits at it.
+            let held = AtomicBool::new(true);
+            let pass = gate.enter(Duration::from_secs(60), &held).unwrap();
+            let token = s.request(0, Target::Items(vec![file.clone()]));
+            while current.upgrade().is_some_and(|w| std::rc::Rc::ptr_eq(&w, &s.worker)) {
+                assert!(start.elapsed() < Duration::from_secs(60), "not replaced within 60 s");
+                s.poll();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            drop(pass);
+            let mut shown = false;
+            while !shown {
+                assert!(start.elapsed() < Duration::from_secs(60), "no menu within 60 s");
+                for r in s.poll() {
+                    match r {
+                        Reply::Ready { token: t, .. } if t == token => shown = true,
+                        Reply::Failed { error, .. } => panic!("{error}"),
+                        _ => {}
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            s.close(token);
+            // Every attempt answered and every job done.
+            while !s.attempts.is_empty() || !s.worker.idle() || s.replaced.iter().any(|w| !w.idle()) {
+                assert!(start.elapsed() < Duration::from_secs(60), "jobs not done within 60 s");
+                s.poll();
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for w in s.replaced.iter().chain([&s.worker]) {
+                if !threads.iter().any(|t| t.ptr_eq(&w.alive)) {
+                    threads.push(w.alive.clone());
+                }
+            }
+        }
+        // Idle threads are used again: no more threads than one menu can
+        // keep busy (without that, at least one more each time).
+        assert!(threads.len() <= MAX_ATTEMPTS, "replaced threads were not used again: {}", threads.len());
+        // Threads get no more work once the service is gone, but do not end.
+        drop(s);
+        // They wait for work 30 ms at a time, so they would have ended by now.
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(threads.iter().all(|t| t.upgrade().is_some()), "a thread ended");
     }
 
     #[test]
