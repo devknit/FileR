@@ -340,6 +340,7 @@ pub(super) fn cell_text(stats: &mut FolderStats, e: &Entry, col: usize, folder_s
                     Some(st) => match col {
                         columns::FOLDERS => count(st.dirs),
                         columns::FILES => count(st.files),
+                        _ if st.sizing => String::new(),
                         _ => st.size.filter(|&b| b > 0).map(fsutil::format_size).unwrap_or_else(|| "--".into()),
                     },
                     None => String::new(),
