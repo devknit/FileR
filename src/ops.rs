@@ -517,7 +517,7 @@ impl Worker {
             // another drive is a move copied and the source removed: a file
             // in use would leave the source half removed.
             if mv && !(replace && is_dir) {
-                match fs::rename(src, &target) {
+                match replace_file(src, &target) {
                     Ok(()) => {
                         self.add_item();
                         continue;
@@ -655,7 +655,7 @@ impl Worker {
             if !self.copy_file(src, &tmp, &md) {
                 return false;
             }
-            if let Err(e) = fs::rename(&tmp, dst) {
+            if let Err(e) = replace_file(&tmp, dst) {
                 let _ = fs::remove_file(&tmp);
                 self.error(dst, e);
                 return false;
@@ -864,6 +864,30 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
         Entry::FolderLink => fs::remove_dir(path),
         Entry::File => fs::remove_file(path),
     }
+}
+
+/// Renames `from` to `to`, replacing a file there, a read-only one too (as
+/// Explorer does): `to` then has the attributes `from` had. Failing, `to`
+/// is left as it was, read-only still.
+fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
+    let e = match fs::rename(from, to) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    let readonly = |m: &fs::Metadata| m.is_file() && m.permissions().readonly();
+    let md = match fs::symlink_metadata(to) {
+        Ok(m) if e.kind() == std::io::ErrorKind::PermissionDenied && readonly(&m) => m,
+        _ => return Err(e),
+    };
+    let mut p = md.permissions();
+    #[allow(clippy::permissions_set_readonly_false)]
+    p.set_readonly(false);
+    if fs::set_permissions(to, p).is_err() {
+        return Err(e);
+    }
+    fs::rename(from, to).inspect_err(|_| {
+        let _ = fs::set_permissions(to, md.permissions());
+    })
 }
 
 /// Removes the folder `dir` but for `keep` (and the folders holding them).
@@ -1278,6 +1302,59 @@ mod tests {
         let errors = job.progress.lock().unwrap().errors.clone();
         assert!(errors.is_empty(), "{errors:?}");
         assert!(!f.exists() && !base.join("src").join("r.txt").exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn read_only_files_are_overwritten() {
+        let base = base("overwrite_readonly");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let (a, b) = (src.join("a.txt"), dst.join("a.txt"));
+        let ctx = egui::Context::default();
+        let overwrite = |kind: OpKind| {
+            let job = start(kind, vec![a.clone()], Some(dst.clone()), ctx.clone());
+            answer(&job, Choice::Overwrite, false);
+            wait(&job);
+            let errors = job.progress.lock().unwrap().errors.clone();
+            errors
+        };
+
+        // Copied over a read-only file: it takes the source's attributes.
+        fs::write(&a, "new").unwrap();
+        fs::write(&b, "old").unwrap();
+        set_attributes(&b, 0x1);
+        assert!(overwrite(OpKind::Copy).is_empty());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "new");
+        assert_eq!(attributes(&b), 0x0);
+        fs::write(&a, "read-only").unwrap();
+        set_attributes(&a, 0x1);
+        set_attributes(&b, 0x1);
+        assert!(overwrite(OpKind::Copy).is_empty());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "read-only");
+        assert_eq!(attributes(&b), 0x1, "a read-only source makes a read-only copy");
+        assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "nothing is left aside");
+
+        // Moved over a read-only file on the same drive.
+        set_attributes(&a, 0x80);
+        fs::write(&a, "moved").unwrap();
+        assert!(overwrite(OpKind::Move).is_empty());
+        assert!(!a.exists());
+        assert_eq!(fs::read_to_string(&b).unwrap(), "moved");
+        assert_eq!(attributes(&b), 0x0);
+
+        // Failing (the file in use), the read-only file stays as it was.
+        fs::write(&a, "new").unwrap();
+        set_attributes(&b, 0x1);
+        let open = OpenOptions::new().read(true).share_mode(0x1).open(&b).unwrap();
+        for kind in [OpKind::Copy, OpKind::Move] {
+            assert_eq!(overwrite(kind).len(), 1);
+            assert_eq!(fs::read_to_string(&b).unwrap(), "moved");
+            assert_eq!(attributes(&b), 0x1, "{kind:?}");
+            assert_eq!(fs::read_to_string(&a).unwrap(), "new", "{kind:?}");
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "nothing is left aside");
+        }
+        drop(open);
+        set_attributes(&b, 0x80);
         fs::remove_dir_all(&base).unwrap();
     }
 }
