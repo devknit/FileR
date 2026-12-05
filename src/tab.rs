@@ -446,10 +446,22 @@ impl Tab {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some() || self.building || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
+        self.loading.is_some() || self.building || self.renewing() || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
+    }
+
+    /// The walk is being made again behind the items found before.
+    fn renewing(&self) -> bool {
+        self.next_walk.is_some() || self.walk_again
     }
 
     pub fn reload(&mut self) {
+        self.read_again(false);
+    }
+
+    /// With `keep_walk` (the folder changed, seen by the watch), the items
+    /// found below stay in sight until walked again; otherwise (F5, after
+    /// an operation) the walk starts over, so nothing gone stays listed.
+    fn read_again(&mut self, keep_walk: bool) {
         self.load_gen += 1;
         let gen = self.load_gen;
         let path = self.path.clone();
@@ -497,7 +509,7 @@ impl Tab {
             ctx.request_repaint();
         });
         if self.subfolders {
-            if self.walk.is_some() {
+            if keep_walk && self.walk.is_some() {
                 self.renew_walk();
             } else {
                 self.start_walk();
@@ -878,7 +890,7 @@ impl Tab {
                 Ok((path, m)) => {
                     self.mtime_rx = None;
                     if path == self.path && self.loading.is_none() && self.renaming.is_none() && m != self.dir_mtime {
-                        self.reload();
+                        self.read_again(true);
                     }
                 }
                 Err(TryRecvError::Empty) => {}
@@ -951,8 +963,8 @@ impl Tab {
         let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         let children_paths: HashSet<&PathBuf> =
             self.children.values().flatten().map(|e| &e.path).collect();
-        // Items below are known from the walk (`take_next_walk`).
-        let below = self.walk.is_some();
+        // Items below are known from the walk made again (`take_next_walk`).
+        let below = self.renewing();
         self.selected
             .retain(|p| existing.contains(p) || children_paths.contains(p) || (below && p.parent() != Some(self.path.as_path())));
         // Taken care of by the first rows built with the items loaded.
@@ -1468,7 +1480,7 @@ mod tests {
         t.toggle_subfolders();
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
-            while !(until(t) && !t.is_loading() && t.next_walk.is_none()) && start.elapsed() < Duration::from_secs(5) {
+            while !(until(t) && !t.is_loading()) && start.elapsed() < Duration::from_secs(5) {
                 t.poll(&opts, false);
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1476,11 +1488,12 @@ mod tests {
         settle(&mut t, &|t| t.index_of(&deep).is_some());
         let i = t.index_of(&deep).unwrap();
         t.click(i, false, false);
-        // Read again (as when the folder changes): the items below stay,
-        // with the cursor and the selection on them.
+        // Read again as the folder changed: the items below stay, with the
+        // cursor and the selection on them.
         std::fs::write(base.join("new.txt"), "x").unwrap();
         std::fs::remove_file(sub.join("d00.txt")).unwrap();
-        t.reload();
+        t.read_again(true);
+        assert!(t.is_loading(), "walked again behind");
         let start = Instant::now();
         while (t.loading.is_some() || t.next_walk.is_some()) && start.elapsed() < Duration::from_secs(5) {
             t.poll(&opts, false);
@@ -1493,6 +1506,39 @@ mod tests {
         assert!(t.index_of(&sub.join("d00.txt")).is_none(), "what is gone below goes once found again");
         assert_eq!(t.cursor_path(), Some(deep.clone()));
         assert_eq!(t.selected, HashSet::from([deep.clone()]));
+        // Read again while walked again: walked once more after that.
+        t.read_again(true);
+        std::fs::write(sub.join("late.txt"), "x").unwrap();
+        t.read_again(true);
+        assert!(t.walk_again);
+        settle(&mut t, &|t| t.index_of(&sub.join("late.txt")).is_some());
+        assert!(t.index_of(&sub.join("late.txt")).is_some());
+        assert!(!t.walk_again && t.next_walk.is_none());
+        // F5 (or the end of an operation): what is gone below goes at once.
+        std::fs::remove_file(sub.join("d01.txt")).unwrap();
+        t.reload();
+        let start = Instant::now();
+        while t.loading.is_some() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while t.is_loading() && start.elapsed() < Duration::from_secs(5) {
+            assert!(t.index_of(&sub.join("d01.txt")).is_none());
+            assert!(t.selected.iter().all(|p| p.exists()), "{:?}", t.selected);
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t.index_of(&sub.join("d01.txt")).is_none());
+        // Left while walked again: that walk is called off.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        t.read_again(true);
+        let cancel = t.next_walk.as_ref().map(|n| n.cancel.clone()).unwrap();
+        t.navigate(other.clone());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(t.next_walk.is_none() && !t.walk_again);
+        settle(&mut t, &|_| true);
+        assert!(t.rows.iter().all(|r| r.e.path.starts_with(&other)), "nothing of the folder left");
         std::fs::remove_dir_all(&base).unwrap();
     }
 
