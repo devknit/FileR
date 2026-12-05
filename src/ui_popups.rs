@@ -2807,7 +2807,6 @@ impl App {
 
     pub fn draw_confirm(&mut self, ctx: &Context) {
         let Some(c) = &self.confirm else { return };
-        ctx.request_repaint();
         let p = self.pal;
         let bm_node = c.bookmark.as_deref().and_then(|at| crate::bookmarks::get(self.bm_tree(), at)).cloned();
         let msg = if let Some(node) = &bm_node {
@@ -2873,6 +2872,7 @@ impl App {
             result = Some(false);
         }
         if let Some(ok) = result {
+            ctx.request_repaint();
             let c = self.confirm.take().unwrap();
             if let Some(at) = c.bookmark {
                 if ok {
@@ -2899,12 +2899,11 @@ impl App {
         } else {
             trf("clash.other_kind", &[("name", &name), ("dir", &dir)])
         };
-        let describe = |path: &Path| -> Option<String> {
-            let md = std::fs::metadata(path).ok().filter(|m| m.is_file())?;
-            let time = md.modified().map(fsutil::format_time).unwrap_or_default();
-            Some(format!("{}  {}", fsutil::format_size(md.len()), time))
+        let describe = |file: Option<(u64, Option<std::time::SystemTime>)>| -> Option<String> {
+            let (len, modified) = file?;
+            Some(format!("{}  {}", fsutil::format_size(len), modified.map(fsutil::format_time).unwrap_or_default()))
         };
-        let details = [("clash.source", describe(&c.src)), ("clash.existing", describe(&c.target))];
+        let details = [("clash.source", describe(c.src_file)), ("clash.existing", describe(c.target_file))];
         let overwrite_label = tr(if c.src_dir && c.target_dir { "clash.merge" } else { "clash.overwrite" });
         use crate::ops::Choice;
         // The operation's only file: skipping it would be cancelling.

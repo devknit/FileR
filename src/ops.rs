@@ -61,7 +61,6 @@ pub enum Choice {
 /// An item whose name is already in the target folder.
 #[derive(Clone, Debug)]
 pub struct Clash {
-    pub src: PathBuf,
     pub target: PathBuf,
     pub src_dir: bool,
     pub target_dir: bool,
@@ -69,6 +68,10 @@ pub struct Clash {
     pub more: bool,
     /// The operation's only item, a file: skipping it is cancelling.
     pub alone: bool,
+    /// The size and time of change of each, if a file (looked up once, not
+    /// in every frame the question is shown).
+    pub src_file: Option<(u64, Option<std::time::SystemTime>)>,
+    pub target_file: Option<(u64, Option<std::time::SystemTime>)>,
 }
 
 impl Clash {
@@ -395,7 +398,16 @@ impl Worker {
     /// job was cancelled while asking.
     fn resolve(&mut self, src: &Path, target: &Path, more: bool, alone: bool) -> Option<Choice> {
         let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
-        let clash = Clash { src: src.to_path_buf(), target: target.to_path_buf(), src_dir: is_dir(src), target_dir: is_dir(target), more, alone };
+        let file = |p: &Path| fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (m.len(), m.modified().ok()));
+        let clash = Clash {
+            target: target.to_path_buf(),
+            src_dir: is_dir(src),
+            target_dir: is_dir(target),
+            more,
+            alone,
+            src_file: file(src),
+            target_file: file(target),
+        };
         let choice = match self.policy {
             Some(c) => c,
             None => {
@@ -1035,8 +1047,8 @@ mod tests {
         let mut asked = Vec::new();
         while job.progress.lock().unwrap().finished == false {
             if let Some(c) = job.clash() {
-                job.answer(if c.src.ends_with("skip.txt") { Choice::Skip } else { Choice::Overwrite }, false);
-                asked.push(c.src.file_name().unwrap().to_string_lossy().into_owned());
+                job.answer(if c.target.ends_with("skip.txt") { Choice::Skip } else { Choice::Overwrite }, false);
+                asked.push(c.target.file_name().unwrap().to_string_lossy().into_owned());
             }
             std::thread::sleep(std::time::Duration::from_millis(5));
         }

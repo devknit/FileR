@@ -809,6 +809,7 @@ impl App {
     fn open_confirm(&mut self, confirm: Confirm) {
         self.confirm = Some(confirm);
         self.confirm_vid = Some(self.here());
+        self.ctx.request_repaint_of(self.here());
     }
 
     pub fn font_px(&self) -> f32 {
@@ -2613,7 +2614,10 @@ impl App {
         if paths.is_empty() || fsutil::is_this_pc(&self.tab().path) {
             return;
         }
-        platform::clipboard_set_files(&paths, cut);
+        if !platform::clipboard_set_files(&paths, cut) {
+            self.toast(tr("status.clipboard_failed"), true);
+            return;
+        }
         let n = paths.len();
         self.cut_set = if cut { paths.iter().cloned().collect() } else { HashSet::new() };
         self.clipboard = Some((paths, cut));
