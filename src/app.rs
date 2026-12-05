@@ -1299,6 +1299,11 @@ impl App {
         let ctx = self.ctx.clone();
         let path = path.to_path_buf();
         let args = args.to_string();
+        // Tests never start the user's programs: the file counts as opened.
+        if cfg!(test) {
+            let _ = tx.send((path, Ok(())));
+            return;
+        }
         crate::shell::spawn_sta("shell-open", Duration::from_secs(2), move || {
             let r = platform::shell_open(&path, &args);
             let _ = tx.send((path, r));
