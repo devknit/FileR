@@ -545,6 +545,7 @@ impl Options {
 
 /// `disk` with what differs between `mine` and `base` taken from `mine`.
 /// Recents changed here go first, followed by those only in the file.
+/// Recents kept for the session only are not in the file: this one's stay.
 pub fn merge_state(disk: &State, mine: &State, base: &State) -> State {
     let (Ok(mut disk_v), Ok(mine_v), Ok(base_v)) = (serde_json::to_value(disk), serde_json::to_value(mine), serde_json::to_value(base)) else {
         return mine.clone();
@@ -560,6 +561,8 @@ pub fn merge_state(disk: &State, mine: &State, base: &State) -> State {
         }
         list.truncate(RECENTS_MAX);
         merged.recents = list;
+    } else if mine.store_recents != StoreRecents::Persistent {
+        merged.recents = mine.recents.clone();
     }
     merged.store_recents = mine.store_recents;
     merged
@@ -702,6 +705,25 @@ mod tests {
         let mut mine = merged.clone();
         mine.saved_views.remove("c:/x");
         assert_eq!(merge_state(&base, &mine, &base).saved_views.len(), 1);
+    }
+
+    #[test]
+    fn recents_kept_for_the_session_stay_after_saves_that_do_not_change_them() {
+        let p = |s: &str| PathBuf::from(s);
+        // The file never holds them (saved without the recents).
+        let disk = State { store_recents: StoreRecents::Session, ..State::default() };
+        let base = disk.clone();
+        let mut mine = base.clone();
+        mine.recents = vec![p("C:/a"), p("C:/b")];
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")]);
+        // Saved again with only a bookmark changed: the recents stay.
+        let base = merged.clone();
+        let mut mine = merged.clone();
+        mine.pinned_commands = vec!["x".into()];
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")], "the recents of this session stay");
+        assert_eq!(merged.pinned_commands, vec!["x".to_string()]);
     }
 
     #[test]
