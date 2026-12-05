@@ -35,6 +35,16 @@ enum Content {
 /// How long reading may take before "Loading..." is shown.
 const LOADING_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// What `read_content` sent, once it has; not shown if the reading stopped
+/// (it panicked) without sending.
+fn read_result(rx: &Receiver<Content>) -> Option<Content> {
+    match rx.try_recv() {
+        Ok(content) => Some(content),
+        Err(TryRecvError::Disconnected) => Some(Content::Binary),
+        Err(TryRecvError::Empty) => None,
+    }
+}
+
 /// What a folder or a file (other than an image) shows; read off the UI
 /// thread.
 fn read_content(path: &std::path::Path, is_dir: bool, ext: &str) -> Content {
@@ -503,7 +513,7 @@ impl Inspector {
             }
         }
         if let Some(rx) = &self.content_rx {
-            if let Ok(content) = rx.try_recv() {
+            if let Some(content) = read_result(rx) {
                 self.content_rx = None;
                 self.content = content;
             }
@@ -1814,7 +1824,7 @@ mod tests {
     #[test]
     fn the_images_after_one_that_panics_are_still_decoded() {
         use super::OneAtATime;
-        use std::sync::mpsc::{channel, Sender};
+        use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
         use std::time::Duration;
         let work = OneAtATime::new(|(n, tx): (u32, Sender<u32>)| {
             if n == 0 {
@@ -1824,12 +1834,29 @@ mod tests {
         });
         let (tx, rx) = channel();
         work.ask(1, (0, tx));
-        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err(), "its asker is told it is not decoded");
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Err(RecvTimeoutError::Disconnected), "its asker is told it is not decoded");
         for n in 1..=2 {
             let (tx, rx) = channel();
             work.ask(n as u64, (n, tx));
             assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(n), "the next ones are decoded");
         }
+    }
+
+    #[test]
+    fn a_reading_that_panics_is_not_left_loading() {
+        use super::{read_result, Content};
+        use std::sync::mpsc::channel;
+        let (tx, rx) = channel::<Content>();
+        assert!(read_result(&rx).is_none(), "being read");
+        let reading = std::thread::spawn(move || {
+            let _tx = tx;
+            panic!("a reading falling over a file");
+        });
+        assert!(reading.join().is_err());
+        assert!(matches!(read_result(&rx), Some(Content::Binary)), "shown as not shown, not loading");
+        let (tx, rx) = channel();
+        tx.send(Content::Empty).unwrap();
+        assert!(matches!(read_result(&rx), Some(Content::Empty)), "what was read is shown");
     }
 
     #[test]
