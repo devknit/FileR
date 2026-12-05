@@ -6,12 +6,16 @@
 use crate::fsutil;
 use crate::i18n::tr;
 use std::fmt::Display;
-use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::ffi::c_void;
+use std::fs::{self, OpenOptions};
+use std::os::windows::ffi::OsStrExt;
+use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
+use windows_sys::Win32::Foundation::HANDLE;
+use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, SetFileAttributesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpKind {
@@ -497,10 +501,21 @@ impl Worker {
                     }
                 }
             };
-            // A folder merged into one there is moved item by item.
-            if mv && !(replace && is_dir) && fs::rename(src, &target).is_ok() {
-                self.add_item();
-                continue;
+            // A folder merged into one there is moved item by item. Only on
+            // another drive is a move copied and the source removed: a file
+            // in use would leave the source half removed.
+            if mv && !(replace && is_dir) {
+                match fs::rename(src, &target) {
+                    Ok(()) => {
+                        self.add_item();
+                        continue;
+                    }
+                    Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {}
+                    Err(e) => {
+                        self.error(src, e);
+                        continue;
+                    }
+                }
             }
             pending.push((src.clone(), target, replace));
         }
@@ -618,6 +633,10 @@ impl Worker {
                     ok = false;
                 }
             }
+            // Once the folder is filled: writing into it changes its times.
+            if !merge {
+                copy_folder_meta(dst, &md);
+            }
             ok
         } else if replace && fs::symlink_metadata(dst).is_ok() {
             // Written aside, then put in the old file's place: a copy
@@ -639,51 +658,62 @@ impl Worker {
         }
     }
 
+    /// Copies a file with its attributes and alternate data streams
+    /// (`CopyFileExW`), and its creation time.
     fn copy_file(&mut self, src: &Path, dst: &Path, md: &fs::Metadata) -> bool {
-        let mut reader = match File::open(src) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error(src, e);
-                return false;
+        struct Copying<'a> {
+            worker: &'a mut Worker,
+            size: u64,
+            counted: u64,
+        }
+        unsafe extern "system" fn progress(
+            _total: i64,
+            done: i64,
+            _stream_size: i64,
+            _stream_done: i64,
+            _stream: u32,
+            _reason: u32,
+            _from: HANDLE,
+            _to: HANDLE,
+            data: *const c_void,
+        ) -> u32 {
+            let c = unsafe { &mut *(data as *mut Copying) };
+            // Past the size are the alternate streams, not counted.
+            let done = (done.max(0) as u64).min(c.size);
+            if done > c.counted {
+                c.worker.add_bytes(done - c.counted);
+                c.counted = done;
             }
-        };
-        let mut writer = match OpenOptions::new().write(true).create_new(true).open(dst) {
-            Ok(f) => f,
-            Err(e) => {
-                self.error(dst, e);
-                return false;
+            if c.worker.cancelled() || c.worker.item_cancelled(None) {
+                PROGRESS_CANCEL
+            } else {
+                PROGRESS_CONTINUE
             }
-        };
-        let mut buf = vec![0u8; 1 << 20];
-        loop {
+        }
+        if self.cancelled() || self.item_cancelled(None) {
+            return false;
+        }
+        let mut c = Copying { worker: self, size: md.len(), counted: 0 };
+        let (from, to) = (long_wide(src), long_wide(dst));
+        let flags = COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
+        let copied = unsafe {
+            CopyFileExW(from.as_ptr(), to.as_ptr(), Some(progress), &mut c as *mut Copying as *const c_void, std::ptr::null_mut(), flags)
+        } != 0;
+        let err = std::io::Error::last_os_error();
+        let counted = c.counted;
+        if !copied {
+            // Called off: CopyFileExW has taken away what it wrote.
             if self.cancelled() || self.item_cancelled(None) {
-                drop(writer);
                 let _ = fs::remove_file(dst);
-                return false;
+            } else {
+                self.error(src, err);
             }
-            let n = match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => n,
-                Err(e) => {
-                    self.error(src, e);
-                    drop(writer);
-                    let _ = fs::remove_file(dst);
-                    return false;
-                }
-            };
-            if let Err(e) = writer.write_all(&buf[..n]) {
-                self.error(dst, e);
-                drop(writer);
-                let _ = fs::remove_file(dst);
-                return false;
-            }
-            self.add_bytes(n as u64);
+            return false;
         }
-        if let Ok(m) = md.modified() {
-            let _ = writer.set_modified(m);
+        self.add_bytes(md.len().saturating_sub(counted));
+        if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(dst) {
+            let _ = f.set_times(times_of(md));
         }
-        drop(writer);
-        let _ = fs::set_permissions(dst, md.permissions());
         self.add_item();
         true
     }
@@ -755,6 +785,55 @@ impl Worker {
             self.add_item();
         }
     }
+}
+
+const ERROR_NOT_SAME_DEVICE: u32 = 17;
+const PROGRESS_CONTINUE: u32 = 0;
+const PROGRESS_CANCEL: u32 = 1;
+const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
+const COPY_FILE_ALLOW_DECRYPTED_DESTINATION: u32 = 8;
+/// The attributes a copied folder takes (`desktop.ini` folders are read-only
+/// or system, for one).
+const FOLDER_ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x2000;
+
+fn times_of(md: &fs::Metadata) -> fs::FileTimes {
+    let mut t = fs::FileTimes::new();
+    if let Ok(m) = md.modified() {
+        t = t.set_modified(m);
+    }
+    if let Ok(a) = md.accessed() {
+        t = t.set_accessed(a);
+    }
+    if let Ok(c) = md.created() {
+        t = t.set_created(c);
+    }
+    t
+}
+
+/// Gives the folder `dst`, just made, the attributes and times of `md`.
+fn copy_folder_meta(dst: &Path, md: &fs::Metadata) {
+    if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dst) {
+        let _ = f.set_times(times_of(md));
+    }
+    let attributes = md.file_attributes() & FOLDER_ATTRIBUTES;
+    if attributes != 0 {
+        unsafe { SetFileAttributesW(long_wide(dst).as_ptr(), attributes) };
+    }
+}
+
+/// `path` for the wide-string Win32 calls; a long one with `\\?\` in front.
+fn long_wide(path: &Path) -> Vec<u16> {
+    let slash = u16::from(b'\\');
+    let wide: Vec<u16> = path.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { slash } else { c }).collect();
+    let verbatim = wide.starts_with(&[slash, slash]) && wide.get(2).is_some_and(|&c| c == u16::from(b'?') || c == u16::from(b'.'));
+    let (prefix, skip) = if wide.len() < 248 || !path.is_absolute() || verbatim {
+        ("", 0)
+    } else if wide.starts_with(&[slash, slash]) {
+        (r"\\?\UNC", 1)
+    } else {
+        (r"\\?\", 0)
+    };
+    prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain(Some(0)).collect()
 }
 
 /// Removes the folder `dir` but for `keep` (and the folders holding them).
@@ -1006,6 +1085,132 @@ mod tests {
         assert!(!src.join("a.bin").exists());
         assert!(dst.join("a.bin").exists());
 
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn set_attributes(path: &Path, attributes: u32) {
+        assert_ne!(unsafe { SetFileAttributesW(long_wide(path).as_ptr(), attributes) }, 0);
+    }
+
+    fn attributes(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().file_attributes() & 0x7
+    }
+
+    /// A folder with its own icon (read-only, `desktop.ini` hidden and
+    /// system) holding a downloaded file (`Zone.Identifier`), all made long
+    /// ago.
+    fn make_marked(f: &Path) -> std::time::SystemTime {
+        fs::create_dir_all(f).unwrap();
+        fs::write(f.join("desktop.ini"), "[.ShellClassInfo]").unwrap();
+        fs::write(f.join("a.txt"), "a").unwrap();
+        fs::write(f.join("a.txt:Zone.Identifier"), "[ZoneTransfer]\r\nZoneId=3").unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        for p in [f.join("a.txt"), f.join("desktop.ini"), f.to_path_buf()] {
+            let h = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&p).unwrap();
+            h.set_times(fs::FileTimes::new().set_created(old).set_modified(old)).unwrap();
+        }
+        set_attributes(&f.join("desktop.ini"), 0x2 | 0x4);
+        set_attributes(f, 0x1);
+        old
+    }
+
+    fn assert_marked(f: &Path, old: std::time::SystemTime) {
+        assert_eq!(attributes(f), 0x1, "the folder stays read-only");
+        assert_eq!(attributes(&f.join("desktop.ini")), 0x2 | 0x4, "desktop.ini stays hidden and system");
+        assert_eq!(fs::read_to_string(f.join("a.txt:Zone.Identifier")).unwrap(), "[ZoneTransfer]\r\nZoneId=3");
+        for p in [f.join("a.txt"), f.join("desktop.ini"), f.to_path_buf()] {
+            let md = fs::metadata(&p).unwrap();
+            assert_eq!(md.created().unwrap(), old, "{}", p.display());
+            assert_eq!(md.modified().unwrap(), old, "{}", p.display());
+        }
+    }
+
+    fn unmark(f: &Path) {
+        if f.exists() {
+            set_attributes(f, 0x80);
+            set_attributes(&f.join("desktop.ini"), 0x80);
+        }
+    }
+
+    /// A folder on another drive than the temporary folder, if there is one
+    /// (the build's).
+    fn other_drive() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let drive = |p: &Path| p.components().next().map(|c| c.as_os_str().to_ascii_uppercase());
+        (drive(&exe) != drive(&std::env::temp_dir())).then(|| exe.parent().unwrap().join(format!("filer_ops_drive_{}", std::process::id())))
+    }
+
+    #[test]
+    fn copies_keep_attributes_times_and_streams() {
+        let base = base("marked");
+        let (src, dst) = (base.join("src").join("f"), base.join("dst"));
+        let old = make_marked(&src);
+        let ctx = egui::Context::default();
+
+        let job = start(OpKind::Copy, vec![src.clone()], Some(dst.clone()), ctx.clone());
+        wait(&job);
+        {
+            let p = job.progress.lock().unwrap();
+            assert!(p.errors.is_empty(), "{:?}", p.errors);
+            assert_eq!(p.done_bytes, p.total_bytes);
+        }
+        assert_marked(&dst.join("f"), old);
+        assert_marked(&src, old);
+
+        // Moved to another drive: copied, then the source removed.
+        if let Some(other) = other_drive() {
+            let _ = fs::remove_dir_all(&other);
+            fs::create_dir_all(&other).unwrap();
+            let job = start(OpKind::Move, vec![src.clone()], Some(other.clone()), ctx);
+            wait(&job);
+            let errors = job.progress.lock().unwrap().errors.clone();
+            assert!(errors.is_empty(), "{errors:?}");
+            assert!(!src.exists());
+            assert_marked(&other.join("f"), old);
+            unmark(&other.join("f"));
+            fs::remove_dir_all(&other).unwrap();
+        }
+        unmark(&src);
+        unmark(&dst.join("f"));
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_move_that_cannot_rename_leaves_the_source_whole() {
+        let base = base("locked");
+        let (src, dst) = (base.join("src").join("f"), base.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join("locked.txt"), "l").unwrap();
+        let locked = OpenOptions::new().read(true).share_mode(0).open(src.join("locked.txt")).unwrap();
+
+        let job = start(OpKind::Move, vec![src.clone()], Some(dst.clone()), egui::Context::default());
+        wait(&job);
+        assert_eq!(job.progress.lock().unwrap().errors.len(), 1);
+        assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "a", "nothing of the source goes");
+        assert!(!dst.join("f").exists(), "nothing is copied");
+        drop(locked);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn long_paths_are_copied() {
+        let base = base("long");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let mut deep = src.join("f");
+        for c in ["a", "b", "c"] {
+            deep = deep.join(c.repeat(100));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("x.txt"), "x").unwrap();
+        assert!(deep.join("x.txt").as_os_str().len() > 300);
+
+        let job = start(OpKind::Copy, vec![src.join("f")], Some(dst.clone()), egui::Context::default());
+        wait(&job);
+        let errors = job.progress.lock().unwrap().errors.clone();
+        assert!(errors.is_empty(), "{errors:?}");
+        let copied = dst.join(deep.strip_prefix(&src).unwrap()).join("x.txt");
+        assert_eq!(fs::read_to_string(copied).unwrap(), "x");
         fs::remove_dir_all(&base).unwrap();
     }
 }
