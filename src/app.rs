@@ -1,5 +1,7 @@
 //! Application state; commands run in `exec`, the keyboard in `input`.
 //! Rendering lives in `ui_chrome`, `ui_panel` and `ui_popups`.
+//! What the application does to bookmarks, files, the shell's context
+//! menu, tabs and panels, closing windows and dragged files is in `app/`.
 
 use crate::commands::{self, Cmd};
 use crate::folder_stats::FolderStats;
