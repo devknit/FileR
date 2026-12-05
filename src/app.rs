@@ -1641,16 +1641,14 @@ impl App {
                 self.side_cursor = None;
             }
             BmOp::AddPaths(paths, to, place) => {
-                for p in paths.into_iter().rev() {
-                    if p.exists() && !bookmarks::contains(self.bm_tree(), &p) {
-                        let tree = self.bm_tree_mut();
-                        tree.push(Bm::Path(bookmarks::Link::new(p)));
-                        let from = vec![tree.len() - 1];
-                        if let Some(to) = &to {
-                            bookmarks::move_node(tree, &from, to, place);
-                        }
+                let mut new: Vec<PathBuf> = Vec::new();
+                for p in paths {
+                    if p.exists() && !bookmarks::contains(self.bm_tree(), &p) && !new.contains(&p) {
+                        new.push(p);
                     }
                 }
+                let nodes = new.into_iter().map(|p| Bm::Path(bookmarks::Link::new(p))).collect();
+                bookmarks::insert(self.bm_tree_mut(), nodes, to.as_deref(), place);
             }
         }
         self.bookmarks_changed();
