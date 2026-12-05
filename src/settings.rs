@@ -512,6 +512,15 @@ fn read_config(name: &str) -> std::io::Result<String> {
     TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
+/// Forgets the options and state an app of an earlier test saved: an app
+/// saving its own merges in what the file holds (see `save_merged`), so a
+/// test would take on another's options (single-click open...).
+#[cfg(test)]
+pub fn forget_app_config() {
+    let mut files = TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner());
+    files.retain(|name, _| !name.starts_with("options.json") && !name.starts_with("state.json"));
+}
+
 #[cfg(test)]
 fn write_config(name: &str, text: String) -> bool {
     TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), text);

@@ -31,8 +31,27 @@ impl Harness {
         panic!("the panel lists {} items, not {n}", self.app.panel(id).unwrap().tab().rows.len());
     }
 
+    /// Steps until the sidebar's rows stay the same for a while (the
+    /// places are checked in the background), at most a few seconds.
+    fn settle_sidebar(&mut self) {
+        let keys = |h: &Self| h.app.side_rows.iter().map(|r| r.key.clone()).collect::<Vec<_>>();
+        let start = std::time::Instant::now();
+        let (mut last, mut same) = (keys(self), 0);
+        while same < 10 && start.elapsed() < std::time::Duration::from_secs(5) {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            self.step(Vec::new());
+            let now = keys(self);
+            if now == last {
+                same += 1;
+            } else {
+                (last, same) = (now, 0);
+            }
+        }
+    }
+
     fn new() -> Self {
         let guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        crate::settings::forget_app_config();
         crate::i18n::init(None);
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
@@ -454,6 +473,7 @@ fn the_outlined_item_alone_is_not_a_target() {
 #[test]
 fn the_saved_session_stays_in_the_state_while_running() {
     let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+    crate::settings::forget_app_config();
     crate::i18n::init(None);
     let dir = std::env::temp_dir();
     let tab = crate::settings::SavedTab { path: dir.clone(), view: crate::settings::ViewMode::Details, zoom: 0, locked: true };
@@ -1704,6 +1724,10 @@ fn the_sidebar_keeps_shift_and_ctrl_arrows() {
     use egui::Key;
     let mut h = Harness::new();
     let (id, dir) = files_in_panel(&mut h, "sidemods", 5);
+    // The places only, once settled: the drives above them come in
+    // meanwhile, moving the rows between a key and the next.
+    h.app.state.sidebar.hidden_sections = h.app.state.sidebar.sections().into_iter().filter(|s| *s != "places").map(str::to_string).collect();
+    h.settle_sidebar();
     h.app.panel_mut(id).unwrap().tab_mut().move_cursor(2, false);
     h.key(Key::Tab, Modifiers::NONE);
     assert!(h.app.side_focus);
