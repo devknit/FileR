@@ -3065,7 +3065,7 @@ impl App {
 
     /// Offers a newer release: update and restart, or later.
     pub fn draw_update(&mut self, ctx: &Context) {
-        let Some(rel) = &self.update_offer else { return };
+        let Some(rel) = &self.updater.offer else { return };
         let p = self.pal;
         let msg = trf("update.offer", &[("version", &rel.version), ("current", &crate::update::current())]);
         let page = rel.page.clone();
@@ -3107,7 +3107,7 @@ impl App {
             result = Some(false);
         }
         if let Some(ok) = result {
-            let rel = self.update_offer.take().unwrap();
+            let rel = self.updater.offer.take().unwrap();
             if ok {
                 self.start_update(rel);
             }
