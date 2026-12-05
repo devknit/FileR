@@ -1242,28 +1242,16 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
-    fn junction(link: &Path, target: &Path) {
-        let ok = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link)
-            .arg(target)
-            .output()
-            .unwrap()
-            .status
-            .success();
-        assert!(ok, "mklink /J");
-    }
-
     #[test]
     fn deleting_a_junction_removes_only_the_link() {
         let base = base("junction");
         let (src, dst) = (base.join("src"), base.join("dst"));
         fs::write(dst.join("kept.txt"), "k").unwrap();
-        junction(&src.join("j"), &dst);
+        crate::fsutil::make_junction(&src.join("j"), &dst);
         assert_eq!(entry_of(&fs::symlink_metadata(src.join("j")).unwrap()), Entry::FolderLink);
         // In a folder deleted too, the junction goes but not what it leads to.
         fs::create_dir(src.join("f")).unwrap();
-        junction(&src.join("f").join("j"), &dst);
+        crate::fsutil::make_junction(&src.join("f").join("j"), &dst);
 
         let job = start(OpKind::Delete, vec![src.join("j"), src.join("f")], None, egui::Context::default());
         wait(&job);
