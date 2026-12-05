@@ -259,6 +259,11 @@ pub struct Tab {
     dirty: bool,
     /// The walk found more since the rows were asked for.
     grown: bool,
+    /// Rows were asked for that may leave out items chosen (filtered,
+    /// folded, hidden or read again): what is chosen is checked against
+    /// them once they come. Rows asked for only as the walk found more
+    /// keep all the rows before, so they leave nothing out.
+    check_shown: bool,
     /// Builds the rows (see `listing`).
     worker: crate::listing::Worker,
     /// The rows asked for last, and whether they are still being built.
@@ -364,6 +369,7 @@ impl Tab {
             counts: Counts::default(),
             dirty: true,
             grown: false,
+            check_shown: false,
             worker: crate::listing::Worker::new(ctx.clone()),
             gen: 0,
             building: false,
@@ -924,7 +930,12 @@ impl Tab {
             }
             if let Some(r) = self.reselect.as_mut().filter(|r| done && r.gen.is_none()) {
                 let found: HashSet<&PathBuf> = w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
+                let before = self.sel.set.len();
                 self.sel.set.extend(r.items.drain().filter(|p| found.contains(p)));
+                // Those filtered out or hidden meanwhile are let go again.
+                if self.sel.set.len() != before {
+                    self.dirty = true;
+                }
                 if r.cursor.is_some() || r.anchor.is_some() {
                     r.gen = Some(self.gen + 1);
                     self.dirty = true;
@@ -1021,6 +1032,7 @@ impl Tab {
             .retain(|p| existing.contains(p) || children_paths.contains(p) || (below && p.parent() != Some(self.path.as_path())));
         // Taken care of by the first rows built with the items loaded.
         self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
+        self.check_shown = true;
         self.rebuild(opts);
     }
 
@@ -1062,6 +1074,7 @@ impl Tab {
             ],
         });
         self.building = true;
+        self.check_shown |= self.dirty;
         self.dirty = false;
         self.grown = false;
         let wait = if size < SMALL_LISTING { Duration::from_millis(500) } else { Duration::ZERO };
@@ -1135,6 +1148,12 @@ impl Tab {
             if let Some(i) = r.anchor.and_then(|p| self.index_of(&p)) {
                 self.sel.set_anchor(&self.rows, Some(i));
             }
+        }
+        // Out of sight, out of the choice; not while the rows wait for
+        // more (found by the walk, or changed since they were asked for).
+        if self.check_shown && !self.dirty && !self.grown {
+            self.check_shown = false;
+            self.sel.keep_shown(&self.rows);
         }
     }
 
@@ -1538,6 +1557,58 @@ mod tests {
         assert_eq!(t.cursor_path(), Some(base.join("f05.txt")));
         t.move_cursor(1, true);
         assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn items_out_of_sight_are_not_chosen() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_unseen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("in.txt"), "x").unwrap();
+        for n in 0..10 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        t.set_sort(SortKey::Name, true);
+        t.set_view(ViewMode::Tree);
+        settle(&mut t, &|t| t.rows.len() == 11);
+        t.expand(&sub, false);
+        settle(&mut t, &|t| t.rows.len() == 12);
+        let all = |t: &Tab| t.rows.iter().map(|r| r.e.path.clone()).collect::<HashSet<_>>();
+        // Filtered with the cursor on a match: the others are let go.
+        t.click(t.index_of(&base.join("f03.txt")).unwrap(), false, false);
+        t.select_all();
+        assert_eq!(t.sel.set.len(), 12);
+        t.set_filter("*3.txt".into());
+        settle(&mut t, &|t| t.rows.len() == 1);
+        assert_eq!(t.sel.set, HashSet::from([base.join("f03.txt")]));
+        // Not chosen again when the filter goes.
+        t.set_filter(String::new());
+        settle(&mut t, &|t| t.rows.len() == 12);
+        assert_eq!(t.sel.set, HashSet::from([base.join("f03.txt")]));
+        // Folded away in the tree.
+        t.select_all();
+        t.collapse(&sub);
+        settle(&mut t, &|t| t.rows.len() == 11);
+        assert!(!t.sel.set.contains(&sub.join("in.txt")));
+        assert_eq!(t.sel.set, all(&t));
+        // Files hidden from the bottom bar.
+        t.select_all();
+        t.toggle_hide_files();
+        settle(&mut t, &|t| t.rows.len() == 1);
+        assert_eq!(t.sel.set, HashSet::from([sub.clone()]));
         std::fs::remove_dir_all(&base).unwrap();
     }
 

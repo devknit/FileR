@@ -62,6 +62,17 @@ impl Selection {
         self.set = rows[lo..=hi].iter().map(|r| r.e.path.clone()).collect();
     }
 
+    /// Lets go of the items not among `rows` (filtered out, folded away in
+    /// the tree, or hidden): what is chosen is what is seen, as the
+    /// commands work on the rows chosen.
+    pub fn keep_shown(&mut self, rows: &[Row]) {
+        if self.set.is_empty() || rows.iter().filter(|r| self.set.contains(&r.e.path)).count() == self.set.len() {
+            return;
+        }
+        let shown: HashSet<&Path> = rows.iter().map(|r| r.e.path.as_path()).collect();
+        self.set.retain(|p| shown.contains(p.as_path()));
+    }
+
     /// Nothing chosen, and neither cursor nor anchor (another folder).
     pub fn reset(&mut self) {
         *self = Selection::default();
