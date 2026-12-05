@@ -1047,6 +1047,53 @@ fn quit_saves_the_session_as_closing_all_windows_does() {
 }
 
 #[test]
+fn tab_and_ctrl_enter_in_the_goto_palette_take_folders_only() {
+    let mut h = Harness::new();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("filer_goto_file_{}", std::process::id()));
+    let _remove = Remove(dir.clone());
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    let query = format!("{}\\", dir.display());
+    let mut st = crate::palette::PaletteState::default();
+    st.query = query.clone();
+    h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+    let start = std::time::Instant::now();
+    while h.app.goto_list.as_ref().is_none_or(|g| g.slot.lock().unwrap().is_none()) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
+    let choose = |h: &mut Harness, i: usize| {
+        if let Some(crate::app::Popup::GoTo { st, .. }) = &mut h.app.overlay.popup {
+            st.select(i);
+        }
+        h.step(Vec::new());
+    };
+    let query_now = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::GoTo { st, .. }) => st.query.clone(),
+        _ => panic!("the palette is open"),
+    };
+    // The file (folders first): neither browses into it nor opens a panel.
+    let panels = h.app.panels.len();
+    choose(&mut h, 1);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), query, "Tab on a file");
+    h.key(egui::Key::Enter, Modifiers::COMMAND);
+    assert_eq!(query_now(&h), query, "Ctrl+Enter on a file");
+    assert_eq!(h.app.panels.len(), panels, "no panel for a file");
+    // The folder: Tab browses into it.
+    choose(&mut h, 0);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), format!("{}\\", dir.join("a").display()));
+}
+
+#[test]
 fn drag_inspector_edge_resizes_and_double_click_resets() {
     use crate::app::{inspector_extent, INSPECTOR_H, INSPECTOR_MIN_H, INSPECTOR_MIN_W, INSPECTOR_W, TITLE_H};
     let mut h = Harness::new();

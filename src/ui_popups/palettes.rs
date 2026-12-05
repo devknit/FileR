@@ -238,11 +238,14 @@ impl App {
                 }
                 Some(GoTarget::Nothing) | None => {}
             },
-            PEvent::Tab(i) => {
-                if let Some(GoTarget::Path(p)) = rows.get(i) {
+            // Tab browses into a folder and Ctrl+Enter opens it in a panel:
+            // a file has neither.
+            PEvent::Tab(i) => match rows.get(i) {
+                Some(GoTarget::Path(p)) if fsutil::is_folder(p) => {
                     nav.go(&mut st.query, format!("{}\\", p.display().to_string().trim_end_matches('\\')));
                 }
-            }
+                _ => {}
+            },
             PEvent::NavUp => {
                 if let Some((parent, from)) = up_to {
                     nav.go(&mut st.query, format!("{}\\", parent.display().to_string().trim_end_matches('\\')));
@@ -259,13 +262,14 @@ impl App {
                     nav.back.push(std::mem::replace(&mut st.query, q));
                 }
             }
-            PEvent::CtrlEnter(i) => {
-                if let Some(GoTarget::Path(p)) = rows.get(i) {
+            PEvent::CtrlEnter(i) => match rows.get(i) {
+                Some(GoTarget::Path(p)) if fsutil::is_folder(p) => {
                     let p = p.clone();
                     self.split(p, false);
                     return None;
                 }
-            }
+                _ => {}
+            },
             _ => {}
         }
         Some(Popup::GoTo { st, collapsed, nav })
