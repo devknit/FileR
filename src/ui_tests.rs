@@ -2075,7 +2075,7 @@ fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
     let start = std::time::Instant::now();
     loop {
         let t = h.app.tab();
-        if !t.is_loading() && t.cursor.and_then(|c| t.rows.get(c)).is_some_and(|r| r.e.path == dir.join("z.txt")) {
+        if !t.is_loading() && t.cursor().and_then(|c| t.rows.get(c)).is_some_and(|r| r.e.path == dir.join("z.txt")) {
             break;
         }
         assert!(start.elapsed() < std::time::Duration::from_secs(5), "the folder is read again with the renamed item chosen");
