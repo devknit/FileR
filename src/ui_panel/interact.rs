@@ -293,6 +293,8 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
     // `widgets::give_focus`), the listing taking no keys meanwhile (see
     // `handle_keys`).
     let pending = rn.focus.pending();
+    // Drawn without the focus, the field took none of the letters typed.
+    let unfocused = !resp.has_focus();
     if widgets::give_focus(&resp, &mut rn.focus) {
         let is_dir = rn.path.is_dir();
         let n = if is_dir {
@@ -304,7 +306,12 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
             state.store(ui.ctx(), id);
         }
-    } else if !pending && resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
+    }
+    if pending {
+        if unfocused {
+            widgets::take_typed(&resp, &mut rn.text);
+        }
+    } else if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
         let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let (path, text) = (rn.path.clone(), rn.text.clone());
         tab.renaming = None;

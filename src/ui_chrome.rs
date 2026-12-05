@@ -975,14 +975,19 @@ impl App {
         // The focus is given in a frame without an arrow (see
         // `widgets::give_focus`), the sidebar taking no keys meanwhile (see
         // `handle_keys`).
+        let pending = focus.pending();
+        // Drawn without the focus, the field took none of the letters typed.
+        let unfocused = !te.has_focus();
         if widgets::give_focus(&te, &mut focus) {
             // The whole name is chosen, as when renaming a file.
-            te.request_focus();
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
                 let n = text.chars().count();
                 state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
                 state.store(ui.ctx(), id);
             }
+        }
+        if pending && unfocused {
+            widgets::take_typed(&te, &mut text);
         }
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));

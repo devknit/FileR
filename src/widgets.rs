@@ -297,7 +297,8 @@ impl FieldFocus {
 /// egui moves the focus with an arrow (to a widget beside the field) in the
 /// frame it is given and in the next, before the field keeps the arrows to
 /// itself: an arrow in the next frame has it given again. Returns whether it
-/// was given for the first time (the caller chooses the name).
+/// was given for the first time, or letters came with the arrow before it
+/// was (the caller chooses the name, then `take_typed`).
 pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
     let ctx = &resp.ctx;
     let given = resp.id.with("focus_given");
@@ -310,6 +311,12 @@ pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
         return false;
     }
     if arrow_pressed(ctx) {
+        // The letters typed with it replace the name chosen (`take_typed`),
+        // kept when the focus is given.
+        if *focus == FieldFocus::Give && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) {
+            *focus = FieldFocus::Again;
+            return true;
+        }
         return false;
     }
     let first = *focus == FieldFocus::Give;
@@ -317,6 +324,41 @@ pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
     resp.request_focus();
     ctx.data_mut(|d| d.insert_temp(given, pass));
     first
+}
+
+/// Puts the letters typed in this frame into the field of `resp` (`text`,
+/// its text) at its cursor, in place of what is chosen, for a field drawn
+/// before it had the focus (it took none of them). Returns whether any came.
+pub fn take_typed(resp: &egui::Response, text: &mut String) -> bool {
+    use egui::text::{CCursor, CCursorRange};
+    let ctx = &resp.ctx;
+    let typed: String = ctx.input_mut(|i| {
+        let mut typed = String::new();
+        i.events.retain(|e| match e {
+            egui::Event::Text(t) => {
+                typed.push_str(t);
+                false
+            }
+            _ => true,
+        });
+        typed
+    });
+    let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+    if typed.is_empty() {
+        return false;
+    }
+    let mut state = egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+    let n = text.chars().count();
+    let (a, b) = state.cursor.char_range().map_or((n, n), |r| {
+        let (p, s) = (r.primary.index.min(n), r.secondary.index.min(n));
+        (p.min(s), p.max(s))
+    });
+    let byte = |k: usize| text.char_indices().nth(k).map_or(text.len(), |(at, _)| at);
+    let (start, end) = (byte(a), byte(b));
+    text.replace_range(start..end, &typed);
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + typed.chars().count()))));
+    state.store(ctx, resp.id);
+    true
 }
 
 /// Whether the menu of a text field was open in this frame (an item may have

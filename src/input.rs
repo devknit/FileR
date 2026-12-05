@@ -90,8 +90,7 @@ impl App {
         // A rename just started takes the keys before its field is drawn
         // and focused (in this frame, after the keys): an arrow would move
         // the listing (or the sidebar) off the item being renamed.
-        let rename_coming = self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending())) || (self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending()) && self.bm_rename_here());
-        let typing = ctx.wants_keyboard_input() || rename_coming;
+        let typing = ctx.wants_keyboard_input() || self.rename_coming();
         if apps_edge && focused && !side && !typing {
             self.exec(Cmd::ContextMenu);
         }
@@ -164,6 +163,12 @@ impl App {
             self.exec(c);
         }
         let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+        // A rename started by a key takes the letters typed with it: its
+        // field is drawn in this frame, after the keys.
+        if !typed.is_empty() && self.rename_coming() {
+            ctx.input_mut(|i| i.events.push(Event::Text(typed)));
+            return;
+        }
         if !typed.is_empty() && !side && !insp {
             match self.opts.char_key_action {
                 crate::settings::CharKeyAction::TypeInFilter => {
@@ -188,6 +193,12 @@ impl App {
                 crate::settings::CharKeyAction::Ignore => {}
             }
         }
+    }
+
+    /// Whether a rename has started whose field is not yet given the focus
+    /// (in this window).
+    fn rename_coming(&self) -> bool {
+        self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending())) || (self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending()) && self.bm_rename_here())
     }
 
     /// Where Tab goes, in order: the sidebar (when shown), then each panel's

@@ -1812,6 +1812,91 @@ fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
 }
 
 #[test]
+fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let right = |pressed| Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let f2 = |pressed| Event::Key { key: egui::Key::F2, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let key_a = |pressed| Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let key_c = |pressed| Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let bm_text = |h: &Harness| h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone());
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    // In the frame the field is shown (before it has the focus): the name
+    // (all chosen) is replaced.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(vec![Event::Text("a".into())]);
+    assert_eq!(bm_text(&h), Some("a".to_string()), "the bookmark's letter shown with the field");
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(bm_text(&h), Some("ab".to_string()), "typed after it");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // With an arrow in that frame: the arrow is dropped, the letter kept.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(vec![Event::Text("a".into()), right(true)]);
+    h.step(vec![right(false)]);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(bm_text(&h), Some("ab".to_string()), "the bookmark's letter shown with the field and an arrow");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "the sidebar's cursor stays");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // In the frame of the key starting it.
+    h.step(vec![f2(true), key_a(true), Event::Text("a".into())]);
+    h.step(vec![f2(false), key_a(false)]);
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(bm_text(&h), Some("ab".to_string()), "the bookmark's letter typed with F2");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(matches!(h.app.bm_tree().get(1), Some(Bm::Folder { name, .. }) if name == "f2"), "the name is kept");
+
+    // The same for an item of the listing: its name without the extension
+    // is replaced, and the letters do not choose an item.
+    let dir = std::env::temp_dir().join(format!("filer_rename_first_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    h.app.side_focus = false;
+    h.app.opts.char_key_action = crate::settings::CharKeyAction::JumpToName;
+    let item_text = |h: &Harness| h.app.tab().renaming.as_ref().map(|r| r.text.clone());
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(vec![Event::Text("c".into())]);
+    assert_eq!(item_text(&h), Some("c.txt".to_string()), "the item's letter shown with the field");
+    h.step(vec![Event::Text("d".into())]);
+    assert_eq!(item_text(&h), Some("cd.txt".to_string()), "typed after it");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.app.tab_mut().start_rename();
+    h.step(vec![Event::Text("c".into()), right(true)]);
+    h.step(vec![right(false)]);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("d".into())]);
+    assert_eq!(item_text(&h), Some("cd.txt".to_string()), "the item's letter shown with the field and an arrow");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.step(vec![f2(true), key_c(true), Event::Text("c".into())]);
+    h.step(vec![f2(false), key_c(false)]);
+    h.step(vec![Event::Text("d".into())]);
+    assert_eq!(item_text(&h), Some("cd.txt".to_string()), "the item's letter typed with F2");
+    assert_eq!(h.app.tab().cursor, Some(1), "no item chosen by the letters");
+    assert!(h.app.tab().filter.is_empty(), "nothing filtered");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(h.app.tab().renaming.is_none());
+    assert!(dir.join("b.txt").exists(), "the name is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();
