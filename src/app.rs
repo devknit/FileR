@@ -11,7 +11,7 @@ use crate::layout::Node;
 use crate::ops::{self, Job, OpKind};
 use crate::palette::PaletteState;
 use crate::platform::{self, DriveInfo};
-use crate::settings::{NewTabShow, NewWindowShow, Options, SavedNode, SavedTab, Startup, State, ViewMode};
+use crate::settings::{NewTabShow, NewWindowShow, Options, Startup, State, ViewMode};
 use crate::widgets;
 use crate::shell_menu::{MenuService, Reply, Target};
 use crate::tab::{ListOptions, SortKey, Tab};
@@ -502,17 +502,10 @@ pub struct App {
     /// The tab clicked last: a double click toggles its lock only when both
     /// clicks were on it.
     pub tab_last_click: Option<u64>,
-    /// The options as this FileR last read or wrote them: only the ones
-    /// changed since go over the file (another FileR may have saved its
-    /// own changes meanwhile).
-    opts_base: Options,
-    /// When the options were last saved (changes are saved as they are
-    /// made, not more often than this allows).
-    opts_saved_at: Instant,
-    /// The state as this FileR last read or wrote it: only what changed
-    /// since goes over the file (another FileR may have saved its own
-    /// changes, a bookmark say, meanwhile).
-    state_base: State,
+    /// What this FileR last read or wrote of the options and the state:
+    /// only what changed since goes over the files (another FileR may have
+    /// saved its own changes, a bookmark say, meanwhile).
+    persist: crate::persist::Persist,
 }
 
 /// What the Google Drive dialog offers.
@@ -556,7 +549,7 @@ impl App {
         let saved_order = if more_windows.is_empty() { Vec::new() } else { state.window_order.clone() };
         let mut panels = Vec::new();
         let root = match (&start, opts.startup, state.session.clone()) {
-            (None, Startup::LastSession, Some(saved)) => restore(&ctx, &saved, &mut panels),
+            (None, Startup::LastSession, Some(saved)) => crate::persist::restore(&ctx, &saved, &mut panels),
             _ => {
                 let path = match (start, opts.startup) {
                     (Some(p), _) => p,
@@ -581,7 +574,7 @@ impl App {
         let mut restored = vec![Some(0)];
         for w in more_windows {
             let mut panels = Vec::new();
-            let root = restore(&app.ctx, &w.session, &mut panels);
+            let root = crate::persist::restore(&app.ctx, &w.session, &mut panels);
             if panels.is_empty() {
                 restored.push(None);
                 continue;
@@ -661,9 +654,8 @@ impl App {
             menu_wait_noted: 0,
             ctx,
             hwnd,
-            opts_base: opts.clone(),
+            persist: crate::persist::Persist::new(&opts, &state),
             opts,
-            state_base: state.clone(),
             state,
             pal,
             dark,
@@ -750,7 +742,6 @@ impl App {
             pending_since: None,
             quitting: false,
             tab_last_click: None,
-            opts_saved_at: Instant::now(),
         }
     }
 
@@ -1308,7 +1299,7 @@ impl App {
         {
             let prev = self.cur;
             self.activate(0);
-            self.state.session = Some(save_node(&self.root, &self.panels));
+            self.state.session = Some(crate::persist::save_node(&self.root, &self.panels));
             let handles: Vec<isize> = (0..self.wins.len()).map(|i| self.hwnd_of(i)).collect();
             self.state.window_order = platform::front_to_back(&handles);
             self.state.windows = (1..self.wins.len())
@@ -1317,7 +1308,7 @@ impl App {
                     let outer = platform::window_rect(self.wins[i].st.hwnd).map(|(l, t, r, b)| egui::Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
                     let inner = outer;
                     crate::settings::SavedWindow {
-                        session: save_node(&self.wins[i].st.root, &self.panels),
+                        session: crate::persist::save_node(&self.wins[i].st.root, &self.panels),
                         pos: outer.map(|r| [r.min.x, r.min.y]),
                         size: inner.map(|r| [r.width(), r.height()]),
                     }
@@ -1339,11 +1330,9 @@ impl App {
     /// Not saved (the file could not be read or written): kept as changed,
     /// to be saved again a moment later.
     pub fn save_options(&mut self) {
-        self.opts_saved_at = Instant::now();
-        let Some(merged) = self.opts.save_changes(&self.opts_base) else { return };
-        commands::set_user_keys(&merged.key_bindings);
-        self.opts = merged.clone();
-        self.opts_base = merged;
+        if self.persist.save_options(&mut self.opts) {
+            commands::set_user_keys(&self.opts.key_bindings);
+        }
     }
 
     /// Saves what changed in this FileR's state (the folder views
@@ -1351,18 +1340,7 @@ impl App {
     /// and taking that on.
     pub fn save_state(&mut self) {
         self.store_views();
-        let mine = (self.state.saved_views.clone(), self.state.default_view.clone());
-        // Not saved: kept as changed, for the next save.
-        let Some(merged) = self.state.save_changes(&self.state_base) else { return };
-        // Views another FileR saved: into the views in use, or the next
-        // save would take them for removed here.
-        let views_v = |s: &(std::collections::BTreeMap<String, (PathBuf, crate::views::Saved)>, Option<crate::views::View>)| serde_json::to_value(s).ok();
-        let theirs = (merged.saved_views.clone(), merged.default_view.clone());
-        if views_v(&theirs) != views_v(&mine) {
-            crate::views::load(&merged.saved_views, merged.default_view.clone());
-        }
-        self.state = merged.clone();
-        self.state_base = merged;
+        self.persist.save_state(&mut self.state);
     }
 
     // ------------------------------------------------------------ input
@@ -3054,7 +3032,7 @@ impl App {
         }
         // Options changed (a command, a menu) are saved at once, not at
         // exit, where another FileR would have saved over them.
-        if self.opts != self.opts_base && self.opts_saved_at.elapsed() >= Duration::from_millis(300) {
+        if self.persist.options_due(&self.opts) {
             self.save_options();
         }
         if let Some((vid, carry)) = self.close_request.take() {
@@ -3274,67 +3252,6 @@ fn frame_hwnd(frame: &eframe::Frame) -> isize {
     match frame.window_handle().map(|h| h.as_raw()) {
         Ok(RawWindowHandle::Win32(h)) => h.hwnd.get(),
         _ => 0,
-    }
-}
-
-fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node {
-    match node {
-        SavedNode::Panel { tabs, active } => {
-            let tabs: Vec<Tab> = tabs
-                .iter()
-                .filter(|t| fsutil::is_this_pc(&t.path) || t.path.is_dir())
-                .map(|t| {
-                    let mut tab = Tab::new(ctx, t.path.clone(), t.view);
-                    tab.view = t.view;
-                    tab.zoom = t.zoom;
-                    tab.locked = t.locked;
-                    tab
-                })
-                .collect();
-            let tabs = if tabs.is_empty() {
-                vec![Tab::new(ctx, dirs::home_dir().unwrap_or_default(), ViewMode::Details)]
-            } else {
-                tabs
-            };
-            let mut it = tabs.into_iter();
-            let mut p = Panel::new(it.next().expect("at least one tab"));
-            p.tabs.extend(it);
-            p.active = (*active).min(p.tabs.len() - 1);
-            let id = p.id;
-            panels.push(p);
-            Node::Leaf(id)
-        }
-        SavedNode::Split { vertical, ratio, a, b } => Node::Split {
-            vertical: *vertical,
-            ratio: ratio.clamp(0.1, 0.9),
-            a: Box::new(restore(ctx, a, panels)),
-            b: Box::new(restore(ctx, b, panels)),
-        },
-    }
-}
-
-fn save_node(node: &Node, panels: &[Panel]) -> SavedNode {
-    match node {
-        Node::Leaf(id) => {
-            let p = panels.iter().find(|p| p.id == *id);
-            SavedNode::Panel {
-                tabs: p
-                    .map(|p| {
-                        p.tabs
-                            .iter()
-                            .map(|t| SavedTab { path: t.path.clone(), view: t.view, zoom: t.zoom, locked: t.locked })
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-                active: p.map_or(0, |p| p.active),
-            }
-        }
-        Node::Split { vertical, ratio, a, b } => SavedNode::Split {
-            vertical: *vertical,
-            ratio: *ratio,
-            a: Box::new(save_node(a, panels)),
-            b: Box::new(save_node(b, panels)),
-        },
     }
 }
 

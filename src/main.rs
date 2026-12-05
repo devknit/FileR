@@ -18,6 +18,7 @@ mod layout;
 mod listing;
 mod ops;
 mod palette;
+mod persist;
 mod platform;
 mod probe;
 mod settings;
