@@ -1859,6 +1859,24 @@ fn hiding_the_sidebar_takes_the_keys_from_it_in_every_window() {
 }
 
 #[test]
+fn the_main_window_taking_over_another_takes_where_its_keys_go() {
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    for (main, other) in [(false, true), (true, false)] {
+        h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+        h.app.side_focus = main;
+        h.app.side_cursor = main.then(|| SideKey::Bm(vec![0]));
+        h.app.wins.list[1].st.side_focus = other;
+        h.app.wins.list[1].st.side_cursor = other.then(|| SideKey::Bm(vec![1]));
+        h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+        assert_eq!(h.app.wins.list.len(), 1);
+        assert_eq!(h.app.side_focus, other, "the sidebar has the keys as in the window taken over");
+        assert_eq!(h.app.side_cursor, other.then(|| SideKey::Bm(vec![1])), "its sidebar's cursor");
+    }
+}
+
+#[test]
 fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
     use crate::app::BmOp;
     use crate::bookmarks::Bm;
