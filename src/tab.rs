@@ -122,23 +122,32 @@ pub enum DropOp {
 
 /// What dropping `paths` into `dest` does, as in Explorer: Ctrl copies,
 /// Shift moves, Alt or Ctrl+Shift creates shortcuts; otherwise it moves
-/// within a volume and copies to another one. Into the folder the items are
-/// already in, only a copy (Ctrl) or a shortcut does something.
+/// within a volume and copies to another one (all of them, when some are on
+/// another one). Into the folder the items are all already in, only a copy
+/// (Ctrl) or a shortcut does something; items from several folders (as the
+/// tree selects them) move but for those already there.
 pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
     let ctrl = mods.ctrl || mods.command;
     if mods.alt || (ctrl && mods.shift) {
         DropOp::Link
     } else if ctrl {
         DropOp::Copy
-    } else if paths.first().is_some_and(|p| p.parent().is_some_and(|d| crate::fsutil::same_spelling(d, dest))) {
+    } else if !paths.is_empty() && paths.iter().all(|p| p.parent().is_some_and(|d| crate::fsutil::same_spelling(d, dest))) {
         DropOp::Nothing
     } else if mods.shift {
         DropOp::Move
-    } else if paths.first().is_some_and(|p| !crate::platform::same_volume(p, dest)) {
+    } else if on_another_volume(paths, dest) {
         DropOp::Copy
     } else {
         DropOp::Move
     }
+}
+
+/// Some of `paths` are on another volume than `dest`. The volume is asked
+/// for one item of each folder only: this runs every frame of a drag.
+fn on_another_volume(paths: &[PathBuf], dest: &Path) -> bool {
+    let mut folders = HashSet::new();
+    paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && !crate::platform::same_volume(p, dest))
 }
 
 /// Takes dropped paths if (and only if) the payload being released is a
@@ -1217,6 +1226,20 @@ mod tests {
         assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL), DropOp::Copy);
         assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::ALT), DropOp::Link);
         assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::SHIFT), DropOp::Nothing);
+    }
+
+    #[test]
+    fn drops_of_items_from_several_folders_look_at_all_of_them() {
+        let none = egui::Modifiers::NONE;
+        let mixed = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\x\sub\b.txt")];
+        assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), none), DropOp::Move, "b.txt is not there yet");
+        assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&mixed, Path::new(r"C:\x\sub"), none), DropOp::Move);
+        let together = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\X\b.txt")];
+        assert_eq!(drop_op(&together, Path::new(r"C:\x"), none), DropOp::Nothing, "all already there");
+        let drives = [PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"E:\y\b.txt")];
+        assert_eq!(drop_op(&drives, Path::new(r"C:\z"), none), DropOp::Copy, "b.txt is on another drive");
+        assert_eq!(drop_op(&drives, Path::new(r"C:\z"), egui::Modifiers::SHIFT), DropOp::Move);
     }
 
     #[test]
