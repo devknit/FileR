@@ -1110,12 +1110,15 @@ impl App {
             egui::DragAndDrop::clear_payload(ctx);
             ctx.stop_dragging();
             self.inject_release = true;
-            if let Ok(o) = out {
-                if o.effect != 0 {
-                    for p in &mut self.panels {
-                        p.tab_mut().reload();
+            match out {
+                Ok(o) => {
+                    if o.effect != 0 {
+                        for p in &mut self.panels {
+                            p.tab_mut().reload();
+                        }
                     }
                 }
+                Err(e) => self.toast(trf("drag.failed", &[("error", &e.message())]), true),
             }
             return;
         }

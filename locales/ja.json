@@ -385,6 +385,7 @@
   "drag.move": "移動",
   "drag.link": "リンクの作成",
   "drag.link_name": "{name} - ショートカット",
+  "drag.failed": "ドラッグできませんでした: {error}",
   "ignore_item.button": "この項目を出している拡張を無視",
   "ignore_item.finding": "「{label}」を出している拡張を調べています...",
   "ignore_item.found": "「{label}」は {dll} が出しています。",
