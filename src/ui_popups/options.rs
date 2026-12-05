@@ -405,6 +405,8 @@ impl App {
                     _ => self.change_option(o, 0, None),
                 }
             }
+            // The folder rows open on Enter alone (the arrows change values).
+            PEvent::Left(i) | PEvent::Right(i) if matches!(rows[i], Opt::LocaleFolder | Opt::ThemeFolder) => {}
             PEvent::Left(i) => self.change_option(rows[i], -1, None),
             PEvent::Right(i) => self.change_option(rows[i], 1, None),
             PEvent::SetValue(i, v) => self.change_option(rows[i], 0, Some(v)),
