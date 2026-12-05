@@ -35,6 +35,16 @@ enum Content {
 /// How long reading may take before "Loading..." is shown.
 const LOADING_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// What `read_content` sent, once it has; not shown if the reading stopped
+/// (it panicked) without sending.
+fn read_result(rx: &Receiver<Content>) -> Option<Content> {
+    match rx.try_recv() {
+        Ok(content) => Some(content),
+        Err(TryRecvError::Disconnected) => Some(Content::Binary),
+        Err(TryRecvError::Empty) => None,
+    }
+}
+
 /// What a folder or a file (other than an image) shows; read off the UI
 /// thread.
 fn read_content(path: &std::path::Path, is_dir: bool, ext: &str) -> Content {
@@ -487,7 +497,7 @@ impl Inspector {
         if let Some(rx) = &self.image_rx {
             let got = match rx.try_recv() {
                 Ok(img) => Some(img),
-                // The decoder gone (it stopped on this image): not shown.
+                // The decoding stopped on this image (it panicked): not shown.
                 Err(TryRecvError::Disconnected) => Some(None),
                 Err(TryRecvError::Empty) => None,
             };
@@ -503,7 +513,7 @@ impl Inspector {
             }
         }
         if let Some(rx) = &self.content_rx {
-            if let Ok(content) = rx.try_recv() {
+            if let Some(content) = read_result(rx) {
                 self.content_rx = None;
                 self.content = content;
             }
@@ -1618,7 +1628,10 @@ impl<J: Send + 'static> OneAtATime<J> {
                     slot = wake.wait(slot).unwrap();
                 }
             };
-            work(job);
+            // An item that panics (a decoder falling over a broken image)
+            // is dropped, its asker told by its channel closing: the thread
+            // goes on with the others.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
         });
         Self { next }
     }
@@ -1806,6 +1819,44 @@ mod tests {
         go_tx.send(()).unwrap();
         let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
         assert_eq!(done, [(1, 0), (2, 1), (3, 3)], "neither takes the place of the other; each one's last is decoded");
+    }
+
+    #[test]
+    fn the_images_after_one_that_panics_are_still_decoded() {
+        use super::OneAtATime;
+        use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+        use std::time::Duration;
+        let work = OneAtATime::new(|(n, tx): (u32, Sender<u32>)| {
+            if n == 0 {
+                panic!("a decoder falling over a broken image");
+            }
+            tx.send(n).unwrap();
+        });
+        let (tx, rx) = channel();
+        work.ask(1, (0, tx));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Err(RecvTimeoutError::Disconnected), "its asker is told it is not decoded");
+        for n in 1..=2 {
+            let (tx, rx) = channel();
+            work.ask(n as u64, (n, tx));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(n), "the next ones are decoded");
+        }
+    }
+
+    #[test]
+    fn a_reading_that_panics_is_not_left_loading() {
+        use super::{read_result, Content};
+        use std::sync::mpsc::channel;
+        let (tx, rx) = channel::<Content>();
+        assert!(read_result(&rx).is_none(), "being read");
+        let reading = std::thread::spawn(move || {
+            let _tx = tx;
+            panic!("a reading falling over a file");
+        });
+        assert!(reading.join().is_err());
+        assert!(matches!(read_result(&rx), Some(Content::Binary)), "shown as not shown, not loading");
+        let (tx, rx) = channel();
+        tx.send(Content::Empty).unwrap();
+        assert!(matches!(read_result(&rx), Some(Content::Empty)), "what was read is shown");
     }
 
     #[test]
