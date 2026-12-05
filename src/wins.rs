@@ -307,7 +307,24 @@ impl App {
         if self.wins.tab_drag.is_some_and(|d| d.floating == Some(self.wins.list[i].vid)) {
             self.wins.tab_drag = None;
         }
+        self.window_gone(self.wins.list[i].vid);
         self.wins.list.remove(i);
+    }
+
+    /// Window `vid` goes: the dialogs shown in it move to the main window
+    /// (drawn only in their own window, they would wait unseen, keeping the
+    /// keys from every window). A popup closes, and so does the question
+    /// about closing that window.
+    fn window_gone(&mut self, vid: ViewportId) {
+        self.overlay.window_gone(vid);
+        if let Some((_, v)) = &mut self.gdrive_prompt {
+            if *v == vid {
+                *v = ViewportId::ROOT;
+            }
+        }
+        if self.close_prompt == Some(vid) {
+            self.close_prompt = None;
+        }
     }
 
     /// The main window takes over window `k` (its panels, place and size),
@@ -330,6 +347,7 @@ impl App {
                 d.floating = Some(ViewportId::ROOT);
             }
         }
+        self.window_gone(self.wins.list[k].vid);
         self.wins.list.remove(k);
         if let Some(r) = outer {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(r.min));

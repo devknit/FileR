@@ -2070,3 +2070,33 @@ fn the_main_window_left_without_tabs_gets_one_before_anything_uses_it() {
     assert_eq!(h.app.panels[0].tabs.len(), 1);
     h.step(Vec::new());
 }
+
+#[test]
+fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
+    use crate::app::{Confirm, GdrivePrompt, Popup};
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    // A window closing, then the main one closing (it takes over the other).
+    for main_closes in [false, true] {
+        let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+        let vid = h.app.new_window(tab, Pos2::new(40.0, 40.0));
+        h.step(Vec::new());
+        h.app.overlay.open_popup(Popup::KeyList { st: Default::default() }, vid);
+        h.app.overlay.open_confirm(Confirm { paths: vec![PathBuf::from("x")], permanent: false, bookmark: None, not_trashed: None }, vid);
+        h.app.gdrive_prompt = Some((GdrivePrompt::NotInstalled, vid));
+        h.app.close_prompt = Some(vid);
+        h.app.close_window(&ctx, if main_closes { ViewportId::ROOT } else { vid }, false);
+        assert_eq!(h.app.wins.list.len(), 1);
+        assert!(h.app.overlay.popup.is_none(), "its popup closes");
+        assert_eq!(h.app.overlay.confirm_vid, Some(ViewportId::ROOT));
+        assert_eq!(h.app.gdrive_prompt.as_ref().map(|(_, v)| *v), Some(ViewportId::ROOT));
+        assert!(h.app.close_prompt.is_none(), "nothing left to ask about closing it");
+        // Shown in the main window, they take its keys, and go.
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.overlay.confirm.is_none(), "the confirmation answered");
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.gdrive_prompt.is_none(), "the Google Drive question answered");
+        assert!(!h.app.dialog_open(), "the keys reach the listing again");
+    }
+}

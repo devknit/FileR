@@ -2200,7 +2200,9 @@ impl App {
         if self.overlay.clash_in(vid) {
             self.draw_clash(ctx);
         }
-        if self.wins.cur == 0 && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
+        // In the window last in the front: the one taking the keys, which
+        // wait for the answer in every window.
+        if self.wins.cur == self.focused_window() && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
             self.draw_update(ctx);
         }
         if self.overlay.popup.is_none() && self.overlay.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
