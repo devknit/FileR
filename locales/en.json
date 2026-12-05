@@ -239,6 +239,7 @@
   "error.name_chars": "A file name can't contain any of: \\ / : * ? \" < > |",
   "error.name_trailing": "A name can't end with a period or a space",
   "error.into_itself": "A folder can't be copied or moved into itself",
+  "error.menu_mixed_folders": "Items in different folders have no menu together: select those of one folder",
   "error.symlink_skipped": "Skipped symbolic link",
   "error.path_not_found": "Path not found: {path}",
   "error.exists": "\"{name}\" already exists",
