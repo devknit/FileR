@@ -3032,6 +3032,17 @@ impl App {
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
         self.activate(0);
+        // The main window's last tab went to another window: filled first,
+        // as all below takes each panel to have a tab.
+        if std::mem::take(&mut self.main_empty) {
+            if self.wins.len() > 1 {
+                self.adopt_window(ctx, self.wins.len() - 1);
+            } else if let Some(p) = self.panels.iter_mut().find(|p| p.tabs.is_empty()) {
+                let home = dirs::home_dir().unwrap_or_default();
+                p.tabs.push(Tab::new(ctx, home, ViewMode::Details));
+                p.active = 0;
+            }
+        }
         // Options changed (a command, a menu) are saved at once, not at
         // exit, where another FileR would have saved over them.
         if self.opts != self.opts_base && self.opts_saved_at.elapsed() >= Duration::from_millis(300) {
@@ -3053,15 +3064,6 @@ impl App {
         for p in &mut self.panels {
             if !p.tabs.is_empty() {
                 p.tab_mut().remember_view();
-            }
-        }
-        if std::mem::take(&mut self.main_empty) {
-            if self.wins.len() > 1 {
-                self.adopt_window(ctx, self.wins.len() - 1);
-            } else if let Some(p) = self.panels.iter_mut().find(|p| p.tabs.is_empty()) {
-                let home = dirs::home_dir().unwrap_or_default();
-                p.tabs.push(Tab::new(ctx, home, ViewMode::Details));
-                p.active = 0;
             }
         }
         self.track_geometry(ctx);
