@@ -88,10 +88,12 @@ impl Overlay {
     }
 
     /// Window `vid` goes: what shows in it moves to the main window, but a
-    /// popup (a menu of that window, say) closes.
-    pub fn window_gone(&mut self, vid: ViewportId) {
+    /// popup (a menu of that window, say) closes: returned, to release
+    /// what it holds.
+    pub fn window_gone(&mut self, vid: ViewportId) -> Option<Popup> {
+        let mut closed = None;
         if self.popup_vid == Some(vid) {
-            self.popup = None;
+            closed = self.popup.take();
             self.popup_vid = None;
         }
         for v in [&mut self.confirm_vid, &mut self.toast_vid, &mut self.clash_vid] {
@@ -99,6 +101,7 @@ impl Overlay {
                 *v = Some(ViewportId::ROOT);
             }
         }
+        closed
     }
 
     /// After window `vid` is drawn: popups and messages stay in the window

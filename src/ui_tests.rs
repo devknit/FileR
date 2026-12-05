@@ -2082,13 +2082,20 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
         let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
         let vid = h.app.new_window(tab, Pos2::new(40.0, 40.0));
         h.step(Vec::new());
-        h.app.overlay.open_popup(Popup::KeyList { st: Default::default() }, vid);
+        // A context menu shown there, and another still being built for it
+        // (tokens the shell never gave out: closing them does nothing).
+        let menu = Popup::Context { st: Default::default(), token: 1_000_001, items: Vec::new(), stack: Vec::new(), paths: Vec::new(), anchor: Pos2::ZERO, icons: Default::default() };
+        h.app.overlay.open_popup(menu, vid);
+        h.app.pending_menu = Some((1_000_002, Pos2::ZERO, Vec::new(), std::time::Instant::now(), vid));
+        h.app.wins.last_focused = vid;
         h.app.overlay.open_confirm(Confirm { paths: vec![PathBuf::from("x")], permanent: false, bookmark: None, not_trashed: None }, vid);
         h.app.gdrive_prompt = Some((GdrivePrompt::NotInstalled, vid));
         h.app.close_prompt = Some(vid);
         h.app.close_window(&ctx, if main_closes { ViewportId::ROOT } else { vid }, false);
         assert_eq!(h.app.wins.list.len(), 1);
         assert!(h.app.overlay.popup.is_none(), "its popup closes");
+        assert!(h.app.pending_menu.is_none(), "a menu built for it is not shown");
+        assert_eq!(h.app.wins.last_focused, ViewportId::ROOT, "what comes from the background goes to the main window");
         assert_eq!(h.app.overlay.confirm_vid, Some(ViewportId::ROOT));
         assert_eq!(h.app.gdrive_prompt.as_ref().map(|(_, v)| *v), Some(ViewportId::ROOT));
         assert!(h.app.close_prompt.is_none(), "nothing left to ask about closing it");

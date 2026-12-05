@@ -345,7 +345,7 @@ pub struct App {
     /// Menu being built: token, anchor, target paths, request time.
     /// A shell menu being built: token, anchor, items, when asked, and the
     /// window it opens in.
-    pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
+    pub pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
     /// The "still waiting for the shell" notice was shown for this token.
     menu_wait_noted: u64,
     /// A file the shell's New menu is making: named once it turns up.
