@@ -11,6 +11,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 
+mod folder;
+mod markdown;
+mod picture;
+mod table;
+mod text;
+
 const IMAGE_LIMIT: u64 = 96 * 1024 * 1024;
 
 enum Content {
@@ -99,6 +105,38 @@ struct TableLayout {
     font_px: f32,
     widths: Vec<f32>,
     heights: Vec<f32>,
+}
+
+/// What the kinds of content are drawn with in a frame, and what they give
+/// back: the status shown in the footer, the zoom, the event.
+struct View<'a> {
+    p: &'a Palette,
+    body: Rect,
+    entry: Option<&'a Entry>,
+    font_px: f32,
+    mono: FontId,
+    step: f32,
+    delta: Vec2,
+    navs: Vec<(Nav, bool, bool)>,
+    sel_fill: Color32,
+    pressed: bool,
+    down: bool,
+    pointer: Option<Pos2>,
+    shift: bool,
+    now: f64,
+    focused: bool,
+    icons: &'a mut crate::icons::IconCache,
+    md: &'a MarkdownLook<'a>,
+    status: Vec<String>,
+    zoom_label: Option<String>,
+    ev: Event,
+}
+
+/// Scrolls by what the keys and a drag past the view asked for.
+fn scroll_with(ui: &Ui, delta: Vec2) {
+    if delta != Vec2::ZERO {
+        ui.scroll_with_delta(delta);
+    }
 }
 
 /// A key for the inspector while it has the keys: it moves the caret in the
@@ -649,21 +687,20 @@ impl Inspector {
                 Nav::End => delta.y -= 1.0e9,
             }
         }
-        let scroll_by_keys = |ui: &Ui| {
-            if delta != Vec2::ZERO {
-                ui.scroll_with_delta(delta);
-            }
-        };
         let sel_fill = p.accent.gamma_multiply(0.4);
         let (pressed, down, pointer, shift, now) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.interact_pos(), i.modifiers.shift, i.time));
         if !down && !pressed {
             self.drag = None;
         }
-        let mut status: Vec<String> = Vec::new();
-        let mut zoom_label: Option<String> = None;
+        let mut f = View { p, body, entry, font_px, mono, step, delta, navs, sel_fill, pressed, down, pointer, shift, now, focused, icons, md, status: Vec::new(), zoom_label: None, ev };
         let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
         bui.set_clip_rect(body);
-        match &self.content {
+        // Taken out while drawn (the kinds borrow it and change `self`):
+        // until put back, `self.content` is `Empty`, so `shows_table`,
+        // `shows_markdown`, `select_all`, `selected_text` and the like must
+        // not be called from the kinds' functions.
+        let content = std::mem::replace(&mut self.content, Content::Empty);
+        match &content {
             Content::Empty => {
                 bui.painter().text(body.center(), Align2::CENTER_CENTER, tr("inspector.none"), FontId::proportional(12.0), p.text_dim);
             }
@@ -680,551 +717,23 @@ impl Inspector {
             }
             Content::Binary => {
                 if let Some(e) = entry {
-                    if let Some(t) = icons.entry_thumb(e, 256) {
+                    if let Some(t) = f.icons.entry_thumb(e, 256) {
                         let side = body.width().min(body.height()).min(256.0) * 0.8;
                         let r = Rect::from_center_size(body.center(), Vec2::splat(side));
                         bui.painter().image(t, r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                     }
-                    status.push(fsutil::type_label(e));
-                    status.push(fsutil::format_size(e.size));
+                    f.status.push(fsutil::type_label(e));
+                    f.status.push(fsutil::format_size(e.size));
                 }
             }
-            Content::Folder(list) => {
-                let row_h = font_px + 12.0;
-                egui::ScrollArea::vertical().id_salt("insp_folder").auto_shrink([false, false]).show_rows(&mut bui, row_h, list.len(), |ui, range| {
-                    for e in &list[range] {
-                        let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), row_h), Sense::hover());
-                        if let Some(t) = icons.entry_icon(e, 32) {
-                            let ir = Rect::from_center_size(Pos2::new(r.left() + 18.0, r.center().y), Vec2::splat(16.0));
-                            ui.painter().image(t, ir, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        }
-                        ui.painter().text(Pos2::new(r.left() + 34.0, r.center().y), Align2::LEFT_CENTER, &e.name, FontId::proportional(font_px), p.text);
-                    }
-                    scroll_by_keys(ui);
-                });
-                status.push(trf("inspector.items", &[("count", &list.len())]));
-            }
-            Content::Text { lines, encoding, truncated, markdown: Some(doc), .. } if preview => {
-                let dir = entry.and_then(|e| e.path.parent()).map(|d| d.to_path_buf()).unwrap_or_default();
-                let mut goto = self.goto.as_ref().filter(|(p, _)| Some(p) == self.path.as_ref()).map(|(_, a)| a.clone());
-                let had = goto.is_some();
-                let clicked = crate::markdown::show(&mut bui, &mut self.markdown_cache, doc, &dir, &md.theme, font_px, md.serif, &mut goto, delta);
-                if had && goto.is_none() {
-                    self.goto = None;
-                }
-                if let Some(link) = clicked {
-                    match crate::markdown::resolve_link(&dir, &link) {
-                        (None, Some(anchor)) => self.goto = self.path.clone().map(|p| (p, anchor)),
-                        (Some(target), anchor) if target.exists() => {
-                            if let Some(a) = anchor.filter(|_| target.is_file()) {
-                                self.goto = Some((target.clone(), a));
-                            }
-                            ev = Event::Reveal(target);
-                        }
-                        _ => {}
-                    }
-                }
-                status.push(encoding.to_string());
-                status.push(trf("inspector.lines", &[("count", &lines.len())]));
-                if *truncated {
-                    status.push(tr("inspector.truncated"));
-                }
-            }
-            Content::Text { encoding, truncated, table: Some(table), .. } if as_table => {
-                let font = FontId::proportional(font_px);
-                if self.table_layout.as_ref().is_none_or(|l| l.font_px != font_px) {
-                    let painter = bui.painter();
-                    let mut widths = vec![0.0_f32; table.cols];
-                    for row in &table.rows {
-                        for (w, f) in widths.iter_mut().zip(row) {
-                            if f.is_empty() {
-                                continue;
-                            }
-                            let tw = painter.layout_no_wrap(crate::csv::cell_text(f), font.clone(), p.text).size().x;
-                            *w = w.max(tw);
-                        }
-                    }
-                    let widths: Vec<f32> = widths.into_iter().map(|w| (w + 16.0).clamp(40.0, 320.0)).collect();
-                    let heights = table
-                        .rows
-                        .iter()
-                        .map(|row| {
-                            let text_h = row
-                                .iter()
-                                .zip(&widths)
-                                .filter(|(f, _)| !f.is_empty())
-                                .map(|(f, w)| painter.layout(crate::csv::cell_text(f), font.clone(), p.text, w - 16.0).size().y)
-                                .fold(font_px, f32::max);
-                            text_h.ceil() + 8.0
-                        })
-                        .collect();
-                    self.table_layout = Some(TableLayout { font_px, widths, heights });
-                }
-                let TableLayout { widths, heights, .. } = self.table_layout.as_ref().unwrap();
-                let q = self.filter.to_lowercase();
-                let data = table.rows.get(1..).unwrap_or_default();
-                let shown: Vec<(usize, &Vec<String>)> = data
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, r)| q.is_empty() || r.iter().any(|f| f.to_lowercase().contains(&q)))
-                    .collect();
-                let mut tops = Vec::with_capacity(shown.len() + 1);
-                tops.push(0.0_f32);
-                for (n, _) in &shown {
-                    tops.push(tops[tops.len() - 1] + heights[n + 1]);
-                }
-                let gutter = if self.line_numbers {
-                    let digits = data.len().max(1).to_string().len() as f32;
-                    digits * font_px * 0.62 + 16.0
-                } else {
-                    0.0
-                };
-                let total_w = gutter + widths.iter().sum::<f32>();
-                let letters = Rect::from_min_size(body.min, Vec2::new(body.width(), font_px + 8.0));
-                let head_h = heights.first().copied().unwrap_or(font_px + 8.0).min((body.height() - letters.height()) / 2.0);
-                let head = Rect::from_min_size(letters.left_bottom(), Vec2::new(body.width(), head_h));
-                let rows_rect = Rect::from_min_max(Pos2::new(body.left(), head.bottom()), body.max);
-                let ncols = widths.len();
-                // The keys move the active cell through the header and the rows
-                // shown (the k-th of them), Shift taking the cells on the way.
-                if ncols > 0 && !navs.is_empty() {
-                    let last_k = shown.len();
-                    let row_of = |k: usize| if k == 0 { 0 } else { shown[k - 1].0 + 1 };
-                    let k_of = |r: usize| if r == 0 { 0 } else { (shown.partition_point(|(m, _)| m + 1 < r) + 1).min(last_k) };
-                    let page_rows = if shown.is_empty() { 1 } else { ((rows_rect.height() * shown.len() as f32 / tops[shown.len()]).floor() as usize).saturating_sub(1).max(1) };
-                    for &(n, shift, ctrl) in &navs {
-                        let (anchor, (r, c)) = match self.cell_sel {
-                            Some(s) => s,
-                            None => {
-                                let start = (row_of(k_of(self.first_drawn)), 0);
-                                self.cell_sel = Some((start, start));
-                                self.cell_text = None;
-                                self.caret_scroll = true;
-                                if !(ctrl && matches!(n, Nav::Home | Nav::End)) {
-                                    continue;
-                                }
-                                (start, start)
-                            }
-                        };
-                        let (k, c) = (k_of(r), c.min(ncols - 1));
-                        let (k, c) = match n {
-                            Nav::Up => (if ctrl { 0 } else { k.saturating_sub(1) }, c),
-                            Nav::Down => (if ctrl { last_k } else { (k + 1).min(last_k) }, c),
-                            Nav::Left => (k, if ctrl { 0 } else { c.saturating_sub(1) }),
-                            Nav::Right => (k, if ctrl { ncols - 1 } else { (c + 1).min(ncols - 1) }),
-                            Nav::PageUp => (k.saturating_sub(page_rows), c),
-                            Nav::PageDown => ((k + page_rows).min(last_k), c),
-                            Nav::Home => (if ctrl { 0 } else { k }, 0),
-                            Nav::End => (if ctrl { last_k } else { k }, ncols - 1),
-                        };
-                        let to = (row_of(k), c);
-                        self.cell_sel = Some((if shift { anchor } else { to }, to));
-                        self.cell_text = None;
-                        self.caret_scroll = true;
-                    }
-                }
-                // Under the table and its scroll bars (added after it): a press
-                // or a drag on the cells, the column letters or the row numbers
-                // chooses cells, columns or rows.
-                let sel_resp = bui.interact(Rect::from_min_max(letters.min, body.max), bui.id().with("insp_table_sel"), Sense::click_and_drag());
-                let cells = self.cell_sel.filter(|(a, b)| a != b).map(ordered_cells);
-                let active = self.active_cell();
-                let part = self.chosen_cell_text();
-                let scroll_cell = if std::mem::take(&mut self.caret_scroll) { active } else { None };
-                let active_stroke = if focused { Stroke::new(2.0_f32, p.accent) } else { Stroke::new(1.0_f32, p.accent.gamma_multiply(0.6)) };
-                let mut rui = bui.new_child(egui::UiBuilder::new().max_rect(rows_rect).layout(egui::Layout::top_down(egui::Align::Min)));
-                rui.set_clip_rect(rows_rect);
-                let ln = self.line_numbers;
-                let paint_row = |ui: &Ui, r: Rect, n: Option<usize>, row: &[String]| {
-                    if let Some(n) = n.filter(|_| ln) {
-                        ui.painter().text(Pos2::new(r.left() + gutter - 8.0, r.top() + 4.0), Align2::RIGHT_TOP, n.to_string(), font.clone(), p.text_dim);
-                    }
-                    // The row in the table: the header is 0, the data from 1.
-                    let ri = n.unwrap_or(0);
-                    let mut x = r.left() + gutter;
-                    for (c, w) in widths.iter().enumerate() {
-                        let cell = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, r.height()));
-                        x += w;
-                        if cell.left() > ui.clip_rect().right() {
-                            break;
-                        }
-                        if !ui.is_rect_visible(cell) {
-                            continue;
-                        }
-                        let f = row.get(c).map_or("", String::as_str);
-                        if cells.is_some_and(|((r0, c0), (r1, c1))| (r0..=r1).contains(&ri) && (c0..=c1).contains(&c)) {
-                            ui.painter().rect_filled(cell, 0.0, sel_fill);
-                        }
-                        ui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
-                        if !f.is_empty() {
-                            let (galley, at) = cell_galley(ui, f, &font, p.text, cell, n.is_some());
-                            let painter = ui.painter().with_clip_rect(cell.intersect(ui.clip_rect()));
-                            if let Some((_, _, a, b)) = part.filter(|&(pr, pc, ..)| (pr, pc) == (ri, c)) {
-                                paint_text_selection(&painter, &galley, at, 0, TextPos { line: 0, ch: a }, TextPos { line: 0, ch: b }, sel_fill, 0.0);
-                            }
-                            painter.galley(at, galley, p.text);
-                        }
-                        if active == Some((ri, c)) {
-                            ui.painter().rect_stroke(cell, 0.0, active_stroke, egui::StrokeKind::Inside);
-                        }
-                    }
-                };
-                let mut first_row = self.first_drawn;
-                let out = egui::ScrollArea::both().id_salt("insp_table").auto_shrink([false, false]).drag_to_scroll(false).show_viewport(&mut rui, |ui, viewport| {
-                    ui.set_min_size(Vec2::new(total_w, tops[tops.len() - 1]) + Vec2::splat(bar_room(ui)));
-                    let origin = ui.min_rect().min;
-                    // The active cell moved with the keys comes into view (the
-                    // header's always is, above the rows).
-                    if let Some((r, c)) = scroll_cell {
-                        let left = origin.x + if c == 0 { 0.0 } else { gutter + widths[..c].iter().sum::<f32>() };
-                        let right = origin.x + gutter + widths[..=c].iter().sum::<f32>();
-                        let (top, bottom) = match shown.iter().position(|(m, _)| m + 1 == r) {
-                            Some(k) => (tops[k], tops[k + 1]),
-                            None => (viewport.top(), viewport.top()),
-                        };
-                        let target = Rect::from_x_y_ranges(left..=right, origin.y + top..=origin.y + bottom).expand(bar_room(ui));
-                        ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
-                    }
-                    let first = tops.partition_point(|&t| t <= viewport.top()).saturating_sub(1);
-                    first_row = match shown.get(first) {
-                        Some((m, _)) if viewport.top() > 0.0 => m + 1,
-                        _ => 0,
-                    };
-                    for (k, (n, row)) in shown.iter().enumerate().skip(first) {
-                        if tops[k] > viewport.bottom() {
-                            break;
-                        }
-                        let r = Rect::from_min_size(origin + Vec2::new(0.0, tops[k]), Vec2::new(total_w, tops[k + 1] - tops[k]));
-                        if n % 2 == 1 {
-                            ui.painter().rect_filled(r, 0.0, p.alt_row);
-                        }
-                        paint_row(ui, r, Some(n + 1), row);
-                    }
-                    scroll_by_keys(ui);
-                });
-                if let Some(header) = table.rows.first() {
-                    let mut hui = bui.new_child(egui::UiBuilder::new().max_rect(head));
-                    hui.set_clip_rect(head);
-                    hui.painter().rect_filled(head, 0.0, p.chrome);
-                    let r = Rect::from_min_size(Pos2::new(head.left() - out.state.offset.x, head.top()), Vec2::new(total_w, heights[0]));
-                    paint_row(&hui, r, None, header);
-                }
-                let mut lui = bui.new_child(egui::UiBuilder::new().max_rect(letters));
-                lui.set_clip_rect(letters);
-                lui.painter().rect_filled(letters, 0.0, p.bg);
-                let mut x = letters.left() - out.state.offset.x + gutter;
-                for (c, w) in widths.iter().enumerate() {
-                    let cell = Rect::from_min_size(Pos2::new(x, letters.top()), Vec2::new(*w, letters.height()));
-                    x += w;
-                    if !lui.is_rect_visible(cell) {
-                        continue;
-                    }
-                    lui.painter().vline(cell.right(), cell.y_range(), Stroke::new(1.0_f32, p.chrome));
-                    lui.painter().text(cell.center(), Align2::CENTER_CENTER, crate::csv::column_name(c), font.clone(), p.text_dim);
-                }
-                // Where a point falls in the table: its column (none on the row
-                // numbers) and its row (the header above the rows).
-                self.first_drawn = first_row;
-                let off = out.state.offset;
-                let last_row = table.rows.len().saturating_sub(1);
-                let col_at = |x: f32| -> Option<usize> {
-                    let mut cx = x - body.left() + off.x - gutter;
-                    if cx < 0.0 {
-                        return None;
-                    }
-                    for (c, w) in widths.iter().enumerate() {
-                        if cx < *w {
-                            return Some(c);
-                        }
-                        cx -= w;
-                    }
-                    Some(ncols.saturating_sub(1))
-                };
-                let row_at = |y: f32| -> usize {
-                    if y < head.bottom() || shown.is_empty() {
-                        return 0;
-                    }
-                    let cy = y - rows_rect.top() + off.y;
-                    let k = tops.partition_point(|t| *t <= cy).saturating_sub(1).min(shown.len() - 1);
-                    shown[k].0 + 1
-                };
-                // The character of cell (`ri`, `c`) at a point, as its text is
-                // drawn.
-                let char_in = |ri: usize, c: usize, pos: Pos2| -> Option<usize> {
-                    let f = table.rows.get(ri)?.get(c)?;
-                    let left = rows_rect.left() - off.x + gutter + widths[..c].iter().sum::<f32>();
-                    let (top, h) = if ri == 0 {
-                        (head.top(), heights[0])
-                    } else {
-                        let k = shown.iter().position(|(m, _)| m + 1 == ri)?;
-                        (rows_rect.top() - off.y + tops[k], tops[k + 1] - tops[k])
-                    };
-                    let (galley, at) = cell_galley(&bui, f, &font, p.text, Rect::from_min_size(Pos2::new(left, top), Vec2::new(widths[c], h)), ri > 0);
-                    Some(galley.cursor_from_pos(pos - at).ccursor.index)
-                };
-                if let Some(pos) = pointer.filter(|_| ncols > 0) {
-                    let to = |mode: Drag| {
-                        let c = col_at(pos.x).unwrap_or(0);
-                        match mode {
-                            Drag::Cells => (row_at(pos.y), c),
-                            Drag::Columns => (last_row, c),
-                            Drag::Rows => (row_at(pos.y), ncols - 1),
-                        }
-                    };
-                    if pressed && sel_resp.hovered() {
-                        let (mode, from) = if pos.y < letters.bottom() {
-                            (Drag::Columns, (0, col_at(pos.x).unwrap_or(0)))
-                        } else {
-                            match col_at(pos.x) {
-                                None => (Drag::Rows, (row_at(pos.y), 0)),
-                                Some(c) => (Drag::Cells, (row_at(pos.y), c)),
-                            }
-                        };
-                        self.cell_sel = Some(match self.cell_sel {
-                            Some((a, _)) if shift => (a, to(mode)),
-                            _ => (from, to(mode)),
-                        });
-                        // A press in a cell also puts the start of a choice of
-                        // its text there.
-                        self.cell_text = if mode == Drag::Cells && !shift { char_in(from.0, from.1, pos).map(|ch| (from.0, from.1, ch, ch)) } else { None };
-                        self.drag = Some(mode);
-                    } else if let Some(mode) = self.drag.filter(|_| down) {
-                        let t = to(mode);
-                        if let Some(s) = self.cell_sel.as_mut() {
-                            s.1 = t;
-                        }
-                        if let Some(ct) = self.cell_text.as_mut().filter(|ct| (ct.0, ct.1) == t) {
-                            if let Some(ch) = char_in(t.0, t.1, pos) {
-                                ct.3 = ch;
-                            }
-                        }
-                        self.drag_scroll = drag_past(rows_rect, pos, step, true);
-                        bui.ctx().request_repaint();
-                    }
-                    if sel_resp.double_clicked() && pos.y >= letters.bottom() {
-                        if let Some(c) = col_at(pos.x) {
-                            let r = row_at(pos.y);
-                            if let (Some(ch), Some(f)) = (char_in(r, c, pos), table.rows.get(r).and_then(|row| row.get(c))) {
-                                let (a, b) = word_at(&crate::csv::cell_text(f), ch);
-                                self.cell_sel = Some(((r, c), (r, c)));
-                                self.cell_text = Some((r, c, a, b));
-                                self.drag = None;
-                            }
-                        }
-                    }
-                }
-                status.push(encoding.to_string());
-                status.push(trf("inspector.rows", &[("count", &data.len())]));
-                status.push(trf("inspector.columns", &[("count", &table.cols)]));
-                if *truncated {
-                    status.push(tr("inspector.truncated"));
-                }
-            }
-            Content::Text { lines, encoding, truncated, .. } => {
-                let q = self.filter.to_lowercase();
-                let shown: Vec<(usize, &String)> = lines.iter().enumerate().filter(|(_, l)| line_shown(l, &q)).collect();
-                let gutter = if self.line_numbers {
-                    let digits = lines.len().max(1).to_string().len() as f32;
-                    digits * font_px * 0.62 + 22.0
-                } else {
-                    10.0
-                };
-                let row_h = font_px + 4.0;
-                let wrap = self.wrap;
-                let ln = self.line_numbers;
-                let nums: Vec<usize> = shown.iter().map(|(n, _)| *n).collect();
-                if !nums.is_empty() && !navs.is_empty() {
-                    let wrap_w = if self.wrap_w > 0.0 { self.wrap_w } else { (body.width() - gutter).max(20.0) };
-                    let layout = |n: usize| -> Arc<egui::Galley> {
-                        if wrap {
-                            bui.painter().layout(lines[n].clone(), mono.clone(), p.text, wrap_w)
-                        } else {
-                            bui.painter().layout_no_wrap(lines[n].clone(), mono.clone(), p.text)
-                        }
-                    };
-                    let page_rows = ((body.height() / (row_h + bui.spacing().item_spacing.y)).floor() as usize).saturating_sub(1).max(1);
-                    for &(n, shift, ctrl) in &navs {
-                        let (anchor, caret) = match self.text_sel {
-                            Some(s) => s,
-                            None => {
-                                let line = nums[nums.partition_point(|&m| m < self.first_drawn).min(nums.len() - 1)];
-                                let start = TextPos { line, ch: 0 };
-                                self.text_sel = Some((start, start));
-                                self.caret_scroll = true;
-                                if !(ctrl && matches!(n, Nav::Home | Nav::End)) {
-                                    continue;
-                                }
-                                (start, start)
-                            }
-                        };
-                        let (lo, hi) = if anchor <= caret { (anchor, caret) } else { (caret, anchor) };
-                        let to = if !shift && !ctrl && lo != hi && matches!(n, Nav::Left | Nav::Right) {
-                            self.want_x = None;
-                            if n == Nav::Left {
-                                lo
-                            } else {
-                                hi
-                            }
-                        } else {
-                            caret_moved(caret, n, ctrl, page_rows, lines, &nums, &layout, &mut self.want_x)
-                        };
-                        self.text_sel = Some((if shift { anchor } else { to }, to));
-                        self.caret_scroll = true;
-                    }
-                    self.caret_time = now;
-                }
-                // Under the rows and the scroll bars (added after it): a press
-                // or a drag on the text chooses it.
-                let sel_resp = bui.interact(body, bui.id().with("insp_text_sel"), Sense::click_and_drag());
-                let sel = self.text_sel.map(|(a, b)| if a <= b { (a, b) } else { (b, a) }).filter(|(a, b)| a != b);
-                let caret = self.caret();
-                let caret_on = caret.is_some() && caret_shown(&bui, focused, self.caret_time);
-                let scroll_caret = if std::mem::take(&mut self.caret_scroll) { caret } else { None };
-                let line_end_w = font_px * 0.4;
-                // The lines drawn: the line, its text, where the text is and the
-                // row it is in.
-                let mut drawn: Vec<(usize, Arc<egui::Galley>, Pos2, Rect)> = Vec::new();
-                let mut draw_line = |ui: &Ui, n: usize, galley: Arc<egui::Galley>, r: Rect| {
-                    if ln {
-                        ui.painter().text(Pos2::new(r.left() + gutter - 10.0, r.top() + row_h / 2.0), Align2::RIGHT_CENTER, (n + 1).to_string(), mono.clone(), p.text_dim);
-                    }
-                    let at = text_origin(&galley, r, gutter, row_h);
-                    if let Some((a, b)) = sel {
-                        paint_text_selection(ui.painter(), &galley, at, n, a, b, sel_fill, line_end_w);
-                    }
-                    ui.painter().galley(at, galley.clone(), p.text);
-                    if let Some(c) = caret.filter(|c| caret_on && c.line == n) {
-                        ui.painter().rect_filled(caret_rect(&galley, at, c.ch), 0.0, p.text);
-                    }
-                    drawn.push((n, galley, at, r));
-                };
-                let to_caret = |ui: &Ui, cr: Rect, line: Rect| {
-                    let margin = step * 2.0;
-                    let left = if cr.left() - line.left() < gutter + margin * 2.0 { line.left() } else { cr.left() - margin };
-                    let target = Rect::from_x_y_ranges(left..=cr.right() + margin, line.y_range()).expand2(Vec2::new(0.0, bar_room(ui)));
-                    ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
-                };
-                if wrap {
-                    egui::ScrollArea::vertical().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show(&mut bui, |ui| {
-                        let w = (ui.available_width() - gutter).max(20.0);
-                        self.wrap_w = w;
-                        for (n, l) in &shown {
-                            let galley = ui.painter().layout(l.to_string(), mono.clone(), p.text, w);
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + w, galley.size().y.max(row_h)), Sense::hover());
-                            if let Some(c) = scroll_caret.filter(|c| c.line == *n) {
-                                let cr = caret_rect(&galley, text_origin(&galley, r, gutter, row_h), c.ch);
-                                to_caret(ui, cr, cr);
-                            }
-                            if ui.is_rect_visible(r) {
-                                draw_line(ui, *n, galley, r);
-                            }
-                        }
-                        scroll_by_keys(ui);
-                    });
-                } else {
-                    // A row more than the lines, empty, so the last line can
-                    // come out from under the scroll bar.
-                    egui::ScrollArea::both().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show_rows(&mut bui, row_h, shown.len() + 1, |ui, range| {
-                        // The caret's row, drawn or not: rows are as high as
-                        // `row_h` and the spacing.
-                        if let Some(c) = scroll_caret {
-                            let k = nums.partition_point(|&m| m < c.line);
-                            if nums.get(k) == Some(&c.line) {
-                                let y = ui.max_rect().top() + (k as f32 - range.start as f32) * (row_h + ui.spacing().item_spacing.y);
-                                let r = Rect::from_min_size(Pos2::new(ui.max_rect().left(), y), Vec2::new(gutter, row_h));
-                                let galley = ui.painter().layout_no_wrap(lines[c.line].clone(), mono.clone(), p.text);
-                                to_caret(ui, caret_rect(&galley, text_origin(&galley, r, gutter, row_h), c.ch), r);
-                            }
-                        }
-                        for (n, l) in &shown[range.start.min(shown.len())..range.end.min(shown.len())] {
-                            let galley = ui.painter().layout_no_wrap(l.to_string(), mono.clone(), p.text);
-                            let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + galley.size().x + 20.0, row_h), Sense::hover());
-                            draw_line(ui, *n, galley, r);
-                        }
-                        scroll_by_keys(ui);
-                    });
-                }
-                if let Some(d) = drawn.iter().find(|d| d.3.bottom() > body.top() + 1.0) {
-                    self.first_drawn = d.0;
-                }
-                // Where a point falls in the text: above the lines drawn, the
-                // start of the first; below them, the end of the last.
-                let hit = |pos: Pos2| -> Option<TextPos> {
-                    let first = drawn.first()?;
-                    let last = drawn.last()?;
-                    if pos.y < first.3.top() {
-                        return Some(TextPos { line: first.0, ch: 0 });
-                    }
-                    if pos.y >= last.3.bottom() {
-                        return Some(TextPos { line: last.0, ch: last.1.text().chars().count() });
-                    }
-                    let (n, galley, at, _) = drawn.iter().find(|d| pos.y < d.3.bottom() + 2.0)?;
-                    Some(TextPos { line: *n, ch: galley.cursor_from_pos(pos - *at).ccursor.index })
-                };
-                if let Some(pos) = pointer {
-                    if pressed && sel_resp.hovered() {
-                        if let Some(t) = hit(pos) {
-                            self.text_sel = Some(match self.text_sel {
-                                Some((a, _)) if shift => (a, t),
-                                _ => (t, t),
-                            });
-                            self.drag = Some(Drag::Cells);
-                            self.want_x = None;
-                            self.caret_time = now;
-                        }
-                    } else if self.drag.is_some() && down {
-                        if let (Some(t), Some(s)) = (hit(pos), self.text_sel.as_mut()) {
-                            s.1 = t;
-                        }
-                        self.drag_scroll = drag_past(body, pos, step, !wrap);
-                        bui.ctx().request_repaint();
-                    }
-                    if sel_resp.double_clicked() {
-                        if let Some(t) = hit(pos) {
-                            let (from, to) = word_at(&lines[t.line], t.ch);
-                            self.text_sel = Some((TextPos { line: t.line, ch: from }, TextPos { line: t.line, ch: to }));
-                            self.drag = None;
-                        }
-                    }
-                }
-                status.push(encoding.to_string());
-                status.push(trf("inspector.lines", &[("count", &lines.len())]));
-                if *truncated {
-                    status.push(tr("inspector.truncated"));
-                }
-            }
-            Content::Image => {
-                paint_checker(&bui, body, p);
-                if let Some(tex) = &self.image {
-                    let [w, h] = self.image_size;
-                    let (w, h) = (w as f32, h as f32);
-                    let fit_zoom = (body.width() / w).min(body.height() / h).min(1.0);
-                    let scroll = bui.ctx().input(|i| if i.modifiers.ctrl { i.raw_scroll_delta.y } else { 0.0 });
-                    if scroll != 0.0 && bui.rect_contains_pointer(body) {
-                        let base = if self.fit { fit_zoom } else { self.zoom };
-                        self.zoom = (base * if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(0.02, 32.0);
-                        self.fit = false;
-                    }
-                    let z = if self.fit { fit_zoom } else { self.zoom };
-                    let size = Vec2::new(w * z, h * z);
-                    let outline = self.outline;
-                    egui::ScrollArea::both().id_salt("insp_img").auto_shrink([false, false]).show(&mut bui, |ui| {
-                        let avail = ui.available_size();
-                        let (r, _) = ui.allocate_exact_size(size.max(avail), Sense::hover());
-                        let img_rect = Rect::from_center_size(r.center(), size);
-                        ui.painter().image(tex.id(), img_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
-                        if outline {
-                            ui.painter().rect_stroke(img_rect, 0.0, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Outside);
-                        }
-                        scroll_by_keys(ui);
-                    });
-                    status.push(format!("{} × {}", w as u32, h as u32));
-                    zoom_label = Some(format!("{}%", (z * 100.0).round() as u32));
-                } else {
-                    bui.painter().text(body.center(), Align2::CENTER_CENTER, tr("status.loading"), FontId::proportional(12.0), p.text_dim);
-                }
-            }
+            Content::Folder(list) => self.folder_body(&mut bui, &mut f, list),
+            Content::Text { lines, encoding, truncated, markdown: Some(doc), .. } if preview => self.markdown_body(&mut bui, &mut f, lines, encoding, truncated, doc),
+            Content::Text { encoding, truncated, table: Some(table), .. } if as_table => self.table_body(&mut bui, &mut f, encoding, truncated, table),
+            Content::Text { lines, encoding, truncated, .. } => self.text_body(&mut bui, &mut f, lines, encoding, truncated),
+            Content::Image => self.image_body(&mut bui, &mut f),
         }
+        self.content = content;
+        let View { status, zoom_label, mut ev, .. } = f;
 
         // Footer
         ui.painter().rect_filled(footer, 0.0, p.bg);

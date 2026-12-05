@@ -1,3 +1,8 @@
+//! The shell's context menu of items or of a folder's empty area: asking
+//! the shell for it, reading its items (to draw them with our own UI) and
+//! running one of them. A menu is used on the thread that made it;
+//! `crate::shell_menu` runs it on a thread of its own, off the UI thread.
+
 use std::path::{Path, PathBuf};
 
 use windows::core::{Interface, PCSTR, PCWSTR, PWSTR};
