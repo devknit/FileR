@@ -632,7 +632,8 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// `(label key or None for the folder name, path)` of the standard places.
+/// `(label key or None for the folder name, path)` of the standard places,
+/// whether they are there or not (see `probe`).
 pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
     let home = dirs::home_dir();
     let items: [(Option<&str>, Option<PathBuf>); 9] = [
@@ -648,7 +649,7 @@ pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
     ];
     items
         .into_iter()
-        .filter_map(|(k, p)| p.filter(|p| p.exists()).map(|p| (k, p)))
+        .filter_map(|(k, p)| p.map(|p| (k, p)))
         .collect()
 }
 

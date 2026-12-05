@@ -352,6 +352,8 @@ pub struct App {
     /// A file the shell's New menu is making: named once it turns up.
     pub new_file: Option<NewFile>,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
+    /// What places drawn every frame are (folder, file, gone).
+    pub probe: crate::probe::Probe,
     pub sidebar_visible: bool,
     pub sidebar_w: f32,
     /// Share of the panel the inspector takes on the right / below.
@@ -646,6 +648,7 @@ impl App {
         let font = opts.font_size;
         Self {
             icons: IconCache::new(&ctx),
+            probe: crate::probe::Probe::new(&ctx),
             stats: FolderStats::new(&ctx),
             menus: MenuService::new(&ctx),
             ext_scan: None,
@@ -2591,7 +2594,7 @@ impl App {
 
     pub fn open_folder_dropdown(&mut self, panel: u64, dir: PathBuf, pos: Pos2) {
         let items = if fsutil::is_this_pc(&dir) {
-            platform::list_drives().into_iter().map(|d| d.root).collect()
+            platform::drive_roots()
         } else {
             fsutil::list_subdirs(&dir, self.opts.show_hidden)
         };

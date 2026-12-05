@@ -365,6 +365,13 @@ pub fn bring_to_front(hwnd: isize) {
     }
 }
 
+/// The roots of the drives ("C:\\"), without asking the drives anything
+/// (a disconnected network drive would stall).
+pub fn drive_roots() -> Vec<PathBuf> {
+    let mask = unsafe { GetLogicalDrives() };
+    (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char))).collect()
+}
+
 pub fn list_drives() -> Vec<DriveInfo> {
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();

@@ -563,7 +563,7 @@ impl App {
         if q.is_empty() {
             // Network places are not asked every frame (a share that is gone
             // would stall the window).
-            let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || p.is_dir()).take(12).cloned().collect();
+            let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || self.probe.may_be_folder(p)).take(12).cloned().collect();
             let drives = self.drives.lock().unwrap().clone();
             let sections: [(&'static str, char, Vec<(PathBuf, String, Option<f32>)>); 3] = [
                 ("sidebar.recents", glyph::RECENT, recents.into_iter().map(|p| (p.clone(), fsutil::display_name(&p), None)).collect()),
@@ -571,7 +571,7 @@ impl App {
                     "sidebar.bookmarks",
                     glyph::STAR,
                     // Folders only: the palette goes to a place.
-                    crate::bookmarks::links(self.bm_tree()).into_iter().filter(|l| fsutil::is_unc(&l.path) || !l.path.is_file()).map(|l| (l.path.clone(), l.label(), None)).collect(),
+                    crate::bookmarks::links(self.bm_tree()).into_iter().filter(|l| fsutil::is_unc(&l.path) || self.probe.kind(&l.path) != Some(crate::probe::Kind::File)).map(|l| (l.path.clone(), l.label(), None)).collect(),
                 ),
                 (
                     "sidebar.storage",
@@ -637,12 +637,12 @@ impl App {
             }
         } else {
             let mut pool: Vec<PathBuf> = self.state.recents.clone();
-            pool.extend(crate::bookmarks::flatten(self.bm_tree()).into_iter().filter(|p| !p.is_file()));
+            pool.extend(crate::bookmarks::flatten(self.bm_tree()).into_iter().filter(|p| self.probe.kind(p) != Some(crate::probe::Kind::File)));
             pool.extend(fsutil::known_folders().into_iter().map(|(_, p)| p));
             let mut seen = std::collections::HashSet::new();
             let ql = q.to_lowercase();
             for p in pool {
-                if !seen.insert(p.clone()) || !fsutil::is_unc(&p) && !p.exists() {
+                if !seen.insert(p.clone()) || !fsutil::is_unc(&p) && !self.probe.may_exist(&p) {
                     continue;
                 }
                 let name = fsutil::display_name(&p);
@@ -2450,7 +2450,7 @@ impl App {
                 }
             }
             Popup::Recents { pos, mut sel } => {
-                let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || p.exists()).take(25).cloned().collect();
+                let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || self.probe.may_exist(p)).take(25).cloned().collect();
                 let items: Vec<DItem> = if recents.is_empty() {
                     vec![DItem::new(tr("dropdown.no_recents")).on(false)]
                 } else {
