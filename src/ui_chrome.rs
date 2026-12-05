@@ -399,6 +399,7 @@ impl App {
         let drag = Rect::from_min_max(Pos2::new(plus.right() + 4.0, rect.top()), Pos2::new(list_btn.left() - 4.0, rect.bottom()));
         if drag.width() > 4.0 {
             let dr = ui.interact(drag, ui.id().with(("drag", id)), Sense::click_and_drag());
+            self.title_rects.push(drag);
             if dr.drag_started() {
                 self.acts.push(Act::StartDrag);
             }
@@ -444,6 +445,7 @@ impl App {
         for (g, k) in items {
             let r = Rect::from_min_size(Pos2::new(rect.left() + CONTROL_W * k as f32, rect.top()), Vec2::new(CONTROL_W, rect.height()));
             let resp = ui.interact(r, ui.id().with(("wc", k)), Sense::click());
+            self.title_rects.push(r);
             if resp.hovered() {
                 let fill = if k == 2 { Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { p.hover };
                 ui.painter().rect_filled(r, 0.0, fill);
@@ -531,6 +533,7 @@ impl App {
         self.chrome_buttons(ui, side.min, false);
         let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + TITLE_H));
         let dr = ui.interact(drag, ui.id().with("side_drag"), Sense::click_and_drag());
+        self.title_rects.push(drag);
         if dr.drag_started() {
             self.acts.push(Act::StartDrag);
         }
@@ -881,6 +884,11 @@ impl App {
         if resp.dnd_hover_payload::<DragPaths>().is_some() && self.probe.kind(p) == Some(crate::probe::Kind::Folder) {
             self.place_drop(&resp, p, mods);
         }
+        // Not while a dialog asks (it takes the keys; what is chosen here
+        // would act behind it).
+        if self.dialog_open() {
+            return;
+        }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {
             if ui.button(tr("bookmarks.rename")).clicked() {
@@ -939,6 +947,11 @@ impl App {
             self.acts.push(Act::Bookmarks(BmOp::AddPaths(paths.0.clone(), Some(at.to_vec()), crate::bookmarks::Place::Into)));
         } else if resp.dnd_hover_payload::<DragPaths>().is_some() {
             ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+        }
+        // Not while a dialog asks (it takes the keys; what is chosen here
+        // would act behind it).
+        if self.dialog_open() {
+            return;
         }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {

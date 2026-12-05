@@ -202,6 +202,9 @@ pub struct BmEdit {
     pub args: String,
     /// Put the keyboard in the first field on the next frame.
     pub focus: bool,
+    /// Put the keyboard back in the first field, its text and cursor kept
+    /// (the dialog opened again).
+    pub refocus: bool,
 }
 
 /// A folder listed for the GoTo palette (read on a thread).
@@ -409,6 +412,10 @@ pub struct App {
     pub(crate) bm_rename_window: Option<egui::ViewportId>,
     /// Whether the sidebar drew the field of `bm_renaming` in this frame.
     pub(crate) bm_field_drawn: bool,
+    /// The parts of the window drawn in this frame that work as its title
+    /// bar (the empty space dragging it, the window buttons): they take
+    /// clicks while a dialog asks too.
+    pub(crate) title_rects: Vec<Rect>,
     /// The sidebar row the keys move through (the one last clicked).
     pub side_cursor: Option<crate::ui_chrome::SideKey>,
     /// The sidebar's rows as drawn in the last frame, top to bottom.
@@ -448,6 +455,9 @@ pub struct App {
     /// A window with locked tabs asked to close while other windows are
     /// open: asks whether to carry the tabs over.
     pub close_prompt: Option<egui::ViewportId>,
+    /// A bookmark being edited when a dialog came: the bookmark as it was,
+    /// what was typed, and the window; opened again once the dialogs go.
+    pub held_bm_edit: Option<(crate::bookmarks::BmPath, crate::bookmarks::Bm, BmEdit, egui::ViewportId)>,
     /// A window to close on the next frame, and whether its locked tabs go
     /// to another window.
     pub close_request: Option<(egui::ViewportId, bool)>,
@@ -465,6 +475,67 @@ pub struct App {
     /// only what changed since goes over the files (another FileR may have
     /// saved its own changes, a bookmark say, meanwhile).
     persist: crate::persist::Persist,
+}
+
+/// While a dialog asks, the window behind it takes no clicks but on its
+/// title bar (`open`: moved, minimized or closed as ever), and an egui
+/// context menu open there closes: the dialog takes the keys, and what is
+/// behind would act unasked.
+fn block_behind_dialog(ctx: &Context, open: &[Rect]) {
+    let screen = ctx.screen_rect();
+    // The screen but `open`, in bands between their edges.
+    let edges = |a: f32, b: f32, f: &dyn Fn(&Rect) -> [f32; 2]| {
+        let mut v: Vec<f32> = open.iter().flat_map(f).map(|x| x.clamp(a, b)).chain([a, b]).collect();
+        v.sort_by(f32::total_cmp);
+        v.dedup();
+        v
+    };
+    let ys = edges(screen.top(), screen.bottom(), &|r| [r.top(), r.bottom()]);
+    let xs = edges(screen.left(), screen.right(), &|r| [r.left(), r.right()]);
+    let mut cover = Vec::new();
+    for y in ys.windows(2) {
+        let mut from: Option<f32> = None;
+        for x in xs.windows(2) {
+            let cell = Rect::from_min_max(Pos2::new(x[0], y[0]), Pos2::new(x[1], y[1]));
+            let hole = open.iter().any(|r| r.contains_rect(cell));
+            match (hole, from) {
+                (false, None) => from = Some(x[0]),
+                (true, Some(f)) => {
+                    cover.push(Rect::from_min_max(Pos2::new(f, y[0]), Pos2::new(x[0], y[1])));
+                    from = None;
+                }
+                _ => {}
+            }
+        }
+        if let Some(f) = from {
+            cover.push(Rect::from_min_max(Pos2::new(f, y[0]), Pos2::new(screen.right(), y[1])));
+        }
+    }
+    // An area each, kept to its part: egui finds the layer under the
+    // pointer by the areas' rectangles (one over the whole screen, or one
+    // grown past its part, would cover `open` too).
+    for (i, r) in cover.into_iter().enumerate() {
+        egui::Area::new(egui::Id::new(("dialog_blocker", i))).order(egui::Order::Middle).fixed_pos(r.min).constrain(false).show(ctx, |ui| {
+            ui.set_max_size(r.size());
+            ui.allocate_exact_size(r.size(), egui::Sense::click_and_drag());
+        });
+    }
+    // egui keeps its one context menu under this id (`egui::menu`).
+    ctx.data_mut(|d| d.remove::<egui::menu::BarState>(egui::Id::new("__egui::context_menu")));
+}
+
+/// A dialog over a window, which takes the keys while shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialog {
+    /// Asking whether to close a window with locked tabs.
+    Close,
+    /// A palette, a menu or the bookmark editor.
+    Popup,
+    Confirm,
+    /// A name already in the target folder.
+    Clash,
+    Update,
+    Gdrive,
 }
 
 /// What the Google Drive dialog offers.
@@ -654,6 +725,7 @@ impl App {
             bm_renaming: None,
             bm_rename_window: None,
             bm_field_drawn: false,
+            title_rects: Vec::new(),
             side_cursor: None,
             side_rows: Vec::new(),
             side_scroll: false,
@@ -670,6 +742,7 @@ impl App {
             gdrive_status,
             gdrive_prompt: None,
             close_prompt: None,
+            held_bm_edit: None,
             close_request: None,
             pending_closes: Vec::new(),
             pending_since: None,
@@ -726,6 +799,14 @@ impl App {
     }
 
     pub fn open_popup(&mut self, popup: Popup) {
+        // Not over a dialog asking (as no keys open one then): it would
+        // hide the dialog, which takes the keys.
+        if self.button_dialog_open() {
+            if let Popup::Context { token, .. } = popup {
+                self.menus.close(token);
+            }
+            return;
+        }
         let here = self.here();
         self.overlay.open_popup(popup, here);
     }
@@ -1245,7 +1326,64 @@ impl App {
     }
 
     fn button_dialog_open(&self) -> bool {
-        self.overlay.confirm.is_some() || self.overlay.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+        self.front_dialog().is_some_and(|d| d != Dialog::Popup)
+    }
+
+    /// The dialog shown of those asking (in its own window): one at a time,
+    /// as each takes Enter and Escape and keeps its button's focus, so the
+    /// keys go to the one seen. The others wait, not drawn. A popup shows
+    /// only with none of them (see `close_popup_under_dialog`).
+    pub(crate) fn front_dialog(&self) -> Option<Dialog> {
+        if self.close_prompt.is_some() {
+            Some(Dialog::Close)
+        } else if self.overlay.confirm.is_some() {
+            Some(Dialog::Confirm)
+        } else if self.overlay.clash_vid.is_some() {
+            Some(Dialog::Clash)
+        } else if self.updater.offer.is_some() {
+            Some(Dialog::Update)
+        } else if self.gdrive_prompt.is_some() {
+            Some(Dialog::Gdrive)
+        } else if self.overlay.popup.is_some() {
+            Some(Dialog::Popup)
+        } else {
+            None
+        }
+    }
+
+    /// A dialog asking (a name already there, from a job in the background,
+    /// say) closes the popup open, as Escape would: shown over it, the
+    /// dialog takes the keys, and the popup would hide it. A bookmark being
+    /// edited is kept, and opened again as it was once the dialogs go (in
+    /// the same window, the bookmark still there).
+    fn close_popup_under_dialog(&mut self) {
+        if !self.button_dialog_open() {
+            self.reopen_bm_edit();
+            return;
+        }
+        let vid = self.overlay.popup_vid.unwrap_or_else(|| self.here());
+        let Some(popup) = self.overlay.popup.take() else { return };
+        match popup {
+            Popup::Context { token, .. } => self.menus.close(token),
+            Popup::BookmarkEdit { at, mut edit } => {
+                if let Some(bm) = crate::bookmarks::get(self.bm_tree(), &at).cloned() {
+                    edit.refocus = true;
+                    self.held_bm_edit = Some((at, bm, edit, vid));
+                }
+            }
+            _ => {}
+        }
+        self.save_options();
+    }
+
+    fn reopen_bm_edit(&mut self) {
+        let Some((at, bm, edit, vid)) = self.held_bm_edit.take() else { return };
+        let window = self.wins.list.iter().any(|w| w.vid == vid && !w.closing);
+        let same = crate::bookmarks::get(self.bm_tree(), &at) == Some(&bm);
+        if window && same && self.overlay.popup.is_none() {
+            self.overlay.open_popup(Popup::BookmarkEdit { at, edit }, vid);
+            self.ctx.request_repaint_of(vid);
+        }
     }
 
     // ------------------------------------------------------------ commands
@@ -1617,7 +1755,7 @@ impl App {
             }
             BmOp::Edit(at) => {
                 if let Some(Bm::Path(l)) = bookmarks::get(self.bm_tree(), &at) {
-                    let edit = BmEdit { name: l.name.clone(), path: l.path.display().to_string(), args: l.args.clone(), focus: true };
+                    let edit = BmEdit { name: l.name.clone(), path: l.path.display().to_string(), args: l.args.clone(), focus: true, refocus: false };
                     self.open_popup(Popup::BookmarkEdit { at, edit });
                 }
                 return;
@@ -2217,11 +2355,13 @@ impl App {
             self.handle_keys(ctx);
         }
         self.handle_os_drop(ctx);
+        self.close_popup_under_dialog();
 
         // A bookmark's rename whose field is not drawn (the sidebar hidden,
         // the row not shown) ends: the keys would wait for the field.
         let bm_renaming = self.bm_renaming.is_some() && self.bm_rename_here();
         self.bm_field_drawn = false;
+        self.title_rects.clear();
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(self.pal.bg))
             .show(ctx, |ui| {
@@ -2230,21 +2370,24 @@ impl App {
         if bm_renaming && !self.bm_field_drawn {
             self.bm_renaming = None;
         }
-        if self.overlay.popup_in(vid) {
+        if self.button_dialog_open() {
+            block_behind_dialog(ctx, &self.title_rects);
+        }
+        if self.front_dialog() == Some(Dialog::Popup) && self.overlay.popup_in(vid) {
             self.draw_popups(ctx);
         }
-        if self.overlay.confirm_in(vid) {
+        if self.front_dialog() == Some(Dialog::Confirm) && self.overlay.confirm_in(vid) {
             self.draw_confirm(ctx);
         }
-        if self.overlay.clash_in(vid) {
+        if self.front_dialog() == Some(Dialog::Clash) && self.overlay.clash_in(vid) {
             self.draw_clash(ctx);
         }
         // In the window last in the front: the one taking the keys, which
         // wait for the answer in every window.
-        if self.wins.cur == self.focused_window() && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
+        if self.front_dialog() == Some(Dialog::Update) && self.wins.cur == self.focused_window() {
             self.draw_update(ctx);
         }
-        if self.overlay.popup.is_none() && self.overlay.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
+        if self.front_dialog() == Some(Dialog::Gdrive) && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
             self.draw_gdrive_prompt(ctx);
         }
         if self.overlay.toast_in(vid) {
@@ -2256,7 +2399,7 @@ impl App {
         self.overlay.stay_in(vid);
 
         self.open_redirects();
-        if self.close_prompt == Some(vid) {
+        if self.front_dialog() == Some(Dialog::Close) && self.close_prompt == Some(vid) {
             self.draw_close_prompt(ctx);
         }
 

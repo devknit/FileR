@@ -240,6 +240,9 @@ impl App {
                         state.store(ui.ctx(), id);
                     }
                     edit.focus = false;
+                } else if edit.refocus {
+                    name.request_focus();
+                    edit.refocus = false;
                 }
                 ui.add_space(-4.0);
                 ui.label(egui::RichText::new(tr("bookmarks.edit_name_note")).color(p.text_dim).size(self.font_px() * 0.85));
