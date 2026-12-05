@@ -145,13 +145,6 @@ pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
     }
 }
 
-/// A screen point (physical pixels) in points, for a window there: it takes
-/// the scale of the monitor it is on.
-pub fn points_at(ctx: &Context, x: i32, y: i32) -> Pos2 {
-    let ppp = ctx.zoom_factor() * crate::platform::scale_at(x, y);
-    Pos2::new(x as f32 / ppp, y as f32 / ppp)
-}
-
 impl App {
     fn swap_state(&mut self, i: usize) {
         let w = &mut self.wins.list[i].st;
@@ -234,11 +227,9 @@ impl App {
     /// Opens a window on `path`, a little below and right of the window
     /// last in the foreground.
     pub fn open_window(&mut self, path: std::path::PathBuf) -> ViewportId {
+        let ppp = self.ctx.pixels_per_point();
         let i = self.focused_window();
-        let corner = |k: usize| {
-            let ppp = self.ppp_of(&self.ctx, k);
-            crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp))
-        };
+        let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp));
         let corners: Vec<Pos2> = (0..self.wins.list.len()).filter_map(corner).collect();
         let mut at = corner(i).unwrap_or(Pos2::new(48.0, 48.0)) + Vec2::splat(32.0);
         // Not right over another window (two opened in a row).
@@ -452,7 +443,8 @@ impl App {
         #[cfg(not(test))]
         {
             let (x, y) = crate::platform::cursor_pos();
-            (Some(points_at(ctx, x, y)), crate::platform::primary_button_down())
+            let ppp = ctx.pixels_per_point();
+            (Some(Pos2::new(x as f32 / ppp, y as f32 / ppp)), crate::platform::primary_button_down())
         }
     }
 
@@ -532,6 +524,8 @@ impl App {
                 }
             }
             if let Some(v) = td.floating {
+                // In that window's points: egui puts it in pixels by its own.
+                let at = at * (ctx.pixels_per_point() / ctx.input_for(v, |i| i.pixels_per_point));
                 ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
                 // Over another window the tab is shown there as a tab, as
                 // in a browser; the window following the pointer turns

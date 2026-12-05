@@ -493,20 +493,6 @@ pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
     (hwnd != 0 && unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd as _, &mut r) } != 0).then_some((r.left, r.top, r.right, r.bottom))
 }
 
-/// The scale (DPI / 96) of the monitor at a screen point (physical pixels),
-/// or of the nearest one.
-pub fn scale_at(x: i32, y: i32) -> f32 {
-    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
-    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-    let (mut dpi_x, mut dpi_y) = (96u32, 96u32);
-    let ok = unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } >= 0;
-    if ok && dpi_x > 0 {
-        dpi_x as f32 / 96.0
-    } else {
-        1.0
-    }
-}
-
 /// A screen point (physical pixels) in a window's client coordinates.
 #[cfg_attr(test, allow(dead_code))]
 pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
