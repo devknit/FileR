@@ -45,7 +45,7 @@ impl App {
             if !selectable.contains(sel) {
                 *sel = selectable[0];
             }
-            if take(Key::Space) && items[*sel].check_apart {
+            if items[*sel].check_apart && take(Key::Space) {
                 return DResult::Toggled(*sel);
             }
             if take(Key::Enter) || take(Key::Space) {
