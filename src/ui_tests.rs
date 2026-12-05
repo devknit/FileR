@@ -2639,3 +2639,43 @@ fn the_title_bar_takes_clicks_while_a_dialog_asks() {
     assert!(h.app.jobs[0].clash().is_some(), "the question still asks");
     h.app.jobs.clear();
 }
+
+#[test]
+fn a_bookmark_edit_opened_again_takes_the_letters_where_it_left_off() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    let name = |h: &Harness| match &h.app.overlay.popup {
+        Some(Popup::BookmarkEdit { edit, .. }) => Some(edit.name.clone()),
+        _ => None,
+    };
+    h.app.bookmark_op(BmOp::Edit(vec![0]));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // The whole name chosen: the letters take its place.
+    h.step(vec![Event::Text("ab".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("ab"));
+    let target = std::env::temp_dir().join("filer_dialog_bm_focus").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.step(Vec::new());
+    assert_eq!(name(&h), None, "closed for the question");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.jobs.clear();
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // Opened again, the name takes the letters typed, after those before.
+    h.step(vec![Event::Text("c".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("abc"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(name(&h), None);
+}

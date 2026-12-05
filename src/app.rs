@@ -202,6 +202,9 @@ pub struct BmEdit {
     pub args: String,
     /// Put the keyboard in the first field on the next frame.
     pub focus: bool,
+    /// Put the keyboard back in the first field, its text and cursor kept
+    /// (the dialog opened again).
+    pub refocus: bool,
 }
 
 /// A folder listed for the GoTo palette (read on a thread).
@@ -1362,8 +1365,9 @@ impl App {
         let Some(popup) = self.overlay.popup.take() else { return };
         match popup {
             Popup::Context { token, .. } => self.menus.close(token),
-            Popup::BookmarkEdit { at, edit } => {
+            Popup::BookmarkEdit { at, mut edit } => {
                 if let Some(bm) = crate::bookmarks::get(self.bm_tree(), &at).cloned() {
+                    edit.refocus = true;
                     self.held_bm_edit = Some((at, bm, edit, vid));
                 }
             }
@@ -1751,7 +1755,7 @@ impl App {
             }
             BmOp::Edit(at) => {
                 if let Some(Bm::Path(l)) = bookmarks::get(self.bm_tree(), &at) {
-                    let edit = BmEdit { name: l.name.clone(), path: l.path.display().to_string(), args: l.args.clone(), focus: true };
+                    let edit = BmEdit { name: l.name.clone(), path: l.path.display().to_string(), args: l.args.clone(), focus: true, refocus: false };
                     self.open_popup(Popup::BookmarkEdit { at, edit });
                 }
                 return;
