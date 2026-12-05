@@ -66,6 +66,67 @@ pub struct FileCross {
     pub mods: egui::Modifiers,
 }
 
+/// The windows: each one's own state while another is the current one, and
+/// a tab or files dragged between them.
+pub struct WinManager {
+    /// Every window; the current one's state is swapped into `App` (see
+    /// above). Index 0 is the main window.
+    pub list: Vec<Win>,
+    pub cur: usize,
+    /// Windows opened so far (each gets a viewport of its own).
+    pub next: u64,
+    /// The window last in the foreground: the one a request goes to.
+    pub last_focused: ViewportId,
+    /// The window being drawn.
+    pub drawing: Option<ViewportId>,
+    /// Restored windows to stack as they were at exit (front first), once
+    /// they all have their handles.
+    pub restack: Option<Vec<usize>>,
+    /// A tab being dragged (across windows too).
+    pub tab_drag: Option<TabDragState>,
+    /// Where the dragged tab would land: (panel, zone), from the window under the pointer.
+    pub tab_drop: Option<(u64, crate::tab::TabZone)>,
+    /// The window under a dragged tab.
+    pub tab_target: Option<usize>,
+    /// The window following a dragged tab is see-through (over another window).
+    pub floating_hidden: bool,
+    /// The main window lost its last panel to another window.
+    pub main_empty: bool,
+    /// Files dragged from one of our windows over another one.
+    pub file_cross: Option<FileCross>,
+}
+
+impl WinManager {
+    /// The main window alone.
+    pub fn new() -> Self {
+        Self {
+            list: vec![Win::main()],
+            cur: 0,
+            next: 0,
+            last_focused: ViewportId::ROOT,
+            drawing: None,
+            restack: None,
+            tab_drag: None,
+            tab_drop: None,
+            tab_target: None,
+            floating_hidden: false,
+            main_empty: false,
+            file_cross: None,
+        }
+    }
+
+    /// The viewport of a window to open.
+    pub fn new_vid(&mut self) -> ViewportId {
+        self.next += 1;
+        ViewportId::from_hash_of(("filer-window", self.next))
+    }
+
+    /// The window last in the foreground (the main one if it is gone).
+    pub fn focused(&self) -> usize {
+        self.list.iter().position(|w| w.vid == self.last_focused && !w.closing).unwrap_or(0)
+    }
+}
+
 pub const WINDOW_SIZE: Vec2 = Vec2::new(1100.0, 680.0);
 
 pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
@@ -86,7 +147,7 @@ pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
 
 impl App {
     fn swap_state(&mut self, i: usize) {
-        let w = &mut self.wins[i].st;
+        let w = &mut self.wins.list[i].st;
         std::mem::swap(&mut self.root, &mut w.root);
         std::mem::swap(&mut self.active_panel, &mut w.active_panel);
         std::mem::swap(&mut self.panel_rects, &mut w.panel_rects);
@@ -98,33 +159,33 @@ impl App {
 
     /// Makes window `i` the current one.
     pub fn activate(&mut self, i: usize) {
-        if i != self.cur && i < self.wins.len() {
-            let cur = self.cur;
+        if i != self.wins.cur && i < self.wins.list.len() {
+            let cur = self.wins.cur;
             self.swap_state(cur);
             self.swap_state(i);
-            self.cur = i;
+            self.wins.cur = i;
         }
     }
 
     fn root_of(&self, i: usize) -> &Node {
-        if i == self.cur {
+        if i == self.wins.cur {
             &self.root
         } else {
-            &self.wins[i].st.root
+            &self.wins.list[i].st.root
         }
     }
 
     pub fn hwnd_of(&self, i: usize) -> isize {
-        if i == self.cur {
+        if i == self.wins.cur {
             self.hwnd
         } else {
-            self.wins[i].st.hwnd
+            self.wins.list[i].st.hwnd
         }
     }
 
     /// The window holding panel `id`.
     pub fn window_of(&self, id: u64) -> Option<usize> {
-        (0..self.wins.len()).find(|i| {
+        (0..self.wins.list.len()).find(|i| {
             let mut ids = Vec::new();
             self.root_of(*i).leaves(&mut ids);
             ids.contains(&id)
@@ -133,7 +194,7 @@ impl App {
 
     /// Runs `f` with window `i` as the current one.
     pub fn in_window<R>(&mut self, i: usize, f: impl FnOnce(&mut Self) -> R) -> R {
-        let prev = self.cur;
+        let prev = self.wins.cur;
         self.activate(i);
         let r = f(self);
         self.activate(prev);
@@ -145,9 +206,8 @@ impl App {
         let panel = Panel::new(tab);
         let id = panel.id;
         self.panels.push(panel);
-        self.next_window += 1;
-        let vid = ViewportId::from_hash_of(("filer-window", self.next_window));
-        self.wins.push(Win {
+        let vid = self.wins.new_vid();
+        self.wins.list.push(Win {
             vid,
             st: WinState { root: Node::Leaf(id), active_panel: id, ..Default::default() },
             builder: window_builder(Some(at), WINDOW_SIZE),
@@ -164,7 +224,7 @@ impl App {
         let ppp = self.ctx.pixels_per_point();
         let i = self.focused_window();
         let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp));
-        let corners: Vec<Pos2> = (0..self.wins.len()).filter_map(corner).collect();
+        let corners: Vec<Pos2> = (0..self.wins.list.len()).filter_map(corner).collect();
         let mut at = corner(i).unwrap_or(Pos2::new(48.0, 48.0)) + Vec2::splat(32.0);
         // Not right over another window (two opened in a row).
         while corners.iter().any(|c| (*c - at).length() < 8.0) {
@@ -178,7 +238,7 @@ impl App {
     /// Shows window `i` once it has been drawn (the second frame: egui
     /// lays out on the first).
     fn show_when_drawn(&mut self, ctx: &Context, i: usize) {
-        let w = &mut self.wins[i];
+        let w = &mut self.wins.list[i];
         let Some(n) = w.hidden_frames else { return };
         if n < 2 {
             w.hidden_frames = Some(n + 1);
@@ -194,18 +254,18 @@ impl App {
 
     /// The window last in the foreground (the main one if it is gone).
     pub fn focused_window(&self) -> usize {
-        self.wins.iter().position(|w| w.vid == self.last_focused && !w.closing).unwrap_or(0)
+        self.wins.focused()
     }
 
     /// Draws the windows other than the main one (each in its own native
     /// window), then removes the ones that were closed.
     pub fn show_windows(&mut self, ctx: &Context) {
         self.activate(0);
-        for i in 1..self.wins.len() {
-            if self.wins[i].closing {
+        for i in 1..self.wins.list.len() {
+            if self.wins.list[i].closing {
                 continue;
             }
-            let (vid, builder) = (self.wins[i].vid, self.wins[i].builder.clone());
+            let (vid, builder) = (self.wins.list[i].vid, self.wins.list[i].builder.clone());
             ctx.show_viewport_immediate(vid, builder, |ctx, _| {
                 self.activate(i);
                 if self.hwnd == 0 {
@@ -216,8 +276,8 @@ impl App {
                 self.show_when_drawn(ctx, i);
             });
         }
-        for i in (1..self.wins.len()).rev() {
-            if self.wins[i].closing {
+        for i in (1..self.wins.list.len()).rev() {
+            if self.wins.list[i].closing {
                 self.drop_window(i);
             }
         }
@@ -227,7 +287,7 @@ impl App {
     /// this thread no window claims yet, the one where the viewport is
     /// (several windows restored at once appear together, in any order).
     fn unclaimed_window(&self, ctx: &Context) -> isize {
-        let known: Vec<isize> = (0..self.wins.len()).map(|i| self.hwnd_of(i)).collect();
+        let known: Vec<isize> = (0..self.wins.list.len()).map(|i| self.hwnd_of(i)).collect();
         let free = crate::platform::thread_windows().into_iter().filter(|h| !known.contains(h));
         let Some(rect) = ctx.input(|i| i.viewport().outer_rect) else { return 0 };
         let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or_else(|| ctx.pixels_per_point());
@@ -242,12 +302,12 @@ impl App {
     fn drop_window(&mut self, i: usize) {
         self.activate(0);
         let mut ids = Vec::new();
-        self.wins[i].st.root.leaves(&mut ids);
+        self.wins.list[i].st.root.leaves(&mut ids);
         self.panels.retain(|p| !ids.contains(&p.id));
-        if self.tab_drag.is_some_and(|d| d.floating == Some(self.wins[i].vid)) {
-            self.tab_drag = None;
+        if self.wins.tab_drag.is_some_and(|d| d.floating == Some(self.wins.list[i].vid)) {
+            self.wins.tab_drag = None;
         }
-        self.wins.remove(i);
+        self.wins.list.remove(i);
     }
 
     /// The main window takes over window `k` (its panels, place and size),
@@ -260,17 +320,17 @@ impl App {
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
         self.panels.retain(|p| !ids.contains(&p.id));
-        let st = std::mem::take(&mut self.wins[k].st);
+        let st = std::mem::take(&mut self.wins.list[k].st);
         self.root = st.root;
         self.active_panel = st.active_panel;
         self.panel_rects.clear();
         self.strips.clear();
-        if let Some(d) = &mut self.tab_drag {
-            if d.floating == Some(self.wins[k].vid) {
+        if let Some(d) = &mut self.wins.tab_drag {
+            if d.floating == Some(self.wins.list[k].vid) {
                 d.floating = Some(ViewportId::ROOT);
             }
         }
-        self.wins.remove(k);
+        self.wins.list.remove(k);
         if let Some(r) = outer {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(r.min));
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(r.size()));
@@ -290,8 +350,8 @@ impl App {
     /// they go there).
     pub fn close_window(&mut self, ctx: &Context, vid: ViewportId, carry: bool) {
         self.activate(0);
-        let Some(w) = self.wins.iter().position(|x| x.vid == vid) else { return };
-        if self.wins.len() == 1 {
+        let Some(w) = self.wins.list.iter().position(|x| x.vid == vid) else { return };
+        if self.wins.list.len() == 1 {
             // The other windows closed meanwhile: closes as the only one.
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return;
@@ -307,7 +367,7 @@ impl App {
             }
         }
         if w == 0 {
-            self.adopt_window(ctx, self.wins.len() - 1);
+            self.adopt_window(ctx, self.wins.list.len() - 1);
         } else {
             self.drop_window(w);
         }
@@ -333,9 +393,9 @@ impl App {
             self.in_window(w, |s| s.close_panel(id));
         } else if w == 0 {
             // Filled from another window on the main window's next frame.
-            self.main_empty = true;
+            self.wins.main_empty = true;
         } else {
-            self.wins[w].closing = true;
+            self.wins.list[w].closing = true;
         }
     }
 
@@ -363,18 +423,18 @@ impl App {
         }
         #[cfg(not(test))]
         {
-            let skip = floating.and_then(|v| self.wins.iter().position(|w| w.vid == v)).map(|i| self.hwnd_of(i)).unwrap_or(0);
+            let skip = floating.and_then(|v| self.wins.list.iter().position(|w| w.vid == v)).map(|i| self.hwnd_of(i)).unwrap_or(0);
             let (x, y) = crate::platform::cursor_pos();
             let h = crate::platform::top_window_at(x, y, skip);
-            (0..self.wins.len()).find(|i| h != 0 && self.hwnd_of(*i) == h)
+            (0..self.wins.list.len()).find(|i| h != 0 && self.hwnd_of(*i) == h)
         }
     }
 
     /// The pointer in the current window's coordinates, when this window is
     /// the one a dragged tab is over.
     pub fn tab_drag_local(&self, ctx: &Context) -> Option<Pos2> {
-        self.tab_drag?;
-        if self.tab_target != Some(self.cur) {
+        self.wins.tab_drag?;
+        if self.wins.tab_target != Some(self.wins.cur) {
             return None;
         }
         #[cfg(test)]
@@ -394,8 +454,8 @@ impl App {
     /// pointer, move a window that follows the pointer, tear the tab off
     /// when it leaves every window, and apply the drop on release.
     pub fn tab_drag_tick(&mut self, ctx: &Context) {
-        let Some(mut td) = self.tab_drag else {
-            self.tab_target = None;
+        let Some(mut td) = self.wins.tab_drag else {
+            self.wins.tab_target = None;
             return;
         };
         let (pointer, held) = self.drag_pointer(ctx);
@@ -407,13 +467,13 @@ impl App {
                 if let Some(w) = self.window_of(td.drag.panel) {
                     let single = matches!(self.root_of(w), Node::Leaf(_)) && self.panel(td.drag.panel).is_some_and(|p| p.tabs.len() == 1);
                     if single && !copy {
-                        td.floating = Some(self.wins[w].vid);
-                        ctx.send_viewport_cmd_to(self.wins[w].vid, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
+                        td.floating = Some(self.wins.list[w].vid);
+                        ctx.send_viewport_cmd_to(self.wins.list[w].vid, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                     }
                 }
             }
-            self.tab_target = self.window_under(ctx, td.floating);
-            if self.tab_target.is_none() && td.floating.is_none() && !cfg!(test) {
+            self.wins.tab_target = self.window_under(ctx, td.floating);
+            if self.wins.tab_target.is_none() && td.floating.is_none() && !cfg!(test) {
                 // Left every window: the tab becomes a window of its own,
                 // following the pointer.
                 if let Some(tab) = self.take_tab(td.drag.panel, td.drag.index, copy) {
@@ -434,31 +494,31 @@ impl App {
                 // Over another window the tab is shown there as a tab, as
                 // in a browser; the window following the pointer turns
                 // invisible so that window stays in sight.
-                self.set_floating_hidden(v, self.tab_target.is_some());
+                self.set_floating_hidden(v, self.wins.tab_target.is_some());
             }
-            if self.tab_target.is_none() {
-                self.tab_drop = None;
+            if self.wins.tab_target.is_none() {
+                self.wins.tab_drop = None;
             }
-            self.tab_drag = Some(td);
+            self.wins.tab_drag = Some(td);
             ctx.request_repaint();
             return;
         }
         // Released.
-        self.tab_drag = None;
-        self.tab_target = None;
+        self.wins.tab_drag = None;
+        self.wins.tab_target = None;
         if let Some(v) = td.floating {
             // A window merged into another closes see-through (no flash); one
             // that stays, and the main window (it takes over the other), shows.
-            if self.tab_drop.is_none() || v == ViewportId::ROOT {
+            if self.wins.tab_drop.is_none() || v == ViewportId::ROOT {
                 self.set_floating_hidden(v, false);
             } else {
-                self.floating_hidden = false;
+                self.wins.floating_hidden = false;
             }
             // In front while it followed the pointer; an ordinary window again.
             ctx.send_viewport_cmd_to(v, ViewportCommand::WindowLevel(egui::WindowLevel::Normal));
             ctx.send_viewport_cmd_to(v, ViewportCommand::Focus);
         }
-        match self.tab_drop.take() {
+        match self.wins.tab_drop.take() {
             Some((to, zone)) => {
                 let copy = copy && td.floating.is_none();
                 self.acts.push(Act::DropTab { from: td.drag.panel, index: td.drag.index, to, zone, copy });
@@ -479,17 +539,17 @@ impl App {
     /// another: on release, they go into the panel under the pointer there,
     /// which becomes active (its status bar shows the progress).
     pub fn file_cross_tick(&mut self, ctx: &Context) {
-        if self.file_cross.is_none() {
+        if self.wins.file_cross.is_none() {
             return;
         }
         if cfg!(test) || crate::platform::primary_button_down() {
             ctx.request_repaint();
             return;
         }
-        let Some(fc) = self.file_cross.take() else { return };
+        let Some(fc) = self.wins.file_cross.take() else { return };
         egui::DragAndDrop::clear_payload(ctx);
         let Some(w) = self.window_under(ctx, None) else { return };
-        let vid = self.wins[w].vid;
+        let vid = self.wins.list[w].vid;
         let ppp = ctx.pixels_per_point();
         let (x, y) = crate::platform::cursor_pos();
         self.in_window(w, |s| {
@@ -509,8 +569,8 @@ impl App {
     /// In the window files are dragged over from another window: the panel
     /// they would go into, tinted, and what dropping does, by the pointer.
     pub fn draw_file_cross(&mut self, ctx: &Context) {
-        let Some(fc) = &self.file_cross else { return };
-        if cfg!(test) || self.window_under(ctx, None) != Some(self.cur) {
+        let Some(fc) = &self.wins.file_cross else { return };
+        if cfg!(test) || self.window_under(ctx, None) != Some(self.wins.cur) {
             return;
         }
         let (x, y) = crate::platform::cursor_pos();
@@ -545,15 +605,15 @@ impl App {
     /// put on top as it starts to follow the pointer), which drops the
     /// see-through style set just before.
     fn set_floating_hidden(&mut self, vid: ViewportId, hidden: bool) {
-        let Some(i) = self.wins.iter().position(|w| w.vid == vid) else {
-            self.floating_hidden = false;
+        let Some(i) = self.wins.list.iter().position(|w| w.vid == vid) else {
+            self.wins.floating_hidden = false;
             return;
         };
         let hwnd = self.hwnd_of(i);
         if hwnd != 0 && crate::platform::is_see_through(hwnd) != hidden {
             crate::platform::set_window_alpha(hwnd, if hidden { 0 } else { 255 });
         }
-        self.floating_hidden = hidden;
+        self.wins.floating_hidden = hidden;
     }
 
     /// Takes a tab out of its panel (or a copy of it).
@@ -570,5 +630,31 @@ impl App {
             p.active = p.active.saturating_sub(1);
         }
         Some(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Win, WinManager, WinState, window_builder, WINDOW_SIZE};
+
+    #[test]
+    fn each_window_opened_gets_a_viewport_of_its_own() {
+        let mut w = WinManager::new();
+        let a = w.new_vid();
+        let b = w.new_vid();
+        assert_ne!(a, b);
+        assert_ne!(a, egui::ViewportId::ROOT);
+    }
+
+    #[test]
+    fn the_focused_window_falls_back_to_the_main_one() {
+        let mut w = WinManager::new();
+        let vid = w.new_vid();
+        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false });
+        assert_eq!(w.focused(), 0, "nothing in the foreground yet");
+        w.last_focused = vid;
+        assert_eq!(w.focused(), 1);
+        w.list[1].closing = true;
+        assert_eq!(w.focused(), 0, "a closing window is not the one");
     }
 }

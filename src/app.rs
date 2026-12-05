@@ -395,16 +395,9 @@ pub struct App {
     inject_release: bool,
     /// Requests of FileRs started later (bring forward, new window, open).
     instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Asked>>,
-    /// The window last in the foreground: the one a request goes to.
-    pub last_focused: egui::ViewportId,
     /// "Open in FileR" in Explorer's menus as last registered (and the
     /// language of its title); None until checked at start.
     explorer_menu_applied: Option<(bool, String)>,
-    /// The window being drawn.
-    drawing: Option<egui::ViewportId>,
-    /// Restored windows to stack as they were at exit (front first), once
-    /// they all have their handles.
-    restack: Option<Vec<usize>>,
     /// The pointer left the window during a drag: one frame without the
     /// drag card is shown first, since the window is not repainted while
     /// Windows runs the drag.
@@ -412,22 +405,10 @@ pub struct App {
     /// A drag handed to Windows came back over the window: no new hand-off
     /// until egui has seen the pointer inside again.
     drag_returned: bool,
-    /// Files dragged from one of our windows over another one.
-    pub file_cross: Option<crate::wins::FileCross>,
     last_paths: HashMap<u64, PathBuf>,
-    /// Every window; the current one's state is swapped into the fields
-    /// above (see `wins`). Index 0 is the main window.
-    pub wins: Vec<crate::wins::Win>,
-    pub cur: usize,
-    pub next_window: u64,
-    /// A tab being dragged (across windows too).
-    pub tab_drag: Option<crate::wins::TabDragState>,
-    /// Where the dragged tab would land: (panel, zone), from the window under the pointer.
-    pub tab_drop: Option<(u64, crate::tab::TabZone)>,
-    /// The window under a dragged tab.
-    pub tab_target: Option<usize>,
-    /// The main window lost its last panel to another window.
-    pub main_empty: bool,
+    /// Every window, the current one and the ones being drawn, and a tab or
+    /// files dragged between them (see `wins`).
+    pub wins: crate::wins::WinManager,
     /// A bookmark or bookmark folder being renamed in the sidebar: (where,
     /// text, focus on the next frame).
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
@@ -460,8 +441,6 @@ pub struct App {
     /// Where the main window is and how large, last seen not maximized or
     /// minimized (saved at exit).
     pub geometry: Option<crate::settings::WindowGeometry>,
-    /// The window following a dragged tab is see-through (over another window).
-    pub floating_hidden: bool,
     /// The window a popup, confirmation or toast belongs to.
     popup_vid: Option<egui::ViewportId>,
     confirm_vid: Option<egui::ViewportId>,
@@ -573,13 +552,13 @@ impl App {
                 restored.push(None);
                 continue;
             }
-            restored.push(Some(app.wins.len()));
+            restored.push(Some(app.wins.list.len()));
             let active = panels[0].id;
             app.panels.extend(panels);
-            app.next_window += 1;
             let size = w.size.map_or(crate::wins::WINDOW_SIZE, |s| egui::Vec2::new(s[0], s[1]));
-            app.wins.push(crate::wins::Win {
-                vid: egui::ViewportId::from_hash_of(("filer-window", app.next_window)),
+            let vid = app.wins.new_vid();
+            app.wins.list.push(crate::wins::Win {
+                vid,
                 st: crate::wins::WinState { root, active_panel: active, ..Default::default() },
                 builder: crate::wins::window_builder(w.pos.map(|p| Pos2::new(p[0], p[1])), size),
                 closing: false,
@@ -589,7 +568,7 @@ impl App {
         }
         let order: Vec<usize> = saved_order.iter().filter_map(|k| restored.get(*k).copied().flatten()).collect();
         if order.len() > 1 {
-            app.restack = Some(order);
+            app.wins.restack = Some(order);
         }
         app
     }
@@ -689,21 +668,11 @@ impl App {
             applied_corners: None,
             inject_release: false,
             instance_rx: None,
-            last_focused: egui::ViewportId::ROOT,
             explorer_menu_applied: None,
-            drawing: None,
-            restack: None,
             handoff_pending: false,
             drag_returned: false,
-            file_cross: None,
             last_paths: HashMap::new(),
-            wins: vec![crate::wins::Win::main()],
-            cur: 0,
-            next_window: 0,
-            tab_drag: None,
-            tab_drop: None,
-            tab_target: None,
-            main_empty: false,
+            wins: crate::wins::WinManager::new(),
             bm_renaming: None,
             side_cursor: None,
             side_rows: Vec::new(),
@@ -717,7 +686,6 @@ impl App {
             goto_list: None,
             job_list: None,
             geometry: None,
-            floating_hidden: false,
             popup_vid: None,
             confirm_vid: None,
             clash_vid: None,
@@ -780,7 +748,7 @@ impl App {
     /// one being drawn, or (for what comes from work done in the
     /// background) the one last in the foreground.
     pub fn here(&self) -> egui::ViewportId {
-        self.drawing.unwrap_or(self.last_focused)
+        self.wins.drawing.unwrap_or(self.wins.last_focused)
     }
 
     pub fn open_popup(&mut self, popup: Popup) {
@@ -1141,18 +1109,18 @@ impl App {
         }
         if ctx.screen_rect().contains(pointer) {
             self.drag_returned = false;
-            self.file_cross = None;
+            self.wins.file_cross = None;
         }
         if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
             // Over another of our windows: FileR carries the drag on there.
             let over = self.window_under(ctx, None);
-            if over.is_some_and(|w| w != self.cur) {
+            if over.is_some_and(|w| w != self.wins.cur) {
                 let mods = ctx.input(|i| i.modifiers);
-                self.file_cross = Some(crate::wins::FileCross { paths, mods });
+                self.wins.file_cross = Some(crate::wins::FileCross { paths, mods });
                 ctx.request_repaint();
                 return;
             }
-            self.file_cross = None;
+            self.wins.file_cross = None;
             if self.drag_returned {
                 ctx.request_repaint();
                 return;
@@ -1236,18 +1204,18 @@ impl App {
             self.state.window = self.geometry;
         }
         {
-            let prev = self.cur;
+            let prev = self.wins.cur;
             self.activate(0);
             self.state.session = Some(crate::persist::save_node(&self.root, &self.panels));
-            let handles: Vec<isize> = (0..self.wins.len()).map(|i| self.hwnd_of(i)).collect();
+            let handles: Vec<isize> = (0..self.wins.list.len()).map(|i| self.hwnd_of(i)).collect();
             self.state.window_order = platform::front_to_back(&handles);
-            self.state.windows = (1..self.wins.len())
+            self.state.windows = (1..self.wins.list.len())
                 .map(|i| {
                     let ppp = self.ctx.pixels_per_point();
-                    let outer = platform::window_rect(self.wins[i].st.hwnd).map(|(l, t, r, b)| egui::Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
+                    let outer = platform::window_rect(self.wins.list[i].st.hwnd).map(|(l, t, r, b)| egui::Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
                     let inner = outer;
                     crate::settings::SavedWindow {
-                        session: crate::persist::save_node(&self.wins[i].st.root, &self.panels),
+                        session: crate::persist::save_node(&self.wins.list[i].st.root, &self.panels),
                         pos: outer.map(|r| [r.min.x, r.min.y]),
                         size: inner.map(|r| [r.width(), r.height()]),
                     }
@@ -2680,7 +2648,7 @@ impl App {
             self.menus.close(old);
         }
         let token = self.menus.request(self.hwnd, target);
-        self.pending_menu = Some((token, anchor, paths, Instant::now(), self.wins[self.cur].vid));
+        self.pending_menu = Some((token, anchor, paths, Instant::now(), self.wins.list[self.wins.cur].vid));
     }
 
     /// Opens menus the shell worker has finished building.
@@ -2960,9 +2928,9 @@ impl App {
         self.activate(0);
         // The main window's last tab went to another window: filled first,
         // as all below takes each panel to have a tab.
-        if std::mem::take(&mut self.main_empty) {
-            if self.wins.len() > 1 {
-                self.adopt_window(ctx, self.wins.len() - 1);
+        if std::mem::take(&mut self.wins.main_empty) {
+            if self.wins.list.len() > 1 {
+                self.adopt_window(ctx, self.wins.list.len() - 1);
             } else if let Some(p) = self.panels.iter_mut().find(|p| p.tabs.is_empty()) {
                 let home = dirs::home_dir().unwrap_or_default();
                 p.tabs.push(Tab::new(ctx, home, ViewMode::Details));
@@ -3019,10 +2987,10 @@ impl App {
     }
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
-        self.drawing = Some(vid);
+        self.wins.drawing = Some(vid);
         crate::widgets::note_clicks(ctx);
         if ctx.input(|i| i.focused) {
-            self.last_focused = vid;
+            self.wins.last_focused = vid;
         }
         if self.hwnd != 0 && self.applied_corners != Some(self.opts.round_corners) {
             self.applied_corners = Some(self.opts.round_corners);
@@ -3048,7 +3016,7 @@ impl App {
         if self.confirm.is_none() && self.clash_vid == Some(vid) {
             self.draw_clash(ctx);
         }
-        if self.cur == 0 && self.popup.is_none() && self.confirm.is_none() {
+        if self.wins.cur == 0 && self.popup.is_none() && self.confirm.is_none() {
             self.draw_update(ctx);
         }
         if self.popup.is_none() && self.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
@@ -3080,7 +3048,7 @@ impl App {
             self.pending_since.get_or_insert_with(Instant::now);
             ctx.request_repaint_after_for(CLOSE_GATHER, egui::ViewportId::ROOT);
         }
-        self.drawing = None;
+        self.wins.drawing = None;
     }
 
     /// Closes the windows asked to close: all of them at once quits, saving
@@ -3093,7 +3061,7 @@ impl App {
         }
         self.pending_since = None;
         let asked = std::mem::take(&mut self.pending_closes);
-        let open: Vec<egui::ViewportId> = self.wins.iter().filter(|w| !w.closing).map(|w| w.vid).collect();
+        let open: Vec<egui::ViewportId> = self.wins.list.iter().filter(|w| !w.closing).map(|w| w.vid).collect();
         if open.len() > 1 && open.iter().all(|v| asked.contains(v)) {
             self.close_prompt = None;
             self.quit(ctx);
@@ -3107,18 +3075,18 @@ impl App {
     /// Closes one window as asked by its close button.
     fn close_one(&mut self, ctx: &Context, vid: egui::ViewportId) {
         self.activate(0);
-        let Some(i) = self.wins.iter().position(|w| w.vid == vid && !w.closing) else { return };
-        if self.wins.len() > 1 && self.in_window(i, |a| a.window_locked()) {
+        let Some(i) = self.wins.list.iter().position(|w| w.vid == vid && !w.closing) else { return };
+        if self.wins.list.len() > 1 && self.in_window(i, |a| a.window_locked()) {
             // Its locked tabs would be lost: ask first.
             if self.close_prompt.is_none() {
                 self.close_prompt = Some(vid);
                 ctx.request_repaint_of(vid);
             }
         } else if i != 0 {
-            self.wins[i].closing = true;
-        } else if self.wins.len() > 1 {
+            self.wins.list[i].closing = true;
+        } else if self.wins.list.len() > 1 {
             // Another window lives on: the main window takes it over.
-            self.adopt_window(ctx, self.wins.len() - 1);
+            self.adopt_window(ctx, self.wins.list.len() - 1);
         } else {
             self.quit(ctx);
         }
@@ -3126,13 +3094,13 @@ impl App {
 
     /// Stacks the restored windows as they were at exit.
     fn restack_windows(&mut self) {
-        let Some(order) = &self.restack else { return };
-        let handles: Vec<isize> = order.iter().filter(|i| **i < self.wins.len()).map(|i| self.hwnd_of(*i)).collect();
+        let Some(order) = &self.wins.restack else { return };
+        let handles: Vec<isize> = order.iter().filter(|i| **i < self.wins.list.len()).map(|i| self.hwnd_of(*i)).collect();
         if handles.contains(&0) {
             return;
         }
         platform::stack_windows(&handles);
-        self.restack = None;
+        self.wins.restack = None;
     }
 
     /// Saves every window and ends FileR.

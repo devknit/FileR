@@ -150,7 +150,7 @@ fn drag_tab_off_the_guides_stays_in_its_panel() {
     // Near the right edge but not on a guide: it stays where it was.
     h.drag(from, Pos2::new(r.right() - 20.0, r.center().y + 120.0));
     assert_eq!(h.layout(), vec![2], "still in this panel");
-    assert_eq!(h.app.wins.len(), 1, "no second window");
+    assert_eq!(h.app.wins.list.len(), 1, "no second window");
     assert_eq!(tab_paths(&h, id), before, "order kept");
 }
 
@@ -176,7 +176,7 @@ fn drag_tab_off_the_guides_of_another_panel_joins_its_strip() {
     h.drag(from, Pos2::new(r.center().x, r.bottom() - 10.0));
     assert_eq!(h.layout(), vec![1, 2]);
     assert_eq!(h.app.panel(right).unwrap().tabs[1].path, moved);
-    assert_eq!(h.app.wins.len(), 1, "no second window");
+    assert_eq!(h.app.wins.list.len(), 1, "no second window");
 }
 
 #[test]
@@ -245,13 +245,13 @@ fn dragged_tab_leaves_its_strip_until_dropped() {
     h.button(true);
     for k in 1..=12 {
         let t = k as f32 / 12.0;
-        let dragging = h.app.tab_drag.is_some();
+        let dragging = h.app.wins.tab_drag.is_some();
         h.move_to(from + (end - from) * t);
         if dragging {
             assert_eq!(h.app.strips[&id].2, 2, "only the other two tabs are shown");
         }
     }
-    assert!(h.app.tab_drag.is_some(), "still dragging");
+    assert!(h.app.wins.tab_drag.is_some(), "still dragging");
     // After the last of the two shown: last of all.
     let (x, w, _) = h.app.strips[&id];
     h.move_to(Pos2::new(x + 2.0 * (w + 2.0) + 4.0, from.y));
@@ -1954,7 +1954,7 @@ fn the_main_window_left_without_tabs_gets_one_before_anything_uses_it() {
     // Its last tab went to another window (the drop is taken in that
     // window's frame, after the main one's).
     h.app.panels[0].tabs.clear();
-    h.app.main_empty = true;
+    h.app.wins.main_empty = true;
     h.step(Vec::new());
     assert_eq!(h.app.panels[0].tabs.len(), 1);
     h.step(Vec::new());
