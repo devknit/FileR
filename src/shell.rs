@@ -115,45 +115,132 @@ fn pin_loaded_dlls() {
 /// Runs `work` on a thread with COM that no other work is using. Then keeps
 /// dispatching the thread's messages for `linger`: shell extensions may
 /// finish their work through them.
-/// The threads never end: one free takes the next work. When a thread with
-/// COM ends, COM unloads the shell extensions it loaded, while threads of
-/// their own may still run in them (#279).
+/// The thread is one of `on_sta`: it never ends, and takes the next work.
 pub fn spawn_sta(linger: std::time::Duration, work: impl FnOnce() + Send + 'static) {
-    let mut job: StaJob = (Box::new(work), linger);
-    while let Some(free) = FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-        match free.send(job) {
-            Ok(()) => return,
-            Err(e) => job = e.0,
-        }
-    }
-    let _ = std::thread::Builder::new().name("shell-sta".into()).spawn(move || {
-        com_init();
-        let mut job = Some(job);
-        while let Some((work, linger)) = job.take() {
-            work();
-            let until = std::time::Instant::now() + linger;
-            while std::time::Instant::now() < until {
-                pump_messages();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-            }
-            let (tx, rx) = std::sync::mpsc::channel();
-            FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
-            while job.is_none() {
-                pump_messages();
-                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
-                    Ok(next) => job = Some(next),
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
-                }
-            }
+    on_sta(None, move || {
+        work();
+        let until = std::time::Instant::now() + linger;
+        move || match until.saturating_duration_since(std::time::Instant::now()) {
+            left if !left.is_zero() => Next::Wait(Some(left)),
+            _ => Next::Done,
         }
     });
 }
 
-type StaJob = (Box<dyn FnOnce() + Send>, std::time::Duration);
+/// What work on a thread of `on_sta` asks for next.
+pub enum Next {
+    /// To be called again once its `Wake` wakes, a message arrives, or this
+    /// long has passed (`None`: no limit).
+    Wait(Option<std::time::Duration>),
+    /// It is over: the thread takes the next work.
+    Done,
+}
 
-/// Threads of `spawn_sta` waiting for work.
-static FREE_STA: std::sync::Mutex<Vec<std::sync::mpsc::Sender<StaJob>>> = std::sync::Mutex::new(Vec::new());
+/// Wakes the threads running work of `on_sta` given it, once for each call.
+#[derive(Clone)]
+pub struct Wake(std::sync::Arc<Semaphore>);
+
+struct Semaphore(isize);
+
+impl Drop for Semaphore {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::CloseHandle(self.0 as _) };
+    }
+}
+
+impl Default for Wake {
+    fn default() -> Self {
+        let h = unsafe { windows_sys::Win32::System::Threading::CreateSemaphoreW(std::ptr::null(), 0, i32::MAX, std::ptr::null()) };
+        Self(std::sync::Arc::new(Semaphore(h as isize)))
+    }
+}
+
+impl Wake {
+    pub fn wake(&self) {
+        unsafe { windows_sys::Win32::System::Threading::ReleaseSemaphore(self.0 .0 as _, 1, std::ptr::null_mut()) };
+    }
+}
+
+/// Runs `start` on a thread with COM (single-threaded apartment), then the
+/// work it returns (made on the thread: it may hold COM objects), calling it
+/// at first and then each time `wake` wakes, a message arrives, or the time
+/// it asked for has passed, until it returns `Next::Done`. In between, the
+/// thread dispatches its messages: shell extensions living on it rely on
+/// them, and some finish their work through them.
+/// The threads never end: one free takes the next work. When a thread with
+/// COM ends, COM unloads the shell extensions it loaded, while threads of
+/// their own may still run in them (#279, #294).
+pub fn on_sta<W: FnMut() -> Next + 'static>(wake: Option<Wake>, start: impl FnOnce() -> W + Send + 'static) {
+    let job: StaJob = (Box::new(move || Box::new(start()) as Box<dyn FnMut() -> Next>), wake);
+    if let Some((_, sta)) = FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        *sta.job.lock().unwrap_or_else(|e| e.into_inner()) = Some(job);
+        sta.wake.wake();
+        return;
+    }
+    let sta = std::sync::Arc::new(Sta { wake: Wake::default(), job: std::sync::Mutex::new(Some(job)) });
+    #[cfg(test)]
+    STA_STARTED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let _ = std::thread::Builder::new().name("shell-sta".into()).spawn(move || {
+        com_init();
+        loop {
+            let (start, wake) = loop {
+                if let Some(job) = sta.job.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    break job;
+                }
+                pump_messages();
+                wait_for(Some(&sta.wake), None);
+            };
+            // Work that panics is dropped (its askers told by what it held
+            // being dropped: channels closing, `EndRead`), and the thread
+            // goes on: it must not end (see above).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut work = start();
+                loop {
+                    pump_messages();
+                    match work() {
+                        Next::Done => break,
+                        Next::Wait(timeout) => {
+                            pump_messages();
+                            wait_for(wake.as_ref(), timeout);
+                        }
+                    }
+                }
+            }));
+            drop(wake);
+            FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).push((std::thread::current().id(), sta.clone()));
+        }
+    });
+}
+
+/// Waits until `wake` wakes, a message arrives, or `timeout` passes.
+fn wait_for(wake: Option<&Wake>, timeout: Option<std::time::Duration>) {
+    use windows_sys::Win32::System::Threading::INFINITE;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MsgWaitForMultipleObjectsEx, MWMO_INPUTAVAILABLE, QS_ALLINPUT};
+    let ms = timeout.map_or(INFINITE, |t| t.as_micros().div_ceil(1000).min(INFINITE as u128 - 1) as u32);
+    let handles: Vec<windows_sys::Win32::Foundation::HANDLE> = wake.map(|w| w.0 .0 as _).into_iter().collect();
+    unsafe { MsgWaitForMultipleObjectsEx(handles.len() as u32, handles.as_ptr(), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE) };
+}
+
+type StaJob = (Box<dyn FnOnce() -> Box<dyn FnMut() -> Next> + Send>, Option<Wake>);
+
+/// A thread of `on_sta`, and the work handed to it.
+struct Sta {
+    wake: Wake,
+    job: std::sync::Mutex<Option<StaJob>>,
+}
+
+/// Threads of `on_sta` waiting for work.
+static FREE_STA: std::sync::Mutex<Vec<(std::thread::ThreadId, std::sync::Arc<Sta>)>> = std::sync::Mutex::new(Vec::new());
+
+/// Threads of `on_sta` started.
+#[cfg(test)]
+static STA_STARTED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether the thread `id` of `on_sta` waits for work.
+#[cfg(test)]
+pub fn sta_is_free(id: std::thread::ThreadId) -> bool {
+    FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(t, _)| *t == id)
+}
 
 /// RGBA pixels with premultiplied alpha.
 #[derive(Debug)]
@@ -954,24 +1041,141 @@ mod tests {
             });
             rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the work ran")
         };
-        let free = || FREE_STA.lock().unwrap().len();
-        let wait_free = |n: usize| {
+        // Back among the free threads once the work is over: not ended.
+        let wait_free = |id: std::thread::ThreadId| {
             let start = std::time::Instant::now();
-            while free() < n && start.elapsed() < std::time::Duration::from_secs(5) {
+            while !sta_is_free(id) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(30), "the thread did not wait for work again");
                 std::thread::sleep(std::time::Duration::from_millis(10));
             }
         };
         let first = run(0);
-        wait_free(1);
-        let before = free();
-        assert_eq!(run(0), first, "the free thread took it");
-        wait_free(before);
+        wait_free(first);
+        // Threads given back by earlier tests only add to the free ones.
+        let started = STA_STARTED.load(std::sync::atomic::Ordering::SeqCst);
+        for _ in 0..3 {
+            let t = run(0);
+            wait_free(t);
+        }
+        assert_eq!(STA_STARTED.load(std::sync::atomic::Ordering::SeqCst), started, "free threads took the work");
         // A thread still busy (here lingering) is not handed more work.
-        let lingering = run(500);
+        let lingering = run(3000);
         let other = run(0);
         assert_ne!(other, lingering, "another thread took it");
-        wait_free(before + 1);
-        assert!(free() > before, "both wait for work again");
+        wait_free(other);
+        wait_free(lingering);
+    }
+
+    #[test]
+    fn work_on_a_kept_thread_is_woken_and_handed_its_messages() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        use windows::Win32::UI::WindowsAndMessaging::{PostThreadMessageW, WM_APP};
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let wake = Wake::default();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (go, calls) = (std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)), std::sync::mpsc::channel::<usize>());
+        let (asked, calls_tx) = (go.clone(), calls.0);
+        on_sta(Some(wake.clone()), move || {
+            let _ = tx.send((std::thread::current().id(), unsafe { GetCurrentThreadId() }));
+            move || {
+                let n = asked.load(std::sync::atomic::Ordering::SeqCst);
+                let _ = calls_tx.send(n);
+                if n == 2 {
+                    Next::Done
+                } else {
+                    Next::Wait(None)
+                }
+            }
+        });
+        // Called again for other messages too: the call that saw `n`.
+        let called_with = |n: usize| loop {
+            let got = calls.1.recv_timeout(std::time::Duration::from_secs(5)).expect("not called within 5 s");
+            if got == n {
+                break;
+            }
+            assert!(got < n, "called with {got}");
+        };
+        let (id, os_id) = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the work ran");
+        called_with(0);
+        // Woken with no time limit: through its `Wake`...
+        go.store(1, std::sync::atomic::Ordering::SeqCst);
+        wake.wake();
+        called_with(1);
+        // ... and by a message to the thread.
+        go.store(2, std::sync::atomic::Ordering::SeqCst);
+        unsafe { PostThreadMessageW(os_id, WM_APP, WPARAM(0), LPARAM(0)) }.unwrap();
+        called_with(2);
+        // Over: the thread waits for the next work.
+        let start = std::time::Instant::now();
+        while !sta_is_free(id) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the thread did not wait for work again");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn work_that_panics_leaves_the_thread_to_the_next_work() {
+        static RUNNING: std::sync::Mutex<Option<std::sync::Arc<SharedRead>>> = std::sync::Mutex::new(None);
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        // A read that panics: its askers are told, not left waiting.
+        fn read(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
+            found(NetItem { name: std::thread::current().name().unwrap_or_default().to_string(), parsing: r"\\PC0".into(), category: None });
+            panic!("a broken shell extension");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = read_on_sta(&RUNNING, read, |so_far| {
+            let _ = tx.send(so_far[0].name.clone());
+        });
+        assert!(r.is_err(), "the read fails");
+        assert_eq!(rx.try_recv().as_deref(), Ok("shell-sta"));
+        assert!(RUNNING.lock().unwrap().is_none(), "the next call reads again");
+        // Work that panics on its thread, then the thread waits for work.
+        let (tx, rx) = std::sync::mpsc::channel();
+        on_sta(None, move || {
+            let _ = tx.send(std::thread::current().id());
+            || -> Next { panic!("a broken shell extension") }
+        });
+        let id = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the work ran");
+        let start = std::time::Instant::now();
+        while !sta_is_free(id) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the thread ended");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn a_read_still_running_is_joined() {
+        static RUNNING: std::sync::Mutex<Option<std::sync::Arc<SharedRead>>> = std::sync::Mutex::new(None);
+        static READS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        static GO: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        fn read(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
+            READS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            found(NetItem { name: "a".into(), parsing: r"\\PC0".into(), category: None });
+            let mut go = GO.0.lock().unwrap();
+            while !*go {
+                go = GO.1.wait(go).unwrap();
+            }
+            found(NetItem { name: "b".into(), parsing: r"\\PC1".into(), category: None });
+            Ok(())
+        }
+        let names = |r: std::io::Result<Vec<NetItem>>| r.unwrap().into_iter().map(|i| i.parsing).collect::<Vec<_>>();
+        let (first_tx, first) = std::sync::mpsc::channel();
+        let a = std::thread::spawn(move || read_on_sta(&RUNNING, read, |so_far| { let _ = first_tx.send(so_far.len()); }));
+        assert_eq!(first.recv_timeout(std::time::Duration::from_secs(5)), Ok(1));
+        // Joined while running: handed what was found so far at once.
+        let (second_tx, second) = std::sync::mpsc::channel();
+        let b = std::thread::spawn(move || read_on_sta(&RUNNING, read, |so_far| { let _ = second_tx.send(so_far.len()); }));
+        assert_eq!(second.recv_timeout(std::time::Duration::from_secs(5)), Ok(1));
+        *GO.0.lock().unwrap() = true;
+        GO.1.notify_all();
+        assert_eq!(names(a.join().unwrap()), [r"\\PC0", r"\\PC1"]);
+        assert_eq!(names(b.join().unwrap()), [r"\\PC0", r"\\PC1"]);
+        assert_eq!(second.try_iter().collect::<Vec<_>>(), [2]);
+        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 1, "read once");
+        // Once ended, the next call reads again.
+        assert_eq!(names(read_on_sta(&RUNNING, read, |_| {})), [r"\\PC0", r"\\PC1"]);
+        assert_eq!(READS.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     #[test]
@@ -1091,9 +1295,10 @@ mod tests {
             }
             Ok(())
         }
+        static RUNNING: std::sync::Mutex<Option<std::sync::Arc<SharedRead>>> = std::sync::Mutex::new(None);
         let reader = std::thread::spawn(|| {
             let mut seen = Vec::new();
-            let read = read_on_sta(read, |so_far| seen.push(so_far.len())).unwrap();
+            let read = read_on_sta(&RUNNING, read, |so_far| seen.push(so_far.len())).unwrap();
             let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
             let apartment = unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| kind);
             (read.into_iter().map(|i| (i.name, i.parsing)).collect::<Vec<_>>(), seen, apartment)
@@ -1130,36 +1335,84 @@ pub fn network_items() -> std::io::Result<Vec<NetItem>> {
 /// time an item turns up: the enumeration hands computers over within
 /// seconds but only ends when discovery times out (about 30 s).
 /// Read on a thread of `spawn_sta`: the calling threads end once read, and
-/// COM would unload the shell's DLLs with them (#296).
+/// COM would unload the shell's DLLs with them (#296). A read still running
+/// is joined rather than started again (F5 pressed again and again).
 pub fn network_items_with(found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
-    read_on_sta(read_network, found)
+    static RUNNING: std::sync::Mutex<Option<std::sync::Arc<SharedRead>>> = std::sync::Mutex::new(None);
+    read_on_sta(&RUNNING, read_network, found)
+}
+
+/// A read of `read_on_sta`: what it found so far, and how it ended.
+#[derive(Default)]
+struct SharedRead {
+    state: std::sync::Mutex<ReadState>,
+    changed: std::sync::Condvar,
+}
+
+#[derive(Default)]
+struct ReadState {
+    found: Vec<NetItem>,
+    end: Option<Result<(), (std::io::ErrorKind, String)>>,
+}
+
+/// Ends a read of `read_on_sta`, also when it panicked.
+struct EndRead(std::sync::Arc<SharedRead>, &'static std::sync::Mutex<Option<std::sync::Arc<SharedRead>>>);
+
+impl Drop for EndRead {
+    fn drop(&mut self) {
+        let mut running = self.1.lock().unwrap_or_else(|e| e.into_inner());
+        if running.as_ref().is_some_and(|r| std::sync::Arc::ptr_eq(r, &self.0)) {
+            *running = None;
+        }
+        drop(running);
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.end.get_or_insert_with(|| Err((std::io::ErrorKind::Other, "the network was not read".into())));
+        self.0.changed.notify_all();
+    }
 }
 
 /// Runs `read` on a thread of `spawn_sta`, handing what it finds over to
-/// `found` on the calling thread.
-fn read_on_sta(read: fn(&mut dyn FnMut(NetItem)) -> std::io::Result<()>, mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
-    enum Read {
-        Item(NetItem),
-        Done(std::io::Result<()>),
-    }
-    let (tx, rx) = std::sync::mpsc::channel();
-    spawn_sta(std::time::Duration::ZERO, move || {
-        let each = tx.clone();
-        let r = read(&mut |item| {
-            let _ = each.send(Read::Item(item));
-        });
-        let _ = tx.send(Read::Done(r));
-    });
-    let mut out = Vec::new();
-    loop {
-        match rx.recv() {
-            Ok(Read::Item(item)) => {
-                out.push(item);
-                found(&out);
+/// `found` on the calling thread. While it runs (`running`), other callers
+/// are handed what it finds instead of reading again.
+fn read_on_sta(running: &'static std::sync::Mutex<Option<std::sync::Arc<SharedRead>>>, read: fn(&mut dyn FnMut(NetItem)) -> std::io::Result<()>, mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+    let shared = {
+        let mut r = running.lock().unwrap_or_else(|e| e.into_inner());
+        match r.as_ref() {
+            Some(shared) => shared.clone(),
+            None => {
+                let shared = std::sync::Arc::new(SharedRead::default());
+                *r = Some(shared.clone());
+                let end = EndRead(shared.clone(), running);
+                spawn_sta(std::time::Duration::ZERO, move || {
+                    let shared = end.0.clone();
+                    let r = read(&mut |item| {
+                        shared.state.lock().unwrap_or_else(|e| e.into_inner()).found.push(item);
+                        shared.changed.notify_all();
+                    });
+                    shared.state.lock().unwrap_or_else(|e| e.into_inner()).end = Some(r.map_err(|e| (e.kind(), e.to_string())));
+                    drop(end);
+                });
+                shared
             }
-            Ok(Read::Done(r)) => return r.map(|()| out),
-            Err(_) => return Err(std::io::Error::other("the network was not read")),
         }
+    };
+    let mut seen = 0;
+    let mut state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if state.found.len() > seen {
+            let so_far = state.found.clone();
+            drop(state);
+            for n in seen + 1..=so_far.len() {
+                found(&so_far[..n]);
+            }
+            seen = so_far.len();
+            state = shared.state.lock().unwrap_or_else(|e| e.into_inner());
+            continue;
+        }
+        if let Some(r) = &state.end {
+            return r.clone().map(|()| state.found.clone()).map_err(|(kind, message)| std::io::Error::new(kind, message));
+        }
+        state = shared.changed.wait(state).unwrap_or_else(|e| e.into_inner());
     }
 }
 

@@ -414,7 +414,7 @@ pub fn wait_for_exit(pid: u32, ms: u32) {
 
 mod taskbar {
     use windows::core::{Interface, HSTRING, PROPVARIANT};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemAlloc, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
     use windows::Win32::UI::Shell::{DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, ShellLink};
@@ -440,8 +440,8 @@ mod taskbar {
     /// The task opening a new window in the taskbar button's menu, titled
     /// `title`.
     pub fn set_jump_list(title: String) {
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // On a thread with COM that is kept (see `shell::on_sta`).
+        crate::shell::spawn_sta(std::time::Duration::ZERO, move || unsafe {
             let _ = (|| -> windows::core::Result<()> {
                 let exe = std::env::current_exe().map_err(|_| windows::core::Error::empty())?;
                 let list: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
