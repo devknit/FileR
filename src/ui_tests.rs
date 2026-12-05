@@ -1971,6 +1971,18 @@ fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
     h.click(Pos2::new(r.left() + 120.0, top + 100.0));
     assert!(h.app.tab().renaming.is_none(), "a click elsewhere ends it");
     assert!(dir.join("z.txt").exists() && !dir.join("f01.txt").exists(), "renamed");
+    // Read again (in the background) with the renamed item chosen: waited
+    // for, as it would take the cursor from the item renamed next.
+    let start = std::time::Instant::now();
+    loop {
+        let t = h.app.tab();
+        if !t.is_loading() && t.cursor.and_then(|c| t.rows.get(c)).is_some_and(|r| r.e.path == dir.join("z.txt")) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "the folder is read again with the renamed item chosen");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
     // Out of view, the IME stays on (egui turns it off for a field not
     // seen) and what it gives goes into the field.
     {
