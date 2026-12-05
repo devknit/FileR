@@ -465,6 +465,13 @@ impl Tab {
         self.loading.is_some() || self.building || self.renewing() || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
     }
 
+    /// Whether the rows have all that was read: nothing being read, walked
+    /// or built, nor found by the walk and not taken yet (it is done once
+    /// its last items are put by, before they are taken).
+    pub fn settled(&self) -> bool {
+        !self.is_loading() && !self.dirty && !self.grown && self.walk.as_ref().is_none_or(|w| w.done.load(Ordering::Acquire) && w.results.lock().unwrap().is_empty())
+    }
+
     /// The walk is being made again behind the items found before.
     fn renewing(&self) -> bool {
         self.next_walk.is_some() || self.walk_again
@@ -1555,6 +1562,51 @@ mod tests {
         assert_eq!(t.cursor_path(), Some(base.join("f05.txt")));
         t.move_cursor(1, true);
         assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn settled_only_once_the_rows_have_what_the_walk_found() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_settled_{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "x").unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.toggle_subfolders();
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&sub.join("a.txt")).is_some());
+        // Being read: not settled.
+        t.read_again(false);
+        assert!(!t.settled(), "being read");
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&sub.join("a.txt")).is_some());
+        // The walk done with its last items not taken yet: not loading, but
+        // not settled until they are in the rows.
+        let late = Arc::new(Entry::from_metadata(sub.join("late.txt"), &std::fs::metadata(sub.join("a.txt")).unwrap()));
+        t.walk.as_ref().unwrap().results.lock().unwrap().push(late);
+        assert!(!t.is_loading());
+        assert!(!t.settled(), "found and not taken");
+        t.poll(&opts, false);
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&sub.join("late.txt")).is_some(), "in the rows once settled");
+        // Being walked: not settled.
+        t.walk = Some(Walk { results: Arc::new(Mutex::new(Vec::new())), done: Arc::new(AtomicBool::new(false)), cancel: Arc::new(AtomicBool::new(false)), found: Vec::new() });
+        assert!(!t.settled(), "being walked");
         std::fs::remove_dir_all(&base).unwrap();
     }
 

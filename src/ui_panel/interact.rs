@@ -288,7 +288,7 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
 /// scrolls the item back into view (as in Explorer). With the item gone
 /// from the listing, the rename ends.
 pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<Rect>, font: &FontId) {
-    if r.is_none() && !tab.is_loading() && tab.renaming.as_ref().is_some_and(|rn| tab.index_of(&rn.path).is_none()) {
+    if r.is_none() && tab.settled() && tab.renaming.as_ref().is_some_and(|rn| tab.index_of(&rn.path).is_none()) {
         tab.renaming = None;
     }
     let Some(rn) = tab.renaming.as_mut() else { return };
