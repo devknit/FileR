@@ -87,10 +87,15 @@ impl App {
         let side = self.side_focus && self.sidebar_visible;
         self.insp_focus &= !side && self.active().inspector.is_some();
         let insp = self.insp_focus;
-        if apps_edge && focused && !side && !ctx.wants_keyboard_input() {
+        // A rename just started takes the keys before its field is drawn
+        // and focused (in this frame, after the keys): an arrow would move
+        // the listing off the item being renamed.
+        let rename_coming = self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.first));
+        let typing = ctx.wants_keyboard_input() || rename_coming;
+        if apps_edge && focused && !side && !typing {
             self.exec(Cmd::ContextMenu);
         }
-        if ctx.wants_keyboard_input() {
+        if typing {
             return;
         }
         if side {
