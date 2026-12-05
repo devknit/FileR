@@ -653,6 +653,23 @@ pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
         .collect()
 }
 
+/// Makes `link` a junction to `target`, for tests. `mklink` runs without a
+/// window: a test run has no console, so it would get a terminal window of
+/// its own each time.
+#[cfg(test)]
+pub fn make_junction(link: &Path, target: &Path) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let made = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link)
+        .arg(target)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .unwrap();
+    assert!(made.status.success(), "mklink /J {}: {made:?}", link.display());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -693,8 +710,7 @@ mod tests {
         // A link (junction) to the folder: one place through it, but the
         // link itself may go into the folder it points to.
         let link = dir.join("link");
-        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
-        assert!(made.status.success(), "{made:?}");
+        make_junction(&link, &target);
         assert!(same_place(&link.join("sub"), &target.join("sub")));
         assert!(!is_within(&target.join("sub"), &link));
         assert!(is_within(&link.join("sub"), &target));
