@@ -628,18 +628,12 @@ impl App {
                 rows.push(PRow { title: tr("palette.loading"), ..Default::default() });
                 targets.push(GoTarget::Nothing);
             }
-            let entries: Vec<PathBuf> = entries.map(|v| v.iter().map(|(p, _)| p.clone()).collect()).unwrap_or_default();
-            for sub in entries.into_iter().take(400) {
-                let name = fsutil::display_name(&sub);
-                if let Some(hl) = match_name(&partial, &name) {
-                    if typed_exists && sub.to_string_lossy().eq_ignore_ascii_case(&expanded.to_string_lossy()) {
-                        continue;
-                    }
-                    let tex = self.icons.item_icon(&icon_source(&sub), 32);
-                    let trail = if listing { None } else { Some(compact(&dir)) };
-                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail, ..Default::default() });
-                    targets.push(GoTarget::Path(sub));
-                }
+            let skip = typed_exists.then_some(expanded.as_path());
+            for (sub, name, hl) in goto_matches(entries.as_deref().map_or(&[], |v| v.as_slice()), &partial, skip) {
+                let tex = self.icons.item_icon(&icon_source(sub), 32);
+                let trail = if listing { None } else { Some(compact(&dir)) };
+                rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail, ..Default::default() });
+                targets.push(GoTarget::Path(sub.clone()));
             }
         } else {
             let mut pool: Vec<PathBuf> = self.state.recents.clone();
@@ -3324,6 +3318,28 @@ fn compact(p: &Path) -> String {
     s
 }
 
+/// Most entries of a folder the GoTo palette shows.
+const GOTO_SHOWN: usize = 400;
+
+/// The entries of a folder whose names match `partial` (all of them when it
+/// is empty), at most `GOTO_SHOWN`: matched first, so that a name far down a
+/// big folder is still found. `skip` (the typed path, shown on its own) is
+/// left out.
+fn goto_matches<'a>(entries: &'a [(PathBuf, bool)], partial: &str, skip: Option<&Path>) -> Vec<(&'a PathBuf, String, Vec<(usize, usize)>)> {
+    let query = crate::tab::Query::new(partial);
+    let skip = skip.map(|p| p.to_string_lossy());
+    entries
+        .iter()
+        .filter_map(|(sub, _)| {
+            let name = fsutil::display_name(sub);
+            let hl = query.matches(&name)?;
+            let skipped = skip.as_ref().is_some_and(|s| sub.to_string_lossy().eq_ignore_ascii_case(s));
+            (!skipped).then_some((sub, name, hl))
+        })
+        .take(GOTO_SHOWN)
+        .collect()
+}
+
 /// Shell verbs FileR runs itself (with its own undo, progress and dialogs).
 fn verb_cmd(verb: &str) -> Option<Cmd> {
     match verb {
@@ -3363,4 +3379,35 @@ fn dialog_button<'a>(p: &crate::theme::Palette, label: &str, focused: bool) -> e
         egui::Button::new(label)
     };
     button.min_size(Vec2::new(90.0, 28.0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(names: &[String]) -> Vec<(PathBuf, bool)> {
+        names.iter().map(|n| (PathBuf::from(format!("C:/dir/{n}")), false)).collect()
+    }
+
+    #[test]
+    fn goto_finds_a_name_past_the_first_entries_it_shows() {
+        let mut names: Vec<String> = (0..1000).map(|i| format!("a{i:04}.dll")).collect();
+        names.push("notepad.exe".into());
+        let entries = folder(&names);
+        let found = goto_matches(&entries, "note", None);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].1, "notepad.exe");
+    }
+
+    #[test]
+    fn goto_shows_at_most_so_many_and_leaves_out_the_typed_path() {
+        let names: Vec<String> = (0..1000).map(|i| format!("a{i:04}")).collect();
+        let entries = folder(&names);
+        assert_eq!(goto_matches(&entries, "", None).len(), GOTO_SHOWN);
+        let typed = PathBuf::from("C:/DIR/A0001");
+        let found = goto_matches(&entries, "a000", Some(&typed));
+        let names: Vec<&str> = found.iter().map(|f| f.1.as_str()).collect();
+        assert!(!names.contains(&"a0001"), "the typed path is shown on its own");
+        assert!(names.contains(&"a0000") && names.contains(&"a0002"));
+    }
 }
