@@ -1718,7 +1718,15 @@ mod tests {
             r.fetch_sub(1, Ordering::SeqCst);
         });
         work.ask(1);
-        std::thread::sleep(std::time::Duration::from_millis(50));
+        // The others are asked for once 1 is being decoded (a loaded
+        // machine may take a while to start it).
+        for _ in 0..250 {
+            if running.load(Ordering::SeqCst) == 1 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert_eq!(running.load(Ordering::SeqCst), 1, "1 is being decoded");
         for n in 2..=5 {
             work.ask(n);
         }
