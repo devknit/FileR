@@ -404,12 +404,11 @@ pub struct App {
     /// Every window, the current one and the ones being drawn, and a tab or
     /// files dragged between them (see `wins`).
     pub wins: crate::wins::WinManager,
-    /// A bookmark or bookmark folder being renamed in the sidebar: (where,
-    /// text, the focus of its field).
+    /// A bookmark or bookmark folder being renamed in the sidebar of this
+    /// window: (where, text, the focus of its field). Its field is drawn
+    /// (and given the focus) in this window alone, egui keeping a focus for
+    /// each window; one rename at a time, in any window.
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, crate::widgets::FieldFocus)>,
-    /// The window `bm_renaming` was started in: its field is drawn (and
-    /// given the focus) there alone, egui keeping a focus for each window.
-    pub(crate) bm_rename_window: Option<egui::ViewportId>,
     /// Whether the sidebar drew the field of `bm_renaming` in this frame.
     pub(crate) bm_field_drawn: bool,
     /// The parts of the window drawn in this frame that work as its title
@@ -450,11 +449,6 @@ pub struct App {
     /// Google Drive for desktop: installed, running (looked at with the
     /// drives).
     pub gdrive_status: Arc<Mutex<crate::gdrive_desktop::Status>>,
-    /// The dialog about Google Drive for desktop, in the window it opened in.
-    pub gdrive_prompt: Option<(GdrivePrompt, egui::ViewportId)>,
-    /// A window with locked tabs asked to close while other windows are
-    /// open: asks whether to carry the tabs over.
-    pub close_prompt: Option<egui::ViewportId>,
     /// A bookmark being edited when a dialog came: the bookmark as it was,
     /// what was typed, and the window; opened again once the dialogs go.
     pub held_bm_edit: Option<(crate::bookmarks::BmPath, crate::bookmarks::Bm, BmEdit, egui::ViewportId)>,
@@ -723,7 +717,6 @@ impl App {
             last_paths: HashMap::new(),
             wins: crate::wins::WinManager::new(),
             bm_renaming: None,
-            bm_rename_window: None,
             bm_field_drawn: false,
             title_rects: Vec::new(),
             side_cursor: None,
@@ -740,8 +733,6 @@ impl App {
             overlay: crate::overlay::Overlay::default(),
             updater: crate::update::Updater::default(),
             gdrive_status,
-            gdrive_prompt: None,
-            close_prompt: None,
             held_bm_edit: None,
             close_request: None,
             pending_closes: Vec::new(),
@@ -991,14 +982,14 @@ impl App {
                 return;
             }
         };
-        self.gdrive_prompt = Some((prompt, self.ctx.viewport_id()));
+        self.overlay.gdrive_prompt = Some((prompt, self.ctx.viewport_id()));
     }
 
     /// The menu's Google Drive: opens Google Drive for desktop, or offers to
     /// install it.
     pub fn google_drive(&mut self) {
         match self.gdrive_status_now().exe {
-            None => self.gdrive_prompt = Some((GdrivePrompt::NotInstalled, self.ctx.viewport_id())),
+            None => self.overlay.gdrive_prompt = Some((GdrivePrompt::NotInstalled, self.ctx.viewport_id())),
             Some(exe) => match crate::gdrive_desktop::launch(&exe) {
                 Ok(()) => self.toast(tr("gdrive.opened"), false),
                 Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
@@ -1325,6 +1316,12 @@ impl App {
         }
     }
 
+    /// A dialog or a popup shows: the keys go to it, not to the window.
+    pub(crate) fn dialog_open(&self) -> bool {
+        self.front_dialog().is_some()
+    }
+
+    /// A dialog asking shows (not a popup): it keeps its button's focus.
     fn button_dialog_open(&self) -> bool {
         self.front_dialog().is_some_and(|d| d != Dialog::Popup)
     }
@@ -1334,7 +1331,7 @@ impl App {
     /// keys go to the one seen. The others wait, not drawn. A popup shows
     /// only with none of them (see `close_popup_under_dialog`).
     pub(crate) fn front_dialog(&self) -> Option<Dialog> {
-        if self.close_prompt.is_some() {
+        if self.overlay.close_prompt.is_some() {
             Some(Dialog::Close)
         } else if self.overlay.confirm.is_some() {
             Some(Dialog::Confirm)
@@ -1342,7 +1339,7 @@ impl App {
             Some(Dialog::Clash)
         } else if self.updater.offer.is_some() {
             Some(Dialog::Update)
-        } else if self.gdrive_prompt.is_some() {
+        } else if self.overlay.gdrive_prompt.is_some() {
             Some(Dialog::Gdrive)
         } else if self.overlay.popup.is_some() {
             Some(Dialog::Popup)
@@ -1727,8 +1724,7 @@ impl App {
                 // Shown at once, to be named.
                 self.collapsed.remove("bookmarks");
                 self.sidebar_filter.clear();
-                self.bm_renaming = Some((at, tr("bookmarks.new_folder"), crate::widgets::FieldFocus::Give));
-                self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
+                self.start_bm_rename(at, tr("bookmarks.new_folder"));
             }
             BmOp::Rename(at, name) => match bookmarks::get_mut(self.bm_tree_mut(), &at) {
                 Some(Bm::Folder { name: n, .. }) => {
@@ -1749,8 +1745,7 @@ impl App {
                     None => None,
                 };
                 if let Some(text) = text {
-                    self.bm_renaming = Some((at, text, crate::widgets::FieldFocus::Give));
-                    self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
+                    self.start_bm_rename(at, text);
                 }
             }
             BmOp::Edit(at) => {
@@ -1786,15 +1781,15 @@ impl App {
             }
             BmOp::Remove(at) => {
                 bookmarks::take(self.bm_tree_mut(), &at);
-                self.side_cursor = None;
+                self.forget_side_cursors();
             }
             BmOp::Unwrap(at) => {
                 bookmarks::unwrap_folder(self.bm_tree_mut(), &at);
-                self.side_cursor = None;
+                self.forget_side_cursors();
             }
             BmOp::Move(from, to, place) => {
                 bookmarks::move_node(self.bm_tree_mut(), &from, &to, place);
-                self.side_cursor = None;
+                self.forget_side_cursors();
             }
             BmOp::AddPaths(paths, to, place) => {
                 let mut new: Vec<PathBuf> = Vec::new();
@@ -2299,23 +2294,7 @@ impl App {
             }
         }
         self.track_geometry(ctx);
-        self.keep_bm_rename_window();
         self.window_ui(ctx);
-    }
-
-    /// A bookmark's rename whose window is gone (closed, or the main one
-    /// closed and this one's tabs moved into it) goes on in the main window,
-    /// its field given the focus there: the bookmarks are the same in every
-    /// window.
-    fn keep_bm_rename_window(&mut self) {
-        let Some(v) = self.bm_rename_window else { return };
-        if self.bm_renaming.is_none() || self.wins.list.iter().any(|w| w.vid == v && !w.closing) {
-            return;
-        }
-        self.bm_rename_window = Some(egui::ViewportId::ROOT);
-        if let Some((_, _, focus)) = &mut self.bm_renaming {
-            *focus = crate::widgets::FieldFocus::Again;
-        }
     }
 
     /// Follows the main window's place and size (its normal one while it is
@@ -2359,7 +2338,7 @@ impl App {
 
         // A bookmark's rename whose field is not drawn (the sidebar hidden,
         // the row not shown) ends: the keys would wait for the field.
-        let bm_renaming = self.bm_renaming.is_some() && self.bm_rename_here();
+        let bm_renaming = self.bm_renaming.is_some();
         self.bm_field_drawn = false;
         self.title_rects.clear();
         egui::CentralPanel::default()
@@ -2387,7 +2366,7 @@ impl App {
         if self.front_dialog() == Some(Dialog::Update) && self.wins.cur == self.focused_window() {
             self.draw_update(ctx);
         }
-        if self.front_dialog() == Some(Dialog::Gdrive) && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
+        if self.front_dialog() == Some(Dialog::Gdrive) && self.overlay.gdrive_in(vid) {
             self.draw_gdrive_prompt(ctx);
         }
         if self.overlay.toast_in(vid) {
@@ -2399,7 +2378,7 @@ impl App {
         self.overlay.stay_in(vid);
 
         self.open_redirects();
-        if self.front_dialog() == Some(Dialog::Close) && self.close_prompt == Some(vid) {
+        if self.front_dialog() == Some(Dialog::Close) && self.overlay.close_prompt == Some(vid) {
             self.draw_close_prompt(ctx);
         }
 
@@ -2428,7 +2407,7 @@ impl App {
         let asked = std::mem::take(&mut self.pending_closes);
         let open: Vec<egui::ViewportId> = self.wins.list.iter().filter(|w| !w.closing).map(|w| w.vid).collect();
         if open.len() > 1 && open.iter().all(|v| asked.contains(v)) {
-            self.close_prompt = None;
+            self.overlay.close_prompt = None;
             self.quit(ctx);
             return;
         }
@@ -2443,8 +2422,8 @@ impl App {
         let Some(i) = self.wins.list.iter().position(|w| w.vid == vid && !w.closing) else { return };
         if self.wins.list.len() > 1 && self.in_window(i, |a| a.window_locked()) {
             // Its locked tabs would be lost: ask first.
-            if self.close_prompt.is_none() {
-                self.close_prompt = Some(vid);
+            if self.overlay.close_prompt.is_none() {
+                self.overlay.close_prompt = Some(vid);
                 ctx.request_repaint_of(vid);
             }
         } else if i != 0 {

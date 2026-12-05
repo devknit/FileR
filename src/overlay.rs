@@ -1,8 +1,9 @@
 //! What shows over the panels of a window: a popup (a palette, a menu, a
 //! dropdown), a confirmation, the question about a name already in the
-//! target folder, and a message; each in the window it opened in.
+//! target folder, the dialogs about Google Drive and about closing a window
+//! with locked tabs, and a message; each in the window it opened in.
 
-use crate::app::{Confirm, Popup};
+use crate::app::{Confirm, GdrivePrompt, Popup};
 use egui::ViewportId;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,11 @@ pub struct Overlay {
     pub clash_vid: Option<ViewportId>,
     /// "The same for the rest" is ticked in that dialog.
     pub clash_all: bool,
+    /// The dialog about Google Drive for desktop, in the window it opened in.
+    pub gdrive_prompt: Option<(GdrivePrompt, ViewportId)>,
+    /// A window with locked tabs asked to close while other windows are
+    /// open: asks (in that window) whether to carry the tabs over.
+    pub close_prompt: Option<ViewportId>,
     /// The button of a dialog with the keyboard focus: the dialog, the
     /// button, and the frame it was last drawn in.
     pub dialog_focus: Option<(egui::Id, usize, u64)>,
@@ -87,9 +93,13 @@ impl Overlay {
         self.toast_vid.is_none_or(|v| v == vid)
     }
 
+    pub fn gdrive_in(&self, vid: ViewportId) -> bool {
+        self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid)
+    }
+
     /// Window `vid` goes: what shows in it moves to the main window, but a
     /// popup (a menu of that window, say) closes: returned, to release
-    /// what it holds.
+    /// what it holds. So does the question about closing that window.
     pub fn window_gone(&mut self, vid: ViewportId) -> Option<Popup> {
         let mut closed = None;
         if self.popup_vid == Some(vid) {
@@ -100,6 +110,14 @@ impl Overlay {
             if *v == Some(vid) {
                 *v = Some(ViewportId::ROOT);
             }
+        }
+        if let Some((_, v)) = &mut self.gdrive_prompt {
+            if *v == vid {
+                *v = ViewportId::ROOT;
+            }
+        }
+        if self.close_prompt == Some(vid) {
+            self.close_prompt = None;
         }
         closed
     }
