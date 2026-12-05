@@ -254,49 +254,47 @@ mod tests {
         assert_eq!(done, [(1, 0), (3, 2), (4, 3)], "the second one's is not decoded; the others' are, in turn");
     }
 
+    /// What waits to be done on the thread of `root`.
+    fn waiting<J: Send + Clone + 'static>(lanes: &Lanes<J>, root: &str) -> Vec<(u64, J)> {
+        lanes.lanes.lock().unwrap()[root].next.0.lock().unwrap().0.iter().cloned().collect()
+    }
+
     #[test]
     fn reading_again_and_again_on_a_drive_that_does_not_answer_starts_no_more_threads() {
         use std::path::PathBuf;
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::mpsc::channel;
         use std::time::Duration;
         let (release, held) = channel::<()>();
         let held = Mutex::new(held);
-        let running = Arc::new(AtomicUsize::new(0));
+        let (started_tx, started_rx) = channel::<PathBuf>();
+        let started_tx = Mutex::new(started_tx);
         let (done_tx, done_rx) = channel::<PathBuf>();
         let done_tx = Mutex::new(done_tx);
-        let r = running.clone();
         let lanes = Lanes::new(move |p: PathBuf| {
-            r.fetch_add(1, Ordering::SeqCst);
             if root_of(&p) == r"\\nas" {
+                started_tx.lock().unwrap().send(p.clone()).unwrap();
                 let _ = held.lock().unwrap().recv();
             }
-            r.fetch_sub(1, Ordering::SeqCst);
             done_tx.lock().unwrap().send(p).unwrap();
         });
+        let nas = |n: u32| PathBuf::from(format!(r"\\NAS\share\{n}.txt"));
         // Key repeat on a server that does not answer: the first one is
         // being read, the others give way to the last.
-        for n in 0..50 {
-            let p = PathBuf::from(format!(r"\\NAS\share\{n}.txt"));
-            lanes.ask(&p, 1, p.clone());
-            if n == 0 {
-                for _ in 0..500 {
-                    if running.load(Ordering::SeqCst) == 1 {
-                        break;
-                    }
-                    std::thread::sleep(Duration::from_millis(2));
-                }
-            }
+        lanes.ask(&nas(0), 1, nas(0));
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(10)), Ok(nas(0)), "the first one is being read");
+        for n in 1..50 {
+            lanes.ask(&nas(n), 1, nas(n));
         }
-        assert_eq!(running.load(Ordering::SeqCst), 1, "one reading at a time on the server");
+        assert_eq!(waiting(&lanes, r"\\nas"), [(1, nas(49))], "only the last one waits");
         // Another inspector, on a local drive, does not wait for it.
         lanes.ask(Path::new(r"C:\Work\a.txt"), 2, PathBuf::from(r"C:\Work\a.txt"));
         assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(PathBuf::from(r"C:\Work\a.txt")));
         assert_eq!(lanes.lanes.lock().unwrap().len(), 2, "a thread for each drive");
         release.send(()).unwrap();
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(nas(0)));
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(10)), Ok(nas(49)), "one reading at a time on the server");
         release.send(()).unwrap();
-        let done: Vec<PathBuf> = (0..2).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("read")).collect();
-        assert_eq!(done, [PathBuf::from(r"\\NAS\share\0.txt"), PathBuf::from(r"\\NAS\share\49.txt")]);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(nas(49)));
     }
 
     #[test]
@@ -320,12 +318,13 @@ mod tests {
         ask(1, r"D:\first");
         started_rx.recv_timeout(Duration::from_secs(10)).expect("the first one is being read");
         ask(2, r"D:\b");
+        assert_eq!(waiting(&lanes, "d:"), [(2, (2, PathBuf::from(r"D:\b")))]);
         ask(2, r"E:\c");
+        // D: is still on the first one: nothing is left there to read.
+        assert_eq!(waiting(&lanes, "d:"), [], "D:\\b is not read");
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok((2, PathBuf::from(r"E:\c"))));
         go_tx.send(()).unwrap();
-        let done: Vec<(u64, PathBuf)> = (0..2).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("read")).collect();
-        assert!(done.contains(&(2, PathBuf::from(r"E:\c"))), "{done:?}");
-        assert!(done.contains(&(1, PathBuf::from(r"D:\first"))), "{done:?}");
-        assert!(done_rx.recv_timeout(Duration::from_millis(300)).is_err(), "D:\\b is not read");
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok((1, PathBuf::from(r"D:\first"))));
     }
 
     #[test]
