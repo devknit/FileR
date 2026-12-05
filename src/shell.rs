@@ -377,6 +377,17 @@ pub struct ShellMenu {
 
 struct Pidls(Vec<*mut ITEMIDLIST>);
 
+impl Pidls {
+    /// The item IDs of `paths`; those already made are freed when one fails.
+    fn parse<'a>(paths: impl IntoIterator<Item = &'a Path>) -> windows::core::Result<Self> {
+        let mut pidls = Pidls(Vec::new());
+        for p in paths {
+            pidls.0.push(parse(p)?);
+        }
+        Ok(pidls)
+    }
+}
+
 impl Drop for Pidls {
     fn drop(&mut self) {
         for p in &self.0 {
@@ -390,7 +401,7 @@ impl Drop for Pidls {
 /// until the object is released. The others must be in the same folder, or
 /// the folder takes them for its own items of the same names.
 unsafe fn ui_object<T: Interface>(hwnd: HWND, paths: &[&Path]) -> windows::core::Result<(Pidls, T)> {
-    let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+    let pidls = Pidls::parse(paths.iter().copied())?;
     let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
     let parent: IShellFolder = SHBindToParent(first, None)?;
     let children: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| ILFindLastID(*p) as *const _).collect();
@@ -407,7 +418,7 @@ unsafe fn data_object(hwnd: HWND, paths: &[PathBuf]) -> windows::core::Result<(P
     if paths.is_empty() || common_parent(paths).is_some() {
         return ui_object(hwnd, &paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
     }
-    let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+    let pidls = Pidls::parse(paths.iter().map(PathBuf::as_path))?;
     let absolute: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| *p as *const _).collect();
     let object = SHCreateShellItemArrayFromIDLists(&absolute)?.BindToHandler(None, &BHID_DataObject)?;
     Ok((pidls, object))
@@ -1016,8 +1027,15 @@ mod tests {
         use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
         let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         com_init();
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
         let dir = std::env::temp_dir().join(format!("filer-drag-mixed-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
+        let _remove = Remove(dir.clone());
         std::fs::create_dir_all(dir.join("aaa")).unwrap();
         std::fs::create_dir_all(dir.join("sub")).unwrap();
         std::fs::write(dir.join("a.txt"), "a").unwrap();
@@ -1043,7 +1061,6 @@ mod tests {
         assert_eq!(carried(&same), same);
         let mixed = [dir.join("aaa"), dir.join("sub").join("b.txt"), dir.join("a.txt")];
         assert_eq!(carried(&mixed), mixed);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
