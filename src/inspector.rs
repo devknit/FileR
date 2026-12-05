@@ -121,6 +121,12 @@ enum Drag {
     Rows,
 }
 
+impl Drop for Inspector {
+    fn drop(&mut self) {
+        self.forget_image();
+    }
+}
+
 /// A decoded image: unmultiplied RGBA, and which channels its file has.
 struct Decoded {
     size: [usize; 2],
@@ -403,7 +409,7 @@ impl Inspector {
 
     fn unload(&mut self) {
         self.image = None;
-        self.image_rx = None;
+        self.forget_image();
         self.content_rx = None;
         self.source = None;
         self.uploaded = None;
@@ -417,6 +423,14 @@ impl Inspector {
         self.drag = None;
         self.want_x = None;
         self.first_drawn = 0;
+    }
+
+    /// No longer waits for the image asked for: still waiting to be decoded,
+    /// it is not, and the other inspectors' come sooner.
+    fn forget_image(&mut self) {
+        if self.image_rx.take().is_some() {
+            decoder().forget(self.id);
+        }
     }
 
     fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
@@ -1619,6 +1633,11 @@ impl<J: Send + 'static> OneAtATime<J> {
         }
         self.next.1.notify_one();
     }
+
+    /// Drops the item waiting from `from`, if any.
+    fn forget(&self, from: u64) {
+        self.next.0.lock().unwrap().0.retain(|(f, _)| *f != from);
+    }
 }
 
 impl<J: Send + 'static> Drop for OneAtATime<J> {
@@ -1787,5 +1806,32 @@ mod tests {
         go_tx.send(()).unwrap();
         let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
         assert_eq!(done, [(1, 0), (2, 1), (3, 3)], "neither takes the place of the other; each one's last is decoded");
+    }
+
+    #[test]
+    fn an_image_no_longer_waited_for_is_not_decoded() {
+        use super::OneAtATime;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (started_tx, started_rx) = channel();
+        let (go_tx, go_rx) = channel::<()>();
+        let (done_tx, done_rx) = channel();
+        let work = OneAtATime::new(move |(from, n): (u64, u32)| {
+            if n == 0 {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+            }
+            done_tx.send((from, n)).unwrap();
+        });
+        work.ask(1, (1, 0));
+        started_rx.recv_timeout(Duration::from_secs(10)).expect("the first image is being decoded");
+        work.ask(2, (2, 1));
+        work.ask(3, (3, 2));
+        work.ask(4, (4, 3));
+        // The second inspector goes on to a text file, or is closed.
+        work.forget(2);
+        go_tx.send(()).unwrap();
+        let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
+        assert_eq!(done, [(1, 0), (3, 2), (4, 3)], "the second one's is not decoded; the others' are, in turn");
     }
 }
