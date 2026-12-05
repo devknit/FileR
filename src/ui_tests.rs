@@ -338,14 +338,14 @@ fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
     // What is under the pointer: click a row's name there.
     let y = top + 140.0;
     h.click(Pos2::new(r.left() + 120.0, y));
-    let under: Vec<String> = h.app.panel(id).unwrap().tab().selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let under: Vec<String> = h.app.panel(id).unwrap().tab().sel.set.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(under.len(), 1, "one row clicked");
     // A band from the size column (outside the names) starting there, into
     // the name column (only there does it choose, by default).
     let x = r.right() - 40.0;
     h.drag(Pos2::new(x, y), Pos2::new(r.left() + 120.0, y + 3.0));
     let tab = h.app.panel(id).unwrap().tab();
-    let mut names: Vec<String> = tab.selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = tab.sel.set.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, under, "the band picks the row under it");
     let _ = std::fs::remove_dir_all(&dir);
@@ -374,8 +374,8 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
         tab.clear_selection();
         h.click(at);
         let tab = h.app.panel(id).unwrap().tab();
-        assert_eq!(tab.selected.len(), 1, "one row clicked");
-        let name = tab.selected.iter().next().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(tab.sel.set.len(), 1, "one row clicked");
+        let name = tab.sel.set.iter().next().unwrap().file_name().unwrap().to_string_lossy().into_owned();
         name[1..3].parse().unwrap()
     };
     let notch = |h: &mut Harness| {
@@ -439,16 +439,16 @@ fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     let left = r.left() + 8.0;
     let y = top + 6.0 + 150.0;
     h.click(Pos2::new(left + tile_w * 1.5, y));
-    let under: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().selected.iter().cloned().collect();
+    let under: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().sel.set.iter().cloned().collect();
     assert_eq!(under.len(), 1, "one icon clicked");
     // From the gap left of it, over it and the next one.
     h.drag(Pos2::new(left + tile_w - 3.0, y), Pos2::new(left + tile_w * 2.5, y + 3.0));
     let tab = h.app.panel(id).unwrap().tab();
-    assert!(tab.selected.contains(&under[0]), "the icon under the band is selected: {:?} vs {:?}", tab.selected, under);
-    assert_eq!(tab.selected.len(), 2, "the two icons under the band: {:?}", tab.selected);
+    assert!(tab.sel.set.contains(&under[0]), "the icon under the band is selected: {:?} vs {:?}", tab.sel.set, under);
+    assert_eq!(tab.sel.set.len(), 2, "the two icons under the band: {:?}", tab.sel.set);
     // And clicking the same place again still hits the same icon (no scroll).
     h.click(Pos2::new(left + tile_w * 1.5, y));
-    let again: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().selected.iter().cloned().collect();
+    let again: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().sel.set.iter().cloned().collect();
     assert_eq!(again, under, "the list did not scroll");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -476,8 +476,8 @@ fn the_outlined_item_alone_is_not_a_target() {
     }
     h.click(Pos2::new(r.left() + 120.0, top + 300.0));
     let tab = h.app.tab();
-    assert!(tab.selected.is_empty(), "nothing selected");
-    assert!(tab.cursor.is_some(), "the outline stays");
+    assert!(tab.sel.set.is_empty(), "nothing selected");
+    assert!(tab.cursor().is_some(), "the outline stays");
     assert!(tab.targets().is_empty(), "the outlined item is no target");
     // Commands that work on items do nothing.
     h.app.exec(Cmd::Rename);
@@ -578,7 +578,7 @@ fn quick_clicks_on_two_items_do_not_open_the_second() {
     }
     let tab = h.app.panel(id).unwrap().tab();
     assert_eq!(tab.path, dir, "nothing opened");
-    assert_eq!(tab.selected.len(), 1, "the second item is selected");
+    assert_eq!(tab.sel.set.len(), 1, "the second item is selected");
     // Two clicks on the same item open it.
     h.move_to(Pos2::new(second.x, second.y + 1.0));
     h.button(true);
@@ -682,7 +682,7 @@ fn arrows_as_a_slow_click_rename_starts_do_not_move_to_another_item() {
         h.key(key, Modifiers::NONE);
         let tab = h.app.panel(id).unwrap().tab();
         assert_eq!(tab.renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("b")), "{key:?}: still renaming the clicked item");
-        assert_eq!(tab.cursor, Some(1), "{key:?}: the cursor stays");
+        assert_eq!(tab.cursor(), Some(1), "{key:?}: the cursor stays");
         assert_eq!(tab.targets(), vec![dir.join("b")], "{key:?}: the selection stays");
         let field = egui::Id::new(("rename", tab.id));
         assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "{key:?}: the field has the keys");
@@ -724,14 +724,14 @@ fn only_the_checkbox_and_name_columns_choose_items() {
     wait(&mut h);
     h.click(Pos2::new(check_x, y(1.0)));
     wait(&mut h);
-    assert_eq!(h.app.tab().selected.len(), 2, "both chosen");
+    assert_eq!(h.app.tab().sel.set.len(), 2, "both chosen");
     h.click(Pos2::new(check_x, y(0.0)));
     wait(&mut h);
     assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "the first taken away");
     // Another column is the empty part: a click clears the selection...
     h.click(Pos2::new(other_x, y(1.0)));
     wait(&mut h);
-    assert!(h.app.tab().selected.is_empty(), "nothing chosen");
+    assert!(h.app.tab().sel.set.is_empty(), "nothing chosen");
     // ...and a double click there goes up instead of opening the item.
     h.move_to(Pos2::new(other_x, y(0.0)));
     h.button(true);
@@ -1301,7 +1301,7 @@ fn the_inspector_text_is_chosen_with_the_pointer_and_the_keys() {
     h.app.tab_mut().clear_selection();
     h.key(Key::A, Modifiers::CTRL);
     assert_eq!(chosen(&h).as_deref(), Some("alpha beta\r\nsecond line\r\nthird"));
-    assert!(h.app.tab().selected.is_empty(), "Ctrl+A does not choose the files");
+    assert!(h.app.tab().sel.set.is_empty(), "Ctrl+A does not choose the files");
     h.key(Key::Escape, Modifiers::NONE);
     assert_eq!(chosen(&h), None);
     assert!(h.app.insp_focus);
@@ -1554,7 +1554,7 @@ fn the_sidebar_takes_the_keys_with_tab() {
 
     // Keys for the listing's items do nothing there meanwhile.
     h.key(Key::A, Modifiers::CTRL);
-    assert!(h.app.tab().selected.is_empty(), "Ctrl+A does not select in the listing");
+    assert!(h.app.tab().sel.set.is_empty(), "Ctrl+A does not select in the listing");
 
     // A click in the listing takes the keys back.
     let r = h.app.panel_rect(panel);
@@ -1890,7 +1890,7 @@ fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
     assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field has the focus");
     h.key(egui::Key::ArrowDown, Modifiers::NONE);
     assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field keeps the focus");
-    assert_eq!(h.app.tab().cursor, Some(1), "the cursor stays");
+    assert_eq!(h.app.tab().cursor(), Some(1), "the cursor stays");
     h.step(vec![Event::Text("z".into())]);
     assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("bz".to_string()), "typed in the item's field (at its end)");
     h.app.tab_mut().renaming = None;
@@ -1952,8 +1952,8 @@ fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
     {
         let t = h.app.tab_mut();
         let first = t.rows[0].e.path.clone();
-        t.cursor = Some(0);
-        t.selected = std::collections::HashSet::from([first]);
+        t.set_cursor(0);
+        t.sel.set = std::collections::HashSet::from([first]);
         t.scroll_to_cursor = true;
         t.start_rename();
     }
@@ -2064,7 +2064,7 @@ fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
     h.step(vec![f2(false), key_c(false)]);
     h.step(vec![Event::Text("d".into())]);
     assert_eq!(item_text(&h), Some("cd.txt".to_string()), "the item's letter typed with F2");
-    assert_eq!(h.app.tab().cursor, Some(1), "no item chosen by the letters");
+    assert_eq!(h.app.tab().cursor(), Some(1), "no item chosen by the letters");
     assert!(h.app.tab().filter.is_empty(), "nothing filtered");
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(h.app.tab().renaming.is_none());
@@ -2163,7 +2163,7 @@ fn right_opens_folders_only_in_the_tree_view() {
     h.wait_listed(id, 1);
     let folder = dir.join("a");
     h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Details);
-    h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
+    h.app.panel_mut(id).unwrap().tab_mut().set_cursor(0);
     h.step(Vec::new());
 
     // Details: Right and Shift+Right leave the view and the folder as they are.
@@ -2176,7 +2176,7 @@ fn right_opens_folders_only_in_the_tree_view() {
     // Tree: Right opens the folder, Left closes it.
     h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Tree);
     h.step(Vec::new());
-    h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
+    h.app.panel_mut(id).unwrap().tab_mut().set_cursor(0);
     h.key(Key::ArrowRight, Modifiers::NONE);
     assert!(h.app.panel(id).unwrap().tab().is_expanded(&folder), "Right opens it in the tree");
     h.key(Key::ArrowLeft, Modifiers::NONE);
@@ -2218,7 +2218,7 @@ fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
     h.wait_listed(id, 5);
-    let name = |h: &Harness| h.app.tab().cursor.map(|c| h.app.tab().rows[c].e.name.clone());
+    let name = |h: &Harness| h.app.tab().cursor().map(|c| h.app.tab().rows[c].e.name.clone());
     // A letter moves the cursor and leaves the keys with the listing.
     h.step(vec![Event::Text("b".into())]);
     h.step(Vec::new());
@@ -2286,7 +2286,7 @@ fn home_end_and_page_keys_take_shift_and_ctrl_as_explorer_does() {
     let (id, dir) = files_in_panel(&mut h, "navkeys", 60);
     let tab = |h: &Harness| {
         let t = h.app.panel(id).unwrap().tab();
-        (t.cursor, t.selected.len())
+        (t.cursor(), t.sel.set.len())
     };
     h.app.panel_mut(id).unwrap().tab_mut().move_cursor(4, false);
 
@@ -2348,7 +2348,7 @@ fn the_sidebar_keeps_shift_and_ctrl_arrows() {
     h.key(Key::PageDown, Modifiers::NONE);
     assert!(rows(&h).unwrap() > 1, "PageDown moves a page");
     let t = h.app.panel(id).unwrap().tab();
-    assert_eq!((t.cursor, t.selected.len()), (Some(2), 1), "the listing did not move");
+    assert_eq!((t.cursor(), t.sel.set.len()), (Some(2), 1), "the listing did not move");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2399,7 +2399,7 @@ fn the_rubber_band_chooses_where_a_click_would() {
     let y = |k: f32| top + row_h * k;
     let other_x = r.right() - 40.0;
     let name_x = r.left() + 120.0;
-    let chosen = |h: &Harness| h.app.panel(id).unwrap().tab().selected.len();
+    let chosen = |h: &Harness| h.app.panel(id).unwrap().tab().sel.set.len();
 
     // The name column alone: a band over the other columns chooses nothing...
     assert_eq!(h.app.opts.click_select, crate::settings::ClickSelect::Name);
@@ -2428,12 +2428,12 @@ fn shift_goes_on_from_the_rubber_band_as_in_explorer() {
     let y = |k: f32| top + row_h * k;
     let name_x = r.left() + 120.0;
     h.click(Pos2::new(name_x, y(5.5)));
-    assert_eq!(h.app.panel(id).unwrap().tab().cursor, Some(5), "the row clicked");
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor(), Some(5), "the row clicked");
     h.drag(Pos2::new(r.right() - 40.0, y(0.3)), Pos2::new(name_x, y(2.5)));
-    assert_eq!(h.app.panel(id).unwrap().tab().cursor, Some(2));
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor(), Some(2));
     // From the last row the band chose, not the row clicked before.
     h.key(egui::Key::ArrowDown, Modifiers::SHIFT);
-    let mut names: Vec<String> = h.app.panel(id).unwrap().tab().selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = h.app.panel(id).unwrap().tab().sel.set.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, ["f02.txt", "f03.txt"]);
     let _ = std::fs::remove_dir_all(&dir);
@@ -2449,8 +2449,8 @@ fn escape_while_renaming_keeps_the_old_name() {
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
     h.wait_listed(id, 1);
     let tab = h.app.panel_mut(id).unwrap().tab_mut();
-    tab.cursor = Some(0);
-    tab.selected.insert(dir.join("file.txt"));
+    tab.set_cursor(0);
+    tab.sel.set.insert(dir.join("file.txt"));
     tab.start_rename();
     assert!(h.app.tab().renaming.is_some(), "renaming starts");
     for n in 0..3 {

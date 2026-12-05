@@ -30,10 +30,10 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
         item_drop(ui, cx, tab, &e, resp);
         return;
     }
-    let is_sel = tab.selected.contains(&e.path);
+    let is_sel = tab.sel.set.contains(&e.path);
     // The only item selected before this click (a slow second click on it
     // starts renaming, as in Explorer).
-    let only_selected = is_sel && tab.selected.len() == 1;
+    let only_selected = is_sel && tab.sel.set.len() == 1;
     if pick == Pick::Check && resp.clicked() {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
@@ -56,7 +56,7 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
     }
     let open = double || (cx.opts.single_click_open && pick == Pick::Item && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
     if open {
-        cx.acts.push(Act::OpenEntryAt(cx.panel, i));
+        cx.acts.push(Act::OpenEntry(cx.panel, e.clone()));
     }
     let on_name = resp.interact_pointer_pos().is_some_and(|p| name.contains(p));
     slow_click_rename(ui, cx, tab, &e.path, resp.clicked() && pick == Pick::Item && only_selected && !double && on_name);
@@ -141,7 +141,7 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
         return;
     }
     let interrupted = ui.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-    let still_alone = tab.selected.len() == 1 && tab.selected.contains(path);
+    let still_alone = tab.sel.set.len() == 1 && tab.sel.set.contains(path);
     if interrupted || !still_alone || tab.renaming.is_some() || now > due + 1.0 {
         tab.pending_rename = None;
     } else if now >= *due {
@@ -206,7 +206,7 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
         }
     }
     if let Some(p) = tab.band_pending.take() {
-        let base = if cx.mods.ctrl || cx.mods.command { tab.selected.clone() } else { HashSet::new() };
+        let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
         tab.band = Some(crate::tab::Band { origin: to_content(p), base });
     }
     if bg.drag_started() && tab.renaming.is_none() {
@@ -214,7 +214,7 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
             if !cx.active {
                 cx.acts.push(Act::ActivatePanel(cx.panel));
             }
-            let base = if cx.mods.ctrl || cx.mods.command { tab.selected.clone() } else { HashSet::new() };
+            let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
             tab.band = Some(crate::tab::Band { origin: to_content(p), base });
         }
     }
@@ -237,7 +237,7 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
             last = Some(i);
         }
     }
-    tab.selected = selected;
+    tab.sel.set = selected;
     if let Some(i) = last {
         // As in Explorer, Shift then goes on from where the band left the
         // cursor.
@@ -344,7 +344,7 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<R
         }
     }
     if let Some(i) = typed.and_then(|p| tab.index_of(&p)) {
-        tab.cursor = Some(i);
+        tab.set_cursor(i);
         tab.scroll_to_cursor = true;
     }
 }

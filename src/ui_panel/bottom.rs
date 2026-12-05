@@ -108,7 +108,7 @@ impl App {
         let dirs = frac(c.dirs, c.dirs_total);
         let files = frac(c.files, c.files_total);
         let any_hidden = c.dirs < c.dirs_total || c.files < c.files_total;
-        let sel = t.selected.len();
+        let sel = t.sel.set.len();
         let view_label = tr(t.view.label_key());
         let zoom = t.zoom;
         let view_glyph = match t.view {

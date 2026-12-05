@@ -286,7 +286,7 @@ pub enum Act {
     Navigate(u64, PathBuf),
     NavigateActive(PathBuf),
     NewTabAt(PathBuf),
-    OpenEntryAt(u64, usize),
+    OpenEntry(u64, std::sync::Arc<crate::fsutil::Entry>),
     ContextMenu(u64, bool),
     Drop(Vec<PathBuf>, PathBuf, Modifiers),
     Rename(u64, PathBuf, String),
@@ -2147,9 +2147,8 @@ impl App {
                 }
                 Act::NavigateActive(path) => self.tab_mut().navigate(path),
                 Act::NewTabAt(path) => self.open_tab_in(self.active_panel, path),
-                Act::OpenEntryAt(id, i) => {
+                Act::OpenEntry(id, e) => {
                     self.active_panel = id;
-                    let Some(e) = self.tab().rows.get(i).map(|r| r.e.clone()) else { continue };
                     if e.is_dir {
                         self.tab_mut().navigate(e.path.clone());
                     } else {
