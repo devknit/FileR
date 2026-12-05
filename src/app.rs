@@ -402,8 +402,8 @@ pub struct App {
     /// files dragged between them (see `wins`).
     pub wins: crate::wins::WinManager,
     /// A bookmark or bookmark folder being renamed in the sidebar: (where,
-    /// text, focus on the next frame).
-    pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
+    /// text, the focus of its field).
+    pub bm_renaming: Option<(crate::bookmarks::BmPath, String, crate::widgets::FieldFocus)>,
     /// The window `bm_renaming` was started in: its field is drawn (and
     /// given the focus) there alone, egui keeping a focus for each window.
     pub(crate) bm_rename_window: Option<egui::ViewportId>,
@@ -1583,7 +1583,7 @@ impl App {
                 // Shown at once, to be named.
                 self.collapsed.remove("bookmarks");
                 self.sidebar_filter.clear();
-                self.bm_renaming = Some((at, tr("bookmarks.new_folder"), true));
+                self.bm_renaming = Some((at, tr("bookmarks.new_folder"), crate::widgets::FieldFocus::Give));
                 self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
             }
             BmOp::Rename(at, name) => match bookmarks::get_mut(self.bm_tree_mut(), &at) {
@@ -1605,7 +1605,7 @@ impl App {
                     None => None,
                 };
                 if let Some(text) = text {
-                    self.bm_renaming = Some((at, text, true));
+                    self.bm_renaming = Some((at, text, crate::widgets::FieldFocus::Give));
                     self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
                 }
             }
@@ -2172,7 +2172,7 @@ impl App {
         }
         self.bm_rename_window = Some(egui::ViewportId::ROOT);
         if let Some((_, _, focus)) = &mut self.bm_renaming {
-            *focus = true;
+            *focus = crate::widgets::FieldFocus::Again;
         }
     }
 

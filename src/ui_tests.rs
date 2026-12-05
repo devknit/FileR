@@ -1565,7 +1565,7 @@ fn arrows_as_a_bookmark_rename_starts_do_not_move_the_sidebar() {
         h.app.bookmark_op(BmOp::StartRename(vec![1]));
         h.key(key, Modifiers::NONE);
         assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "{key:?}: the sidebar's cursor stays");
-        assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && !*focus), "{key:?}: renaming f2, its field given the focus");
+        assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && !focus.pending()), "{key:?}: renaming f2, its field given the focus");
         // The field itself has the keys: the name (all chosen) is replaced.
         h.step(vec![Event::Text("z".into())]);
         assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "{key:?}: typed in the field");
@@ -1647,8 +1647,17 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     h.step(Vec::new());
     assert_eq!(h.app.bm_rename_window, Some(egui::ViewportId::ROOT), "moved to the main window");
     assert!(h.app.bm_field_drawn, "the field in the main window");
+    // Given again, not chosen: the name is kept.
     h.step(vec![Event::Text("z".into())]);
-    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "typed in the field");
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2z".to_string()), "typed in the field");
+    // Moved again, what was typed and the cursor are kept.
+    h.app.wins.list.push(crate::wins::Win { vid: another, ..crate::wins::Win::main() });
+    h.app.bm_rename_window = Some(another);
+    h.step(Vec::new());
+    h.app.wins.list.pop();
+    h.step(Vec::new());
+    h.step(vec![Event::Text("y".into())]);
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2zy".to_string()), "typed after what was typed");
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(h.app.bm_renaming.is_none());
 }
@@ -1677,8 +1686,20 @@ fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
     h.key(egui::Key::ArrowUp, Modifiers::NONE);
     assert_eq!(h.ctx.memory(|m| m.focused()), field, "the bookmark's field keeps the focus");
     assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "the sidebar's cursor stays");
+    // The arrow moved the cursor in the field (to the start), the name no
+    // longer chosen.
     h.step(vec![Event::Text("z".into())]);
-    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "typed in the bookmark's field");
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("zf2".to_string()), "typed in the bookmark's field");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // A letter and an arrow in that frame: the letter stays.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(Vec::new());
+    let right = |pressed| Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.step(vec![Event::Text("a".into()), right(true)]);
+    h.step(vec![right(false)]);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("ab".to_string()), "the letter typed with the arrow stays");
     h.key(egui::Key::Escape, Modifiers::NONE);
     // The same for an item of the listing.
     let dir = std::env::temp_dir().join(format!("filer_rename_arrow_{}", std::process::id()));
@@ -1699,7 +1720,7 @@ fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
     assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field keeps the focus");
     assert_eq!(h.app.tab().cursor, Some(1), "the cursor stays");
     h.step(vec![Event::Text("z".into())]);
-    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("z".to_string()), "typed in the item's field");
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("bz".to_string()), "typed in the item's field (at its end)");
     h.app.tab_mut().renaming = None;
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -274,28 +274,49 @@ pub fn arrow_pressed(ctx: &egui::Context) -> bool {
     ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: ArrowUp | ArrowDown | ArrowLeft | ArrowRight, pressed: true, .. })))
 }
 
-/// Gives the focus to the field of `resp` while `give` is set (a field just
-/// shown), in a frame without an arrow. egui moves the focus with an arrow
-/// (to a widget beside the field) in the frame it is given and in the next,
-/// before the field keeps the arrows to itself: an arrow in the next frame
-/// has it given again. Returns whether it was given in this frame.
-pub fn give_focus(resp: &egui::Response, give: &mut bool) -> bool {
+/// The focus of a field renaming an item (see `give_focus`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldFocus {
+    /// Given.
+    Held,
+    /// To be given, the name chosen (the field just shown).
+    Give,
+    /// To be given again, the text and its cursor kept.
+    Again,
+}
+
+impl FieldFocus {
+    /// Whether the focus is still to be given (the field taking the keys).
+    pub fn pending(self) -> bool {
+        self != FieldFocus::Held
+    }
+}
+
+/// Gives the focus to the field of `resp` while `focus` says so, in a frame
+/// without an arrow (an arrow pressed as the field is shown is dropped).
+/// egui moves the focus with an arrow (to a widget beside the field) in the
+/// frame it is given and in the next, before the field keeps the arrows to
+/// itself: an arrow in the next frame has it given again. Returns whether it
+/// was given for the first time (the caller chooses the name).
+pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
     let ctx = &resp.ctx;
     let given = resp.id.with("focus_given");
-    let pass = ctx.cumulative_pass_nr();
-    if !*give {
-        if arrow_pressed(ctx) && resp.has_focus() && ctx.data(|d| d.get_temp::<u64>(given)) == Some(pass.wrapping_sub(1)) {
-            *give = true;
+    // Each window counts its own passes.
+    let pass = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    if *focus == FieldFocus::Held {
+        if arrow_pressed(ctx) && resp.has_focus() && ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(given)) == Some((pass.0, pass.1.wrapping_sub(1))) {
+            *focus = FieldFocus::Again;
         }
         return false;
     }
     if arrow_pressed(ctx) {
         return false;
     }
-    *give = false;
+    let first = *focus == FieldFocus::Give;
+    *focus = FieldFocus::Held;
     resp.request_focus();
     ctx.data_mut(|d| d.insert_temp(given, pass));
-    true
+    first
 }
 
 /// Whether the menu of a text field was open in this frame (an item may have

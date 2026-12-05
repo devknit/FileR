@@ -290,10 +290,8 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
     // The focus is given in a frame without an arrow (see
     // `widgets::give_focus`), the listing taking no keys meanwhile (see
     // `handle_keys`).
-    if rn.first {
-        if !widgets::give_focus(&resp, &mut rn.first) {
-            return;
-        }
+    let pending = rn.focus.pending();
+    if widgets::give_focus(&resp, &mut rn.focus) {
         let is_dir = rn.path.is_dir();
         let n = if is_dir {
             rn.text.chars().count()
@@ -304,14 +302,12 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
             state.store(ui.ctx(), id);
         }
-    } else if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
+    } else if !pending && resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
         let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let (path, text) = (rn.path.clone(), rn.text.clone());
         tab.renaming = None;
         if !cancel {
             cx.acts.push(Act::Rename(cx.panel, path, text));
         }
-    } else {
-        widgets::give_focus(&resp, &mut rn.first);
     }
 }
