@@ -5,6 +5,7 @@
 //! is asked on a thread of its own, so a drive that does not answer holds
 //! up only its own paths.
 
+use crate::background::root_of;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Sender};
@@ -98,16 +99,6 @@ fn kind_of(path: &Path) -> Kind {
         Ok(_) => Kind::File,
         Err(_) => Kind::Missing,
     }
-}
-
-/// The drive ("C:") or server ("\\nas") a path is on, lower case.
-fn root_of(path: &Path) -> String {
-    let s = path.to_string_lossy().replace('/', "\\").to_lowercase();
-    if let Some(rest) = s.strip_prefix("\\\\") {
-        let server = rest.split('\\').next().unwrap_or("");
-        return format!("\\\\{server}");
-    }
-    s.chars().take(2).collect()
 }
 
 #[cfg(test)]
