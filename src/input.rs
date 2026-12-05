@@ -30,10 +30,6 @@ impl Keys {
 }
 
 impl App {
-    pub(crate) fn dialog_open(&self) -> bool {
-        self.front_dialog().is_some()
-    }
-
     pub(crate) fn handle_keys(&mut self, ctx: &Context) {
         let focused = ctx.input(|i| i.focused);
         let v = platform::key_down(VK_V);
@@ -198,7 +194,7 @@ impl App {
     /// Whether a rename has started whose field is not yet given the focus
     /// (in this window).
     fn rename_coming(&self) -> bool {
-        self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending())) || (self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending()) && self.bm_rename_here())
+        self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending())) || self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending())
     }
 
     /// Where Tab goes, in order: the sidebar (when shown), then each panel's

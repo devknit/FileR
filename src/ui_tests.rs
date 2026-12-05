@@ -1871,7 +1871,9 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     use crate::app::BmOp;
     use crate::bookmarks::Bm;
     use crate::ui_chrome::SideKey;
+    use crate::widgets::FieldFocus;
     let mut h = Harness::new();
+    let ctx = h.ctx.clone();
     h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
     for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
         h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
@@ -1879,40 +1881,80 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     for _ in 0..3 {
         h.step(Vec::new());
     }
+    let open = |h: &mut Harness| h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    let text = |h: &Harness| h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone());
     h.app.side_focus = true;
     h.app.side_cursor = Some(SideKey::Bm(vec![1]));
     // Started in another window (egui gives each window a focus of its
-    // own): this one draws the row as it is and keeps its keys.
-    h.app.bookmark_op(BmOp::StartRename(vec![1]));
-    let another = egui::ViewportId::from_hash_of("another window");
-    h.app.wins.list.push(crate::wins::Win { vid: another, ..crate::wins::Win::main() });
-    h.app.bm_rename_window = Some(another);
-    h.step(Vec::new());
-    assert!(!h.app.bm_field_drawn, "no field in this window");
-    assert!(h.app.bm_renaming.is_some(), "the rename goes on in its window");
-    assert!(!h.ctx.wants_keyboard_input(), "no field has the keys here");
-    h.key(egui::Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![2])), "the sidebar takes the keys");
-    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2".to_string()), "the name is untouched");
-    h.app.wins.list.pop();
+    // own): the rename is that window's, this one keeps its sidebar's keys.
+    // (Not drawn here: the test draws every window in one egui window.)
+    let vid = open(&mut h);
+    h.app.in_window(1, |a| a.bookmark_op(BmOp::StartRename(vec![1])));
+    assert!(h.app.bm_renaming.is_none(), "no rename in this window");
+    assert!(h.app.wins.list[1].st.bm_renaming.is_some(), "the rename goes on in its window");
+    assert!(h.app.side_focus && !h.app.wins.list[1].st.side_focus, "each window has its own keys");
+    // One at a time: a rename started here ends the other window's.
+    h.app.bookmark_op(BmOp::StartRename(vec![2]));
+    assert!(h.app.wins.list[1].st.bm_renaming.is_none(), "one rename at a time");
+    h.app.bm_renaming = None;
+    h.app.in_window(1, |a| a.bookmark_op(BmOp::StartRename(vec![1])));
     // Its window gone, the rename goes on in the main one: the field is
     // drawn there and has the keys.
+    h.app.close_window(&ctx, vid, false);
+    assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && *focus == FieldFocus::Again), "moved to the main window");
     h.step(Vec::new());
-    assert_eq!(h.app.bm_rename_window, Some(egui::ViewportId::ROOT), "moved to the main window");
     assert!(h.app.bm_field_drawn, "the field in the main window");
     // Given again, not chosen: the name is kept.
     h.step(vec![Event::Text("z".into())]);
-    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2z".to_string()), "typed in the field");
-    // Moved again, what was typed and the cursor are kept.
-    h.app.wins.list.push(crate::wins::Win { vid: another, ..crate::wins::Win::main() });
-    h.app.bm_rename_window = Some(another);
-    h.step(Vec::new());
-    h.app.wins.list.pop();
+    assert_eq!(text(&h), Some("f2z".to_string()), "typed in the field");
+    // The main window closing takes over the other one's rename, what was
+    // typed and the cursor kept.
+    open(&mut h);
+    h.app.wins.list[1].st.bm_renaming = h.app.bm_renaming.take();
+    h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+    assert_eq!(h.app.wins.list.len(), 1);
     h.step(Vec::new());
     h.step(vec![Event::Text("y".into())]);
-    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2zy".to_string()), "typed after what was typed");
+    assert_eq!(text(&h), Some("f2zy".to_string()), "typed after what was typed");
+    // The main window's own rename goes on as it takes over another.
+    open(&mut h);
+    h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+    h.step(vec![Event::Text("x".into())]);
+    assert_eq!(text(&h), Some("f2zyx".to_string()), "kept in the main window");
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(h.app.bm_renaming.is_none());
+}
+
+#[test]
+fn hiding_the_sidebar_takes_the_keys_from_it_in_every_window() {
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.app.side_focus = true;
+    h.app.wins.list[1].st.side_focus = true;
+    h.app.exec(Cmd::ToggleQuickAccess);
+    assert!(!h.app.sidebar_visible);
+    assert!(!h.app.side_focus && !h.app.wins.list[1].st.side_focus, "the listing takes the keys in every window");
+    h.app.exec(Cmd::ToggleQuickAccess);
+    assert!(h.app.sidebar_visible);
+}
+
+#[test]
+fn the_main_window_taking_over_another_takes_where_its_keys_go() {
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    for (main, other) in [(false, true), (true, false)] {
+        h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+        h.app.side_focus = main;
+        h.app.side_cursor = main.then(|| SideKey::Bm(vec![0]));
+        h.app.wins.list[1].st.side_focus = other;
+        h.app.wins.list[1].st.side_cursor = other.then(|| SideKey::Bm(vec![1]));
+        h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+        assert_eq!(h.app.wins.list.len(), 1);
+        assert_eq!(h.app.side_focus, other, "the sidebar has the keys as in the window taken over");
+        assert_eq!(h.app.side_cursor, other.then(|| SideKey::Bm(vec![1])), "its sidebar's cursor");
+    }
 }
 
 #[test]
@@ -2028,6 +2070,18 @@ fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
     h.click(Pos2::new(r.left() + 120.0, top + 100.0));
     assert!(h.app.tab().renaming.is_none(), "a click elsewhere ends it");
     assert!(dir.join("z.txt").exists() && !dir.join("f01.txt").exists(), "renamed");
+    // Read again (in the background) with the renamed item chosen: waited
+    // for, as it would take the cursor from the item renamed next.
+    let start = std::time::Instant::now();
+    loop {
+        let t = h.app.tab();
+        if !t.is_loading() && t.cursor.and_then(|c| t.rows.get(c)).is_some_and(|r| r.e.path == dir.join("z.txt")) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "the folder is read again with the renamed item chosen");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
     // Out of view, the IME stays on (egui turns it off for a field not
     // seen) and what it gives goes into the field.
     {
@@ -2751,21 +2805,21 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
         h.app.pending_menu = Some((1_000_002, Pos2::ZERO, Vec::new(), std::time::Instant::now(), vid));
         h.app.wins.last_focused = vid;
         h.app.overlay.open_confirm(Confirm { paths: vec![PathBuf::from("x")], permanent: false, bookmark: None, not_trashed: None }, vid);
-        h.app.gdrive_prompt = Some((GdrivePrompt::NotInstalled, vid));
-        h.app.close_prompt = Some(vid);
+        h.app.overlay.gdrive_prompt = Some((GdrivePrompt::NotInstalled, vid));
+        h.app.overlay.close_prompt = Some(vid);
         h.app.close_window(&ctx, if main_closes { ViewportId::ROOT } else { vid }, false);
         assert_eq!(h.app.wins.list.len(), 1);
         assert!(h.app.overlay.popup.is_none(), "its popup closes");
         assert!(h.app.pending_menu.is_none(), "a menu built for it is not shown");
         assert_eq!(h.app.wins.last_focused, ViewportId::ROOT, "what comes from the background goes to the main window");
         assert_eq!(h.app.overlay.confirm_vid, Some(ViewportId::ROOT));
-        assert_eq!(h.app.gdrive_prompt.as_ref().map(|(_, v)| *v), Some(ViewportId::ROOT));
-        assert!(h.app.close_prompt.is_none(), "nothing left to ask about closing it");
+        assert_eq!(h.app.overlay.gdrive_prompt.as_ref().map(|(_, v)| *v), Some(ViewportId::ROOT));
+        assert!(h.app.overlay.close_prompt.is_none(), "nothing left to ask about closing it");
         // Shown in the main window, they take its keys, and go.
         h.key(egui::Key::Escape, Modifiers::NONE);
         assert!(h.app.overlay.confirm.is_none(), "the confirmation answered");
         h.key(egui::Key::Escape, Modifiers::NONE);
-        assert!(h.app.gdrive_prompt.is_none(), "the Google Drive question answered");
+        assert!(h.app.overlay.gdrive_prompt.is_none(), "the Google Drive question answered");
         assert!(!h.app.dialog_open(), "the keys reach the listing again");
     }
 }
@@ -2782,7 +2836,7 @@ fn only_the_dialog_in_front_takes_the_keys() {
     let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
     h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
     // Asked while the job waits (uninstalling: its focus starts on Cancel).
-    h.app.gdrive_prompt = Some((GdrivePrompt::Uninstall, egui::ViewportId::ROOT));
+    h.app.overlay.gdrive_prompt = Some((GdrivePrompt::Uninstall, egui::ViewportId::ROOT));
     h.step(Vec::new());
     h.step(Vec::new());
     let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
@@ -2792,11 +2846,11 @@ fn only_the_dialog_in_front_takes_the_keys() {
     h.key(Key::ArrowRight, Modifiers::NONE);
     h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
-    assert!(h.app.gdrive_prompt.is_some(), "the one waiting is not answered");
+    assert!(h.app.overlay.gdrive_prompt.is_some(), "the one waiting is not answered");
     // Answered, the one waiting shows and takes them.
     assert!(shown(&h, "gdrive_prompt"));
     h.key(Key::Escape, Modifiers::NONE);
-    assert!(h.app.gdrive_prompt.is_none());
+    assert!(h.app.overlay.gdrive_prompt.is_none());
     h.app.jobs.clear();
 }
 
