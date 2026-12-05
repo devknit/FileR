@@ -7,11 +7,7 @@ impl App {
 
     pub(super) fn commands_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut open_cat: Option<Cat>) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let pinned: Vec<String> = if self.state.pinned_commands.is_empty() {
-            commands::DEFAULT_QUICK.iter().map(|s| s.to_string()).collect()
-        } else {
-            self.state.pinned_commands.clone()
-        };
+        let pinned: Vec<String> = self.state.quick_commands();
         let mut rows: Rows<Result<Cat, Cmd>> = Rows::default();
         let cmd_row = |info: &commands::Info, hl: Vec<(usize, usize)>, cat_label: bool| -> PRow {
             let title = tr(&format!("cmd.{}", info.id));
@@ -95,6 +91,7 @@ impl App {
                         list.push(id);
                     }
                     self.state.pinned_commands = list;
+                    self.state.pinned_chosen = true;
                     self.save_state();
                 }
             }
