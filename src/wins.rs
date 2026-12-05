@@ -175,6 +175,12 @@ impl App {
         }
     }
 
+    /// Physical pixels per point in window `i`: each window has its own
+    /// monitor's (what egui turns its positions and sizes into pixels by).
+    pub fn ppp_of(&self, ctx: &Context, i: usize) -> f32 {
+        ctx.input_for(self.wins.list[i].vid, |inp| inp.pixels_per_point)
+    }
+
     pub fn hwnd_of(&self, i: usize) -> isize {
         if i == self.wins.cur {
             self.hwnd
@@ -341,7 +347,8 @@ impl App {
     /// other windows are open.
     pub fn adopt_window(&mut self, ctx: &Context, k: usize) {
         self.activate(0);
-        let ppp = ctx.pixels_per_point();
+        // In the main window's points: it takes the place.
+        let ppp = self.ppp_of(ctx, 0);
         let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
@@ -517,6 +524,11 @@ impl App {
                 }
             }
             if let Some(v) = td.floating {
+                // In that window's points: egui puts it in pixels by its own
+                // (not known before it is first drawn: as it is).
+                let ppp = ctx.pixels_per_point();
+                let theirs = ctx.input_for(v, |i| i.viewport().native_pixels_per_point.map(|_| i.pixels_per_point)).unwrap_or(ppp);
+                let at = at * (ppp / theirs);
                 ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
                 // Over another window the tab is shown there as a tab, as
                 // in a browser; the window following the pointer turns
@@ -577,7 +589,7 @@ impl App {
         egui::DragAndDrop::clear_payload(ctx);
         let Some(w) = self.window_under(ctx, None) else { return };
         let vid = self.wins.list[w].vid;
-        let ppp = ctx.pixels_per_point();
+        let ppp = self.ppp_of(ctx, w);
         let (x, y) = crate::platform::cursor_pos();
         self.in_window(w, |s| {
             let (cx, cy) = crate::platform::screen_to_client(s.hwnd, x, y);

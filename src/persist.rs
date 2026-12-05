@@ -68,10 +68,14 @@ impl Persist {
 pub fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node {
     match node {
         SavedNode::Panel { tabs, active } => {
-            let tabs: Vec<Tab> = tabs
-                .iter()
-                .filter(|t| fsutil::is_this_pc(&t.path) || t.path.is_dir())
-                .map(|t| {
+            let kept: Vec<(usize, &SavedTab)> =
+                tabs.iter().enumerate().filter(|(_, t)| fsutil::is_this_pc(&t.path) || t.path.is_dir()).collect();
+            // The active tab, where it is among those kept; gone, the next
+            // one kept (the last, past the end) takes its place.
+            let active = kept.iter().filter(|(i, _)| *i < *active).count();
+            let tabs: Vec<Tab> = kept
+                .into_iter()
+                .map(|(_, t)| {
                     let mut tab = Tab::new(ctx, t.path.clone(), t.view);
                     tab.view = t.view;
                     tab.zoom = t.zoom;
@@ -87,7 +91,7 @@ pub fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node
             let mut it = tabs.into_iter();
             let mut p = Panel::new(it.next().expect("at least one tab"));
             p.tabs.extend(it);
-            p.active = (*active).min(p.tabs.len() - 1);
+            p.active = active.min(p.tabs.len() - 1);
             let id = p.id;
             panels.push(p);
             Node::Leaf(id)
@@ -130,7 +134,7 @@ pub fn save_node(node: &Node, panels: &[Panel]) -> SavedNode {
 #[cfg(test)]
 mod tests {
     use super::{Persist, OPTIONS_EVERY};
-    use crate::settings::{Options, State};
+    use crate::settings::{Options, SavedNode, SavedTab, State, ViewMode};
 
     #[test]
     fn changed_options_are_due_a_moment_after_the_last_save() {
@@ -140,5 +144,29 @@ mod tests {
         opts.font_size += 1.0;
         std::thread::sleep(OPTIONS_EVERY);
         assert!(persist.options_due(&opts));
+    }
+
+    #[test]
+    fn the_active_tab_stays_active_when_tabs_before_it_are_gone() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_restore_active_{}", std::process::id()));
+        let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
+        std::fs::create_dir_all(&b).unwrap();
+        std::fs::create_dir_all(&c).unwrap();
+        let tab = |p: &std::path::PathBuf| SavedTab { path: p.clone(), view: ViewMode::Details, zoom: 0, locked: false };
+        let active_of = |tabs: Vec<SavedTab>, active: usize| {
+            let mut panels = Vec::new();
+            super::restore(&ctx, &SavedNode::Panel { tabs, active }, &mut panels);
+            let p = &panels[0];
+            p.tabs[p.active].path.clone()
+        };
+        // a is gone: b, the active one, is still the active one.
+        assert_eq!(active_of(vec![tab(&a), tab(&b), tab(&c)], 1), b);
+        // The active one is gone: the next one takes its place.
+        assert_eq!(active_of(vec![tab(&b), tab(&a), tab(&c)], 1), c);
+        // ... or the last, when it was the last.
+        assert_eq!(active_of(vec![tab(&b), tab(&c), tab(&a)], 2), c);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
