@@ -478,8 +478,13 @@ impl ShellMenu {
         }
     }
 
-    /// Menu for one or more items sharing the same parent folder.
+    /// Menu for one or more items sharing the same parent folder (refused
+    /// otherwise: the folder would take the others for its own items, of
+    /// the same names).
     pub fn for_items(hwnd: isize, paths: &[PathBuf]) -> windows::core::Result<Self> {
+        if common_parent(paths).is_none() {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        }
         unsafe {
             let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
             let first = *pidls.0.first().ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
@@ -623,6 +628,13 @@ pub struct DragOut {
     pub effect: u32,
     /// The pointer came back over our window: the drag goes on there.
     pub returned: bool,
+}
+
+/// The folder all of `paths` are in, when they are in one (items listed
+/// with their subfolders' may not be).
+pub fn common_parent(paths: &[PathBuf]) -> Option<&Path> {
+    let first = paths.first()?.parent()?;
+    paths.iter().all(|p| p.parent() == Some(first)).then_some(first)
 }
 
 /// The texts shown under the drag image when the drop target does not
@@ -838,6 +850,16 @@ fn set_drop_description(data: &windows::Win32::System::Com::IDataObject, kind: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn items_of_different_folders_have_no_menu_together() {
+        let p = |s: &str| PathBuf::from(s);
+        assert_eq!(common_parent(&[p(r"C:\A\x.txt"), p(r"C:\A\y.txt")]), Some(Path::new(r"C:\A")));
+        assert_eq!(common_parent(&[p(r"C:\A\x.txt"), p(r"C:\A\sub\y.txt")]), None);
+        assert_eq!(common_parent(&[]), None);
+        let e = ShellMenu::for_items(0, &[p(r"C:\A\x.txt"), p(r"C:\A\sub\y.txt")]).err().unwrap();
+        assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
+    }
 
     #[test]
     #[ignore = "loads every registered overlay handler; the PS4 SDK one can block in a windowless test process (run with --ignored)"]
