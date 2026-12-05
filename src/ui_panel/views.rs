@@ -144,7 +144,11 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     shade_dead(ui, &dead, Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, body.top()), Pos2::new(right, body.bottom())), CornerRadius::ZERO, shade);
     let out = area.show_rows(&mut sui, row_h, shown, |ui, range| {
         for i in range.start..range.end.min(n) {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
+            // A press in the gap between two rows goes to the nearer one (as
+            // in Explorer), not to the empty part.
+            let (r, _) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::hover());
+            let gap = ui.spacing().item_spacing.y / 2.0;
+            let resp = ui.interact(r.expand2(Vec2::new(0.0, gap)), ui.id().with(("row", i)), Sense::click_and_drag());
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(right, r.bottom()));
             let e = tab.rows[i].e.clone();
             let depth = tab.rows[i].depth;
