@@ -402,8 +402,13 @@ pub struct App {
     /// files dragged between them (see `wins`).
     pub wins: crate::wins::WinManager,
     /// A bookmark or bookmark folder being renamed in the sidebar: (where,
-    /// text, focus on the next frame).
-    pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
+    /// text, the focus of its field).
+    pub bm_renaming: Option<(crate::bookmarks::BmPath, String, crate::widgets::FieldFocus)>,
+    /// The window `bm_renaming` was started in: its field is drawn (and
+    /// given the focus) there alone, egui keeping a focus for each window.
+    pub(crate) bm_rename_window: Option<egui::ViewportId>,
+    /// Whether the sidebar drew the field of `bm_renaming` in this frame.
+    pub(crate) bm_field_drawn: bool,
     /// The sidebar row the keys move through (the one last clicked).
     pub side_cursor: Option<crate::ui_chrome::SideKey>,
     /// The sidebar's rows as drawn in the last frame, top to bottom.
@@ -647,6 +652,8 @@ impl App {
             last_paths: HashMap::new(),
             wins: crate::wins::WinManager::new(),
             bm_renaming: None,
+            bm_rename_window: None,
+            bm_field_drawn: false,
             side_cursor: None,
             side_rows: Vec::new(),
             side_scroll: false,
@@ -1576,7 +1583,11 @@ impl App {
                         vec![tree.len() - 1]
                     }
                 };
-                self.bm_renaming = Some((at, tr("bookmarks.new_folder"), true));
+                // Shown at once, to be named.
+                self.collapsed.remove("bookmarks");
+                self.sidebar_filter.clear();
+                self.bm_renaming = Some((at, tr("bookmarks.new_folder"), crate::widgets::FieldFocus::Give));
+                self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
             }
             BmOp::Rename(at, name) => match bookmarks::get_mut(self.bm_tree_mut(), &at) {
                 Some(Bm::Folder { name: n, .. }) => {
@@ -1597,7 +1608,8 @@ impl App {
                     None => None,
                 };
                 if let Some(text) = text {
-                    self.bm_renaming = Some((at, text, true));
+                    self.bm_renaming = Some((at, text, crate::widgets::FieldFocus::Give));
+                    self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
                 }
             }
             BmOp::Edit(at) => {
@@ -2146,7 +2158,23 @@ impl App {
             }
         }
         self.track_geometry(ctx);
+        self.keep_bm_rename_window();
         self.window_ui(ctx);
+    }
+
+    /// A bookmark's rename whose window is gone (closed, or the main one
+    /// closed and this one's tabs moved into it) goes on in the main window,
+    /// its field given the focus there: the bookmarks are the same in every
+    /// window.
+    fn keep_bm_rename_window(&mut self) {
+        let Some(v) = self.bm_rename_window else { return };
+        if self.bm_renaming.is_none() || self.wins.list.iter().any(|w| w.vid == v && !w.closing) {
+            return;
+        }
+        self.bm_rename_window = Some(egui::ViewportId::ROOT);
+        if let Some((_, _, focus)) = &mut self.bm_renaming {
+            *focus = crate::widgets::FieldFocus::Again;
+        }
     }
 
     /// Follows the main window's place and size (its normal one while it is
@@ -2187,11 +2215,18 @@ impl App {
         }
         self.handle_os_drop(ctx);
 
+        // A bookmark's rename whose field is not drawn (the sidebar hidden,
+        // the row not shown) ends: the keys would wait for the field.
+        let bm_renaming = self.bm_renaming.is_some() && self.bm_rename_here();
+        self.bm_field_drawn = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(self.pal.bg))
             .show(ctx, |ui| {
                 self.draw(ui);
             });
+        if bm_renaming && !self.bm_field_drawn {
+            self.bm_renaming = None;
+        }
         if self.overlay.popup_in(vid) {
             self.draw_popups(ctx);
         }

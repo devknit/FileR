@@ -190,7 +190,7 @@ pub struct Counts {
 pub struct Rename {
     pub path: PathBuf,
     pub text: String,
-    pub first: bool,
+    pub focus: crate::widgets::FieldFocus,
 }
 
 struct LoadResult {
@@ -995,7 +995,7 @@ impl Tab {
                 self.renaming = Some(Rename {
                     text: fsutil::display_name(&r),
                     path: r,
-                    first: true,
+                    focus: crate::widgets::FieldFocus::Give,
                 });
             }
         }
@@ -1122,7 +1122,7 @@ impl Tab {
         self.renaming = Some(Rename {
             text: fsutil::display_name(&p),
             path: p,
-            first: true,
+            focus: crate::widgets::FieldFocus::Give,
         });
     }
 
