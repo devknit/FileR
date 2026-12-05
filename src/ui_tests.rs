@@ -1940,3 +1940,15 @@ fn a_click_outside_the_filter_box_leaves_it_and_keeps_its_text() {
     assert!(h.app.active().inspector.is_some(), "Space reaches the listing");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn the_main_window_left_without_tabs_gets_one_before_anything_uses_it() {
+    let mut h = Harness::new();
+    // Its last tab went to another window (the drop is taken in that
+    // window's frame, after the main one's).
+    h.app.panels[0].tabs.clear();
+    h.app.main_empty = true;
+    h.step(Vec::new());
+    assert_eq!(h.app.panels[0].tabs.len(), 1);
+    h.step(Vec::new());
+}
