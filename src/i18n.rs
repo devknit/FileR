@@ -227,6 +227,21 @@ mod tests {
                 }
             }
         }
+        for src in &sources {
+            for call in ["tr(\"", "trf(\""] {
+                for (at, _) in src.match_indices(call) {
+                    let before = src[..at].chars().next_back();
+                    if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let rest = &src[at + call.len()..];
+                    let key = &rest[..rest.find('"').expect("closing quote")];
+                    if key != "no.such.key" && !reference.contains(key) {
+                        missing.insert(key.to_string());
+                    }
+                }
+            }
+        }
         for info in crate::commands::ALL {
             for k in [format!("cmd.{}", info.id), format!("cmd.{}.desc", info.id)] {
                 if !reference.contains(&k) {
