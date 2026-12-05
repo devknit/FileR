@@ -41,6 +41,8 @@ pub struct Panel {
     /// Rows per column (list view) / columns per row (icon views) from the last frame.
     pub grid: (usize, usize),
     pub page_rows: usize,
+    /// What the pointer does in the listing.
+    pub pointer: crate::ui_panel::Pointer,
 }
 
 impl Panel {
@@ -53,6 +55,7 @@ impl Panel {
             closed_inspector: None,
             grid: (1, 1),
             page_rows: 20,
+            pointer: Default::default(),
         }
     }
 

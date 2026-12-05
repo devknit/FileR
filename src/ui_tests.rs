@@ -369,9 +369,9 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
     // click with the last (which would open the file) or clicks the selected
     // item again (which would rename it).
     let selected = |h: &mut Harness| -> usize {
-        let tab = h.app.panel_mut(id).unwrap().tab_mut();
-        tab.last_click = None;
-        tab.clear_selection();
+        let panel = h.app.panel_mut(id).unwrap();
+        panel.pointer.last_click = None;
+        panel.tab_mut().clear_selection();
         h.click(at);
         let tab = h.app.panel(id).unwrap().tab();
         assert_eq!(tab.sel.set.len(), 1, "one row clicked");
@@ -531,7 +531,7 @@ fn a_double_click_is_told_by_its_presses_as_in_windows() {
     h.move_to(Pos2::new(row.x + 40.0, row.y));
     h.button(true);
     h.button(false);
-    h.app.panel_mut(id).unwrap().tab_mut().pending_rename = None;
+    h.app.panel_mut(id).unwrap().pointer.pending_rename = None;
     pause(&mut h, limit + 0.1);
     let tab = h.app.panel(id).unwrap().tab();
     assert_eq!(tab.path, dir, "presses far apart are no double click");

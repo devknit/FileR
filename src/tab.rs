@@ -317,23 +317,6 @@ pub struct Tab {
     select_after_load: Option<PathBuf>,
     rename_after_load: Option<PathBuf>,
     pub renaming: Option<Rename>,
-    /// Rubber-band selection in progress (see `ui_panel::rubber_band`).
-    pub band: Option<Band>,
-    /// This frame, dragged files are over one of the items (so the empty
-    /// part of the listing must not take the drop).
-    pub drag_over_item: bool,
-    /// Items are dragged over a file that takes no drop: they go into the
-    /// listing's folder, as over its empty part (as in Explorer).
-    pub drag_over_file: bool,
-    /// A rubber band asked for by a row (a drag outside the name column):
-    /// the screen position where the drag started.
-    pub band_pending: Option<egui::Pos2>,
-    /// The item clicked last: a double click opens only when both clicks
-    /// were on the same item.
-    pub last_click: Option<PathBuf>,
-    /// A slow second click on the selected item: renaming it starts at this
-    /// time (egui time) unless something else happens first.
-    pub pending_rename: Option<(PathBuf, f64)>,
     /// Locked: the tab neither closes nor leaves its folder.
     pub locked: bool,
     /// Moves asked of the tab while locked, to make in a new tab.
@@ -364,13 +347,6 @@ struct AfterLoad {
     select: bool,
     /// The item to rename.
     rename: Option<PathBuf>,
-}
-
-/// A rubber-band selection: where it started (in the listing's content
-/// coordinates) and the selection to add to (Ctrl).
-pub struct Band {
-    pub origin: egui::Pos2,
-    pub base: HashSet<PathBuf>,
 }
 
 impl Tab {
@@ -426,12 +402,6 @@ impl Tab {
             select_after_load: None,
             rename_after_load: None,
             renaming: None,
-            band: None,
-            drag_over_item: false,
-            drag_over_file: false,
-            band_pending: None,
-            last_click: None,
-            pending_rename: None,
             locked: false,
             redirect: Vec::new(),
             columns: crate::columns::FACTORY.to_vec(),

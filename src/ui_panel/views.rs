@@ -252,7 +252,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let outside_name = resp.drag_started()
                 && ui.input(|inp| inp.pointer.press_origin()).is_some_and(|o| o.x < cols.name().0 || o.x > cols.name().1);
             if outside_name {
-                tab.band_pending = ui.input(|inp| inp.pointer.press_origin());
+                cx.pointer.band_pending = ui.input(|inp| inp.pointer.press_origin());
                 if !cx.active {
                     cx.acts.push(Act::ActivatePanel(cx.panel));
                 }

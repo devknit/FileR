@@ -36,6 +36,47 @@ pub fn zoom_px(zoom: u32) -> f32 {
     (16.0 + 240.0 * z * z).round()
 }
 
+/// What the pointer does in a panel's listing, kept from one frame to the
+/// next. It is of the tab shown: another tab starts afresh.
+#[derive(Default)]
+pub struct Pointer {
+    tab: u64,
+    /// Rubber-band selection in progress (see `rubber_band`).
+    band: Option<Band>,
+    /// This frame, dragged files are over one of the items (so the empty
+    /// part of the listing must not take the drop).
+    drag_over_item: bool,
+    /// Items are dragged over a file that takes no drop: they go into the
+    /// listing's folder, as over its empty part (as in Explorer).
+    drag_over_file: bool,
+    /// A rubber band asked for by a row (a drag outside the name column):
+    /// the screen position where the drag started.
+    band_pending: Option<Pos2>,
+    /// The item clicked last: a double click opens only when both clicks
+    /// were on the same item.
+    pub last_click: Option<PathBuf>,
+    /// A slow second click on the selected item: renaming it starts at this
+    /// time (egui time) unless something else happens first.
+    pub pending_rename: Option<(PathBuf, f64)>,
+}
+
+/// A rubber-band selection: where it started (in the listing's content
+/// coordinates) and the selection to add to (Ctrl).
+struct Band {
+    origin: Pos2,
+    base: HashSet<PathBuf>,
+}
+
+impl Pointer {
+    /// The pointer's state for the tab `tab` (afresh for another tab).
+    fn of(&mut self, tab: u64) -> &mut Pointer {
+        if self.tab != tab {
+            *self = Pointer { tab, ..Default::default() };
+        }
+        self
+    }
+}
+
 struct Ctx<'a> {
     pal: Palette,
     opts: &'a Options,
@@ -57,6 +98,7 @@ struct Ctx<'a> {
     keys: bool,
     mods: Modifiers,
     ppp: f32,
+    pointer: &'a mut Pointer,
 }
 
 impl App {
@@ -237,6 +279,13 @@ impl App {
         let menu_open = matches!(self.overlay.popup, Some(Popup::ColumnMenu { panel, .. }) if panel == self.panels[pi].id);
         let App { panels, icons, stats, acts, opts, cut_set, col_w, col_order, pal, .. } = self;
         let panel: &mut Panel = &mut panels[pi];
+        let panel_id = panel.id;
+        let Panel { tabs, active: tab_i, pointer, .. } = &mut *panel;
+        let last = tabs.len() - 1;
+        let tab = &mut tabs[(*tab_i).min(last)];
+        let pointer = pointer.of(tab.id);
+        let page_rows;
+        let mut grid = (None, None);
         let mut cx = Ctx {
             pal: *pal,
             opts,
@@ -250,42 +299,50 @@ impl App {
             menu_open,
             font_px,
             row_h,
-            panel: panel.id,
+            panel: panel_id,
             active,
             keys: active && !self.side_focus,
             mods,
             ppp,
+            pointer,
         };
-        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("list", panel.id)).layout(egui::Layout::top_down(egui::Align::Min)));
+        let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("list", panel_id)).layout(egui::Layout::top_down(egui::Align::Min)));
         lui.set_clip_rect(area);
 
-        if let Some(err) = panel.tab().error.clone() {
+        if let Some(err) = tab.error.clone() {
             lui.painter().text(area.center_top() + Vec2::new(0.0, 40.0), Align2::CENTER_CENTER, format!("⚠ {err}"), FontId::proportional(font_px), cx.pal.danger);
-        } else if panel.tab().rows.is_empty() && panel.tab().is_loading() && panel.tab().load_started.elapsed() > std::time::Duration::from_millis(400) {
+        } else if tab.rows.is_empty() && tab.is_loading() && tab.load_started.elapsed() > std::time::Duration::from_millis(400) {
             // A slow place (the network): say it is being read.
-            let key = if fsutil::is_network(&panel.tab().path) { "panel.searching_network" } else { "palette.loading" };
+            let key = if fsutil::is_network(&tab.path) { "panel.searching_network" } else { "palette.loading" };
             lui.painter().text(area.center_top() + Vec2::new(0.0, 60.0), Align2::CENTER_CENTER, tr(key), FontId::proportional(font_px), cx.pal.text_dim);
             lui.ctx().request_repaint_after(std::time::Duration::from_millis(200));
         }
         match view {
             ViewMode::Details | ViewMode::Tree => {
                 let header = Rect::from_min_size(area.min, Vec2::new(area.width(), HEADER_H));
-                let cols = column_layout(&lui, &mut cx, header, panel.tab().id);
-                draw_header(&mut lui, &mut cx, panel.tab_mut(), header, &cols);
+                let cols = column_layout(&lui, &mut cx, header, tab.id);
+                draw_header(&mut lui, &mut cx, tab, header, &cols);
                 let body = Rect::from_min_max(Pos2::new(area.left(), header.bottom()), area.max);
-                panel.page_rows = ((body.height() / row_h) as usize).max(1);
-                draw_details(&mut lui, &mut cx, panel.tab_mut(), body, &cols, view == ViewMode::Tree, icon);
+                page_rows = ((body.height() / row_h) as usize).max(1);
+                draw_details(&mut lui, &mut cx, tab, body, &cols, view == ViewMode::Tree, icon);
             }
             ViewMode::List => {
-                let rows_per_col = draw_list_view(&mut lui, &mut cx, panel.tab_mut(), area, icon);
-                panel.grid.0 = rows_per_col.max(1);
-                panel.page_rows = rows_per_col.max(1);
+                let rows_per_col = draw_list_view(&mut lui, &mut cx, tab, area, icon);
+                grid.0 = Some(rows_per_col.max(1));
+                page_rows = rows_per_col.max(1);
             }
             _ => {
-                let per_row = draw_icons_view(&mut lui, &mut cx, panel.tab_mut(), area, icon);
-                panel.grid.1 = per_row.max(1);
-                panel.page_rows = per_row.max(1) * 3;
+                let per_row = draw_icons_view(&mut lui, &mut cx, tab, area, icon);
+                grid.1 = Some(per_row.max(1));
+                page_rows = per_row.max(1) * 3;
             }
+        }
+        panel.page_rows = page_rows;
+        if let Some(n) = grid.0 {
+            panel.grid.0 = n;
+        }
+        if let Some(n) = grid.1 {
+            panel.grid.1 = n;
         }
         self.swap_columns(swap_id);
     }

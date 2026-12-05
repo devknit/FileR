@@ -19,7 +19,7 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
         }
         if resp.dnd_hover_payload::<DragPaths>().is_some() {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), None);
         }
         let _ = crate::tab::take_dropped_paths(resp);
@@ -39,8 +39,8 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
             cx.acts.push(Act::ActivatePanel(cx.panel));
         }
         tab.toggle_check(i);
-        tab.last_click = None;
-        tab.pending_rename = None;
+        cx.pointer.last_click = None;
+        cx.pointer.pending_rename = None;
     } else if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
@@ -51,8 +51,8 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
     // (see `widgets::double_clicked`).
     let mut double = false;
     if resp.clicked() && pick == Pick::Item {
-        double = tab.last_click.take().is_some_and(|p| p == e.path) && widgets::double_clicked(&resp);
-        tab.last_click = (!double).then(|| e.path.clone());
+        double = cx.pointer.last_click.take().is_some_and(|p| p == e.path) && widgets::double_clicked(&resp);
+        cx.pointer.last_click = (!double).then(|| e.path.clone());
     }
     let open = double || (cx.opts.single_click_open && pick == Pick::Item && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
     if open {
@@ -93,19 +93,19 @@ fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Respo
     if hovering.is_some() {
         let rad = widgets::radius(cx.opts.round_corners, 4);
         if own {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), None);
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
         } else if let Some(f) = &into {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), Some(f.clone()));
             ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
         } else if handler {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_launch_hint(ui.ctx(), e.path.clone());
             ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
         } else {
-            tab.drag_over_file = true;
+            cx.pointer.drag_over_file = true;
         }
     }
     if let Some(payload) = dropped {
@@ -132,20 +132,20 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
     let now = ui.input(|i| i.time);
     let wait = crate::platform::double_click_time();
     if clicked_again && cx.active && cx.mods.is_none() && !cx.opts.single_click_open && tab.renaming.is_none() {
-        tab.pending_rename = Some((path.to_path_buf(), now + wait));
+        cx.pointer.pending_rename = Some((path.to_path_buf(), now + wait));
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
         return;
     }
-    let Some((p, due)) = &tab.pending_rename else { return };
+    let Some((p, due)) = &cx.pointer.pending_rename else { return };
     if p != path {
         return;
     }
     let interrupted = ui.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
     let still_alone = tab.sel.set.len() == 1 && tab.sel.set.contains(path);
     if interrupted || !still_alone || tab.renaming.is_some() || now > due + 1.0 {
-        tab.pending_rename = None;
+        cx.pointer.pending_rename = None;
     } else if now >= *due {
-        tab.pending_rename = None;
+        cx.pointer.pending_rename = None;
         tab.start_rename();
     } else {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
@@ -156,7 +156,7 @@ pub(super) fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &e
     empty_clicks(cx, tab, resp);
     // Drops on the empty part are taken after the items were drawn (see
     // `rubber_band`): the background contains the pointer under every item.
-    tab.drag_over_item = false;
+    cx.pointer.drag_over_item = false;
     let _ = ui;
 }
 
@@ -165,7 +165,7 @@ pub(super) fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &e
 /// click goes up (an option), a right click opens the folder's menu.
 fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     if resp.clicked() {
-        tab.last_click = None;
+        cx.pointer.last_click = None;
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
         }
@@ -192,8 +192,8 @@ fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
 pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: Rect, scroll_id: egui::Id, content: Vec2, hits: &dyn Fn(usize, Rect) -> bool) {
     let scroll = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(Vec2::ZERO, |s| s.offset);
     let to_content = |p: Pos2| (p - view.min + scroll).to_pos2();
-    let over_file = std::mem::take(&mut tab.drag_over_file);
-    if !tab.drag_over_item {
+    let over_file = std::mem::take(&mut cx.pointer.drag_over_file);
+    if !cx.pointer.drag_over_item {
         if bg.dnd_hover_payload::<DragPaths>().is_some() || over_file {
             // Over the empty part of a listing: drop into its folder (File
             // Pilot tints the whole listing).
@@ -205,9 +205,9 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
             cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
         }
     }
-    if let Some(p) = tab.band_pending.take() {
+    if let Some(p) = cx.pointer.band_pending.take() {
         let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
-        tab.band = Some(crate::tab::Band { origin: to_content(p), base });
+        cx.pointer.band = Some(super::Band { origin: to_content(p), base });
     }
     if bg.drag_started() && tab.renaming.is_none() {
         if let Some(p) = bg.interact_pointer_pos() {
@@ -215,12 +215,12 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
                 cx.acts.push(Act::ActivatePanel(cx.panel));
             }
             let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
-            tab.band = Some(crate::tab::Band { origin: to_content(p), base });
+            cx.pointer.band = Some(super::Band { origin: to_content(p), base });
         }
     }
-    let Some(band) = &tab.band else { return };
+    let Some(band) = &cx.pointer.band else { return };
     if !ui.input(|i| i.pointer.primary_down()) {
-        tab.band = None;
+        cx.pointer.band = None;
         return;
     }
     let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) else { return };
