@@ -91,6 +91,9 @@ enum Drag {
 /// A decoded image: unmultiplied RGBA, and which channels its file has.
 struct Decoded {
     size: [usize; 2],
+    /// The image's own size (`size` is smaller when it was scaled down to
+    /// fit in a texture).
+    full: [usize; 2],
     rgba: Vec<u8>,
     color: bool,
     alpha: bool,
@@ -385,17 +388,11 @@ impl Inspector {
                 let (tx, rx) = channel();
                 let path = e.path.clone();
                 let ctx = ctx.clone();
+                // Larger than a texture can be, an image would stop the app
+                // when uploaded: it is shown scaled down.
+                let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
                 std::thread::spawn(move || {
-                    let img = image::open(&path).ok().map(|i| {
-                        let ct = i.color();
-                        let rgba = i.to_rgba8();
-                        Decoded {
-                            size: [rgba.width() as usize, rgba.height() as usize],
-                            rgba: rgba.into_raw(),
-                            color: ct.has_color(),
-                            alpha: ct.has_alpha(),
-                        }
-                    });
+                    let img = image::open(&path).ok().map(|i| decoded(i, max_side));
                     let _ = tx.send(img);
                     ctx.request_repaint();
                 });
@@ -439,7 +436,7 @@ impl Inspector {
                 self.image_rx = None;
                 match img {
                     Some(img) => {
-                        self.image_size = img.size;
+                        self.image_size = img.full;
                         self.source = Some(img);
                     }
                     None => self.content = Content::Binary,
@@ -1488,6 +1485,15 @@ fn chosen_channels(chosen: [bool; 4], color: bool, alpha: bool) -> [bool; 4] {
 /// RGBA pixels showing the channels `on`: two or more of R, G and B in
 /// their colors (the others at 0); one of them, or A alone, in gray. Opaque
 /// unless A is on.
+/// An image as the inspector shows it: no side longer than `max_side`.
+fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
+    let ct = i.color();
+    let full = [i.width() as usize, i.height() as usize];
+    let i = if i.width() > max_side || i.height() > max_side { i.resize(max_side, max_side, image::imageops::FilterType::Triangle) } else { i };
+    let rgba = i.to_rgba8();
+    Decoded { size: [rgba.width() as usize, rgba.height() as usize], full, rgba: rgba.into_raw(), color: ct.has_color(), alpha: ct.has_alpha() }
+}
+
 fn compose(src: &[u8], on: [bool; 4]) -> Vec<u8> {
     let colors: Vec<usize> = (0..3).filter(|&c| on[c]).collect();
     let mut out = Vec::with_capacity(src.len());
@@ -1527,7 +1533,18 @@ fn paint_checker(ui: &Ui, rect: Rect, p: &Palette) {
 
 #[cfg(test)]
 mod tests {
-    use super::{compose, shown_channels};
+    use super::{compose, decoded, shown_channels};
+
+    #[test]
+    fn an_image_larger_than_a_texture_is_scaled_down() {
+        let img = image::DynamicImage::new_rgba8(300, 100);
+        let d = decoded(img.clone(), 128);
+        assert_eq!(d.full, [300, 100], "its own size is kept");
+        assert_eq!(d.size, [128, 43]);
+        assert_eq!(d.rgba.len(), 128 * 43 * 4);
+        let d = decoded(img, 300);
+        assert_eq!(d.size, [300, 100], "one that fits stays as it is");
+    }
 
     const PX: [u8; 4] = [10, 20, 30, 40];
 
