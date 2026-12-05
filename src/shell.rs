@@ -398,11 +398,19 @@ unsafe fn ui_object<T: Interface>(hwnd: HWND, paths: &[&Path]) -> windows::core:
     Ok((pidls, object))
 }
 
-/// The items of `paths` in the first one's folder (as a drag from Explorer
-/// carries them).
-fn in_first_folder(paths: &[PathBuf]) -> Vec<&Path> {
-    let parent_dir = paths.first().and_then(|p| p.parent());
-    paths.iter().filter(|p| p.parent() == parent_dir).map(PathBuf::as_path).collect()
+/// A data object carrying `paths` (what a drag holds), kept with their item
+/// IDs until it is released. Items of one folder get that folder's own;
+/// items of different folders (a tree, subfolders included) one of a shell
+/// item array, after their full item IDs, so that none is left out.
+unsafe fn data_object(hwnd: HWND, paths: &[PathBuf]) -> windows::core::Result<(Pidls, windows::Win32::System::Com::IDataObject)> {
+    use windows::Win32::UI::Shell::{SHCreateShellItemArrayFromIDLists, BHID_DataObject};
+    if paths.is_empty() || common_parent(paths).is_some() {
+        return ui_object(hwnd, &paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    }
+    let pidls = Pidls(paths.iter().map(|p| parse(p)).collect::<windows::core::Result<_>>()?);
+    let absolute: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| *p as *const _).collect();
+    let object = SHCreateShellItemArrayFromIDLists(&absolute)?.BindToHandler(None, &BHID_DataObject)?;
+    Ok((pidls, object))
 }
 
 fn parse(path: &Path) -> windows::core::Result<*mut ITEMIDLIST> {
@@ -737,11 +745,10 @@ pub type DragTexts = [String; 3];
 
 pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>, texts: &DragTexts) -> windows::core::Result<DragOut> {
     use windows::Win32::Foundation::{COLORREF, POINT};
-    use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
     use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
     unsafe {
-        let (_pidls, data) = ui_object::<IDataObject>(HWND(hwnd as *mut _), &in_first_folder(paths))?;
+        let (_pidls, data) = data_object(HWND(hwnd as *mut _), paths)?;
         if let Some(img) = image {
             if let (Ok(helper), Some(hbmp)) = (
                 CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER),
@@ -1003,6 +1010,43 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_carries_items_of_different_folders() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::ReleaseStgMedium;
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        com_init();
+        let dir = std::env::temp_dir().join(format!("filer-drag-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("aaa")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "b").unwrap();
+        let carried = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            unsafe {
+                let (_pidls, data) = data_object(HWND::default(), paths).unwrap();
+                let fmt = FORMATETC { cfFormat: 15, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+                let mut medium = data.GetData(&fmt).unwrap();
+                let h = HDROP(medium.u.hGlobal.0);
+                let n = DragQueryFileW(h, u32::MAX, None);
+                let mut out = Vec::new();
+                for i in 0..n {
+                    let mut buf = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                    let len = DragQueryFileW(h, i, Some(&mut buf)) as usize;
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+                ReleaseStgMedium(&mut medium);
+                out
+            }
+        };
+        let same = [dir.join("aaa"), dir.join("a.txt")];
+        assert_eq!(carried(&same), same);
+        let mixed = [dir.join("aaa"), dir.join("sub").join("b.txt"), dir.join("a.txt")];
+        assert_eq!(carried(&mixed), mixed);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn accelerator_markers_are_removed() {
         assert_eq!(clean_text("&Open"), "Open");
         assert_eq!(clean_text("開く(&O)"), "開く(O)");
@@ -1202,14 +1246,12 @@ pub fn has_drop_handler(ext: &str) -> bool {
 /// effect the handler took (0: refused).
 pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<u32> {
     use windows::Win32::Foundation::POINTL;
-    use windows::Win32::System::Com::IDataObject;
     use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
     use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_CONTROL, MK_LBUTTON, MK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     unsafe {
-        // What is dropped: the items of the first one's folder (as a drag
-        // from Explorer carries them).
-        let (_pidls, data) = ui_object::<IDataObject>(HWND::default(), &in_first_folder(paths))?;
+        // What is dropped: all of them, from whatever folders.
+        let (_pidls, data) = data_object(HWND::default(), paths)?;
         // Where it is dropped: the file's drop handler.
         let (_tp, drop_target) = ui_object::<IDropTarget>(HWND::default(), &[target])?;
         let mut keys = 0u32;
