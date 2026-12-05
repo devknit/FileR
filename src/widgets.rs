@@ -268,6 +268,14 @@ pub fn paint_more(ui: &Ui, center: egui::Pos2, color: Color32) {
 
 const EDIT_MENU_PASS: &str = "edit_menu_pass";
 
+/// Whether an arrow key was pressed in this frame. egui moves the focus
+/// with one in the frame the focus is given (to a widget beside the
+/// field): a field just shown takes it in a frame without one.
+pub fn arrow_pressed(ctx: &egui::Context) -> bool {
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: ArrowUp | ArrowDown | ArrowLeft | ArrowRight, pressed: true, .. })))
+}
+
 /// Whether the menu of a text field was open in this frame (an item may have
 /// closed it already): a press in it is not one outside the field.
 pub fn edit_menu_open(ctx: &egui::Context) -> bool {

@@ -287,12 +287,11 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 1.0))));
     let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
     widgets::edit_menu(&resp, &mut rn.text, true);
-    // egui moves the focus with an arrow pressed in the frame it is given
-    // (to a widget beside the field): the field takes it in a frame
-    // without one, the listing taking no keys meanwhile (see `handle_keys`).
-    let arrow = ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::ArrowUp | egui::Key::ArrowDown | egui::Key::ArrowLeft | egui::Key::ArrowRight, pressed: true, .. })));
+    // The focus is given in a frame without an arrow (see
+    // `widgets::arrow_pressed`), the listing taking no keys meanwhile (see
+    // `handle_keys`).
     if rn.first {
-        if arrow {
+        if widgets::arrow_pressed(ui.ctx()) {
             return;
         }
         rn.first = false;

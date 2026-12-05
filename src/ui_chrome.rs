@@ -971,7 +971,11 @@ impl App {
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
         let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
         widgets::edit_menu(&te, &mut text, true);
-        if focus {
+        // The focus is given in a frame without an arrow (see
+        // `widgets::arrow_pressed`), the sidebar taking no keys meanwhile
+        // (see `handle_keys`).
+        let wait = focus && widgets::arrow_pressed(ui.ctx());
+        if focus && !wait {
             // The whole name is chosen, as when renaming a file.
             te.request_focus();
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
@@ -988,7 +992,7 @@ impl App {
             self.bm_renaming = None;
             self.acts.push(Act::Bookmarks(BmOp::Rename(at.to_vec(), text)));
         } else {
-            self.bm_renaming = Some((at.to_vec(), text, false));
+            self.bm_renaming = Some((at.to_vec(), text, wait));
         }
     }
 

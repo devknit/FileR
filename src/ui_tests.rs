@@ -1544,6 +1544,38 @@ fn sidebar_headers_and_bookmark_folders_fold_as_the_sidebar_single_click_option_
 }
 
 #[test]
+fn arrows_as_a_bookmark_rename_starts_do_not_move_the_sidebar() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    for key in [egui::Key::ArrowDown, egui::Key::ArrowUp] {
+        h.app.side_focus = true;
+        h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+        h.step(Vec::new());
+        // As the menu's "Rename" does, at the end of a frame: the key comes
+        // in the next one.
+        h.app.bookmark_op(BmOp::StartRename(vec![1]));
+        h.key(key, Modifiers::NONE);
+        assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "{key:?}: the sidebar's cursor stays");
+        assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && !*focus), "{key:?}: renaming f2, its field given the focus");
+        // The field itself has the keys: the name (all chosen) is replaced.
+        h.step(vec![Event::Text("z".into())]);
+        assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "{key:?}: typed in the field");
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.bm_renaming.is_none(), "{key:?}: Escape ends it");
+    }
+    assert!(matches!(h.app.bm_tree().get(1), Some(Bm::Folder { name, .. }) if name == "f2"), "the name is kept");
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();
