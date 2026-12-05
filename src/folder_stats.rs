@@ -136,7 +136,10 @@ impl FolderStats {
     /// Stat of a folder; schedules calculation the first time it is asked for.
     /// (Known once counted; the size may come later, see `Stat::sizing`.)
     pub fn get(&mut self, path: &Path, sizes: bool) -> Option<Stat> {
-        let known = self.map.entry(path.to_path_buf()).or_default();
+        if !self.map.contains_key(path) {
+            self.map.insert(path.to_path_buf(), Known::default());
+        }
+        let known = self.map.get_mut(path).unwrap();
         let ask_counts = known.counts == Work::NotAsked;
         if ask_counts {
             known.counts = Work::Pending;
