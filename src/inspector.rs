@@ -695,6 +695,10 @@ impl Inspector {
         let mut f = View { p, body, entry, font_px, mono, step, delta, navs, sel_fill, pressed, down, pointer, shift, now, focused, icons, md, status: Vec::new(), zoom_label: None, ev };
         let mut bui = ui.new_child(egui::UiBuilder::new().max_rect(body).layout(egui::Layout::top_down(egui::Align::Min)));
         bui.set_clip_rect(body);
+        // Taken out while drawn (the kinds borrow it and change `self`):
+        // until put back, `self.content` is `Empty`, so `shows_table`,
+        // `shows_markdown`, `select_all`, `selected_text` and the like must
+        // not be called from the kinds' functions.
         let content = std::mem::replace(&mut self.content, Content::Empty);
         match &content {
             Content::Empty => {
