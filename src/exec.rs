@@ -435,7 +435,12 @@ impl App {
             }
             Cmd::ToggleQuickAccess => {
                 self.sidebar_visible = !self.sidebar_visible;
-                self.side_focus &= self.sidebar_visible;
+                if !self.sidebar_visible {
+                    self.side_focus = false;
+                    for w in &mut self.wins.list {
+                        w.st.side_focus = false;
+                    }
+                }
             }
             _ => {}
         }
@@ -465,7 +470,7 @@ impl App {
             Cmd::QuitGoogleDrive => self.quit_google_drive(),
             Cmd::UninstallGoogleDrive => {
                 if self.gdrive_status_now().exe.is_some() {
-                    self.gdrive_prompt = Some((GdrivePrompt::Uninstall, self.ctx.viewport_id()));
+                    self.overlay.gdrive_prompt = Some((GdrivePrompt::Uninstall, self.ctx.viewport_id()));
                 } else {
                     self.toast(tr("gdrive.not_installed_short"), false);
                 }

@@ -327,7 +327,7 @@ impl App {
     /// the download page) or start it.
     pub fn draw_gdrive_prompt(&mut self, ctx: &Context) {
         use crate::app::GdrivePrompt;
-        let Some((prompt, _)) = self.gdrive_prompt.clone() else { return };
+        let Some((prompt, _)) = self.overlay.gdrive_prompt.clone() else { return };
         let p = self.pal;
         let (msg, buttons): (String, Vec<String>) = match &prompt {
             GdrivePrompt::NotInstalled => (tr("gdrive.not_installed"), vec![tr("gdrive.install_winget"), tr("gdrive.download_page"), tr("gdrive.close")]),
@@ -360,7 +360,7 @@ impl App {
             chosen = Some(buttons.len() - 1);
         }
         let Some(i) = chosen else { return };
-        self.gdrive_prompt = None;
+        self.overlay.gdrive_prompt = None;
         match (&prompt, i) {
             (GdrivePrompt::NotInstalled, 0) => match crate::gdrive_desktop::install() {
                 Ok(()) => self.toast(tr("gdrive.installing"), false),
@@ -382,7 +382,7 @@ impl App {
     /// A window with locked tabs is closing while other windows stay: move
     /// the tabs to another window, close without them, or keep the window.
     pub fn draw_close_prompt(&mut self, ctx: &Context) {
-        let Some(vid) = self.close_prompt else { return };
+        let Some(vid) = self.overlay.close_prompt else { return };
         let p = self.pal;
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
@@ -413,7 +413,7 @@ impl App {
             chosen = Some(2);
         }
         let Some(i) = chosen else { return };
-        self.close_prompt = None;
+        self.overlay.close_prompt = None;
         if i < 2 {
             self.close_request = Some((vid, i == 0));
         }

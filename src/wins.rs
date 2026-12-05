@@ -6,13 +6,16 @@
 //! window" as before. Panels of all windows live together in `App::panels`.
 
 use crate::app::{Act, App, Panel, Popup};
+use crate::bookmarks::BmPath;
 use crate::layout::Node;
 use crate::tab::{Tab, TabDrag};
+use crate::ui_chrome::{SideKey, SideRow};
+use crate::widgets::FieldFocus;
 use egui::{Context, Pos2, Rect, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use std::collections::HashMap;
 
-/// What a window keeps for itself.
-#[derive(Default)]
+/// What a window keeps for itself (see the fields of the same names in
+/// `App`).
 pub struct WinState {
     pub root: Node,
     pub active_panel: u64,
@@ -21,6 +24,38 @@ pub struct WinState {
     pub hwnd: isize,
     pub applied_corners: Option<bool>,
     pub fullscreen: bool,
+    pub side_focus: bool,
+    pub insp_focus: bool,
+    pub filter_focus: bool,
+    pub side_cursor: Option<SideKey>,
+    pub side_rows: Vec<SideRow>,
+    pub side_scroll: bool,
+    pub side_page: usize,
+    pub side_origin: f32,
+    pub bm_renaming: Option<(BmPath, String, FieldFocus)>,
+}
+
+impl Default for WinState {
+    fn default() -> Self {
+        Self {
+            root: Node::default(),
+            active_panel: 0,
+            panel_rects: Vec::new(),
+            strips: HashMap::new(),
+            hwnd: 0,
+            applied_corners: None,
+            fullscreen: false,
+            side_focus: false,
+            insp_focus: false,
+            filter_focus: false,
+            side_cursor: None,
+            side_rows: Vec::new(),
+            side_scroll: false,
+            side_page: 10,
+            side_origin: 0.0,
+            bm_renaming: None,
+        }
+    }
 }
 
 pub struct Win {
@@ -155,6 +190,15 @@ impl App {
         std::mem::swap(&mut self.hwnd, &mut w.hwnd);
         std::mem::swap(&mut self.applied_corners, &mut w.applied_corners);
         std::mem::swap(&mut self.fullscreen, &mut w.fullscreen);
+        std::mem::swap(&mut self.side_focus, &mut w.side_focus);
+        std::mem::swap(&mut self.insp_focus, &mut w.insp_focus);
+        std::mem::swap(&mut self.filter_focus, &mut w.filter_focus);
+        std::mem::swap(&mut self.side_cursor, &mut w.side_cursor);
+        std::mem::swap(&mut self.side_rows, &mut w.side_rows);
+        std::mem::swap(&mut self.side_scroll, &mut w.side_scroll);
+        std::mem::swap(&mut self.side_page, &mut w.side_page);
+        std::mem::swap(&mut self.side_origin, &mut w.side_origin);
+        std::mem::swap(&mut self.bm_renaming, &mut w.bm_renaming);
     }
 
     /// Makes window `i` the current one.
@@ -164,6 +208,36 @@ impl App {
             self.swap_state(cur);
             self.swap_state(i);
             self.wins.cur = i;
+        }
+    }
+
+    /// Starts renaming bookmark `at` in the current window, ending a rename
+    /// going on in another (one at a time).
+    pub fn start_bm_rename(&mut self, at: BmPath, text: String) {
+        for w in &mut self.wins.list {
+            w.st.bm_renaming = None;
+        }
+        self.bm_renaming = Some((at, text, FieldFocus::Give));
+    }
+
+    /// The bookmarks moved: no window's sidebar cursor stays on one (it
+    /// would be on another now).
+    pub fn forget_side_cursors(&mut self) {
+        self.side_cursor = None;
+        for w in &mut self.wins.list {
+            w.st.side_cursor = None;
+        }
+    }
+
+    /// A bookmark's rename whose window is gone (closed, or the main one
+    /// closed and this one's tabs moved into it) goes on in the main window
+    /// (the current one), its field given the focus there: the bookmarks
+    /// are the same in every window.
+    fn keep_bm_rename(&mut self, gone: Option<(BmPath, String, FieldFocus)>) {
+        if let Some((at, text, _)) = gone {
+            if self.bm_renaming.is_none() {
+                self.bm_renaming = Some((at, text, FieldFocus::Again));
+            }
         }
     }
 
@@ -314,7 +388,8 @@ impl App {
             self.wins.tab_drag = None;
         }
         self.window_gone(self.wins.list[i].vid);
-        self.wins.list.remove(i);
+        let st = self.wins.list.remove(i).st;
+        self.keep_bm_rename(st.bm_renaming);
     }
 
     /// Window `vid` goes: the dialogs shown in it move to the main window
@@ -332,19 +407,12 @@ impl App {
         if self.wins.last_focused == vid {
             self.wins.last_focused = ViewportId::ROOT;
         }
-        if let Some((_, v)) = &mut self.gdrive_prompt {
-            if *v == vid {
-                *v = ViewportId::ROOT;
-            }
-        }
-        if self.close_prompt == Some(vid) {
-            self.close_prompt = None;
-        }
     }
 
-    /// The main window takes over window `k` (its panels, place and size),
-    /// which closes: used when the main window closes or empties while
-    /// other windows are open.
+    /// The main window takes over window `k` (its panels, place and size,
+    /// and which part has the keys), which closes: used when the main
+    /// window closes or empties while other windows are open. A bookmark's
+    /// rename goes on in the main window.
     pub fn adopt_window(&mut self, ctx: &Context, k: usize) {
         self.activate(0);
         // In the main window's points: it takes the place.
@@ -358,6 +426,15 @@ impl App {
         self.active_panel = st.active_panel;
         self.panel_rects.clear();
         self.strips.clear();
+        self.side_focus = st.side_focus;
+        self.insp_focus = st.insp_focus;
+        self.filter_focus = st.filter_focus;
+        self.side_cursor = st.side_cursor;
+        self.side_rows = st.side_rows;
+        self.side_scroll = st.side_scroll;
+        self.side_page = st.side_page;
+        self.side_origin = st.side_origin;
+        self.keep_bm_rename(st.bm_renaming);
         if let Some(d) = &mut self.wins.tab_drag {
             if d.floating == Some(self.wins.list[k].vid) {
                 d.floating = Some(ViewportId::ROOT);
