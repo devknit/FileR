@@ -665,7 +665,8 @@ fn arrows_as_a_slow_click_rename_starts_do_not_move_to_another_item() {
         assert_eq!(tab.renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("b")), "{key:?}: still renaming the clicked item");
         assert_eq!(tab.cursor, Some(1), "{key:?}: the cursor stays");
         assert_eq!(tab.targets(), vec![dir.join("b")], "{key:?}: the selection stays");
-        assert!(h.ctx.wants_keyboard_input(), "{key:?}: the field has the keys");
+        let field = egui::Id::new(("rename", tab.id));
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "{key:?}: the field has the keys");
         h.app.tab_mut().renaming = None;
         for _ in 0..3 {
             h.step(Vec::new());
