@@ -1951,6 +1951,36 @@ fn space_chooses_the_item_of_a_menu_as_enter_does() {
 }
 
 #[test]
+fn space_on_a_channel_toggles_it_and_keeps_the_menu_open() {
+    use crate::app::Popup;
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_insp_channels_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 40])).save(dir.join("a.png")).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    h.app.tab_mut().move_cursor(0, false);
+    h.app.exec(Cmd::ToggleInspector);
+    let start = std::time::Instant::now();
+    while h.app.active().inspector.as_ref().and_then(|i| i.channels()).is_none() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step(Vec::new());
+    }
+    let shown = |h: &Harness| h.app.active().inspector.as_ref().and_then(|i| i.channels()).map(|(_, s)| s);
+    assert_eq!(shown(&h), Some([true; 4]), "the image is shown with all its channels");
+    // The item of R (after the item of all channels and the separator).
+    h.app.overlay.popup = Some(Popup::InspectorChannels { panel: id, anchor: Pos2::new(300.0, 600.0), sel: 2 });
+    h.step(Vec::new());
+    h.key(Key::Space, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(matches!(h.app.overlay.popup, Some(Popup::InspectorChannels { sel: 2, .. })), "the menu stays open");
+    assert_eq!(shown(&h), Some([false, true, true, true]), "R is turned off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_inspector_keeps_how_it_shows_images_when_closed() {
     let mut h = Harness::new();
     h.app.exec(Cmd::ToggleInspector);
