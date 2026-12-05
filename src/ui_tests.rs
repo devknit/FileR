@@ -2427,3 +2427,33 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
         assert!(!h.app.dialog_open(), "the keys reach the listing again");
     }
 }
+
+#[test]
+fn only_the_dialog_in_front_takes_the_keys() {
+    use crate::app::GdrivePrompt;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::{Id, Key, LayerId, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let target = std::env::temp_dir().join("filer_dialog_front").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+    // Asked while the job waits (uninstalling: its focus starts on Cancel).
+    h.app.gdrive_prompt = Some((GdrivePrompt::Uninstall, egui::ViewportId::ROOT));
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
+    assert!(shown(&h, "clash"));
+    assert!(!shown(&h, "gdrive_prompt"), "one dialog at a time");
+    // The keys go to the one shown, its focus kept from frame to frame.
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
+    assert!(h.app.gdrive_prompt.is_some(), "the one waiting is not answered");
+    // Answered, the one waiting shows and takes them.
+    assert!(shown(&h, "gdrive_prompt"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.gdrive_prompt.is_none());
+    h.app.jobs.clear();
+}

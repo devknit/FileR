@@ -467,6 +467,20 @@ pub struct App {
     persist: crate::persist::Persist,
 }
 
+/// A dialog over a window, which takes the keys while shown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dialog {
+    /// Asking whether to close a window with locked tabs.
+    Close,
+    /// A palette, a menu or the bookmark editor.
+    Popup,
+    Confirm,
+    /// A name already in the target folder.
+    Clash,
+    Update,
+    Gdrive,
+}
+
 /// What the Google Drive dialog offers.
 #[derive(Clone, Debug, PartialEq)]
 pub enum GdrivePrompt {
@@ -1246,6 +1260,27 @@ impl App {
 
     fn button_dialog_open(&self) -> bool {
         self.overlay.confirm.is_some() || self.overlay.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+    }
+
+    /// The dialog shown of those asking (in its own window): one at a time,
+    /// as each takes Enter and Escape and keeps its button's focus, so the
+    /// keys go to the one seen. The others wait, not drawn.
+    pub(crate) fn front_dialog(&self) -> Option<Dialog> {
+        if self.close_prompt.is_some() {
+            Some(Dialog::Close)
+        } else if self.overlay.popup.is_some() {
+            Some(Dialog::Popup)
+        } else if self.overlay.confirm.is_some() {
+            Some(Dialog::Confirm)
+        } else if self.overlay.clash_vid.is_some() {
+            Some(Dialog::Clash)
+        } else if self.updater.offer.is_some() {
+            Some(Dialog::Update)
+        } else if self.gdrive_prompt.is_some() {
+            Some(Dialog::Gdrive)
+        } else {
+            None
+        }
     }
 
     // ------------------------------------------------------------ commands
@@ -2230,21 +2265,21 @@ impl App {
         if bm_renaming && !self.bm_field_drawn {
             self.bm_renaming = None;
         }
-        if self.overlay.popup_in(vid) {
+        if self.front_dialog() == Some(Dialog::Popup) && self.overlay.popup_in(vid) {
             self.draw_popups(ctx);
         }
-        if self.overlay.confirm_in(vid) {
+        if self.front_dialog() == Some(Dialog::Confirm) && self.overlay.confirm_in(vid) {
             self.draw_confirm(ctx);
         }
-        if self.overlay.clash_in(vid) {
+        if self.front_dialog() == Some(Dialog::Clash) && self.overlay.clash_in(vid) {
             self.draw_clash(ctx);
         }
         // In the window last in the front: the one taking the keys, which
         // wait for the answer in every window.
-        if self.wins.cur == self.focused_window() && self.overlay.popup.is_none() && self.overlay.confirm.is_none() {
+        if self.front_dialog() == Some(Dialog::Update) && self.wins.cur == self.focused_window() {
             self.draw_update(ctx);
         }
-        if self.overlay.popup.is_none() && self.overlay.confirm.is_none() && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
+        if self.front_dialog() == Some(Dialog::Gdrive) && self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid) {
             self.draw_gdrive_prompt(ctx);
         }
         if self.overlay.toast_in(vid) {
@@ -2256,7 +2291,7 @@ impl App {
         self.overlay.stay_in(vid);
 
         self.open_redirects();
-        if self.close_prompt == Some(vid) {
+        if self.front_dialog() == Some(Dialog::Close) && self.close_prompt == Some(vid) {
             self.draw_close_prompt(ctx);
         }
 
