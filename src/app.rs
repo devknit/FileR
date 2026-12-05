@@ -1345,7 +1345,8 @@ impl App {
 
     pub fn close_tab(&mut self, panel: u64, i: usize) {
         let ctx = self.ctx.clone();
-        let only_panel = self.panels.len() == 1;
+        // The only panel of this window (other windows have panels too).
+        let only_panel = matches!(self.root, Node::Leaf(_));
         let Some(p) = self.panel_mut(panel) else { return };
         if i >= p.tabs.len() {
             return;
@@ -1382,16 +1383,18 @@ impl App {
     }
 
     /// Opens again the tab closed last whose folder is still there: at its
-    /// place in its panel, or else after the active tab of the active
-    /// panel.
+    /// place in its panel when that panel is in this window, or else after
+    /// the active tab of the active panel.
     pub fn reopen_closed_tab(&mut self) {
         let ctx = self.ctx.clone();
+        let mut here = Vec::new();
+        self.root.leaves(&mut here);
         while let Some(c) = self.closed_tabs.pop() {
             if !(fsutil::is_this_pc(&c.path) || c.path.is_dir()) {
                 continue;
             }
             let tab = c.open(&ctx);
-            let panel = if self.panel(c.panel).is_some() { c.panel } else { self.active_panel };
+            let panel = if here.contains(&c.panel) { c.panel } else { self.active_panel };
             let Some(p) = self.panel_mut(panel) else { return };
             let at = if panel == c.panel { c.index.min(p.tabs.len()) } else { (p.active + 1).min(p.tabs.len()) };
             p.tabs.insert(at, tab);

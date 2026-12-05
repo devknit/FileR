@@ -917,6 +917,32 @@ fn closed_tabs_open_again_in_their_place_last_closed_first() {
 }
 
 #[test]
+fn closing_and_opening_again_tabs_stay_in_their_window() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_reopen_win_{}", std::process::id()));
+    let a = dir.join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    let ctx = h.ctx.clone();
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![crate::tab::Tab::new(&ctx, dir.clone(), crate::settings::ViewMode::Details)];
+    h.app.new_window(crate::tab::Tab::new(&ctx, a.clone(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.closed_tabs.clear();
+    // The last tab of the other window's only panel closes as in a window
+    // alone: the home folder shows.
+    h.app.in_window(1, |s| s.exec(Cmd::CloseTab));
+    assert_eq!(h.app.closed_tabs.len(), 1, "the tab closed");
+    assert_eq!(tab_paths(&h, other), vec![dirs::home_dir().unwrap_or_default()]);
+    // Opened again in the main window, it comes there.
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(h.app.active_panel, main);
+    assert_eq!(tab_paths(&h, main), vec![dir.clone(), a.clone()]);
+    assert_eq!(tab_paths(&h, other).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
     let mut h = Harness::new();
     let id = h.app.panels[0].id;
