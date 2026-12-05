@@ -148,7 +148,9 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             // in Explorer), not to the empty part.
             let (r, _) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::hover());
             let gap = ui.spacing().item_spacing.y / 2.0;
-            let resp = ui.interact(r.expand2(Vec2::new(0.0, gap)), ui.id().with(("row", i)), Sense::click_and_drag());
+            let mut resp = ui.interact(r.expand2(Vec2::new(0.0, gap)), ui.id().with(("row", i)), Sense::click_and_drag());
+            // The drop tint is drawn over the row as it is shown.
+            resp.rect = r;
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(right, r.bottom()));
             let e = tab.rows[i].e.clone();
             let depth = tab.rows[i].depth;
