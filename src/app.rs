@@ -1304,7 +1304,7 @@ impl App {
             let _ = tx.send((path, Ok(())));
             return;
         }
-        crate::shell::spawn_sta("shell-open", Duration::from_secs(2), move || {
+        crate::shell::spawn_sta(Duration::from_secs(2), move || {
             let r = platform::shell_open(&path, &args);
             let _ = tx.send((path, r));
             ctx.request_repaint();
@@ -2008,7 +2008,7 @@ impl App {
                     // work and can take a while), kept a little for handlers
                     // that finish their work through messages.
                     let (tx, ctx) = (self.opened.0.clone(), self.ctx.clone());
-                    crate::shell::spawn_sta("drop-on-file", Duration::from_secs(10), move || {
+                    crate::shell::spawn_sta(Duration::from_secs(10), move || {
                         let r = crate::shell::drop_on(&target, &files, mods.ctrl || mods.command, mods.shift, mods.alt).map(|_| ()).map_err(|e| e.message());
                         let _ = tx.send((target, r));
                         ctx.request_repaint();

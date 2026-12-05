@@ -351,7 +351,7 @@ impl MenuService {
 
     /// The Properties dialog, from a thread of its own.
     pub fn properties(&mut self, path: PathBuf) {
-        shell::spawn_sta("shell-properties", Duration::from_secs(2), move || crate::platform::show_properties(&path));
+        shell::spawn_sta(Duration::from_secs(2), move || crate::platform::show_properties(&path));
     }
 
     fn unwant(&mut self, token: u64) {
