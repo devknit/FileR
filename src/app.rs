@@ -448,6 +448,9 @@ pub struct App {
     /// A window with locked tabs asked to close while other windows are
     /// open: asks whether to carry the tabs over.
     pub close_prompt: Option<egui::ViewportId>,
+    /// A bookmark being edited when a dialog came: the bookmark as it was,
+    /// what was typed, and the window; opened again once the dialogs go.
+    pub held_bm_edit: Option<(crate::bookmarks::BmPath, crate::bookmarks::Bm, BmEdit, egui::ViewportId)>,
     /// A window to close on the next frame, and whether its locked tabs go
     /// to another window.
     pub close_request: Option<(egui::ViewportId, bool)>,
@@ -684,6 +687,7 @@ impl App {
             gdrive_status,
             gdrive_prompt: None,
             close_prompt: None,
+            held_bm_edit: None,
             close_request: None,
             pending_closes: Vec::new(),
             pending_since: None,
@@ -1267,7 +1271,7 @@ impl App {
     }
 
     fn button_dialog_open(&self) -> bool {
-        self.overlay.confirm.is_some() || self.overlay.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
+        self.front_dialog().is_some_and(|d| d != Dialog::Popup)
     }
 
     /// The dialog shown of those asking (in its own window): one at a time,
@@ -1294,16 +1298,36 @@ impl App {
 
     /// A dialog asking (a name already there, from a job in the background,
     /// say) closes the popup open, as Escape would: shown over it, the
-    /// dialog takes the keys, and the popup would hide it.
+    /// dialog takes the keys, and the popup would hide it. A bookmark being
+    /// edited is kept, and opened again as it was once the dialogs go (in
+    /// the same window, the bookmark still there).
     fn close_popup_under_dialog(&mut self) {
         if !self.button_dialog_open() {
+            self.reopen_bm_edit();
             return;
         }
+        let vid = self.overlay.popup_vid.unwrap_or_else(|| self.here());
         let Some(popup) = self.overlay.popup.take() else { return };
-        if let Popup::Context { token, .. } = popup {
-            self.menus.close(token);
+        match popup {
+            Popup::Context { token, .. } => self.menus.close(token),
+            Popup::BookmarkEdit { at, edit } => {
+                if let Some(bm) = crate::bookmarks::get(self.bm_tree(), &at).cloned() {
+                    self.held_bm_edit = Some((at, bm, edit, vid));
+                }
+            }
+            _ => {}
         }
         self.save_options();
+    }
+
+    fn reopen_bm_edit(&mut self) {
+        let Some((at, bm, edit, vid)) = self.held_bm_edit.take() else { return };
+        let window = self.wins.list.iter().any(|w| w.vid == vid && !w.closing);
+        let same = crate::bookmarks::get(self.bm_tree(), &at) == Some(&bm);
+        if window && same && self.overlay.popup.is_none() {
+            self.overlay.open_popup(Popup::BookmarkEdit { at, edit }, vid);
+            self.ctx.request_repaint_of(vid);
+        }
     }
 
     // ------------------------------------------------------------ commands

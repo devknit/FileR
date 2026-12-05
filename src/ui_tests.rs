@@ -2501,3 +2501,52 @@ fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
     assert!(progress.lock().unwrap().answer.is_none());
     h.app.jobs.clear();
 }
+
+#[test]
+fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    let ask = |h: &mut Harness| {
+        let target = std::env::temp_dir().join("filer_dialog_bm_edit").join("a.txt");
+        let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    };
+    let typed = |h: &mut Harness| {
+        h.app.bookmark_op(BmOp::Edit(vec![0]));
+        h.step(Vec::new());
+        let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
+        edit.name = "typed".into();
+        edit.args = "--typed".into();
+    };
+    typed(&mut h);
+    // A name already there: the editor closes, the question takes the keys.
+    ask(&mut h);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none());
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.jobs[0].clash().is_none(), "the question answered");
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    let Some(Popup::BookmarkEdit { at, edit }) = &h.app.overlay.popup else { panic!("the editor comes back") };
+    assert_eq!((at.as_slice(), edit.name.as_str(), edit.args.as_str()), (&[0][..], "typed", "--typed"));
+    assert!(h.app.held_bm_edit.is_none());
+    // The bookmark gone meanwhile: not opened again.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.popup.is_none());
+    typed(&mut h);
+    ask(&mut h);
+    h.step(Vec::new());
+    assert!(h.app.held_bm_edit.is_some());
+    h.app.bm_tree_mut().remove(0);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "nothing to edit");
+    assert!(h.app.held_bm_edit.is_none());
+}
