@@ -208,7 +208,7 @@ impl App {
             Cmd::ScrollSelectUp | Cmd::ScrollSelectDown => {
                 let page = self.active().page_rows.max(1) as isize;
                 let t = self.tab_mut();
-                let cur = t.cursor.map(|c| c as isize).unwrap_or(0);
+                let cur = t.cursor().map(|c| c as isize).unwrap_or(0);
                 let d = if cmd == Cmd::ScrollSelectDown { page } else { -page };
                 t.move_cursor((cur + d).max(0), false);
             }

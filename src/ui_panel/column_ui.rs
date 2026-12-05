@@ -169,7 +169,7 @@ pub(super) fn column_layout(ui: &Ui, cx: &mut Ctx, header: Rect, tab: u64) -> Co
 pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, cols: &Cols) {
     let p = cx.pal;
     if let Some(cr) = cols.check {
-        let all = !tab.rows.is_empty() && tab.selected.len() >= tab.rows.len();
+        let all = !tab.rows.is_empty() && tab.sel.set.len() >= tab.rows.len();
         let resp = ui.interact(cr.expand(4.0), ui.id().with(("checkall", tab.id)), Sense::click());
         widgets::paint_check(ui, &p, cr, all);
         if resp.clicked() {

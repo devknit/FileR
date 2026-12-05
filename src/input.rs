@@ -186,7 +186,7 @@ impl App {
                     let q = self.keys.jump.0.clone();
                     let t = self.tab_mut();
                     let names: Vec<String> = t.rows.iter().map(|r| r.e.name.to_lowercase()).collect();
-                    if let Some(i) = jump_target(&names, t.cursor, &q) {
+                    if let Some(i) = jump_target(&names, t.cursor(), &q) {
                         t.move_cursor(i as isize, false);
                     }
                 }
@@ -277,7 +277,7 @@ impl App {
         let view = self.tab().view;
         let plain = !m.ctrl && !m.alt && !m.command;
         let (rows_per_col, cols_per_row) = self.active().grid;
-        let cur = self.tab().cursor.map(|c| c as isize).unwrap_or(-1);
+        let cur = self.tab().cursor().map(|c| c as isize).unwrap_or(-1);
         let step: Option<isize> = match (key, view) {
             (Key::ArrowDown, v) if v.is_icons() => Some(cols_per_row as isize),
             (Key::ArrowUp, v) if v.is_icons() => Some(-(cols_per_row as isize)),
@@ -296,7 +296,7 @@ impl App {
                 if m.ctrl || m.command {
                     let n = t.rows.len() as isize;
                     if n > 0 {
-                        t.cursor = Some(target.clamp(0, n - 1) as usize);
+                        t.set_cursor(target.clamp(0, n - 1) as usize);
                         t.scroll_to_cursor = true;
                     }
                 } else {
@@ -326,7 +326,7 @@ impl App {
                 return None;
             }
             if ctrl {
-                t.cursor = Some(target.clamp(0, n - 1) as usize);
+                t.set_cursor(target.clamp(0, n - 1) as usize);
                 t.scroll_to_cursor = true;
                 return None;
             }
@@ -392,7 +392,7 @@ impl App {
         }
         for m in moves {
             let t = self.tab_mut();
-            let cur = t.cursor.map(|c| c as isize).unwrap_or(-1);
+            let cur = t.cursor().map(|c| c as isize).unwrap_or(-1);
             t.move_cursor((cur + m).max(0), false);
         }
         if ctrl_enter {

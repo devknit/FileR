@@ -11,6 +11,9 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod selection;
+pub use selection::Selection;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_id() -> u64 {
@@ -269,11 +272,10 @@ pub struct Tab {
     asked_anchor: Option<PathBuf>,
     after_load: Option<AfterLoad>,
     last_list_opts: (bool, bool),
-    pub selected: HashSet<PathBuf>,
-    pub cursor: Option<usize>,
-    /// Where Shift chooses from. Kept by its item when the rows are built
+    /// The items chosen, the cursor and where Shift chooses from (the
+    /// anchor). The anchor is kept by its item when the rows are built
     /// again; with the item gone, Shift chooses from the cursor.
-    anchor: Option<usize>,
+    pub sel: Selection,
     pub sort: SortKey,
     pub ascending: bool,
     pub folder_order: FolderOrder,
@@ -315,23 +317,6 @@ pub struct Tab {
     select_after_load: Option<PathBuf>,
     rename_after_load: Option<PathBuf>,
     pub renaming: Option<Rename>,
-    /// Rubber-band selection in progress (see `ui_panel::rubber_band`).
-    pub band: Option<Band>,
-    /// This frame, dragged files are over one of the items (so the empty
-    /// part of the listing must not take the drop).
-    pub drag_over_item: bool,
-    /// Items are dragged over a file that takes no drop: they go into the
-    /// listing's folder, as over its empty part (as in Explorer).
-    pub drag_over_file: bool,
-    /// A rubber band asked for by a row (a drag outside the name column):
-    /// the screen position where the drag started.
-    pub band_pending: Option<egui::Pos2>,
-    /// The item clicked last: a double click opens only when both clicks
-    /// were on the same item.
-    pub last_click: Option<PathBuf>,
-    /// A slow second click on the selected item: renaming it starts at this
-    /// time (egui time) unless something else happens first.
-    pub pending_rename: Option<(PathBuf, f64)>,
     /// Locked: the tab neither closes nor leaves its folder.
     pub locked: bool,
     /// Moves asked of the tab while locked, to make in a new tab.
@@ -364,13 +349,6 @@ struct AfterLoad {
     rename: Option<PathBuf>,
 }
 
-/// A rubber-band selection: where it started (in the listing's content
-/// coordinates) and the selection to add to (Ctrl).
-pub struct Band {
-    pub origin: egui::Pos2,
-    pub base: HashSet<PathBuf>,
-}
-
 impl Tab {
     pub fn new(ctx: &egui::Context, path: PathBuf, view: ViewMode) -> Self {
         let (tree_tx, tree_rx) = channel();
@@ -394,9 +372,7 @@ impl Tab {
             asked_anchor: None,
             after_load: None,
             last_list_opts: (false, false),
-            selected: HashSet::new(),
-            cursor: None,
-            anchor: None,
+            sel: Selection::default(),
             sort: SortKey::Name,
             ascending: true,
             folder_order: FolderOrder::FoldersFirst,
@@ -426,12 +402,6 @@ impl Tab {
             select_after_load: None,
             rename_after_load: None,
             renaming: None,
-            band: None,
-            drag_over_item: false,
-            drag_over_file: false,
-            band_pending: None,
-            last_click: None,
-            pending_rename: None,
             locked: false,
             redirect: Vec::new(),
             columns: crate::columns::FACTORY.to_vec(),
@@ -571,9 +541,7 @@ impl Tab {
         self.hide_dirs = false;
         self.hide_files = false;
         self.filter.clear();
-        self.selected.clear();
-        self.cursor = None;
-        self.anchor = None;
+        self.sel.reset();
         self.entries = Chunk::default();
         self.data_gen += 1;
         self.rows.clear();
@@ -639,11 +607,8 @@ impl Tab {
         if self.held(Nav::To(path.clone())) {
             return;
         }
-        let old = std::mem::replace(&mut self.path, path.clone());
-        self.back.push(old.clone());
         self.forward.clear();
-        self.update_tail(&old);
-        self.change_path(path, None);
+        self.go(path, false, None);
     }
 
     /// Goes to `path` (as `navigate` does) and selects `item` in it.
@@ -655,11 +620,8 @@ impl Tab {
         if self.held(Nav::To(path.clone())) {
             return;
         }
-        let old = std::mem::replace(&mut self.path, path.clone());
-        self.back.push(old.clone());
         self.forward.clear();
-        self.update_tail(&old);
-        self.change_path(path, Some(item));
+        self.go(path, false, Some(item));
     }
 
     pub fn go_back(&mut self) {
@@ -667,10 +629,8 @@ impl Tab {
             return;
         }
         if let Some(p) = self.back.pop() {
-            let old = std::mem::replace(&mut self.path, p.clone());
-            self.forward.push(old.clone());
-            self.update_tail(&old);
-            self.change_path(p, Some(old));
+            let left = self.path.clone();
+            self.go(p, true, Some(left));
         }
     }
 
@@ -679,24 +639,32 @@ impl Tab {
             return;
         }
         if let Some(p) = self.forward.pop() {
-            let old = std::mem::replace(&mut self.path, p.clone());
-            self.back.push(old.clone());
-            self.update_tail(&old);
-            self.change_path(p, Some(old));
+            let left = self.path.clone();
+            self.go(p, false, Some(left));
         }
     }
 
     pub fn go_up(&mut self) {
-        let parent = if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
+        if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
             return;
-        } else {
-            fsutil::parent_dir(&self.path)
-        };
-        let old = std::mem::replace(&mut self.path, parent.clone());
-        self.back.push(old.clone());
+        }
+        let parent = fsutil::parent_dir(&self.path);
         self.forward.clear();
+        let left = self.path.clone();
+        self.go(parent, false, Some(left));
+    }
+
+    /// Goes to `path`, the folder left put on `forward` (going back) or on
+    /// `back`, and selects `select` there once read.
+    fn go(&mut self, path: PathBuf, onto_forward: bool, select: Option<PathBuf>) {
+        let old = std::mem::replace(&mut self.path, path.clone());
+        if onto_forward {
+            self.forward.push(old.clone());
+        } else {
+            self.back.push(old.clone());
+        }
         self.update_tail(&old);
-        self.change_path(parent, Some(old));
+        self.change_path(path, select);
     }
 
     pub fn set_view(&mut self, view: ViewMode) {
@@ -823,8 +791,8 @@ impl Tab {
         let path = self.path.clone();
         let below = |p: &Option<PathBuf>| p.clone().filter(|p| p.parent() != Some(path.as_path()));
         let (cursor, anchor) = (below(&self.cursor_path()), below(&self.anchor_path()));
-        let items: HashSet<PathBuf> = self.selected.iter().filter(|p| p.parent() != Some(path.as_path())).cloned().collect();
-        self.selected.retain(|p| !items.contains(p));
+        let items: HashSet<PathBuf> = self.sel.set.iter().filter(|p| p.parent() != Some(path.as_path())).cloned().collect();
+        self.sel.set.retain(|p| !items.contains(p));
         if items.is_empty() && cursor.is_none() && anchor.is_none() {
             return;
         }
@@ -841,13 +809,13 @@ impl Tab {
     fn choice_sum(&self) -> u64 {
         use std::hash::BuildHasher;
         let h = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
-        self.selected.iter().fold(0u64, |s, p| s.wrapping_add(h.hash_one(p)))
+        self.sel.set.iter().fold(0u64, |s, p| s.wrapping_add(h.hash_one(p)))
     }
 
     /// Remembers the choice left, to notice the user changing it.
     fn note_choice(&mut self) {
         if self.reselect.is_some() {
-            let seen = (self.selected.len(), self.choice_sum(), self.cursor_path(), self.anchor_path());
+            let seen = (self.sel.set.len(), self.choice_sum(), self.cursor_path(), self.anchor_path());
             if let Some(r) = &mut self.reselect {
                 r.seen = seen;
             }
@@ -906,11 +874,11 @@ impl Tab {
             let mut n = self.next_walk.take().unwrap();
             let batch = std::mem::take(&mut *n.results.lock().unwrap());
             n.found = vec![Arc::new(batch)];
-            if !self.selected.is_empty() {
+            if !self.sel.set.is_empty() {
                 let found: HashSet<&PathBuf> = n.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
                 let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
                 let children_paths: HashSet<&PathBuf> = self.children.values().flatten().map(|e| &e.path).collect();
-                self.selected.retain(|p| existing.contains(p) || found.contains(p) || children_paths.contains(p));
+                self.sel.set.retain(|p| existing.contains(p) || found.contains(p) || children_paths.contains(p));
             }
             self.walk = Some(n);
             self.data_gen += 1;
@@ -925,12 +893,12 @@ impl Tab {
     /// Integrates background results; `watch` enables change detection.
     pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
         // Chosen otherwise meanwhile: what was chosen below is not again.
-        if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.selected.len() || r.seen.2 != self.cursor_path() || r.seen.3 != self.anchor_path() || r.seen.1 != self.choice_sum()) {
+        if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.sel.set.len() || r.seen.2 != self.cursor_path() || r.seen.3 != self.anchor_path() || r.seen.1 != self.choice_sum()) {
             self.reselect = None;
         }
         // Items a copy or move works on cannot stay chosen.
-        if !self.selected.is_empty() {
-            self.selected.retain(|p| crate::ops::busy_of(p).is_none());
+        if !self.sel.set.is_empty() {
+            self.sel.set.retain(|p| crate::ops::busy_of(p).is_none());
         }
         while let Some(rx) = &self.loading {
             match rx.try_recv() {
@@ -956,7 +924,7 @@ impl Tab {
             }
             if let Some(r) = self.reselect.as_mut().filter(|r| done && r.gen.is_none()) {
                 let found: HashSet<&PathBuf> = w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
-                self.selected.extend(r.items.drain().filter(|p| found.contains(p)));
+                self.sel.set.extend(r.items.drain().filter(|p| found.contains(p)));
                 if r.cursor.is_some() || r.anchor.is_some() {
                     r.gen = Some(self.gen + 1);
                     self.dirty = true;
@@ -1049,7 +1017,7 @@ impl Tab {
             self.children.values().flatten().map(|e| &e.path).collect();
         // Items below are known from the walk made again (`take_next_walk`).
         let below = self.renewing();
-        self.selected
+        self.sel.set
             .retain(|p| existing.contains(p) || children_paths.contains(p) || (below && p.parent() != Some(self.path.as_path())));
         // Taken care of by the first rows built with the items loaded.
         self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
@@ -1118,16 +1086,18 @@ impl Tab {
             std::thread::spawn(move || drop(old));
         }
         self.counts = b.counts;
-        self.cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
-        self.anchor = if anchor == self.asked_anchor { b.found[3] } else { anchor.and_then(|p| self.index_of(&p)) };
+        // The rows of the cursor and the anchor, found once for the rows.
+        let cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
+        let anchor = if anchor == self.asked_anchor { b.found[3] } else { anchor.and_then(|p| self.index_of(&p)) };
+        self.sel.set_cursor(&self.rows, cursor);
+        self.sel.set_anchor(&self.rows, anchor);
         let query = !self.filter.trim().is_empty();
-        if self.cursor.is_none() && !query && !self.rows.is_empty() {
-            self.cursor = Some(0);
+        if self.cursor().is_none() && !query && !self.rows.is_empty() {
+            self.sel.set_cursor(&self.rows, Some(0));
         }
-        if query && !self.rows.is_empty() && self.cursor.is_none() {
-            self.cursor = Some(0);
-            self.anchor = Some(0);
-            self.selected = HashSet::from([self.rows[0].e.path.clone()]);
+        if query && !self.rows.is_empty() && self.cursor().is_none() {
+            self.move_cursor_and_anchor(0);
+            self.sel.set = HashSet::from([self.rows[0].e.path.clone()]);
             self.scroll_to_cursor = true;
             // The first match chosen instead.
             self.reselect = None;
@@ -1138,17 +1108,15 @@ impl Tab {
                 self.reselect = None;
             }
             if let (Some(k), Some(i)) = (a.keep, b.found[1]) {
-                self.cursor = Some(i);
-                self.anchor = Some(i);
+                self.move_cursor_and_anchor(i);
                 if a.select {
-                    self.selected = HashSet::from([k]);
+                    self.sel.set = HashSet::from([k]);
                     self.scroll_to_cursor = true;
                 }
             }
             if let (Some(r), Some(i)) = (a.rename, b.found[2]) {
-                self.cursor = Some(i);
-                self.anchor = Some(i);
-                self.selected = HashSet::from([r.clone()]);
+                self.move_cursor_and_anchor(i);
+                self.sel.set = HashSet::from([r.clone()]);
                 self.scroll_to_cursor = true;
                 self.renaming = Some(Rename {
                     text: fsutil::display_name(&r),
@@ -1161,12 +1129,11 @@ impl Tab {
         if self.reselect.as_ref().is_some_and(|r| r.gen.is_some_and(|g| b.gen >= g)) {
             let r = self.reselect.take().unwrap();
             if let Some(i) = r.cursor.and_then(|p| self.index_of(&p)) {
-                self.cursor = Some(i);
-                self.anchor = Some(i);
+                self.move_cursor_and_anchor(i);
                 self.scroll_to_cursor = true;
             }
             if let Some(i) = r.anchor.and_then(|p| self.index_of(&p)) {
-                self.anchor = Some(i);
+                self.sel.set_anchor(&self.rows, Some(i));
             }
         }
     }
@@ -1175,16 +1142,26 @@ impl Tab {
         self.rows.iter().position(|r| r.e.path == p)
     }
 
+    /// The cursor's row.
+    pub fn cursor(&self) -> Option<usize> {
+        self.sel.cursor_row()
+    }
+
+    /// Puts the cursor on row `i`, leaving the selection and the anchor.
+    pub fn set_cursor(&mut self, i: usize) {
+        self.sel.set_cursor(&self.rows, Some(i));
+    }
+
     fn anchor_path(&self) -> Option<PathBuf> {
-        self.anchor.and_then(|a| self.rows.get(a)).map(|r| r.e.path.clone())
+        self.sel.anchor_path().map(Path::to_path_buf)
     }
 
     pub fn cursor_path(&self) -> Option<PathBuf> {
-        self.cursor_entry().map(|e| e.path.clone())
+        self.sel.cursor_path().filter(|p| crate::ops::busy_of(p).is_none()).map(Path::to_path_buf)
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
-        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &*r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
+        self.cursor().and_then(|c| self.rows.get(c)).map(|r| &*r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
@@ -1192,7 +1169,7 @@ impl Tab {
         self.rows
             .iter()
             .map(|r| &*r.e)
-            .filter(|e| self.selected.contains(&e.path) && crate::ops::busy_of(&e.path).is_none())
+            .filter(|e| self.sel.set.contains(&e.path) && crate::ops::busy_of(&e.path).is_none())
             .collect()
     }
 
@@ -1208,17 +1185,17 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
-        self.selected = self.rows.iter().map(|r| r.e.path.clone()).filter(|p| crate::ops::busy_of(p).is_none()).collect();
+        self.sel.set = self.rows.iter().map(|r| r.e.path.clone()).filter(|p| crate::ops::busy_of(p).is_none()).collect();
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected.clear();
+        self.sel.set.clear();
     }
 
     pub fn toggle_cursor_selection(&mut self) {
         if let Some(p) = self.cursor_path() {
-            if !self.selected.remove(&p) {
-                self.selected.insert(p);
+            if !self.sel.set.remove(&p) {
+                self.sel.set.insert(p);
             }
         }
     }
@@ -1227,34 +1204,38 @@ impl Tab {
         let Some(row) = self.rows.get(i) else { return };
         let path = row.e.path.clone();
         if ctrl {
-            if !self.selected.remove(&path) {
-                self.selected.insert(path);
+            if !self.sel.set.remove(&path) {
+                self.sel.set.insert(path);
             }
-            self.anchor = Some(i);
+            self.sel.set_anchor(&self.rows, Some(i));
         } else if shift {
-            let a = self.anchor.or(self.cursor).unwrap_or(i);
-            self.select_range(a, i);
+            let a = self.shift_from().unwrap_or(i);
+            self.sel.select_range(&self.rows, a, i);
         } else {
-            self.selected = HashSet::from([path]);
-            self.anchor = Some(i);
+            self.sel.set = HashSet::from([path]);
+            self.sel.set_anchor(&self.rows, Some(i));
         }
-        self.cursor = Some(i);
+        self.set_cursor(i);
     }
 
     pub fn toggle_check(&mut self, i: usize) {
         let Some(row) = self.rows.get(i) else { return };
         let path = row.e.path.clone();
-        if !self.selected.remove(&path) {
-            self.selected.insert(path);
+        if !self.sel.set.remove(&path) {
+            self.sel.set.insert(path);
         }
-        self.cursor = Some(i);
-        self.anchor = Some(i);
+        self.move_cursor_and_anchor(i);
     }
 
     /// Moves the cursor to row `i` and makes it where Shift chooses from.
     pub fn move_cursor_and_anchor(&mut self, i: usize) {
-        self.cursor = Some(i);
-        self.anchor = Some(i);
+        self.sel.set_cursor(&self.rows, Some(i));
+        self.sel.set_anchor(&self.rows, Some(i));
+    }
+
+    /// The row Shift chooses from: the anchor, else the cursor.
+    fn shift_from(&self) -> Option<usize> {
+        self.sel.anchor_row().or(self.cursor())
     }
 
     pub fn move_cursor(&mut self, target: isize, extend: bool) {
@@ -1264,20 +1245,15 @@ impl Tab {
         }
         let new = target.clamp(0, n as isize - 1) as usize;
         if extend {
-            let a = self.anchor.or(self.cursor).unwrap_or(new);
-            self.anchor = Some(a);
-            self.select_range(a, new);
+            let a = self.shift_from().unwrap_or(new);
+            self.sel.set_anchor(&self.rows, Some(a));
+            self.sel.select_range(&self.rows, a, new);
         } else {
-            self.selected = HashSet::from([self.rows[new].e.path.clone()]);
-            self.anchor = Some(new);
+            self.sel.set = HashSet::from([self.rows[new].e.path.clone()]);
+            self.sel.set_anchor(&self.rows, Some(new));
         }
-        self.cursor = Some(new);
+        self.set_cursor(new);
         self.scroll_to_cursor = true;
-    }
-
-    fn select_range(&mut self, a: usize, b: usize) {
-        let (lo, hi) = (a.min(b), a.max(b).min(self.rows.len().saturating_sub(1)));
-        self.selected = self.rows[lo..=hi].iter().map(|r| r.e.path.clone()).collect();
     }
 
     pub fn start_rename(&mut self) {
@@ -1286,7 +1262,7 @@ impl Tab {
             return;
         }
         if let Some(i) = self.index_of(&p) {
-            self.cursor = Some(i);
+            self.set_cursor(i);
             self.scroll_to_cursor = true;
         }
         self.renaming = Some(Rename {
@@ -1536,7 +1512,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(10));
         }
         let names = |t: &Tab| {
-            let mut v: Vec<String> = t.selected.iter().map(|p| fsutil::display_name(p)).collect();
+            let mut v: Vec<String> = t.sel.set.iter().map(|p| fsutil::display_name(p)).collect();
             v.sort();
             v
         };
@@ -1544,7 +1520,7 @@ mod tests {
         t.click(2, false, false);
         t.set_sort(SortKey::Name, false);
         t.poll(&opts, false);
-        assert_eq!(t.cursor, Some(47));
+        assert_eq!(t.cursor(), Some(47));
         t.move_cursor(48, true);
         assert_eq!(names(&t), ["f01.txt", "f02.txt"]);
         // Shift+click left the anchor elsewhere than the cursor.
@@ -1645,13 +1621,13 @@ mod tests {
             t.poll(&opts, false);
             assert!(t.index_of(&deep).is_some(), "the walk does not start over in sight");
             assert_eq!(t.cursor_path(), Some(deep.clone()));
-            assert_eq!(t.selected, HashSet::from([deep.clone()]));
+            assert_eq!(t.sel.set, HashSet::from([deep.clone()]));
             std::thread::sleep(Duration::from_millis(5));
         }
         settle(&mut t, &|t| t.index_of(&base.join("new.txt")).is_some());
         assert!(t.index_of(&sub.join("d00.txt")).is_none(), "what is gone below goes once found again");
         assert_eq!(t.cursor_path(), Some(deep.clone()));
-        assert_eq!(t.selected, HashSet::from([deep.clone()]));
+        assert_eq!(t.sel.set, HashSet::from([deep.clone()]));
         // Read again while walked again: walked once more after that.
         t.read_again(true);
         std::fs::write(sub.join("late.txt"), "x").unwrap();
@@ -1662,7 +1638,7 @@ mod tests {
         assert!(!t.walk_again && t.next_walk.is_none());
         // F5 (or the end of an operation): what is gone below goes at once;
         // what is still there is chosen again once found.
-        t.selected = HashSet::from([deep.clone(), sub.join("d01.txt"), base.join("new.txt")]);
+        t.sel.set = HashSet::from([deep.clone(), sub.join("d01.txt"), base.join("new.txt")]);
         std::fs::remove_file(sub.join("d01.txt")).unwrap();
         t.reload();
         let start = Instant::now();
@@ -1672,13 +1648,13 @@ mod tests {
         }
         while t.is_loading() && start.elapsed() < Duration::from_secs(5) {
             assert!(t.index_of(&sub.join("d01.txt")).is_none());
-            assert!(t.selected.iter().all(|p| p.exists()), "{:?}", t.selected);
+            assert!(t.sel.set.iter().all(|p| p.exists()), "{:?}", t.sel.set);
             t.poll(&opts, false);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(t.index_of(&sub.join("d01.txt")).is_none());
         settle(&mut t, &|_| true);
-        assert_eq!(t.selected, HashSet::from([deep.clone(), base.join("new.txt")]));
+        assert_eq!(t.sel.set, HashSet::from([deep.clone(), base.join("new.txt")]));
         // Left while walked again: that walk is called off.
         let other = base.join("other");
         std::fs::create_dir_all(&other).unwrap();
@@ -1699,13 +1675,13 @@ mod tests {
         settle(&mut t, &|_| true);
         assert_eq!(t.cursor_path(), Some(far.clone()));
         assert_eq!(t.anchor_path(), Some(deep.clone()));
-        assert_eq!(t.selected.len(), 3);
+        assert_eq!(t.sel.set.len(), 3);
         // Chosen otherwise before walked again: the user's choice stays.
         t.reload();
         let first = t.rows[0].e.path.clone();
         t.click(0, false, false);
         settle(&mut t, &|_| true);
-        assert_eq!(t.selected, HashSet::from([first.clone()]));
+        assert_eq!(t.sel.set, HashSet::from([first.clone()]));
         assert_eq!(t.cursor_path(), Some(first.clone()));
         // Read again to choose another item (a folder made, a rename): that
         // item alone is chosen.
@@ -1715,7 +1691,7 @@ mod tests {
             std::fs::write(&made, "x").unwrap();
             t.reload_and_select(made.clone(), rename);
             settle(&mut t, &|t| t.index_of(&made).is_some());
-            assert_eq!(t.selected, HashSet::from([made.clone()]));
+            assert_eq!(t.sel.set, HashSet::from([made.clone()]));
             assert_eq!(t.cursor_path(), Some(made.clone()));
             assert_eq!(t.renaming.is_some(), rename);
             t.renaming = None;
@@ -1727,18 +1703,18 @@ mod tests {
         t.click(t.index_of(&sub.join("d13.txt")).unwrap(), true, false);
         t.reload();
         settle(&mut t, &|_| true);
-        assert_eq!(t.selected.len(), 1, "{:?}", t.selected);
-        assert_eq!(t.cursor_path().as_ref(), t.selected.iter().next());
+        assert_eq!(t.sel.set.len(), 1, "{:?}", t.sel.set);
+        assert_eq!(t.cursor_path().as_ref(), t.sel.set.iter().next());
         t.set_filter(String::new());
         settle(&mut t, &|_| true);
         // Left after F5: what was chosen below is not chosen again.
-        t.selected = HashSet::from([deep.clone()]);
+        t.sel.set = HashSet::from([deep.clone()]);
         t.reload();
         assert!(t.reselect.as_ref().is_some_and(|r| r.items.contains(&deep)));
         t.navigate(other.clone());
         assert!(t.reselect.is_none());
         settle(&mut t, &|_| true);
-        assert!(t.selected.is_empty());
+        assert!(t.sel.set.is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }
 

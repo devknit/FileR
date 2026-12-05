@@ -119,7 +119,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     let scroll_id = egui::Id::new(("rows", tab.id));
     // show_rows puts the item spacing between rows: that is the pitch.
     let pitch = row_h + ui.spacing().item_spacing.y;
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, pitch, body.height())
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor(), tab.scroll_to_cursor, pitch, body.height())
         .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, wheel_lines(pitch, body.height())));
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
@@ -152,7 +152,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(right, r.bottom()));
             let e = tab.rows[i].e.clone();
             let depth = tab.rows[i].depth;
-            let selected = tab.selected.contains(&e.path);
+            let selected = tab.sel.set.contains(&e.path);
             let rad = widgets::radius(cx.opts.round_corners, 4);
             // Only the checkbox and name columns choose the item: the row is
             // lit only over them.
@@ -195,7 +195,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             if let (Some(cr), None) = (cols.check, busy) {
                 let crr = Rect::from_center_size(Pos2::new(cr.center().x, r.center().y), cr.size());
                 // A click anywhere in the column toggles it (see `Cols::pick`).
-                if resp.hovered() || (selected && tab.selected.len() > 1) {
+                if resp.hovered() || (selected && tab.sel.set.len() > 1) {
                     widgets::paint_check(ui, &p, crr, selected);
                 }
             }
@@ -252,7 +252,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let outside_name = resp.drag_started()
                 && ui.input(|inp| inp.pointer.press_origin()).is_some_and(|o| o.x < cols.name().0 || o.x > cols.name().1);
             if outside_name {
-                tab.band_pending = ui.input(|inp| inp.pointer.press_origin());
+                cx.pointer.band_pending = ui.input(|inp| inp.pointer.press_origin());
                 if !cx.active {
                     cx.acts.push(Act::ActivatePanel(cx.panel));
                 }
@@ -297,7 +297,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
         // it does not scroll.
         .drag_to_scroll(false);
     if tab.scroll_to_cursor {
-        if let (Some(c), Some(state)) = (tab.cursor, egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
+        if let (Some(c), Some(state)) = (tab.cursor(), egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
             let x = (c / rows_per_col) as f32 * col_w;
             let off = state.offset.x;
             if x < off {
@@ -328,7 +328,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
                 let r = Rect::from_min_size(origin + Vec2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h));
                 let resp = ui.interact(r, ui.id().with(("li", i)), Sense::click_and_drag());
                 let e = tab.rows[i].e.clone();
-                let selected = tab.selected.contains(&e.path);
+                let selected = tab.sel.set.contains(&e.path);
                 let rad = widgets::radius(cx.opts.round_corners, 4);
                 item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
                 item_cursor(ui, cx, tab, i, r, rad, selected);
@@ -384,7 +384,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
     background_interact(ui, cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("tiles", tab.id));
-    let cursor_row = tab.cursor.map(|c| c / per_row);
+    let cursor_row = tab.cursor().map(|c| c / per_row);
     let pitch = tile_h + ui.spacing().item_spacing.y;
     let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height())
         .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, 1.0));
@@ -412,7 +412,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                 let r = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * tile_w, rr.top()), Vec2::new(tile_w - 6.0, tile_h - 6.0));
                 let resp = ui.interact(r, ui.id().with(("tile", i)), Sense::click_and_drag());
                 let e = tab.rows[i].e.clone();
-                let selected = tab.selected.contains(&e.path);
+                let selected = tab.sel.set.contains(&e.path);
                 let rad = widgets::radius(cx.opts.round_corners, 6);
                 item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
                 item_cursor(ui, cx, tab, i, r, rad, selected);
@@ -577,7 +577,7 @@ fn item_fill(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius, selected: bool, l
 /// The outline of the keyboard's cursor, on item `i` in `r` (not on a
 /// chosen one, and only while the listing has the keys).
 fn item_cursor(ui: &Ui, cx: &Ctx, tab: &Tab, i: usize, r: Rect, rad: CornerRadius, selected: bool) {
-    if tab.cursor == Some(i) && !selected && cx.keys {
+    if tab.cursor() == Some(i) && !selected && cx.keys {
         ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
     }
 }
