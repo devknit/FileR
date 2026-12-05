@@ -109,6 +109,8 @@ impl App {
         let q = st.query.trim().to_string();
         let mut rows: Rows<GoTarget> = Rows::default();
         let looks_like_path = q.contains('\\') || q.contains('/') || q.contains(':') || q.starts_with('~') || q.starts_with('%');
+        // The browsed folder is still being read (on a thread).
+        let mut loading = false;
         if q.is_empty() {
             // Network places are not asked every frame (a share that is gone
             // would stall the window).
@@ -170,7 +172,8 @@ impl App {
                 let tex = self.icons.item_icon(&icon_source(&expanded), 32);
                 rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() }, GoTarget::Path(expanded.clone()));
             }
-            if entries.is_none() {
+            loading = entries.is_none();
+            if loading {
                 rows.push(PRow { title: tr("palette.loading"), ..Default::default() }, GoTarget::Nothing);
             }
             let skip = typed_exists.then_some(expanded.as_path());
@@ -203,9 +206,10 @@ impl App {
             (vec!["Ctrl+Enter"], tr("hint.open_in_panel")),
             (vec!["Escape"], tr("hint.dismiss")),
         ];
-        // After "up": the folder we came from is chosen.
-        if let Some(want) = nav.select.take() {
-            if let Some(i) = rows.position(|t| matches!(t, GoTarget::Path(p) if *p == want)) {
+        // After "up": the folder we came from is chosen once the listing is
+        // read (and forgotten if the listing does not have it).
+        if let Some(want) = nav.select.take_if(|_| !loading) {
+            if let Some(i) = rows.position(|t| matches!(t, GoTarget::Path(p) if fsutil::same_spelling(p, &want))) {
                 st.select(i);
             }
         }
