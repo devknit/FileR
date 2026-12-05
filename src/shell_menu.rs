@@ -224,78 +224,99 @@ impl Worker {
                         }
                     };
                     let _done = Done(&counter);
-                    match job {
-                        Job::Build { id, hwnd, target, wanted } => {
-                            let menu = {
-                                let Some(_pass) = gate.enter(STUCK_AFTER, &wanted) else {
-                                    // Answered by another attempt, or dismissed.
-                                    let _ = replies.send(Reply::Failed { token: id, error: String::new() });
-                                    continue;
-                                };
-                                build(&target, hwnd)
-                            };
-                            let reply = match menu {
-                                Ok(m) => {
-                                    let items = m.items.clone();
-                                    menus.insert(id, m);
-                                    Reply::Ready { token: id, items }
-                                }
-                                Err(e) => Reply::Failed { token: id, error: e.message().to_string() },
-                            };
-                            let _ = replies.send(reply);
-                            ctx.request_repaint();
-                        }
-                        Job::Invoke { id, hwnd, cmd } => {
-                            if let Some(m) = menus.remove(&id) {
-                                if let Some(error) = m.invoke(hwnd, cmd).err().and_then(|e| shell::invoke_error(&e)) {
-                                    let _ = replies.send(Reply::Failed { token: id, error });
-                                }
-                                let _ = replies.send(Reply::Invoked { token: id });
-                                ctx.request_repaint();
-                                finishing.push((std::time::Instant::now(), m));
-                            }
-                        }
-                        Job::Close { id } => {
-                            if let Some(m) = menus.remove(&id) {
-                                release(m);
-                            }
-                        }
-                        Job::Probe { hwnd, target, clsids, cancel } => {
-                            // What each handler adds: the menu with it, minus the
-                            // menu built while it is refused on this thread. The
-                            // shell initializes the handlers itself, and builds
-                            // stay one at a time on this thread.
-                            let always = AtomicBool::new(true);
-                            let build = |release: &dyn Fn(ShellMenu)| {
-                                let m = {
-                                    let _pass = gate.enter(STUCK_AFTER, &always);
+                    // A job that panics is answered as failed, and the thread
+                    // goes on with the next ones.
+                    let failed = match &job {
+                        Job::Build { id, .. } => vec![Reply::Failed { token: *id, error: String::new() }],
+                        Job::Invoke { id, .. } => vec![Reply::Failed { token: *id, error: String::new() }, Reply::Invoked { token: *id }],
+                        Job::Probe { .. } => vec![Reply::ProbeDone],
+                        Job::Close { .. } => Vec::new(),
+                    };
+                    let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match job {
+                            Job::Build { id, hwnd, target, wanted } => {
+                                let menu = {
+                                    let Some(_pass) = gate.enter(STUCK_AFTER, &wanted) else {
+                                        // Answered by another attempt, or dismissed.
+                                        let _ = replies.send(Reply::Failed { token: id, error: String::new() });
+                                        return;
+                                    };
                                     build(&target, hwnd)
                                 };
-                                m.ok().map(|m| {
-                                    let l = labels(&m.items);
-                                    release(m);
-                                    l
-                                })
-                            };
-                            if let Some(full) = build(&release) {
-                                for clsid in clsids {
-                                    // A menu the user asked for goes first.
-                                    if cancel.load(std::sync::atomic::Ordering::SeqCst) {
-                                        break;
+                                let reply = match menu {
+                                    Ok(m) => {
+                                        let items = m.items.clone();
+                                        menus.insert(id, m);
+                                        Reply::Ready { token: id, items }
                                     }
-                                    let Some(cookie) = crate::shell_block::refuse_on_this_thread(&clsid) else { continue };
-                                    let without = build(&release);
-                                    crate::shell_block::revoke(cookie);
-                                    if let Some(without) = without {
-                                        let _ = replies.send(Reply::Probed { clsid, items: missing(&full, &without) });
-                                        ctx.request_repaint();
+                                    Err(e) => Reply::Failed { token: id, error: e.message().to_string() },
+                                };
+                                let _ = replies.send(reply);
+                                ctx.request_repaint();
+                            }
+                            Job::Invoke { id, hwnd, cmd } => {
+                                if let Some(m) = menus.remove(&id) {
+                                    if let Some(error) = m.invoke(hwnd, cmd).err().and_then(|e| shell::invoke_error(&e)) {
+                                        let _ = replies.send(Reply::Failed { token: id, error });
                                     }
-                                    shell::pump_messages();
+                                    let _ = replies.send(Reply::Invoked { token: id });
+                                    ctx.request_repaint();
+                                    finishing.push((std::time::Instant::now(), m));
                                 }
                             }
-                            let _ = replies.send(Reply::ProbeDone);
-                            ctx.request_repaint();
+                            Job::Close { id } => {
+                                if let Some(m) = menus.remove(&id) {
+                                    release(m);
+                                }
+                            }
+                            Job::Probe { hwnd, target, clsids, cancel } => {
+                                // What each handler adds: the menu with it, minus the
+                                // menu built while it is refused on this thread. The
+                                // shell initializes the handlers itself, and builds
+                                // stay one at a time on this thread.
+                                let always = AtomicBool::new(true);
+                                let build = |release: &dyn Fn(ShellMenu)| {
+                                    let m = {
+                                        let _pass = gate.enter(STUCK_AFTER, &always);
+                                        build(&target, hwnd)
+                                    };
+                                    m.ok().map(|m| {
+                                        let l = labels(&m.items);
+                                        release(m);
+                                        l
+                                    })
+                                };
+                                if let Some(full) = build(&release) {
+                                    for clsid in clsids {
+                                        // A menu the user asked for goes first.
+                                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                            break;
+                                        }
+                                        let Some(cookie) = crate::shell_block::refuse_on_this_thread(&clsid) else { continue };
+                                        let without = build(&release);
+                                        crate::shell_block::revoke(cookie);
+                                        if let Some(without) = without {
+                                            let _ = replies.send(Reply::Probed { clsid, items: missing(&full, &without) });
+                                            ctx.request_repaint();
+                                        }
+                                        shell::pump_messages();
+                                    }
+                                }
+                                let _ = replies.send(Reply::ProbeDone);
+                                ctx.request_repaint();
+                            }
                         }
+                    }));
+                    if let Err(panic) = handled {
+                        let error = panic.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| panic.downcast_ref::<String>().cloned()).unwrap_or_default();
+                        for reply in failed {
+                            let reply = match reply {
+                                Reply::Failed { token, .. } => Reply::Failed { token, error: error.clone() },
+                                reply => reply,
+                            };
+                            let _ = replies.send(reply);
+                        }
+                        ctx.request_repaint();
                     }
                     shell::pump_messages();
                     settle(&mut finishing);

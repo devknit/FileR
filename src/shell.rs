@@ -190,18 +190,23 @@ pub fn on_sta<W: FnMut() -> Next + 'static>(wake: Option<Wake>, start: impl FnOn
                 pump_messages();
                 wait_for(Some(&sta.wake), None);
             };
-            let mut work = start();
-            loop {
-                pump_messages();
-                match work() {
-                    Next::Done => break,
-                    Next::Wait(timeout) => {
-                        pump_messages();
-                        wait_for(wake.as_ref(), timeout);
+            // Work that panics is dropped (its askers told by what it held
+            // being dropped: channels closing, `EndRead`), and the thread
+            // goes on: it must not end (see above).
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let mut work = start();
+                loop {
+                    pump_messages();
+                    match work() {
+                        Next::Done => break,
+                        Next::Wait(timeout) => {
+                            pump_messages();
+                            wait_for(wake.as_ref(), timeout);
+                        }
                     }
                 }
-            }
-            drop((work, wake));
+            }));
+            drop(wake);
             FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).push((std::thread::current().id(), sta.clone()));
         }
     });
@@ -1104,6 +1109,36 @@ mod tests {
         let start = std::time::Instant::now();
         while !sta_is_free(id) {
             assert!(start.elapsed() < std::time::Duration::from_secs(30), "the thread did not wait for work again");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn work_that_panics_leaves_the_thread_to_the_next_work() {
+        static RUNNING: std::sync::Mutex<Option<std::sync::Arc<SharedRead>>> = std::sync::Mutex::new(None);
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        // A read that panics: its askers are told, not left waiting.
+        fn read(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
+            found(NetItem { name: std::thread::current().name().unwrap_or_default().to_string(), parsing: r"\\PC0".into(), category: None });
+            panic!("a broken shell extension");
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let r = read_on_sta(&RUNNING, read, |so_far| {
+            let _ = tx.send(so_far[0].name.clone());
+        });
+        assert!(r.is_err(), "the read fails");
+        assert_eq!(rx.try_recv().as_deref(), Ok("shell-sta"));
+        assert!(RUNNING.lock().unwrap().is_none(), "the next call reads again");
+        // Work that panics on its thread, then the thread waits for work.
+        let (tx, rx) = std::sync::mpsc::channel();
+        on_sta(None, move || {
+            let _ = tx.send(std::thread::current().id());
+            || -> Next { panic!("a broken shell extension") }
+        });
+        let id = rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the work ran");
+        let start = std::time::Instant::now();
+        while !sta_is_free(id) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(30), "the thread ended");
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
     }

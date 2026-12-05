@@ -59,7 +59,11 @@ impl Queue {
         let mut q = self.items.lock().unwrap();
         q.push(r);
         let dropped = if q.len() > 4000 { q.drain(..2000).collect() } else { Vec::new() };
-        self.wake.wake();
+        // Workers take jobs until the queue is empty: one woken for each
+        // job up to their number is enough.
+        if q.len() <= self.workers.load(std::sync::atomic::Ordering::SeqCst) {
+            self.wake.wake();
+        }
         dropped
     }
 
@@ -344,7 +348,13 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
         move || {
             let mut gone = false;
             while let Some(job) = queue.pop() {
-                let done = match job {
+                // A job that panics (a thumbnail handler falling over a
+                // broken file) gives nothing, and the worker goes on.
+                let failed = match &job {
+                    Job::Image { key, .. } => Done::Image(key.clone(), None),
+                    Job::OverlayIndex(path) => Done::OverlayIndex(path.clone(), 0),
+                };
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
                     Job::Image { key, source, thumb, need_alpha } => {
                         let img = match key.0 {
                             IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
@@ -356,7 +366,8 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                         let i = overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy());
                         Done::OverlayIndex(path, i)
                     }
-                };
+                }))
+                .unwrap_or(failed);
                 if tx.send(done).is_err() {
                     gone = true;
                     break;
