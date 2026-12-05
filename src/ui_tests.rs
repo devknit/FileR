@@ -229,6 +229,20 @@ fn guides_of_two_panels_split_the_window_or_slot_between() {
 }
 
 #[test]
+fn guides_of_a_window_with_one_panel_are_those_of_a_panel_alone() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    // Another window has panels of its own.
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    let mut zones: Vec<TabZone> = h.app.tab_guides_of(first).iter().map(|g| g.zone).collect();
+    zones.sort_by_key(|z| format!("{z:?}"));
+    assert_eq!(zones, vec![TabZone::Bottom, TabZone::Left, TabZone::Right, TabZone::Top]);
+}
+
+#[test]
 fn drag_tab_within_strip_reorders() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);

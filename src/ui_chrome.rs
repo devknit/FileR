@@ -156,7 +156,7 @@ impl App {
     /// The drop guides of a panel (see `tab_guides`).
     pub(crate) fn tab_guides_of(&self, panel: u64) -> Vec<Guide> {
         let r = self.panel_rect(panel);
-        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), self.panels.len() == 1)
+        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), matches!(self.root, crate::layout::Node::Leaf(_)))
     }
 
     /// The drop guides while a tab is dragged; the hovered one is lit.
