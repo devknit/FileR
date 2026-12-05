@@ -1634,6 +1634,91 @@ mod tests {
     }
 
     #[test]
+    fn cancelling_while_asked_changes_nothing() {
+        let base = base("cancel_asked");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let ctx = egui::Context::default();
+
+        // Asked about an item chosen: nothing is copied, nothing listed.
+        fs::write(src.join("a.txt"), "new").unwrap();
+        fs::write(src.join("b.txt"), "b").unwrap();
+        fs::write(dst.join("a.txt"), "old").unwrap();
+        let job = start(OpKind::Copy, vec![src.join("a.txt"), src.join("b.txt")], Some(dst.clone()), ctx.clone());
+        next_clash(&job);
+        job.cancel.store(true, Ordering::Relaxed);
+        wait(&job);
+        assert!(job.clash().is_none());
+        assert!(job.items().is_empty());
+        let p = job.progress.lock().unwrap();
+        assert_eq!((p.done_items, p.skipped), (0, 0));
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        drop(p);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        assert!(!dst.join("b.txt").exists());
+
+        // Asked inside a folder merged into: what is there stays, the
+        // source too.
+        let (f, g) = (src.join("f"), dst.join("f"));
+        fs::create_dir(&f).unwrap();
+        fs::create_dir(&g).unwrap();
+        fs::write(f.join("a.txt"), "new").unwrap();
+        fs::write(f.join("b.txt"), "b").unwrap();
+        fs::write(g.join("a.txt"), "old").unwrap();
+        let job = start(OpKind::Move, vec![f.clone()], Some(dst.clone()), ctx);
+        answer(&job, Choice::Overwrite, false);
+        let c = next_clash(&job);
+        assert_eq!(c.target, g.join("a.txt"));
+        job.cancel.store(true, Ordering::Relaxed);
+        wait(&job);
+        assert!(job.clash().is_none());
+        let items = job.items();
+        assert_eq!(items.iter().map(|i| i.path.clone()).collect::<Vec<_>>(), vec![f.clone()]);
+        assert!(items.iter().all(|i| i.state == ItemState::Done));
+        let p = job.progress.lock().unwrap();
+        assert_eq!((p.done_items, p.skipped), (1, 0), "only the folder merged into");
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        drop(p);
+        assert_eq!(fs::read_to_string(g.join("a.txt")).unwrap(), "old");
+        assert!(!g.join("b.txt").exists());
+        assert_eq!(fs::read_to_string(f.join("a.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(f.join("b.txt")).unwrap(), "b");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn an_item_called_off_while_waiting_is_not_removed() {
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut worker = Worker {
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            ctx: egui::Context::default(),
+            last_repaint: Instant::now(),
+            current: Vec::new(),
+            policy: None,
+            merge_policy: None,
+            kept: Vec::new(),
+            items: 0,
+        };
+        let job = Job { id: 0, kind: OpKind::Delete, count: 3, progress, cancel };
+        let sources: Vec<PathBuf> = ["a", "b", "c"].iter().map(PathBuf::from).collect();
+        // The second is called off while the first is being removed.
+        let mut removed = Vec::new();
+        worker.remove_each(&sources, |_, s| {
+            if removed.is_empty() {
+                assert!(job.cancel_item(&sources[1]));
+            }
+            removed.push(s.to_path_buf());
+        });
+        assert_eq!(removed, [sources[0].clone(), sources[2].clone()]);
+        let states: Vec<ItemState> = job.items().iter().map(|i| i.state).collect();
+        assert_eq!(states, [ItemState::Done, ItemState::Cancelled, ItemState::Done]);
+        let p = job.progress.lock().unwrap();
+        assert_eq!((p.total_items, p.done_items), (3, 3));
+        assert!(p.busy.iter().all(|b| !b.active));
+    }
+
+    #[test]
     fn read_only_files_are_overwritten() {
         let base = base("overwrite_readonly");
         let (src, dst) = (base.join("src"), base.join("dst"));
