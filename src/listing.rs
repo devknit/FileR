@@ -3,12 +3,12 @@
 //! takes long, and the window must not wait for it. The items are kept
 //! sorted between builds, so a change of the filter only goes through them.
 
+use crate::background::Generation;
 use crate::fsutil::{self, Entry};
 use crate::tab::{Counts, FolderOrder, Query, Row, SortKey};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -297,14 +297,14 @@ impl Cx<'_> {
 pub struct Worker {
     tx: Sender<Request>,
     rx: Receiver<Built>,
-    latest: Arc<AtomicU64>,
+    latest: Generation,
 }
 
 impl Worker {
     pub fn new(ctx: egui::Context) -> Self {
         let (tx, requests) = channel::<Request>();
         let (done, rx) = channel::<Built>();
-        let latest = Arc::new(AtomicU64::new(0));
+        let latest = Generation::default();
         let newest = latest.clone();
         std::thread::spawn(move || {
             let mut builder = Builder::default();
@@ -313,7 +313,7 @@ impl Worker {
                 while let Ok(r) = requests.try_recv() {
                     req = r;
                 }
-                let stale = || newest.load(AtomicOrdering::Relaxed) != req.gen;
+                let stale = || newest.passed(req.gen);
                 if let Some(b) = builder.build(&req, &stale) {
                     if done.send(b).is_err() {
                         return;
@@ -326,7 +326,7 @@ impl Worker {
     }
 
     pub fn send(&self, req: Request) {
-        self.latest.store(req.gen, AtomicOrdering::Relaxed);
+        self.latest.set(req.gen);
         let _ = self.tx.send(req);
     }
 

@@ -349,6 +349,9 @@ pub struct State {
     #[serde(skip)]
     pub store_recents: StoreRecents,
     pub pinned_commands: Vec<String>,
+    /// The quick commands were chosen (pinned or unpinned) at least once:
+    /// an empty `pinned_commands` then means none, not the defaults.
+    pub pinned_chosen: bool,
     pub session: Option<SavedNode>,
     /// Windows other than the main one, open at exit.
     pub windows: Vec<SavedWindow>,
@@ -381,6 +384,16 @@ pub struct State {
 }
 
 impl State {
+    /// The commands in the quick category: those pinned, or the defaults
+    /// until any is pinned or unpinned.
+    pub fn quick_commands(&self) -> Vec<String> {
+        if self.pinned_commands.is_empty() && !self.pinned_chosen {
+            crate::commands::DEFAULT_QUICK.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.pinned_commands.clone()
+        }
+    }
+
     pub fn touch_recent(&mut self, p: &Path) {
         if p.as_os_str().is_empty() || self.store_recents == StoreRecents::Off {
             return;
@@ -673,6 +686,21 @@ mod tests {
         // Nothing changed here: the file stays as it is.
         let disk = Options { font_size: 12.0, ..Options::default() };
         assert_eq!(merge_changes(&disk, &Options::default(), &Options::default()), disk);
+    }
+
+    #[test]
+    fn unpinning_every_quick_command_leaves_none() {
+        let mut state = State::default();
+        assert_eq!(state.quick_commands().len(), crate::commands::DEFAULT_QUICK.len(), "the defaults at first");
+        state.pinned_commands.clear();
+        state.pinned_chosen = true;
+        assert!(state.quick_commands().is_empty(), "none once all are unpinned");
+        // A file from before the flag (an empty list): the defaults.
+        let old: State = serde_json::from_str(r#"{"pinned_commands":[]}"#).unwrap();
+        assert_eq!(old.quick_commands().len(), crate::commands::DEFAULT_QUICK.len());
+        // Saved and read again, still none.
+        let again: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(again.quick_commands().is_empty());
     }
 
     #[test]

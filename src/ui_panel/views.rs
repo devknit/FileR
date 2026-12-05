@@ -144,7 +144,11 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     shade_dead(ui, &dead, Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, body.top()), Pos2::new(right, body.bottom())), CornerRadius::ZERO, shade);
     let out = area.show_rows(&mut sui, row_h, shown, |ui, range| {
         for i in range.start..range.end.min(n) {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
+            // A press in the gap between two rows goes to the nearer one (as
+            // in Explorer), not to the empty part.
+            let (r, _) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::hover());
+            let gap = ui.spacing().item_spacing.y / 2.0;
+            let resp = ui.interact(r.expand2(Vec2::new(0.0, gap)), ui.id().with(("row", i)), Sense::click_and_drag());
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(right, r.bottom()));
             let e = tab.rows[i].e.clone();
             let depth = tab.rows[i].depth;
@@ -213,7 +217,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let tex = cx.icons.entry_icon(&e, px);
             let ir = Rect::from_center_size(Pos2::new(x + icon / 2.0, r.center().y), Vec2::splat(icon));
             if let Some(t) = tex {
-                ui.painter().image(t, ir, UV, if faded { Color32::from_white_alpha(130) } else { Color32::WHITE });
+                ui.painter().image(t, ir, UV, icon_tint(faded));
             }
             item_overlay(ui, cx, &e, ir);
             x += icon + 8.0;
@@ -330,11 +334,12 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
                 item_cursor(ui, cx, tab, i, r, rad, selected);
                 let px = (icon * cx.ppp).round() as u32;
                 let ir = Rect::from_center_size(Pos2::new(r.left() + 6.0 + icon / 2.0, r.center().y), Vec2::splat(icon));
+                let busy = crate::ops::busy_info(&e.path);
+                let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
                 if let Some(t) = cx.icons.entry_icon(&e, px) {
-                    ui.painter().image(t, ir, UV, Color32::WHITE);
+                    ui.painter().image(t, ir, UV, icon_tint(faded));
                 }
                 item_overlay(ui, cx, &e, ir);
-                let busy = crate::ops::busy_info(&e.path);
                 let room = match busy {
                     Some(info) => busy_bar(ui, cx, r.shrink2(Vec2::new(0.0, 2.0)), info, rad, &e.path, ui.rect_contains_pointer(r), font.clone()) + 8.0,
                     None => 4.0,
@@ -343,7 +348,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(nr);
                 } else {
-                    let color = name_color(&p, selected, busy.is_some());
+                    let color = name_color(&p, selected, faded);
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
@@ -412,18 +417,19 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                 item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
                 item_cursor(ui, cx, tab, i, r, rad, selected);
                 let ir = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 8.0 + icon / 2.0), Vec2::splat(icon));
+                let busy = crate::ops::busy_info(&e.path);
+                let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
                 let tex = if icon > 40.0 { cx.icons.entry_thumb(&e, px) } else { None }.or_else(|| cx.icons.entry_icon(&e, px.min(256)));
                 if let Some(t) = tex {
                     if let Some(meta) = ui.ctx().tex_manager().read().meta(t) {
                         let [w, h] = meta.size;
                         let s = (icon / w.max(h) as f32).min(4.0);
                         let size = Vec2::new(w as f32 * s, h as f32 * s);
-                        ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, Color32::WHITE);
+                        ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, icon_tint(faded));
                     }
                 }
                 item_overlay(ui, cx, &e, ir);
                 let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + name_h));
-                let busy = crate::ops::busy_info(&e.path);
                 if let Some(info) = busy {
                     // A bar along the bottom of the tile.
                     let bar = Rect::from_min_max(Pos2::new(r.left() + 6.0, r.bottom() - 6.0 - cx.font_px - 6.0), Pos2::new(r.right() - 6.0, r.bottom() - 4.0));
@@ -432,7 +438,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(Rect::from_min_size(nr.min, Vec2::new(nr.width(), cx.font_px + 8.0)));
                 } else {
-                    let color = name_color(&p, selected, busy.is_some());
+                    let color = name_color(&p, selected, faded);
                     let mut job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     job.wrap = egui::text::TextWrapping { max_width: nr.width(), max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
                     job.halign = egui::Align::Center;
@@ -589,6 +595,11 @@ fn item_overlay(ui: &Ui, cx: &mut Ctx, e: &Entry, ir: Rect) {
 fn name_color(p: &Palette, selected: bool, faded: bool) -> Color32 {
     let c = if selected { p.on_accent() } else { p.text };
     if faded { c.gamma_multiply(0.55) } else { c }
+}
+
+/// The tint of an item's icon: faded as its name is.
+fn icon_tint(faded: bool) -> Color32 {
+    if faded { Color32::from_white_alpha(130) } else { Color32::WHITE }
 }
 
 fn hover_row(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius) {

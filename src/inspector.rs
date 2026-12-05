@@ -5,11 +5,11 @@ use crate::i18n::{tr, trf};
 use crate::theme::{glyph, mono_font, Palette};
 use crate::widgets::{self, icon_button, paint_glyph};
 use egui::{Align2, Color32, ColorImage, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
-use std::collections::VecDeque;
+use crate::background::{Lanes, OneAtATime};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 const IMAGE_LIMIT: u64 = 96 * 1024 * 1024;
 
@@ -134,6 +134,7 @@ enum Drag {
 impl Drop for Inspector {
     fn drop(&mut self) {
         self.forget_image();
+        self.forget_content();
     }
 }
 
@@ -420,7 +421,7 @@ impl Inspector {
     fn unload(&mut self) {
         self.image = None;
         self.forget_image();
-        self.content_rx = None;
+        self.forget_content();
         self.source = None;
         self.uploaded = None;
         self.filter.clear();
@@ -440,6 +441,14 @@ impl Inspector {
     fn forget_image(&mut self) {
         if self.image_rx.take().is_some() {
             decoder().forget(self.id);
+        }
+    }
+
+    /// No longer waits for the folder or file asked for: still waiting to be
+    /// read, it is not.
+    fn forget_content(&mut self) {
+        if self.content_rx.take().is_some() {
+            readers().forget(self.id);
         }
     }
 
@@ -466,12 +475,8 @@ impl Inspector {
     /// Reads a folder or a file off the UI thread; `Loading` until then.
     fn read_later(&mut self, ctx: &egui::Context, e: &Entry) -> Content {
         let (tx, rx) = channel();
-        let (path, is_dir, ext) = (e.path.clone(), e.is_dir, e.ext.clone());
-        let ctx = ctx.clone();
-        std::thread::spawn(move || {
-            let _ = tx.send(read_content(&path, is_dir, &ext));
-            ctx.request_repaint();
-        });
+        let job = ReadJob { path: e.path.clone(), is_dir: e.is_dir, ext: e.ext.clone(), tx, ctx: ctx.clone() };
+        readers().ask(&e.path, self.id, job);
         self.content_rx = Some(rx);
         Content::Loading(std::time::Instant::now())
     }
@@ -1581,6 +1586,27 @@ fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     Decoded { size: [rgba.width() as usize, rgba.height() as usize], full, rgba: rgba.into_raw(), color: ct.has_color(), alpha: ct.has_alpha() }
 }
 
+struct ReadJob {
+    path: PathBuf,
+    is_dir: bool,
+    ext: String,
+    tx: Sender<Content>,
+    ctx: egui::Context,
+}
+
+/// Reads the folders and files shown (other than images), one at a time on
+/// each drive: a drive that does not answer holds up only its own, and when
+/// the cursor moves on over it, only the last one waits to be read.
+fn readers() -> &'static Lanes<ReadJob> {
+    static READERS: OnceLock<Lanes<ReadJob>> = OnceLock::new();
+    READERS.get_or_init(|| {
+        Lanes::new(|job: ReadJob| {
+            let _ = job.tx.send(read_content(&job.path, job.is_dir, &job.ext));
+            job.ctx.request_repaint();
+        })
+    })
+}
+
 struct DecodeJob {
     path: PathBuf,
     max_side: u32,
@@ -1600,64 +1626,6 @@ fn decoder() -> &'static OneAtATime<DecodeJob> {
             job.ctx.request_repaint();
         })
     })
-}
-
-/// Work done on one thread, an item at a time. Asked for while it works, an
-/// item replaces the one waiting from the same asker: only the last one each
-/// asks for is wanted. Those of other askers wait their turn (were they
-/// replaced, an inspector would wait for an image never decoded).
-struct OneAtATime<J: Send + 'static> {
-    next: Arc<(Mutex<(VecDeque<(u64, J)>, bool)>, Condvar)>,
-}
-
-impl<J: Send + 'static> OneAtATime<J> {
-    fn new(work: impl Fn(J) + Send + 'static) -> Self {
-        let next = Arc::new((Mutex::new((VecDeque::<(u64, J)>::new(), false)), Condvar::new()));
-        let shared = next.clone();
-        std::thread::spawn(move || loop {
-            let job = {
-                let (lock, wake) = &*shared;
-                let mut slot = lock.lock().unwrap();
-                loop {
-                    if slot.1 {
-                        return;
-                    }
-                    if let Some((_, job)) = slot.0.pop_front() {
-                        break job;
-                    }
-                    slot = wake.wait(slot).unwrap();
-                }
-            };
-            // An item that panics (a decoder falling over a broken image)
-            // is dropped, its asker told by its channel closing: the thread
-            // goes on with the others.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
-        });
-        Self { next }
-    }
-
-    fn ask(&self, from: u64, job: J) {
-        {
-            let mut slot = self.next.0.lock().unwrap();
-            match slot.0.iter_mut().find(|(f, _)| *f == from) {
-                Some(waiting) => waiting.1 = job,
-                None => slot.0.push_back((from, job)),
-            }
-        }
-        self.next.1.notify_one();
-    }
-
-    /// Drops the item waiting from `from`, if any.
-    fn forget(&self, from: u64) {
-        self.next.0.lock().unwrap().0.retain(|(f, _)| *f != from);
-    }
-}
-
-impl<J: Send + 'static> Drop for OneAtATime<J> {
-    fn drop(&mut self) {
-        self.next.0.lock().unwrap().1 = true;
-        self.next.1.notify_one();
-    }
 }
 
 fn compose(src: &[u8], on: [bool; 4]) -> Vec<u8> {
@@ -1755,94 +1723,6 @@ mod tests {
     }
 
     #[test]
-    fn only_one_image_is_decoded_at_a_time_and_only_the_last_asked_for() {
-        use super::OneAtATime;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::{Arc, Mutex};
-        let running = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let done = Arc::new(Mutex::new(Vec::new()));
-        let (r, m, d) = (running.clone(), most.clone(), done.clone());
-        let work = OneAtATime::new(move |n: u32| {
-            let now = r.fetch_add(1, Ordering::SeqCst) + 1;
-            m.fetch_max(now, Ordering::SeqCst);
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            d.lock().unwrap().push(n);
-            r.fetch_sub(1, Ordering::SeqCst);
-        });
-        work.ask(0, 1);
-        // The others are asked for once 1 is being decoded (a loaded
-        // machine may take a while to start it).
-        for _ in 0..250 {
-            if running.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        assert_eq!(running.load(Ordering::SeqCst), 1, "1 is being decoded");
-        for n in 2..=5 {
-            work.ask(0, n);
-        }
-        for _ in 0..100 {
-            if done.lock().unwrap().len() == 2 {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        assert_eq!(*done.lock().unwrap(), [1, 5], "the ones asked for while 1 was decoded give way to the last");
-        assert_eq!(most.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn the_images_of_two_inspectors_are_both_decoded() {
-        use super::OneAtATime;
-        use std::sync::mpsc::channel;
-        use std::time::Duration;
-        let (started_tx, started_rx) = channel();
-        let (go_tx, go_rx) = channel::<()>();
-        let (done_tx, done_rx) = channel();
-        let work = OneAtATime::new(move |(from, n): (u64, u32)| {
-            if n == 0 {
-                started_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
-            }
-            done_tx.send((from, n)).unwrap();
-        });
-        work.ask(1, (1, 0));
-        started_rx.recv_timeout(Duration::from_secs(10)).expect("the first image is being decoded");
-        // While it is, the two inspectors ask for theirs, and the second
-        // asks again.
-        work.ask(2, (2, 1));
-        work.ask(3, (3, 2));
-        work.ask(3, (3, 3));
-        go_tx.send(()).unwrap();
-        let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
-        assert_eq!(done, [(1, 0), (2, 1), (3, 3)], "neither takes the place of the other; each one's last is decoded");
-    }
-
-    #[test]
-    fn the_images_after_one_that_panics_are_still_decoded() {
-        use super::OneAtATime;
-        use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
-        use std::time::Duration;
-        let work = OneAtATime::new(|(n, tx): (u32, Sender<u32>)| {
-            if n == 0 {
-                panic!("a decoder falling over a broken image");
-            }
-            tx.send(n).unwrap();
-        });
-        let (tx, rx) = channel();
-        work.ask(1, (0, tx));
-        assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Err(RecvTimeoutError::Disconnected), "its asker is told it is not decoded");
-        for n in 1..=2 {
-            let (tx, rx) = channel();
-            work.ask(n as u64, (n, tx));
-            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(n), "the next ones are decoded");
-        }
-    }
-
-    #[test]
     fn a_reading_that_panics_is_not_left_loading() {
         use super::{read_result, Content};
         use std::sync::mpsc::channel;
@@ -1857,32 +1737,5 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Content::Empty).unwrap();
         assert!(matches!(read_result(&rx), Some(Content::Empty)), "what was read is shown");
-    }
-
-    #[test]
-    fn an_image_no_longer_waited_for_is_not_decoded() {
-        use super::OneAtATime;
-        use std::sync::mpsc::channel;
-        use std::time::Duration;
-        let (started_tx, started_rx) = channel();
-        let (go_tx, go_rx) = channel::<()>();
-        let (done_tx, done_rx) = channel();
-        let work = OneAtATime::new(move |(from, n): (u64, u32)| {
-            if n == 0 {
-                started_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
-            }
-            done_tx.send((from, n)).unwrap();
-        });
-        work.ask(1, (1, 0));
-        started_rx.recv_timeout(Duration::from_secs(10)).expect("the first image is being decoded");
-        work.ask(2, (2, 1));
-        work.ask(3, (3, 2));
-        work.ask(4, (4, 3));
-        // The second inspector goes on to a text file, or is closed.
-        work.forget(2);
-        go_tx.send(()).unwrap();
-        let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
-        assert_eq!(done, [(1, 0), (3, 2), (4, 3)], "the second one's is not decoded; the others' are, in turn");
     }
 }

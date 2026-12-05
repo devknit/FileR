@@ -6,10 +6,10 @@
 //! it was made in: `clear` starts a new one, and work of an older generation
 //! is dropped (a walk under way stops).
 
+use crate::background::Generation;
 use crate::fsutil;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -67,7 +67,7 @@ pub struct FolderStats {
     map: HashMap<PathBuf, Known>,
     counts: Arc<Queue>,
     sizes: Arc<Queue>,
-    generation: Arc<AtomicU64>,
+    generation: Generation,
     tx: Sender<Done>,
     rx: Receiver<Done>,
 }
@@ -83,7 +83,7 @@ impl FolderStats {
             map: HashMap::new(),
             counts: Arc::new(Queue::default()),
             sizes: Arc::new(Queue::default()),
-            generation: Arc::new(AtomicU64::new(0)),
+            generation: Generation::default(),
             tx,
             rx,
         };
@@ -120,7 +120,7 @@ impl FolderStats {
     }
 
     pub fn poll(&mut self) {
-        let now = self.generation.load(Ordering::Relaxed);
+        let now = self.generation.now();
         while let Ok(d) = self.rx.try_recv() {
             if d.generation != now {
                 continue;
@@ -174,7 +174,7 @@ impl FolderStats {
         let mut q = queue.items.lock().unwrap();
         q.push(Job {
             path: path.to_path_buf(),
-            generation: self.generation.load(Ordering::Relaxed),
+            generation: self.generation.now(),
         });
         // The oldest let go of: no longer taken for asked, so that they are
         // asked for again when shown (they would stay blank otherwise).
@@ -194,7 +194,7 @@ impl FolderStats {
 
     /// Forgets everything, including what is queued or being worked out.
     pub fn clear(&mut self) {
-        self.generation.fetch_add(1, Ordering::Relaxed);
+        self.generation.advance();
         self.counts.items.lock().unwrap().clear();
         self.sizes.items.lock().unwrap().clear();
         self.map.clear();
@@ -202,8 +202,8 @@ impl FolderStats {
 }
 
 /// Does one job; Ok(false) when it was dropped, Err when nobody listens.
-fn serve(job: Job, generation: &AtomicU64, tx: &Sender<Done>, task: Task) -> Result<bool, ()> {
-    let stale = || generation.load(Ordering::Relaxed) != job.generation;
+fn serve(job: Job, generation: &Generation, tx: &Sender<Done>, task: Task) -> Result<bool, ()> {
+    let stale = || generation.passed(job.generation);
     if stale() {
         return Ok(false);
     }
