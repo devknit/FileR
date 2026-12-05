@@ -51,9 +51,11 @@ impl App {
                 let paths = self.tab().targets();
                 self.set_clipboard(paths, cmd == Cmd::Cut);
             }
+            // With the subfolders included, into the folder shown (as a drop
+            // on the listing does).
             Cmd::Paste => {
                 let dir = self.tab().path.clone();
-                if !fsutil::is_this_pc(&dir) && !self.tab().subfolders {
+                if !fsutil::is_this_pc(&dir) {
                     self.paste(dir);
                 }
             }
