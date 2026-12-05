@@ -248,6 +248,61 @@ pub fn parent_dir(path: &Path) -> PathBuf {
     path.parent().map(Path::to_path_buf).unwrap_or_default()
 }
 
+/// Whether the folders `a` and `b` are the same place: spelled with other
+/// cases or short (8.3) names, or reached through a link.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    a == b || {
+        let (a, b) = real_pair(a, b, false);
+        same_components(&a, &b, false)
+    }
+}
+
+/// Whether the folder `path` is the item `item` or inside it, as
+/// `same_place` sees places. The item itself is not followed if it is a
+/// link: a link may go into the folder it points to.
+pub fn is_within(path: &Path, item: &Path) -> bool {
+    path.starts_with(item) || {
+        let (path, item) = real_pair(path, item, true);
+        same_components(&path, &item, true)
+    }
+}
+
+/// Whether `a` and `b` are spelled the same but for the case (as Windows
+/// names are): for checks too frequent to ask the file system.
+pub fn same_spelling(a: &Path, b: &Path) -> bool {
+    same_components(a, b, false)
+}
+
+/// `a` and `b` as the file system has them (the item `b` within its real
+/// folder, when `item_b`), or as they are when either cannot be had.
+fn real_pair(a: &Path, b: &Path, item_b: bool) -> (PathBuf, PathBuf) {
+    let real_a = std::fs::canonicalize(a).ok();
+    let real_b = if item_b {
+        b.parent().zip(b.file_name()).and_then(|(dir, name)| std::fs::canonicalize(dir).ok().map(|d| d.join(name)))
+    } else {
+        std::fs::canonicalize(b).ok()
+    };
+    match (real_a, real_b) {
+        (Some(a), Some(b)) => (a, b),
+        _ => (a.to_path_buf(), b.to_path_buf()),
+    }
+}
+
+/// Whether `a` is `b` (or, with `or_inside`, inside it), each part
+/// compared regardless of case.
+fn same_components(a: &Path, b: &Path, or_inside: bool) -> bool {
+    let mut a = a.components();
+    let mut b = b.components();
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x.as_os_str().to_string_lossy().to_lowercase() == y.as_os_str().to_string_lossy().to_lowercase() => {}
+            (None, None) => return true,
+            (Some(_), None) => return or_inside,
+            _ => return false,
+        }
+    }
+}
+
 /// Something to open as a folder (a folder, This PC or a server).
 pub fn is_folder(path: &Path) -> bool {
     is_this_pc(path) || is_network(path) || unc_server(path).is_some() || path.is_dir()
@@ -618,6 +673,32 @@ mod tests {
         assert_eq!(display_name(Path::new(r"\\NAS\Books")), "Books");
         assert_eq!(display_name(Path::new(r"\\NAS")), "NAS");
         assert_eq!(parent_dir(Path::new(r"C:\a\b")), PathBuf::from(r"C:\a"));
+    }
+
+    #[test]
+    fn places_are_compared_as_windows_names_are() {
+        assert!(same_spelling(Path::new(r"C:\Work\a"), Path::new(r"c:\work\A")));
+        assert!(!same_spelling(Path::new(r"C:\Work\a"), Path::new(r"C:\Work\a\b")));
+        assert!(same_place(Path::new(r"\\NAS\Books"), Path::new(r"\\nas\books")), "unreachable: by the spelling");
+        assert!(is_within(Path::new(r"c:\nowhere\x\sub"), Path::new(r"C:\Nowhere\X")));
+        assert!(!is_within(Path::new(r"C:\nowhere\xy"), Path::new(r"C:\nowhere\x")));
+
+        let dir = std::env::temp_dir().join(format!("filer_place_{}", std::process::id()));
+        let target = dir.join("Target");
+        std::fs::create_dir_all(target.join("sub")).unwrap();
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
+        assert!(same_place(&dir.join("Target"), &upper.join("TARGET")));
+        assert!(is_within(&upper.join("TARGET").join("SUB"), &target));
+        // A link (junction) to the folder: one place through it, but the
+        // link itself may go into the folder it points to.
+        let link = dir.join("link");
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(&link).arg(&target).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(same_place(&link.join("sub"), &target.join("sub")));
+        assert!(!is_within(&target.join("sub"), &link));
+        assert!(is_within(&link.join("sub"), &target));
+        std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

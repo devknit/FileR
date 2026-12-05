@@ -2658,11 +2658,11 @@ impl App {
             return;
         }
         let copy = op == crate::tab::DropOp::Copy;
-        if paths.iter().any(|p| dest.starts_with(p)) {
+        if paths.iter().any(|p| fsutil::is_within(&dest, p)) {
             self.toast(tr("error.into_itself"), true);
             return;
         }
-        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| copy || p.parent() != Some(dest.as_path())).collect();
+        let paths: Vec<PathBuf> = paths.into_iter().filter(|p| copy || !p.parent().is_some_and(|d| fsutil::same_place(d, &dest))).collect();
         self.start_job(if copy { OpKind::Copy } else { OpKind::Move }, paths, Some(dest));
     }
 
