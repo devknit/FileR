@@ -930,6 +930,40 @@ fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
 }
 
 #[test]
+fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_goto_up_{}", std::process::id()));
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let mut st = crate::palette::PaletteState::default();
+    st.query = format!("{}\\", dir.join("c").display());
+    h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+    h.step(Vec::new());
+    h.key(egui::Key::ArrowUp, Modifiers::ALT);
+    let goto = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::GoTo { st, nav, .. }) => (st.query.clone(), st.sel, nav.select.clone()),
+        _ => panic!("the palette is open"),
+    };
+    assert_eq!(goto(&h).0, format!("{}\\", dir.display()));
+    let start = std::time::Instant::now();
+    while goto(&h).2.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
+    assert_eq!(goto(&h).1, 2, "\"c\" is chosen once the listing is read");
+    // A folder the listing does not have is forgotten.
+    if let Some(crate::app::Popup::GoTo { nav, .. }) = &mut h.app.overlay.popup {
+        nav.select = Some(dir.join("gone"));
+    }
+    h.step(Vec::new());
+    assert_eq!(goto(&h).2, None);
+    assert_eq!(goto(&h).1, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn double_clicking_a_tab_toggles_its_lock() {
     let mut h = Harness::new();
     let id = h.app.panels[0].id;
