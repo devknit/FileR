@@ -2457,3 +2457,47 @@ fn only_the_dialog_in_front_takes_the_keys() {
     assert!(h.app.gdrive_prompt.is_none());
     h.app.jobs.clear();
 }
+
+#[test]
+fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
+    use crate::app::Popup;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::{Id, Key, LayerId, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let ask = |h: &mut Harness| {
+        let target = std::env::temp_dir().join("filer_dialog_palette").join("a.txt");
+        let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+        progress
+    };
+    let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
+    h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(matches!(h.app.overlay.popup, Some(Popup::Commands { .. })), "the palette opens");
+    // A name already there, from the job in the background: the palette
+    // closes, and the question takes the keys.
+    let progress = ask(&mut h);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "the palette closes");
+    assert!(shown(&h, "clash"));
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    // While it asks, neither the keys nor a click (a command run) open one.
+    let progress = ask(&mut h);
+    h.step(Vec::new());
+    h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(h.app.overlay.popup.is_none(), "no palette over the question");
+    h.app.exec(Cmd::Commands);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "nor from a click");
+    assert!(shown(&h, "clash"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.jobs[0].cancel.load(std::sync::atomic::Ordering::Relaxed), "the question took Escape");
+    assert!(progress.lock().unwrap().answer.is_none());
+    h.app.jobs.clear();
+}

@@ -740,6 +740,14 @@ impl App {
     }
 
     pub fn open_popup(&mut self, popup: Popup) {
+        // Not over a dialog asking (as no keys open one then): it would
+        // hide the dialog, which takes the keys.
+        if self.button_dialog_open() {
+            if let Popup::Context { token, .. } = popup {
+                self.menus.close(token);
+            }
+            return;
+        }
         let here = self.here();
         self.overlay.open_popup(popup, here);
     }
@@ -1264,12 +1272,11 @@ impl App {
 
     /// The dialog shown of those asking (in its own window): one at a time,
     /// as each takes Enter and Escape and keeps its button's focus, so the
-    /// keys go to the one seen. The others wait, not drawn.
+    /// keys go to the one seen. The others wait, not drawn. A popup shows
+    /// only with none of them (see `close_popup_under_dialog`).
     pub(crate) fn front_dialog(&self) -> Option<Dialog> {
         if self.close_prompt.is_some() {
             Some(Dialog::Close)
-        } else if self.overlay.popup.is_some() {
-            Some(Dialog::Popup)
         } else if self.overlay.confirm.is_some() {
             Some(Dialog::Confirm)
         } else if self.overlay.clash_vid.is_some() {
@@ -1278,9 +1285,25 @@ impl App {
             Some(Dialog::Update)
         } else if self.gdrive_prompt.is_some() {
             Some(Dialog::Gdrive)
+        } else if self.overlay.popup.is_some() {
+            Some(Dialog::Popup)
         } else {
             None
         }
+    }
+
+    /// A dialog asking (a name already there, from a job in the background,
+    /// say) closes the popup open, as Escape would: shown over it, the
+    /// dialog takes the keys, and the popup would hide it.
+    fn close_popup_under_dialog(&mut self) {
+        if !self.button_dialog_open() {
+            return;
+        }
+        let Some(popup) = self.overlay.popup.take() else { return };
+        if let Popup::Context { token, .. } = popup {
+            self.menus.close(token);
+        }
+        self.save_options();
     }
 
     // ------------------------------------------------------------ commands
@@ -2252,6 +2275,7 @@ impl App {
             self.handle_keys(ctx);
         }
         self.handle_os_drop(ctx);
+        self.close_popup_under_dialog();
 
         // A bookmark's rename whose field is not drawn (the sidebar hidden,
         // the row not shown) ends: the keys would wait for the field.
