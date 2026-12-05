@@ -404,6 +404,8 @@ pub struct App {
     /// A bookmark or bookmark folder being renamed in the sidebar: (where,
     /// text, focus on the next frame).
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
+    /// Whether the sidebar drew the field of `bm_renaming` in this frame.
+    pub(crate) bm_field_drawn: bool,
     /// The sidebar row the keys move through (the one last clicked).
     pub side_cursor: Option<crate::ui_chrome::SideKey>,
     /// The sidebar's rows as drawn in the last frame, top to bottom.
@@ -647,6 +649,7 @@ impl App {
             last_paths: HashMap::new(),
             wins: crate::wins::WinManager::new(),
             bm_renaming: None,
+            bm_field_drawn: false,
             side_cursor: None,
             side_rows: Vec::new(),
             side_scroll: false,
@@ -1573,6 +1576,9 @@ impl App {
                         vec![tree.len() - 1]
                     }
                 };
+                // Shown at once, to be named.
+                self.collapsed.remove("bookmarks");
+                self.sidebar_filter.clear();
                 self.bm_renaming = Some((at, tr("bookmarks.new_folder"), true));
             }
             BmOp::Rename(at, name) => match bookmarks::get_mut(self.bm_tree_mut(), &at) {
@@ -2186,11 +2192,18 @@ impl App {
         }
         self.handle_os_drop(ctx);
 
+        // A bookmark's rename whose field is not drawn (the sidebar hidden,
+        // the row not shown) ends: the keys would wait for the field.
+        let bm_renaming = self.bm_renaming.is_some();
+        self.bm_field_drawn = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(self.pal.bg))
             .show(ctx, |ui| {
                 self.draw(ui);
             });
+        if bm_renaming && !self.bm_field_drawn {
+            self.bm_renaming = None;
+        }
         if self.overlay.popup_in(vid) {
             self.draw_popups(ctx);
         }

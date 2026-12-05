@@ -1576,6 +1576,44 @@ fn arrows_as_a_bookmark_rename_starts_do_not_move_the_sidebar() {
 }
 
 #[test]
+fn a_new_bookmark_folder_is_shown_to_be_named_and_a_rename_not_shown_ends() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    h.app.bm_tree_mut().insert(0, Bm::Folder { name: "f1".into(), items: Vec::new(), open: false });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let name_new = |h: &mut Harness, what: &str| {
+        h.app.bookmark_op(BmOp::NewFolder(None));
+        h.key(egui::Key::ArrowDown, Modifiers::NONE);
+        h.step(vec![Event::Text("z".into())]);
+        assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "{what}: the new folder's name is typed");
+        h.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(h.app.bm_renaming.is_none(), "{what}: Enter ends it");
+        assert!(matches!(h.app.bm_tree().last(), Some(Bm::Folder { name, .. }) if name == "z"), "{what}: named");
+    };
+    // From the menu of the folded section's header: the section opens.
+    h.app.collapsed.insert("bookmarks".to_string());
+    h.step(Vec::new());
+    name_new(&mut h, "folded");
+    assert!(!h.app.collapsed.contains("bookmarks"), "the section is open");
+    // While filtering the sidebar (which shows no folders): the filter goes.
+    h.app.sidebar_filter = "f1".to_string();
+    h.step(Vec::new());
+    name_new(&mut h, "filtered");
+    assert!(h.app.sidebar_filter.is_empty(), "the filter is cleared");
+    // A rename whose field is not drawn (the sidebar hidden) ends, and the
+    // keys are not held for it.
+    h.app.sidebar_visible = false;
+    h.app.bookmark_op(BmOp::StartRename(vec![0]));
+    h.step(Vec::new());
+    assert!(h.app.bm_renaming.is_none(), "the rename ends");
+    assert!(matches!(h.app.bm_tree().first(), Some(Bm::Folder { name, .. }) if name == "f1"), "the name is kept");
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();

@@ -967,6 +967,7 @@ impl App {
     fn bm_rename_field(&mut self, ui: &mut Ui, at: &[usize], text_r: Rect) {
         use crate::app::BmOp;
         let Some((mut text, focus)) = self.bm_renaming.as_ref().map(|(_, t, f)| (t.clone(), *f)) else { return };
+        self.bm_field_drawn = true;
         let id = ui.id().with(("bm_rename", at));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
         let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
