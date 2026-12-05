@@ -346,9 +346,9 @@ struct Reselect {
     items: HashSet<PathBuf>,
     cursor: Option<PathBuf>,
     anchor: Option<PathBuf>,
-    /// The selection, cursor and anchor left last: changed by the user, the
-    /// items are not chosen again.
-    seen: (HashSet<PathBuf>, Option<PathBuf>, Option<PathBuf>),
+    /// The selection (its size and `choice_sum`), cursor and anchor left
+    /// last: changed by the user, the items are not chosen again.
+    seen: (usize, u64, Option<PathBuf>, Option<PathBuf>),
     /// Once walked: the first rows where the cursor and anchor go back.
     gen: Option<u64>,
 }
@@ -528,7 +528,10 @@ impl Tab {
             if keep_walk && self.walk.is_some() {
                 self.renew_walk();
             } else {
-                if self.walk.is_some() {
+                if self.select_after_load.is_some() || self.rename_after_load.is_some() {
+                    // Another item is chosen once read.
+                    self.reselect = None;
+                } else if self.walk.is_some() {
                     self.keep_below();
                 }
                 self.start_walk();
@@ -826,10 +829,18 @@ impl Tab {
         self.note_choice();
     }
 
+    /// Tells selections apart without copying them (the order of a set
+    /// does not count).
+    fn choice_sum(&self) -> u64 {
+        use std::hash::BuildHasher;
+        let h = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+        self.selected.iter().fold(0u64, |s, p| s.wrapping_add(h.hash_one(p)))
+    }
+
     /// Remembers the choice left, to notice the user changing it.
     fn note_choice(&mut self) {
         if self.reselect.is_some() {
-            let seen = (self.selected.clone(), self.cursor_path(), self.anchor_path());
+            let seen = (self.selected.len(), self.choice_sum(), self.cursor_path(), self.anchor_path());
             if let Some(r) = &mut self.reselect {
                 r.seen = seen;
             }
@@ -907,7 +918,7 @@ impl Tab {
     /// Integrates background results; `watch` enables change detection.
     pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
         // Chosen otherwise meanwhile: what was chosen below is not again.
-        if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.selected || r.seen.1 != self.cursor_path() || r.seen.2 != self.anchor_path()) {
+        if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.selected.len() || r.seen.2 != self.cursor_path() || r.seen.3 != self.anchor_path() || r.seen.1 != self.choice_sum()) {
             self.reselect = None;
         }
         // Items a copy or move works on cannot stay chosen.
@@ -1111,9 +1122,14 @@ impl Tab {
             self.anchor = Some(0);
             self.selected = HashSet::from([self.rows[0].e.path.clone()]);
             self.scroll_to_cursor = true;
+            // The first match chosen instead.
+            self.reselect = None;
         }
         if self.after_load.as_ref().is_some_and(|a| b.gen >= a.gen) {
             let a = self.after_load.take().unwrap();
+            if a.select || a.rename.is_some() {
+                self.reselect = None;
+            }
             if let (Some(k), Some(i)) = (a.keep, b.found[1]) {
                 self.cursor = Some(i);
                 self.anchor = Some(i);
@@ -1639,6 +1655,30 @@ mod tests {
         settle(&mut t, &|_| true);
         assert_eq!(t.selected, HashSet::from([first.clone()]));
         assert_eq!(t.cursor_path(), Some(first.clone()));
+        // Read again to choose another item (a folder made, a rename): that
+        // item alone is chosen.
+        for (name, rename) in [("made", false), ("named.txt", true)] {
+            t.click(t.index_of(&deep).unwrap(), false, false);
+            let made = base.join(name);
+            std::fs::write(&made, "x").unwrap();
+            t.reload_and_select(made.clone(), rename);
+            settle(&mut t, &|t| t.index_of(&made).is_some());
+            assert_eq!(t.selected, HashSet::from([made.clone()]));
+            assert_eq!(t.cursor_path(), Some(made.clone()));
+            assert_eq!(t.renaming.is_some(), rename);
+            t.renaming = None;
+        }
+        // Filtered: the first match is chosen, and nothing else after.
+        t.set_filter("d1".into());
+        settle(&mut t, &|t| t.index_of(&far).is_some());
+        t.click(t.index_of(&far).unwrap(), false, false);
+        t.click(t.index_of(&sub.join("d13.txt")).unwrap(), true, false);
+        t.reload();
+        settle(&mut t, &|_| true);
+        assert_eq!(t.selected.len(), 1, "{:?}", t.selected);
+        assert_eq!(t.cursor_path().as_ref(), t.selected.iter().next());
+        t.set_filter(String::new());
+        settle(&mut t, &|_| true);
         // Left after F5: what was chosen below is not chosen again.
         t.selected = HashSet::from([deep.clone()]);
         t.reload();
