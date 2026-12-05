@@ -1898,6 +1898,96 @@ fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
 }
 
 #[test]
+fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_rename_scrolled_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 80);
+    h.app.side_focus = false;
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let field = egui::Id::new(("rename", h.app.tab().id));
+    let shown = |h: &Harness| h.ctx.read_response(field).is_some_and(|f| f.interact_rect.is_positive());
+    let away = |h: &mut Harness| {
+        h.move_to(Pos2::new(r.left() + 120.0, top + 60.0));
+        for _ in 0..20 {
+            h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field has the focus");
+    assert!(shown(&h), "the field is shown");
+    // Scrolled out of view: the rename and the focus stay.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("f01.txt")), "still renaming");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    // A letter typed goes into it, and the item is scrolled back.
+    h.step(vec![Event::Text("z".into())]);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("z.txt".to_string()), "typed in the field");
+    assert!(shown(&h), "the item is scrolled back");
+    // Scrolled away again, a click elsewhere ends it with the name typed.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view again");
+    h.click(Pos2::new(r.left() + 120.0, top + 100.0));
+    assert!(h.app.tab().renaming.is_none(), "a click elsewhere ends it");
+    assert!(dir.join("z.txt").exists() && !dir.join("f01.txt").exists(), "renamed");
+    // Out of view, the IME stays on (egui turns it off for a field not
+    // seen) and what it gives goes into the field.
+    {
+        let t = h.app.tab_mut();
+        let first = t.rows[0].e.path.clone();
+        t.cursor = Some(0);
+        t.selected = std::collections::HashSet::from([first]);
+        t.scroll_to_cursor = true;
+        t.start_rename();
+    }
+    for _ in 0..4 {
+        h.step(Vec::new());
+    }
+    assert!(shown(&h), "the field is shown");
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    h.time += 1.0 / 60.0;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+    let app = &mut h.app;
+    let out = h.ctx.run(raw, |ctx| app.frame(ctx));
+    let ime = out.platform_output.ime.expect("the IME stays on");
+    assert!(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0)).contains_rect(ime.rect), "its window on the screen: {:?}", ime.rect);
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled)]);
+    h.step(vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("あ.txt".to_string()), "the IME's letters go into it");
+    // The item gone from the listing (read again), the rename ends.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    let gone = h.app.tab().renaming.as_ref().unwrap().path.clone();
+    std::fs::remove_file(&gone).unwrap();
+    h.app.tab_mut().reload();
+    h.wait_listed(id, 79);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.tab().renaming.is_none(), "the item gone, the rename ends");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
     use crate::app::BmOp;
     use crate::bookmarks::Bm;
