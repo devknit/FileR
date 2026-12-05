@@ -547,12 +547,9 @@ impl Worker {
             // was copied goes; the source stays. What was there before
             // (overwritten or merged into) stays too.
             if self.cancelled() || self.item_cancelled(None) {
-                let _ = match fs::symlink_metadata(&target) {
-                    _ if replace => Ok(()),
-                    Ok(m) if m.is_dir() => fs::remove_dir_all(&target),
-                    Ok(_) => fs::remove_file(&target),
-                    Err(e) => Err(e),
-                };
+                if !replace {
+                    let _ = remove_entry(&target);
+                }
                 self.drop_rest(&ids);
                 self.finish_busy(&ids);
                 continue;
@@ -563,9 +560,8 @@ impl Worker {
             // A move is done once the source is gone.
             if mv && ok && !self.cancelled() {
                 let r = match fs::symlink_metadata(&src) {
-                    Ok(m) if m.is_dir() && !self.kept.is_empty() => remove_except(&src, &self.kept),
-                    Ok(m) if m.is_dir() => fs::remove_dir_all(&src),
-                    _ => fs::remove_file(&src),
+                    Ok(m) if entry_of(&m) == Entry::Folder && !self.kept.is_empty() => remove_except(&src, &self.kept),
+                    _ => remove_entry(&src),
                 };
                 if let Err(e) = r {
                     self.error(&src, e);
@@ -594,8 +590,8 @@ impl Worker {
             self.error(src, tr("error.symlink_skipped"));
             return false;
         }
-        if md.is_dir() {
-            let merge = replace && fs::symlink_metadata(dst).is_ok_and(|m| m.is_dir());
+        if entry_of(&md) == Entry::Folder {
+            let merge = replace && fs::symlink_metadata(dst).is_ok_and(|m| entry_of(&m) == Entry::Folder);
             if !merge {
                 if let Err(e) = fs::create_dir(dst) {
                     self.error(dst, e);
@@ -623,7 +619,7 @@ impl Worker {
                             continue;
                         }
                         Some(Choice::KeepBoth) => {
-                            let is_dir = e.file_type().is_ok_and(|t| t.is_dir());
+                            let is_dir = e.metadata().is_ok_and(|m| fsutil::is_dir_md(&m));
                             target = fsutil::unique_target(dst, &e.file_name().to_string_lossy(), is_dir);
                         }
                         Some(Choice::Overwrite) => child_replace = true,
@@ -765,20 +761,7 @@ impl Worker {
                 continue;
             }
             self.set_current(s);
-            let r = match fs::symlink_metadata(s) {
-                Ok(m) if m.is_dir() => fs::remove_dir_all(s),
-                Ok(m) => {
-                    if m.permissions().readonly() {
-                        let mut p = m.permissions();
-                        #[allow(clippy::permissions_set_readonly_false)]
-                        p.set_readonly(false);
-                        let _ = fs::set_permissions(s, p);
-                    }
-                    fs::remove_file(s)
-                }
-                Err(e) => Err(e),
-            };
-            if let Err(e) = r {
+            if let Err(e) = remove_entry(s) {
                 self.error(s, e);
             }
             self.finish_busy(&ids);
@@ -836,6 +819,41 @@ fn long_wide(path: &Path) -> Vec<u16> {
     prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain(Some(0)).collect()
 }
 
+/// What a path is, by its attributes. A junction or a link to a folder is a
+/// folder too (`Metadata::is_dir` says no), but what it holds is elsewhere.
+#[derive(PartialEq, Eq, Debug)]
+enum Entry {
+    Folder,
+    FolderLink,
+    File,
+}
+
+fn entry_of(md: &fs::Metadata) -> Entry {
+    match (fsutil::is_dir_md(md), md.file_type().is_symlink()) {
+        (true, false) => Entry::Folder,
+        (true, true) => Entry::FolderLink,
+        _ => Entry::File,
+    }
+}
+
+/// Removes `path` for good: a folder with what it holds, a link (to a folder
+/// or a file) by itself, a read-only one too.
+fn remove_entry(path: &Path) -> std::io::Result<()> {
+    let md = fs::symlink_metadata(path)?;
+    let entry = entry_of(&md);
+    if entry != Entry::Folder && md.permissions().readonly() {
+        let mut p = md.permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        p.set_readonly(false);
+        let _ = fs::set_permissions(path, p);
+    }
+    match entry {
+        Entry::Folder => fs::remove_dir_all(path),
+        Entry::FolderLink => fs::remove_dir(path),
+        Entry::File => fs::remove_file(path),
+    }
+}
+
 /// Removes the folder `dir` but for `keep` (and the folders holding them).
 fn remove_except(dir: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
     for e in fs::read_dir(dir)?.flatten() {
@@ -845,10 +863,8 @@ fn remove_except(dir: &Path, keep: &[PathBuf]) -> std::io::Result<()> {
         }
         if keep.iter().any(|k| k.starts_with(&path)) {
             remove_except(&path, keep)?;
-        } else if e.file_type()?.is_dir() {
-            fs::remove_dir_all(&path)?;
         } else {
-            fs::remove_file(&path)?;
+            remove_entry(&path)?;
         }
     }
     match fs::remove_dir(dir) {
@@ -1211,6 +1227,57 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         let copied = dst.join(deep.strip_prefix(&src).unwrap()).join("x.txt");
         assert_eq!(fs::read_to_string(copied).unwrap(), "x");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    fn junction(link: &Path, target: &Path) {
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(ok, "mklink /J");
+    }
+
+    #[test]
+    fn deleting_a_junction_removes_only_the_link() {
+        let base = base("junction");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::write(dst.join("kept.txt"), "k").unwrap();
+        junction(&src.join("j"), &dst);
+        assert_eq!(entry_of(&fs::symlink_metadata(src.join("j")).unwrap()), Entry::FolderLink);
+        // In a folder deleted too, the junction goes but not what it leads to.
+        fs::create_dir(src.join("f")).unwrap();
+        junction(&src.join("f").join("j"), &dst);
+
+        let job = start(OpKind::Delete, vec![src.join("j"), src.join("f")], None, egui::Context::default());
+        wait(&job);
+        let errors = job.progress.lock().unwrap().errors.clone();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(fs::symlink_metadata(src.join("j")).is_err());
+        assert!(fs::symlink_metadata(src.join("f")).is_err());
+        assert_eq!(fs::read_to_string(dst.join("kept.txt")).unwrap(), "k", "what the junction leads to stays");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn read_only_folders_and_files_are_deleted() {
+        let base = base("readonly");
+        let f = base.join("src").join("f");
+        make_marked(&f);
+        fs::write(f.join("r.txt"), "r").unwrap();
+        set_attributes(&f.join("r.txt"), 0x1);
+        fs::write(base.join("src").join("r.txt"), "r").unwrap();
+        set_attributes(&base.join("src").join("r.txt"), 0x1);
+
+        let job = start(OpKind::Delete, vec![f.clone(), base.join("src").join("r.txt")], None, egui::Context::default());
+        wait(&job);
+        let errors = job.progress.lock().unwrap().errors.clone();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(!f.exists() && !base.join("src").join("r.txt").exists());
         fs::remove_dir_all(&base).unwrap();
     }
 }
