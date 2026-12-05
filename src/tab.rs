@@ -259,6 +259,11 @@ pub struct Tab {
     dirty: bool,
     /// The walk found more since the rows were asked for.
     grown: bool,
+    /// Rows were asked for that may leave out items chosen (filtered,
+    /// folded, hidden or read again): what is chosen is checked against
+    /// them once they come. Rows asked for only as the walk found more
+    /// keep all the rows before, so they leave nothing out.
+    check_shown: bool,
     /// Builds the rows (see `listing`).
     worker: crate::listing::Worker,
     /// The rows asked for last, and whether they are still being built.
@@ -364,6 +369,7 @@ impl Tab {
             counts: Counts::default(),
             dirty: true,
             grown: false,
+            check_shown: false,
             worker: crate::listing::Worker::new(ctx.clone()),
             gen: 0,
             building: false,
@@ -924,7 +930,12 @@ impl Tab {
             }
             if let Some(r) = self.reselect.as_mut().filter(|r| done && r.gen.is_none()) {
                 let found: HashSet<&PathBuf> = w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
+                let before = self.sel.set.len();
                 self.sel.set.extend(r.items.drain().filter(|p| found.contains(p)));
+                // Those filtered out or hidden meanwhile are let go again.
+                if self.sel.set.len() != before {
+                    self.dirty = true;
+                }
                 if r.cursor.is_some() || r.anchor.is_some() {
                     r.gen = Some(self.gen + 1);
                     self.dirty = true;
@@ -1021,6 +1032,7 @@ impl Tab {
             .retain(|p| existing.contains(p) || children_paths.contains(p) || (below && p.parent() != Some(self.path.as_path())));
         // Taken care of by the first rows built with the items loaded.
         self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
+        self.check_shown = true;
         self.rebuild(opts);
     }
 
@@ -1062,6 +1074,7 @@ impl Tab {
             ],
         });
         self.building = true;
+        self.check_shown |= self.dirty;
         self.dirty = false;
         self.grown = false;
         let wait = if size < SMALL_LISTING { Duration::from_millis(500) } else { Duration::ZERO };
@@ -1138,7 +1151,8 @@ impl Tab {
         }
         // Out of sight, out of the choice; not while the rows wait for
         // more (found by the walk, or changed since they were asked for).
-        if !self.dirty && !self.grown {
+        if self.check_shown && !self.dirty && !self.grown {
+            self.check_shown = false;
             self.sel.keep_shown(&self.rows);
         }
     }
