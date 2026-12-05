@@ -1,6 +1,9 @@
 //! Runs shell context menus and the Properties dialog on their own STA
 //! thread. Shell extensions may block for seconds (or forever), so the UI
 //! thread only sends requests and polls for results.
+//!
+//! The menu itself (asking the shell for it, reading its items, running a
+//! command) is `crate::shell::menu`; this module runs it off the UI thread.
 
 use crate::shell::{self, MenuItem, ShellMenu};
 use std::collections::HashMap;
