@@ -135,11 +135,18 @@ fn build(target: &Target, hwnd: isize) -> windows::core::Result<ShellMenu> {
 /// `STUCK_AFTER` and is taken to be blocked for good.
 struct Worker {
     tx: Sender<Job>,
+    /// Gone once the thread ends.
+    #[cfg(test)]
+    alive: std::sync::Weak<()>,
 }
 
 impl Worker {
     fn spawn(replies: Sender<Reply>, ctx: egui::Context, keep: Arc<AtomicBool>, gate: Arc<BuildGate>) -> Self {
         let (tx, rx) = channel::<Job>();
+        #[cfg(test)]
+        let alive = Arc::new(());
+        #[cfg(test)]
+        let watch = Arc::downgrade(&alive);
         let _ = std::thread::Builder::new().name("shell-menu".into()).spawn(move || {
             shell::com_init();
             let mut menus: HashMap<u64, ShellMenu> = HashMap::new();
@@ -153,8 +160,18 @@ impl Worker {
                     drop(m);
                 }
             };
+            #[cfg(test)]
+            let _alive = alive;
+            let mut jobs = Some(rx);
             loop {
-                match rx.recv_timeout(Duration::from_millis(30)) {
+                let job = match &jobs {
+                    Some(rx) => rx.recv_timeout(Duration::from_millis(30)),
+                    None => {
+                        std::thread::sleep(Duration::from_millis(30));
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    }
+                };
+                match job {
                     Ok(Job::Build { id, hwnd, target, wanted }) => {
                         let menu = {
                             let Some(_pass) = gate.enter(STUCK_AFTER, &wanted) else {
@@ -227,7 +244,16 @@ impl Worker {
                         ctx.request_repaint();
                     }
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        // A replaced thread gets no more work, but does not
+                        // end: COM would unload the shell extensions it
+                        // loaded while their threads still run (#279, #294).
+                        // Commands still finishing are released as before.
+                        jobs = None;
+                        for (_, m) in menus.drain() {
+                            release(m);
+                        }
+                    }
                 }
                 shell::pump_messages();
                 if finishing.iter().any(|(at, _)| at.elapsed() > Duration::from_secs(1)) {
@@ -241,7 +267,11 @@ impl Worker {
                 }
             }
         });
-        Self { tx }
+        Self {
+            tx,
+            #[cfg(test)]
+            alive: watch,
+        }
     }
 }
 
@@ -502,6 +532,55 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(s.invoking.is_empty(), "forgotten once the command ended");
+    }
+
+    #[test]
+    fn a_replaced_thread_does_not_end() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let mut s = MenuService::new(&ctx);
+        let dir = std::env::temp_dir().join(format!("filer_svc_replaced_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let first = std::rc::Rc::downgrade(&s.worker);
+        let first_alive = s.worker.alive.clone();
+        // A build that does not answer within a second: the gate is held
+        // here, so the first thread waits at it.
+        let held = AtomicBool::new(true);
+        let gate = s.gate.clone();
+        let pass = gate.enter(Duration::from_secs(60), &held).unwrap();
+        let token = s.request(0, Target::Items(vec![file]));
+        let start = Instant::now();
+        while first.upgrade().is_some_and(|w| std::rc::Rc::ptr_eq(&w, &s.worker)) {
+            assert!(start.elapsed() < Duration::from_secs(30), "not replaced within 30 s");
+            s.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(pass);
+        let mut shown = false;
+        while !shown {
+            assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");
+            for r in s.poll() {
+                match r {
+                    Reply::Ready { token: t, .. } if t == token => shown = true,
+                    Reply::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.close(token);
+        // Once nothing refers to the first thread, it gets no more work.
+        while first.upgrade().is_some() {
+            assert!(start.elapsed() < Duration::from_secs(30), "the first thread is still referred to");
+            s.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // It waits for work 30 ms at a time, so it would have ended by now.
+        std::thread::sleep(Duration::from_millis(500));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(first_alive.upgrade().is_some(), "the replaced thread ended");
     }
 
     #[test]
