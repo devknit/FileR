@@ -2157,7 +2157,23 @@ impl App {
             }
         }
         self.track_geometry(ctx);
+        self.keep_bm_rename_window();
         self.window_ui(ctx);
+    }
+
+    /// A bookmark's rename whose window is gone (closed, or the main one
+    /// closed and this one's tabs moved into it) goes on in the main window,
+    /// its field given the focus there: the bookmarks are the same in every
+    /// window.
+    fn keep_bm_rename_window(&mut self) {
+        let Some(v) = self.bm_rename_window else { return };
+        if self.bm_renaming.is_none() || self.wins.list.iter().any(|w| w.vid == v && !w.closing) {
+            return;
+        }
+        self.bm_rename_window = Some(egui::ViewportId::ROOT);
+        if let Some((_, _, focus)) = &mut self.bm_renaming {
+            *focus = true;
+        }
     }
 
     /// Follows the main window's place and size (its normal one while it is

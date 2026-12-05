@@ -1631,7 +1631,9 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     // Started in another window (egui gives each window a focus of its
     // own): this one draws the row as it is and keeps its keys.
     h.app.bookmark_op(BmOp::StartRename(vec![1]));
-    h.app.bm_rename_window = Some(egui::ViewportId::from_hash_of("another window"));
+    let another = egui::ViewportId::from_hash_of("another window");
+    h.app.wins.list.push(crate::wins::Win { vid: another, ..crate::wins::Win::main() });
+    h.app.bm_rename_window = Some(another);
     h.step(Vec::new());
     assert!(!h.app.bm_field_drawn, "no field in this window");
     assert!(h.app.bm_renaming.is_some(), "the rename goes on in its window");
@@ -1639,10 +1641,12 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     h.key(egui::Key::ArrowDown, Modifiers::NONE);
     assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![2])), "the sidebar takes the keys");
     assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2".to_string()), "the name is untouched");
-    // In the window it started in, the field is drawn and has the keys.
-    h.app.bm_rename_window = Some(egui::ViewportId::ROOT);
+    h.app.wins.list.pop();
+    // Its window gone, the rename goes on in the main one: the field is
+    // drawn there and has the keys.
     h.step(Vec::new());
-    assert!(h.app.bm_field_drawn, "the field in its window");
+    assert_eq!(h.app.bm_rename_window, Some(egui::ViewportId::ROOT), "moved to the main window");
+    assert!(h.app.bm_field_drawn, "the field in the main window");
     h.step(vec![Event::Text("z".into())]);
     assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "typed in the field");
     h.key(egui::Key::Escape, Modifiers::NONE);
