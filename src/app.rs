@@ -1180,7 +1180,7 @@ impl App {
             self.state.window_order = platform::front_to_back(&handles);
             self.state.windows = (1..self.wins.list.len())
                 .map(|i| {
-                    let ppp = self.ctx.pixels_per_point();
+                    let ppp = self.ppp_of(&self.ctx, i);
                     let outer = platform::window_rect(self.wins.list[i].st.hwnd).map(|(l, t, r, b)| egui::Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
                     let inner = outer;
                     crate::settings::SavedWindow {
@@ -1475,8 +1475,7 @@ impl App {
         let Some(tab) = self.take_tab(from, index, copy) else { return };
         let at = self.ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
         let (x, y) = platform::cursor_pos();
-        let ppp = self.ctx.pixels_per_point();
-        let screen = if cfg!(test) { at } else { Pos2::new(x as f32 / ppp, y as f32 / ppp) };
+        let screen = if cfg!(test) { at } else { crate::wins::points_at(&self.ctx, x, y) };
         // The new window's tab under the pointer.
         self.new_window(tab, screen - self.first_tab_offset() - egui::Vec2::new(40.0, 14.0));
         if !copy {

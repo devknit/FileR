@@ -145,6 +145,13 @@ pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
     }
 }
 
+/// A screen point (physical pixels) in points, for a window there: it takes
+/// the scale of the monitor it is on.
+pub fn points_at(ctx: &Context, x: i32, y: i32) -> Pos2 {
+    let ppp = ctx.zoom_factor() * crate::platform::scale_at(x, y);
+    Pos2::new(x as f32 / ppp, y as f32 / ppp)
+}
+
 impl App {
     fn swap_state(&mut self, i: usize) {
         let w = &mut self.wins.list[i].st;
@@ -173,6 +180,12 @@ impl App {
         } else {
             &self.wins.list[i].st.root
         }
+    }
+
+    /// Physical pixels per point in window `i`: each window has its own
+    /// monitor's (what egui turns its positions and sizes into pixels by).
+    pub fn ppp_of(&self, ctx: &Context, i: usize) -> f32 {
+        ctx.input_for(self.wins.list[i].vid, |inp| inp.pixels_per_point)
     }
 
     pub fn hwnd_of(&self, i: usize) -> isize {
@@ -221,9 +234,11 @@ impl App {
     /// Opens a window on `path`, a little below and right of the window
     /// last in the foreground.
     pub fn open_window(&mut self, path: std::path::PathBuf) -> ViewportId {
-        let ppp = self.ctx.pixels_per_point();
         let i = self.focused_window();
-        let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp));
+        let corner = |k: usize| {
+            let ppp = self.ppp_of(&self.ctx, k);
+            crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp))
+        };
         let corners: Vec<Pos2> = (0..self.wins.list.len()).filter_map(corner).collect();
         let mut at = corner(i).unwrap_or(Pos2::new(48.0, 48.0)) + Vec2::splat(32.0);
         // Not right over another window (two opened in a row).
@@ -341,7 +356,8 @@ impl App {
     /// other windows are open.
     pub fn adopt_window(&mut self, ctx: &Context, k: usize) {
         self.activate(0);
-        let ppp = ctx.pixels_per_point();
+        // In the main window's points: it takes the place.
+        let ppp = self.ppp_of(ctx, 0);
         let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
@@ -436,8 +452,7 @@ impl App {
         #[cfg(not(test))]
         {
             let (x, y) = crate::platform::cursor_pos();
-            let ppp = ctx.pixels_per_point();
-            (Some(Pos2::new(x as f32 / ppp, y as f32 / ppp)), crate::platform::primary_button_down())
+            (Some(points_at(ctx, x, y)), crate::platform::primary_button_down())
         }
     }
 
@@ -577,7 +592,7 @@ impl App {
         egui::DragAndDrop::clear_payload(ctx);
         let Some(w) = self.window_under(ctx, None) else { return };
         let vid = self.wins.list[w].vid;
-        let ppp = ctx.pixels_per_point();
+        let ppp = self.ppp_of(ctx, w);
         let (x, y) = crate::platform::cursor_pos();
         self.in_window(w, |s| {
             let (cx, cy) = crate::platform::screen_to_client(s.hwnd, x, y);
