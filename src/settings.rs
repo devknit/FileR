@@ -399,34 +399,106 @@ pub fn config_dir() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("FileR"))
 }
 
-fn load_json<T: for<'de> Deserialize<'de> + Default>(name: &str) -> T {
-    read_config(name).and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+/// What a config file holds.
+enum Disk<T> {
+    /// Not there yet.
+    Missing,
+    /// Read (what could not be read set aside in `<name>.bad`).
+    Read(T),
+    /// Not JSON at all (set aside in `<name>.bad`).
+    Broken,
+    /// There, but could not be read now (held open by another program...).
+    Unreadable,
 }
 
-fn save_json<T: Serialize>(name: &str, value: &T) {
-    let Ok(text) = serde_json::to_string_pretty(value) else { return };
-    write_config(name, text);
+fn read_json<T: for<'de> Deserialize<'de> + Serialize + Default>(name: &str) -> Disk<T> {
+    let text = match read_config(name) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Disk::Missing,
+        Err(_) => return Disk::Unreadable,
+    };
+    if let Ok(value) = serde_json::from_str(&text) {
+        return Disk::Read(value);
+    }
+    // Kept for the user to mend, before anything is saved over it.
+    write_config(&format!("{name}.bad"), text.clone());
+    match read_lenient(&text) {
+        Some(value) => Disk::Read(value),
+        None => Disk::Broken,
+    }
+}
+
+/// What can be read of a file written wrong (by hand, or by a later
+/// FileR): the entries that read, the others left at their defaults.
+fn read_lenient<T: for<'de> Deserialize<'de> + Serialize + Default>(text: &str) -> Option<T> {
+    let serde_json::Value::Object(entries) = serde_json::from_str(text).ok()? else { return None };
+    let mut read = serde_json::to_value(T::default()).ok()?;
+    for (key, value) in entries {
+        let mut next = read.clone();
+        next.as_object_mut()?.insert(key, value);
+        if serde_json::from_value::<T>(next.clone()).is_ok() {
+            read = next;
+        }
+    }
+    serde_json::from_value(read).ok()
+}
+
+fn load_json<T: for<'de> Deserialize<'de> + Serialize + Default>(name: &str) -> T {
+    match read_json(name) {
+        Disk::Read(value) => value,
+        Disk::Missing | Disk::Broken | Disk::Unreadable => T::default(),
+    }
+}
+
+/// Saves `mine` with what changed since `base` put over the file, which
+/// another FileR may have changed meanwhile (`merge`): what the file holds
+/// now, or `None` when the file could not be read or written (nothing
+/// saved: what is in the file is never taken for the defaults).
+fn save_merged<T: for<'de> Deserialize<'de> + Serialize + Default + Clone>(name: &str, mine: &T, merge: impl FnOnce(&T) -> T, save: impl FnOnce(&T) -> bool) -> Option<T> {
+    let merged = match read_json::<T>(name) {
+        Disk::Missing => merge(&T::default()),
+        Disk::Read(disk) => merge(&disk),
+        Disk::Broken => mine.clone(),
+        Disk::Unreadable => return None,
+    };
+    save(&merged).then_some(merged)
+}
+
+fn save_json<T: Serialize>(name: &str, value: &T) -> bool {
+    let Ok(text) = serde_json::to_string_pretty(value) else { return false };
+    write_config(name, text)
 }
 
 /// A file of the config folder.
 #[cfg(not(test))]
-fn read_config(name: &str) -> Option<String> {
-    std::fs::read_to_string(config_dir()?.join(name)).ok()
+fn read_config(name: &str) -> std::io::Result<String> {
+    let dir = config_dir().ok_or(std::io::ErrorKind::NotFound)?;
+    std::fs::read_to_string(dir.join(name))
 }
 
 /// Writes a file of the config folder (through a temporary one, so that it
-/// never holds half of it).
+/// never holds half of it): whether it was written.
 #[cfg(not(test))]
-fn write_config(name: &str, text: String) {
-    let Some(dir) = config_dir() else { return };
+fn write_config(name: &str, text: String) -> bool {
+    use std::io::Write;
+    let Some(dir) = config_dir() else { return false };
     if std::fs::create_dir_all(&dir).is_err() {
-        return;
+        return false;
     }
     let file = dir.join(name);
-    let tmp = file.with_extension("tmp");
-    if std::fs::write(&tmp, text).is_ok() {
-        let _ = std::fs::rename(&tmp, &file);
+    // One of its own for each FileR: two saving at once write a file each.
+    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
+    let written = std::fs::File::create(&tmp).and_then(|mut f| {
+        f.write_all(text.as_bytes())?;
+        // On the disk before it takes the file's place: a power cut must
+        // not leave an empty file in its stead.
+        f.sync_all()
+    });
+    if written.is_ok() && std::fs::rename(&tmp, &file).is_ok() {
+        return true;
     }
+    let _ = std::fs::remove_file(&tmp);
+    false
 }
 
 /// Tests keep the config files in memory: shared by the tests of the
@@ -436,29 +508,29 @@ fn write_config(name: &str, text: String) {
 static TEST_CONFIG: std::sync::Mutex<std::collections::BTreeMap<String, String>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 #[cfg(test)]
-fn read_config(name: &str) -> Option<String> {
-    TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned()
+fn read_config(name: &str) -> std::io::Result<String> {
+    TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).get(name).cloned().ok_or_else(|| std::io::ErrorKind::NotFound.into())
 }
 
 #[cfg(test)]
-fn write_config(name: &str, text: String) {
+fn write_config(name: &str, text: String) -> bool {
     TEST_CONFIG.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string(), text);
+    true
 }
 
 impl Options {
     pub fn load() -> Self {
         load_json("options.json")
     }
-    pub fn save(&self) {
-        save_json("options.json", self);
+    pub fn save(&self) -> bool {
+        save_json("options.json", self)
     }
     /// Saves the options changed since `base` (what this FileR last read
     /// or wrote) over the ones in the file, which another FileR may have
-    /// changed meanwhile, and returns what the file holds now.
-    pub fn save_changes(&self, base: &Options) -> Options {
-        let merged = merge_changes(&Self::load(), self, base);
-        merged.save();
-        merged
+    /// changed meanwhile, and returns what the file holds now (`None`:
+    /// nothing saved, see `save_merged`).
+    pub fn save_changes(&self, base: &Options) -> Option<Options> {
+        save_merged("options.json", self, |disk| merge_changes(disk, self, base), Options::save)
     }
 }
 
@@ -535,19 +607,18 @@ impl State {
     }
     /// Saves what changed since `base` (what this FileR last read or
     /// wrote) over the file, which another FileR may have changed
-    /// meanwhile, and returns what the file holds now.
-    pub fn save_changes(&self, base: &State) -> State {
-        let merged = merge_state(&Self::load(), self, base);
-        merged.save();
-        merged
+    /// meanwhile, and returns what the file holds now (`None`: nothing
+    /// saved, see `save_merged`).
+    pub fn save_changes(&self, base: &State) -> Option<State> {
+        save_merged("state.json", self, |disk| merge_state(disk, self, base), State::save)
     }
-    pub fn save(&self) {
+    pub fn save(&self) -> bool {
         if self.store_recents == StoreRecents::Persistent {
-            save_json("state.json", self);
+            save_json("state.json", self)
         } else {
             let mut s = self.clone();
             s.recents.clear();
-            save_json("state.json", &s);
+            save_json("state.json", &s)
         }
     }
 }
@@ -622,6 +693,36 @@ mod tests {
         let mut mine = merged.clone();
         mine.saved_views.remove("c:/x");
         assert_eq!(merge_state(&base, &mine, &base).saved_views.len(), 1);
+    }
+
+    #[test]
+    fn a_file_written_wrong_is_kept_and_not_saved_over_with_the_defaults() {
+        // Names of their own: the other tests share the files saved.
+        let save = |name: &'static str| move |o: &Options| save_json(name, o);
+        let base = Options { font_size: 17.0, show_hidden: true, ..Options::default() };
+        let mine = Options { double_click_parent: true, ..base.clone() };
+
+        // One entry of the wrong type: the others stay.
+        let text = r#"{"font_size": 17.0, "show_hidden": true, "follow_system_theme": 5}"#;
+        write_config("wrong_entry.json", text.into());
+        let merged = save_merged("wrong_entry.json", &mine, |disk| merge_changes(disk, &mine, &base), save("wrong_entry.json")).unwrap();
+        assert_eq!(merged.font_size, 17.0, "the entries that read are kept");
+        assert!(merged.show_hidden);
+        assert!(merged.double_click_parent, "this one's change is saved");
+        assert_eq!(read_config("wrong_entry.json.bad").unwrap(), text, "set aside as it was");
+
+        // Not JSON at all: what this FileR has is saved.
+        write_config("not_json.json", "{ oops".into());
+        let merged = save_merged("not_json.json", &mine, |disk| merge_changes(disk, &mine, &base), save("not_json.json")).unwrap();
+        assert_eq!(merged, mine);
+        assert_eq!(read_config("not_json.json.bad").unwrap(), "{ oops");
+        let read: Options = load_json("not_json.json");
+        assert_eq!(read, mine, "saved over the broken one");
+
+        // Not there yet: the defaults with this one's changes.
+        let merged = save_merged("missing.json", &mine, |disk| merge_changes(disk, &mine, &base), save("missing.json")).unwrap();
+        assert!(merged.double_click_parent);
+        assert!(read_config("missing.json.bad").is_err(), "nothing to set aside");
     }
 
     #[test]

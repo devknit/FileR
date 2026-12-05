@@ -1331,12 +1331,14 @@ impl App {
 
     /// Saves the options changed in this FileR, keeping the ones another
     /// FileR saved meanwhile (and taking those on).
+    /// Not saved (the file could not be read or written): kept as changed,
+    /// to be saved again a moment later.
     pub fn save_options(&mut self) {
-        let merged = self.opts.save_changes(&self.opts_base);
+        self.opts_saved_at = Instant::now();
+        let Some(merged) = self.opts.save_changes(&self.opts_base) else { return };
         commands::set_user_keys(&merged.key_bindings);
         self.opts = merged.clone();
         self.opts_base = merged;
-        self.opts_saved_at = Instant::now();
     }
 
     /// Saves what changed in this FileR's state (the folder views
@@ -1345,7 +1347,8 @@ impl App {
     pub fn save_state(&mut self) {
         self.store_views();
         let mine = (self.state.saved_views.clone(), self.state.default_view.clone());
-        let merged = self.state.save_changes(&self.state_base);
+        // Not saved: kept as changed, for the next save.
+        let Some(merged) = self.state.save_changes(&self.state_base) else { return };
         // Views another FileR saved: into the views in use, or the next
         // save would take them for removed here.
         let views_v = |s: &(std::collections::BTreeMap<String, (PathBuf, crate::views::Saved)>, Option<crate::views::View>)| serde_json::to_value(s).ok();
