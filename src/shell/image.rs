@@ -20,7 +20,7 @@ pub struct Image {
     pub rgba: Vec<u8>,
 }
 
-pub(super) unsafe fn bitmap_to_image(hbmp: HBITMAP) -> Option<(Image, bool)> {
+pub(super) unsafe fn bitmap_to_image(hbmp: HBITMAP) -> Option<Image> {
     let mut bm = BITMAP::default();
     if GetObjectW(hbmp, std::mem::size_of::<BITMAP>() as i32, Some(&mut bm as *mut _ as *mut _)) == 0 {
         return None;
@@ -61,19 +61,16 @@ pub(super) unsafe fn bitmap_to_image(hbmp: HBITMAP) -> Option<(Image, bool)> {
             }
         }
     }
-    Some((
-        Image {
-            width: w as usize,
-            height: h as usize,
-            rgba: buf,
-        },
-        has_alpha,
-    ))
+    Some(Image {
+        width: w as usize,
+        height: h as usize,
+        rgba: buf,
+    })
 }
 
 /// Icon (`thumbnail == false`) or thumbnail of a file system path or shell
 /// parsing name (e.g. `::{20D04FE0-...}` for This PC), `size` in pixels.
-pub fn item_image(path: &str, size: u32, thumbnail: bool, need_alpha: bool) -> Option<Image> {
+pub fn item_image(path: &str, size: u32, thumbnail: bool) -> Option<Image> {
     unsafe {
         let w = wide(path);
         let factory: IShellItemImageFactory =
@@ -88,15 +85,14 @@ pub fn item_image(path: &str, size: u32, thumbnail: bool, need_alpha: bool) -> O
             .ok()?;
         let img = bitmap_to_image(hbmp);
         let _ = DeleteObject(hbmp);
-        let _ = need_alpha;
-        img.map(|(i, _)| i)
+        img
     }
 }
 
 pub(super) unsafe fn icon_to_image(icon: HICON) -> Option<Image> {
     let mut ii = ICONINFO::default();
     GetIconInfo(icon, &mut ii).ok()?;
-    let img = bitmap_to_image(ii.hbmColor).map(|(i, _)| i);
+    let img = bitmap_to_image(ii.hbmColor);
     if !ii.hbmColor.is_invalid() {
         let _ = DeleteObject(ii.hbmColor);
     }
@@ -143,8 +139,8 @@ mod tests {
         let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         com_init();
         let exe = std::env::current_exe().unwrap();
-        let img = item_image(&exe.to_string_lossy(), 32, false, false).expect("exe icon");
+        let img = item_image(&exe.to_string_lossy(), 32, false).expect("exe icon");
         assert!(img.width >= 16 && img.rgba.len() == img.width * img.height * 4);
-        assert!(item_image("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 16, false, false).is_some());
+        assert!(item_image("::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", 16, false).is_some());
     }
 }

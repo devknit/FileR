@@ -66,7 +66,7 @@ unsafe fn menu_bitmap(h: HBITMAP) -> Option<std::sync::Arc<Image>> {
     if (-1..=11).contains(&v) {
         return None;
     }
-    bitmap_to_image(h).map(|(i, _)| std::sync::Arc::new(i))
+    bitmap_to_image(h).map(std::sync::Arc::new)
 }
 
 unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {

@@ -31,7 +31,7 @@ pub enum IconKey {
 type Key = (IconKey, u32);
 
 enum Job {
-    Image { key: Key, source: String, thumb: bool, need_alpha: bool },
+    Image { key: Key, source: String, thumb: bool },
     OverlayIndex(PathBuf),
 }
 
@@ -186,10 +186,6 @@ impl IconCache {
     }
 
     fn get(&mut self, key: IconKey, px: u32, source: &str) -> Option<TextureId> {
-        self.get_ex(key, px, source, false)
-    }
-
-    fn get_ex(&mut self, key: IconKey, px: u32, source: &str, need_alpha: bool) -> Option<TextureId> {
         let k = (key, px);
         if let Some(t) = self.textures.get(&k) {
             if let Some(u) = self.thumb_use.get_mut(&k) {
@@ -200,7 +196,7 @@ impl IconCache {
         let thumb = matches!(k.0, IconKey::Thumb(..));
         let overlay = matches!(k.0, IconKey::Overlay(_));
         self.textures.insert(k.clone(), None);
-        let job = Job::Image { key: k, source: source.to_string(), thumb, need_alpha };
+        let job = Job::Image { key: k, source: source.to_string(), thumb };
         let dropped = if thumb {
             self.thumbs.push(job)
         } else if overlay {
@@ -268,7 +264,7 @@ impl IconCache {
         }
         let source = e.path.to_string_lossy();
         let bucket = px.next_power_of_two().clamp(32, 256);
-        self.get_ex(IconKey::Thumb(source.to_string(), stamp(e)), bucket, &source, e.is_dir)
+        self.get(IconKey::Thumb(source.to_string(), stamp(e)), bucket, &source)
     }
 
     /// Icon of any shell item (path or `::{CLSID}` parsing name).
@@ -355,10 +351,10 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                     Job::OverlayIndex(path) => Done::OverlayIndex(path.clone(), 0),
                 };
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-                    Job::Image { key, source, thumb, need_alpha } => {
+                    Job::Image { key, source, thumb } => {
                         let img = match key.0 {
                             IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
-                            _ => shell::item_image(&source, key.1, thumb, need_alpha),
+                            _ => shell::item_image(&source, key.1, thumb),
                         };
                         Done::Image(key, img)
                     }
