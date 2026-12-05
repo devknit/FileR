@@ -1136,6 +1136,11 @@ impl Tab {
                 self.sel.set_anchor(&self.rows, Some(i));
             }
         }
+        // Out of sight, out of the choice; not while the rows wait for
+        // more (found by the walk, or changed since they were asked for).
+        if !self.dirty && !self.grown {
+            self.sel.keep_shown(&self.rows);
+        }
     }
 
     pub fn index_of(&self, p: &Path) -> Option<usize> {
@@ -1538,6 +1543,58 @@ mod tests {
         assert_eq!(t.cursor_path(), Some(base.join("f05.txt")));
         t.move_cursor(1, true);
         assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn items_out_of_sight_are_not_chosen() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_unseen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("in.txt"), "x").unwrap();
+        for n in 0..10 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        t.set_sort(SortKey::Name, true);
+        t.set_view(ViewMode::Tree);
+        settle(&mut t, &|t| t.rows.len() == 11);
+        t.expand(&sub, false);
+        settle(&mut t, &|t| t.rows.len() == 12);
+        let all = |t: &Tab| t.rows.iter().map(|r| r.e.path.clone()).collect::<HashSet<_>>();
+        // Filtered with the cursor on a match: the others are let go.
+        t.click(t.index_of(&base.join("f03.txt")).unwrap(), false, false);
+        t.select_all();
+        assert_eq!(t.sel.set.len(), 12);
+        t.set_filter("*3.txt".into());
+        settle(&mut t, &|t| t.rows.len() == 1);
+        assert_eq!(t.sel.set, HashSet::from([base.join("f03.txt")]));
+        // Not chosen again when the filter goes.
+        t.set_filter(String::new());
+        settle(&mut t, &|t| t.rows.len() == 12);
+        assert_eq!(t.sel.set, HashSet::from([base.join("f03.txt")]));
+        // Folded away in the tree.
+        t.select_all();
+        t.collapse(&sub);
+        settle(&mut t, &|t| t.rows.len() == 11);
+        assert!(!t.sel.set.contains(&sub.join("in.txt")));
+        assert_eq!(t.sel.set, all(&t));
+        // Files hidden from the bottom bar.
+        t.select_all();
+        t.toggle_hide_files();
+        settle(&mut t, &|t| t.rows.len() == 1);
+        assert_eq!(t.sel.set, HashSet::from([sub.clone()]));
         std::fs::remove_dir_all(&base).unwrap();
     }
 
