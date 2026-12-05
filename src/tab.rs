@@ -298,7 +298,7 @@ pub struct Tab {
     walk_again: bool,
     /// Items below chosen when the folder was read again with the walk
     /// started over: chosen again once the walk finds them.
-    reselect: HashSet<PathBuf>,
+    reselect: Option<Reselect>,
     pub error: Option<String>,
     loading: Option<Receiver<LoadResult>>,
     load_gen: u64,
@@ -340,6 +340,18 @@ pub struct Tab {
 
 /// Listings up to this many items are built while the frame waits.
 const SMALL_LISTING: usize = 20_000;
+
+/// What was chosen below when the walk started over (see `reselect`).
+struct Reselect {
+    items: HashSet<PathBuf>,
+    cursor: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+    /// The selection, cursor and anchor left last: changed by the user, the
+    /// items are not chosen again.
+    seen: (HashSet<PathBuf>, Option<PathBuf>, Option<PathBuf>),
+    /// Once walked: the first rows where the cursor and anchor go back.
+    gen: Option<u64>,
+}
 
 /// What to do once the rows include the items just loaded.
 struct AfterLoad {
@@ -398,7 +410,7 @@ impl Tab {
             walk: None,
             next_walk: None,
             walk_again: false,
-            reselect: HashSet::new(),
+            reselect: None,
             error: None,
             loading: None,
             load_gen: 0,
@@ -517,12 +529,7 @@ impl Tab {
                 self.renew_walk();
             } else {
                 if self.walk.is_some() {
-                    let path = self.path.clone();
-                    let below: Vec<PathBuf> = self.selected.iter().filter(|p| p.parent() != Some(path.as_path())).cloned().collect();
-                    for p in below {
-                        self.selected.remove(&p);
-                        self.reselect.insert(p);
-                    }
+                    self.keep_below();
                 }
                 self.start_walk();
             }
@@ -569,7 +576,7 @@ impl Tab {
         self.walk = None;
         self.next_walk = None;
         self.walk_again = false;
-        self.reselect.clear();
+        self.reselect = None;
         self.select_after_load = select;
         self.rename_after_load = None;
         self.dir_mtime = None;
@@ -781,7 +788,7 @@ impl Tab {
 
     pub fn toggle_subfolders(&mut self) {
         self.subfolders = !self.subfolders;
-        self.reselect.clear();
+        self.reselect = None;
         if self.subfolders {
             self.start_walk();
         } else {
@@ -798,6 +805,35 @@ impl Tab {
         self.next_walk = None;
         self.walk_again = false;
         self.data_gen += 1;
+    }
+
+    /// Takes the items chosen below (and the cursor and anchor on one) out
+    /// of the listing's choice until the walk started over finds them.
+    fn keep_below(&mut self) {
+        let path = self.path.clone();
+        let below = |p: &Option<PathBuf>| p.clone().filter(|p| p.parent() != Some(path.as_path()));
+        let (cursor, anchor) = (below(&self.cursor_path()), below(&self.anchor_path()));
+        let items: HashSet<PathBuf> = self.selected.iter().filter(|p| p.parent() != Some(path.as_path())).cloned().collect();
+        self.selected.retain(|p| !items.contains(p));
+        if items.is_empty() && cursor.is_none() && anchor.is_none() {
+            return;
+        }
+        let r = self.reselect.get_or_insert_with(|| Reselect { items: HashSet::new(), cursor: None, anchor: None, seen: Default::default(), gen: None });
+        r.items.extend(items);
+        r.cursor = cursor.or(r.cursor.take());
+        r.anchor = anchor.or(r.anchor.take());
+        r.gen = None;
+        self.note_choice();
+    }
+
+    /// Remembers the choice left, to notice the user changing it.
+    fn note_choice(&mut self) {
+        if self.reselect.is_some() {
+            let seen = (self.selected.clone(), self.cursor_path(), self.anchor_path());
+            if let Some(r) = &mut self.reselect {
+                r.seen = seen;
+            }
+        }
     }
 
     /// Walks again, the items found before staying in sight until done (a
@@ -870,6 +906,10 @@ impl Tab {
 
     /// Integrates background results; `watch` enables change detection.
     pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
+        // Chosen otherwise meanwhile: what was chosen below is not again.
+        if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.selected || r.seen.1 != self.cursor_path() || r.seen.2 != self.anchor_path()) {
+            self.reselect = None;
+        }
         // Items a copy or move works on cannot stay chosen.
         if !self.selected.is_empty() {
             self.selected.retain(|p| crate::ops::busy_of(p).is_none());
@@ -896,10 +936,15 @@ impl Tab {
                 w.found.push(Arc::new(batch));
                 self.grown = true;
             }
-            if done && !self.reselect.is_empty() {
+            if let Some(r) = self.reselect.as_mut().filter(|r| done && r.gen.is_none()) {
                 let found: HashSet<&PathBuf> = w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
-                let back: Vec<PathBuf> = self.reselect.drain().filter(|p| found.contains(p)).collect();
-                self.selected.extend(back);
+                self.selected.extend(r.items.drain().filter(|p| found.contains(p)));
+                if r.cursor.is_some() || r.anchor.is_some() {
+                    r.gen = Some(self.gen + 1);
+                    self.dirty = true;
+                } else {
+                    self.reselect = None;
+                }
             }
         }
         self.take_next_walk();
@@ -954,6 +999,7 @@ impl Tab {
         } else {
             self.take_built(Duration::ZERO);
         }
+        self.note_choice();
     }
 
     fn apply_load(&mut self, res: LoadResult, opts: &ListOptions) {
@@ -1086,6 +1132,18 @@ impl Tab {
                     path: r,
                     first: true,
                 });
+            }
+        }
+        // Walked again: the cursor and anchor go back on their items.
+        if self.reselect.as_ref().is_some_and(|r| r.gen.is_some_and(|g| b.gen >= g)) {
+            let r = self.reselect.take().unwrap();
+            if let Some(i) = r.cursor.and_then(|p| self.index_of(&p)) {
+                self.cursor = Some(i);
+                self.anchor = Some(i);
+                self.scroll_to_cursor = true;
+            }
+            if let Some(i) = r.anchor.and_then(|p| self.index_of(&p)) {
+                self.anchor = Some(i);
             }
         }
     }
@@ -1500,7 +1558,7 @@ mod tests {
         t.toggle_subfolders();
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
-            while !(until(t) && !t.is_loading() && t.reselect.is_empty()) && start.elapsed() < Duration::from_secs(5) {
+            while !(until(t) && !t.is_loading() && t.reselect.is_none()) && start.elapsed() < Duration::from_secs(5) {
                 t.poll(&opts, false);
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1563,14 +1621,30 @@ mod tests {
         assert!(t.next_walk.is_none() && !t.walk_again);
         settle(&mut t, &|_| true);
         assert!(t.rows.iter().all(|r| r.e.path.starts_with(&other)), "nothing of the folder left");
-        // Left after F5: what was chosen below is not chosen again.
         t.go_back();
         settle(&mut t, &|t| t.index_of(&deep).is_some());
+        // F5: the cursor and the anchor go back on the items below too.
+        let far = sub.join("d12.txt");
+        t.click(t.index_of(&deep).unwrap(), false, false);
+        t.click(t.index_of(&far).unwrap(), false, true);
+        t.reload();
+        settle(&mut t, &|_| true);
+        assert_eq!(t.cursor_path(), Some(far.clone()));
+        assert_eq!(t.anchor_path(), Some(deep.clone()));
+        assert_eq!(t.selected.len(), 3);
+        // Chosen otherwise before walked again: the user's choice stays.
+        t.reload();
+        let first = t.rows[0].e.path.clone();
+        t.click(0, false, false);
+        settle(&mut t, &|_| true);
+        assert_eq!(t.selected, HashSet::from([first.clone()]));
+        assert_eq!(t.cursor_path(), Some(first.clone()));
+        // Left after F5: what was chosen below is not chosen again.
         t.selected = HashSet::from([deep.clone()]);
         t.reload();
-        assert!(t.reselect.contains(&deep));
+        assert!(t.reselect.as_ref().is_some_and(|r| r.items.contains(&deep)));
         t.navigate(other.clone());
-        assert!(t.reselect.is_empty());
+        assert!(t.reselect.is_none());
         settle(&mut t, &|_| true);
         assert!(t.selected.is_empty());
         std::fs::remove_dir_all(&base).unwrap();
