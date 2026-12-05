@@ -1614,6 +1614,42 @@ fn a_new_bookmark_folder_is_shown_to_be_named_and_a_rename_not_shown_ends() {
 }
 
 #[test]
+fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    // Started in another window (egui gives each window a focus of its
+    // own): this one draws the row as it is and keeps its keys.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.app.bm_rename_window = Some(egui::ViewportId::from_hash_of("another window"));
+    h.step(Vec::new());
+    assert!(!h.app.bm_field_drawn, "no field in this window");
+    assert!(h.app.bm_renaming.is_some(), "the rename goes on in its window");
+    assert!(!h.ctx.wants_keyboard_input(), "no field has the keys here");
+    h.key(egui::Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![2])), "the sidebar takes the keys");
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("f2".to_string()), "the name is untouched");
+    // In the window it started in, the field is drawn and has the keys.
+    h.app.bm_rename_window = Some(egui::ViewportId::ROOT);
+    h.step(Vec::new());
+    assert!(h.app.bm_field_drawn, "the field in its window");
+    h.step(vec![Event::Text("z".into())]);
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "typed in the field");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(h.app.bm_renaming.is_none());
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();

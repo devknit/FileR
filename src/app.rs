@@ -404,6 +404,9 @@ pub struct App {
     /// A bookmark or bookmark folder being renamed in the sidebar: (where,
     /// text, focus on the next frame).
     pub bm_renaming: Option<(crate::bookmarks::BmPath, String, bool)>,
+    /// The window `bm_renaming` was started in: its field is drawn (and
+    /// given the focus) there alone, egui keeping a focus for each window.
+    pub(crate) bm_rename_window: Option<egui::ViewportId>,
     /// Whether the sidebar drew the field of `bm_renaming` in this frame.
     pub(crate) bm_field_drawn: bool,
     /// The sidebar row the keys move through (the one last clicked).
@@ -649,6 +652,7 @@ impl App {
             last_paths: HashMap::new(),
             wins: crate::wins::WinManager::new(),
             bm_renaming: None,
+            bm_rename_window: None,
             bm_field_drawn: false,
             side_cursor: None,
             side_rows: Vec::new(),
@@ -1580,6 +1584,7 @@ impl App {
                 self.collapsed.remove("bookmarks");
                 self.sidebar_filter.clear();
                 self.bm_renaming = Some((at, tr("bookmarks.new_folder"), true));
+                self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
             }
             BmOp::Rename(at, name) => match bookmarks::get_mut(self.bm_tree_mut(), &at) {
                 Some(Bm::Folder { name: n, .. }) => {
@@ -1601,6 +1606,7 @@ impl App {
                 };
                 if let Some(text) = text {
                     self.bm_renaming = Some((at, text, true));
+                    self.bm_rename_window = Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT));
                 }
             }
             BmOp::Edit(at) => {
@@ -2194,7 +2200,7 @@ impl App {
 
         // A bookmark's rename whose field is not drawn (the sidebar hidden,
         // the row not shown) ends: the keys would wait for the field.
-        let bm_renaming = self.bm_renaming.is_some();
+        let bm_renaming = self.bm_renaming.is_some() && self.bm_rename_here();
         self.bm_field_drawn = false;
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(self.pal.bg))

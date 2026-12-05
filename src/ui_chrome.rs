@@ -849,7 +849,7 @@ impl App {
         use crate::app::BmOp;
         let p = link.path.as_path();
         let tex = self.icons.item_icon(&icon_source(p), 32);
-        let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
+        let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at) && self.bm_rename_here();
         let label = if renaming { String::new() } else { link.label() };
         let resp = self.place_row(ui, row_h, tex, &label, current == p, None, indent, movable && !renaming);
         let depth = if movable { at.len() } else { 1 };
@@ -918,7 +918,7 @@ impl App {
         paint_glyph(ui, Pos2::new(x - 10.0, r.center().y), if open { glyph::CHEVRON_DOWN_SMALL } else { glyph::CHEVRON_RIGHT_SMALL }, 9.0, p.text_dim);
         paint_glyph(ui, Pos2::new(x + 8.0, r.center().y), glyph::FOLDER, 13.0, p.section);
         let text_r = Rect::from_min_max(Pos2::new(x + 24.0, r.top() + 2.0), Pos2::new(r.right() - 8.0, r.bottom() - 2.0));
-        let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
+        let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at) && self.bm_rename_here();
         if renaming {
             self.bm_rename_field(ui, at, text_r);
         } else {
@@ -1060,6 +1060,11 @@ impl App {
     fn side_choose(&mut self, key: SideKey) {
         self.side_cursor = Some(key);
         self.side_focus = true;
+    }
+
+    /// Whether the window drawn is the one `bm_renaming` was started in.
+    pub(crate) fn bm_rename_here(&self) -> bool {
+        self.bm_rename_window == Some(self.wins.drawing.unwrap_or(egui::ViewportId::ROOT))
     }
 
     /// The bookmark or bookmark folder the sidebar's cursor is on.
