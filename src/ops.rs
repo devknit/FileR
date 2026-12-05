@@ -528,10 +528,10 @@ impl Worker {
             self.current = ids.clone();
             self.kept.clear();
             let ok = self.copy_tree(&src, &target, replace);
-            // Called off while copying: what was copied goes; the source
-            // stays. What was there before (overwritten or merged into)
-            // stays too.
-            if self.item_cancelled(None) {
+            // Called off while copying (the item or the whole job): what
+            // was copied goes; the source stays. What was there before
+            // (overwritten or merged into) stays too.
+            if self.cancelled() || self.item_cancelled(None) {
                 let _ = match fs::symlink_metadata(&target) {
                     _ if replace => Ok(()),
                     Ok(m) if m.is_dir() => fs::remove_dir_all(&target),
@@ -874,6 +874,25 @@ mod tests {
         assert!(job.clash().is_none());
         assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "new");
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn cancelling_the_job_takes_away_what_was_copied() {
+        let base = base("cancel_job");
+        let (src, dst) = (base.join("src").join("f"), base.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(src.join("big.bin"), vec![1u8; 128 << 20]).unwrap();
+        let job = start(OpKind::Copy, vec![src.clone()], Some(dst.clone()), egui::Context::default());
+        // Called off once the big file is under way.
+        while job.progress.lock().unwrap().done_bytes < 2 << 20 {
+            std::thread::yield_now();
+        }
+        job.cancel.store(true, Ordering::Relaxed);
+        wait(&job);
+        assert!(!dst.join("f").exists(), "nothing copied is left");
+        assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "a", "the source stays");
         fs::remove_dir_all(&base).unwrap();
     }
 
