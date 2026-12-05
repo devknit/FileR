@@ -229,6 +229,20 @@ fn guides_of_two_panels_split_the_window_or_slot_between() {
 }
 
 #[test]
+fn guides_of_a_window_with_one_panel_are_those_of_a_panel_alone() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    // Another window has panels of its own.
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    let mut zones: Vec<TabZone> = h.app.tab_guides_of(first).iter().map(|g| g.zone).collect();
+    zones.sort_by_key(|z| format!("{z:?}"));
+    assert_eq!(zones, vec![TabZone::Bottom, TabZone::Left, TabZone::Right, TabZone::Top]);
+}
+
+#[test]
 fn drag_tab_within_strip_reorders() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);
@@ -913,6 +927,32 @@ fn closed_tabs_open_again_in_their_place_last_closed_first() {
     h.app.exec(Cmd::ReopenClosedTab);
     assert_eq!(h.app.active_panel, id);
     assert_eq!(h.app.panel(id).unwrap().tab().path, dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn closing_and_opening_again_tabs_stay_in_their_window() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_reopen_win_{}", std::process::id()));
+    let a = dir.join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    let ctx = h.ctx.clone();
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![crate::tab::Tab::new(&ctx, dir.clone(), crate::settings::ViewMode::Details)];
+    h.app.new_window(crate::tab::Tab::new(&ctx, a.clone(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.closed_tabs.clear();
+    // The last tab of the other window's only panel closes as in a window
+    // alone: the home folder shows.
+    h.app.in_window(1, |s| s.exec(Cmd::CloseTab));
+    assert_eq!(h.app.closed_tabs.len(), 1, "the tab closed");
+    assert_eq!(tab_paths(&h, other), vec![dirs::home_dir().unwrap_or_default()]);
+    // Opened again in the main window, it comes there.
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(h.app.active_panel, main);
+    assert_eq!(tab_paths(&h, main), vec![dir.clone(), a.clone()]);
+    assert_eq!(tab_paths(&h, other).len(), 1);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
