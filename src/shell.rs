@@ -112,20 +112,48 @@ fn pin_loaded_dlls() {
     });
 }
 
-/// Runs `work` on a thread of its own, named `name`, with COM. Then keeps
+/// Runs `work` on a thread with COM that no other work is using. Then keeps
 /// dispatching the thread's messages for `linger`: shell extensions may
 /// finish their work through them.
-pub fn spawn_sta(name: &str, linger: std::time::Duration, work: impl FnOnce() + Send + 'static) {
-    let _ = std::thread::Builder::new().name(name.into()).spawn(move || {
+/// The threads never end: one free takes the next work. When a thread with
+/// COM ends, COM unloads the shell extensions it loaded, while threads of
+/// their own may still run in them (#279).
+pub fn spawn_sta(linger: std::time::Duration, work: impl FnOnce() + Send + 'static) {
+    let mut job: StaJob = (Box::new(work), linger);
+    while let Some(free) = FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+        match free.send(job) {
+            Ok(()) => return,
+            Err(e) => job = e.0,
+        }
+    }
+    let _ = std::thread::Builder::new().name("shell-sta".into()).spawn(move || {
         com_init();
-        work();
-        let until = std::time::Instant::now() + linger;
-        while std::time::Instant::now() < until {
-            pump_messages();
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut job = Some(job);
+        while let Some((work, linger)) = job.take() {
+            work();
+            let until = std::time::Instant::now() + linger;
+            while std::time::Instant::now() < until {
+                pump_messages();
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            FREE_STA.lock().unwrap_or_else(|e| e.into_inner()).push(tx);
+            while job.is_none() {
+                pump_messages();
+                match rx.recv_timeout(std::time::Duration::from_millis(50)) {
+                    Ok(next) => job = Some(next),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
         }
     });
 }
+
+type StaJob = (Box<dyn FnOnce() + Send>, std::time::Duration);
+
+/// Threads of `spawn_sta` waiting for work.
+static FREE_STA: std::sync::Mutex<Vec<std::sync::mpsc::Sender<StaJob>>> = std::sync::Mutex::new(Vec::new());
 
 /// RGBA pixels with premultiplied alpha.
 #[derive(Debug)]
@@ -898,6 +926,36 @@ fn set_drop_description(data: &windows::Win32::System::Com::IDataObject, kind: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn com_threads_are_kept_and_take_the_next_work() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let run = |linger: u64| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            spawn_sta(std::time::Duration::from_millis(linger), move || {
+                let _ = tx.send(std::thread::current().id());
+            });
+            rx.recv_timeout(std::time::Duration::from_secs(5)).expect("the work ran")
+        };
+        let free = || FREE_STA.lock().unwrap().len();
+        let wait_free = |n: usize| {
+            let start = std::time::Instant::now();
+            while free() < n && start.elapsed() < std::time::Duration::from_secs(5) {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        };
+        let first = run(0);
+        wait_free(1);
+        let before = free();
+        assert_eq!(run(0), first, "the free thread took it");
+        wait_free(before);
+        // A thread still busy (here lingering) is not handed more work.
+        let lingering = run(500);
+        let other = run(0);
+        assert_ne!(other, lingering, "another thread took it");
+        wait_free(before + 1);
+        assert!(free() > before, "both wait for work again");
+    }
 
     #[test]
     fn dlls_loaded_in_tests_stay_loaded() {
