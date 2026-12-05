@@ -265,10 +265,14 @@ pub struct Tab {
     data_gen: u64,
     /// The cursor when the rows were asked for.
     asked_cursor: Option<PathBuf>,
+    /// The anchor when the rows were asked for.
+    asked_anchor: Option<PathBuf>,
     after_load: Option<AfterLoad>,
     last_list_opts: (bool, bool),
     pub selected: HashSet<PathBuf>,
     pub cursor: Option<usize>,
+    /// Where Shift chooses from. Kept by its item when the rows are built
+    /// again; with the item gone, Shift chooses from the cursor.
     anchor: Option<usize>,
     pub sort: SortKey,
     pub ascending: bool,
@@ -367,6 +371,7 @@ impl Tab {
             building: false,
             data_gen: 0,
             asked_cursor: None,
+            asked_anchor: None,
             after_load: None,
             last_list_opts: (false, false),
             selected: HashSet::new(),
@@ -912,6 +917,7 @@ impl Tab {
             children: self.children.iter().map(|(k, v)| (k.clone(), v.iter().cloned().map(Arc::new).collect())).collect(),
         });
         self.asked_cursor = self.cursor_path();
+        self.asked_anchor = self.anchor_path();
         let after = self.after_load.as_ref();
         self.worker.send(crate::listing::Request {
             gen: self.gen,
@@ -927,7 +933,12 @@ impl Tab {
                 hide_files: self.hide_files,
             },
             tree,
-            find: vec![self.asked_cursor.clone(), after.and_then(|a| a.keep.clone()), after.and_then(|a| a.rename.clone())],
+            find: vec![
+                self.asked_cursor.clone(),
+                after.and_then(|a| a.keep.clone()),
+                after.and_then(|a| a.rename.clone()),
+                self.asked_anchor.clone(),
+            ],
         });
         self.building = true;
         self.dirty = false;
@@ -947,6 +958,7 @@ impl Tab {
         }
         self.building = false;
         let cur = self.cursor_path();
+        let anchor = self.anchor_path();
         let old = std::mem::replace(&mut self.rows, b.rows);
         // Freeing millions of rows takes a while too.
         if old.len() > SMALL_LISTING {
@@ -954,6 +966,7 @@ impl Tab {
         }
         self.counts = b.counts;
         self.cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
+        self.anchor = if anchor == self.asked_anchor { b.found[3] } else { anchor.and_then(|p| self.index_of(&p)) };
         let query = !self.filter.trim().is_empty();
         if self.cursor.is_none() && !query && !self.rows.is_empty() {
             self.cursor = Some(0);
@@ -990,6 +1003,10 @@ impl Tab {
 
     pub fn index_of(&self, p: &Path) -> Option<usize> {
         self.rows.iter().position(|r| r.e.path == p)
+    }
+
+    fn anchor_path(&self) -> Option<PathBuf> {
+        self.anchor.and_then(|a| self.rows.get(a)).map(|r| r.e.path.clone())
     }
 
     pub fn cursor_path(&self) -> Option<PathBuf> {
@@ -1060,6 +1077,12 @@ impl Tab {
         if !self.selected.remove(&path) {
             self.selected.insert(path);
         }
+        self.cursor = Some(i);
+        self.anchor = Some(i);
+    }
+
+    /// Moves the cursor to row `i` and makes it where Shift chooses from.
+    pub fn move_cursor_and_anchor(&mut self, i: usize) {
         self.cursor = Some(i);
         self.anchor = Some(i);
     }
@@ -1322,6 +1345,53 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         t.poll(&opts, false);
         assert!(!t.is_expanded(&inner));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn shift_chooses_from_the_same_item_after_the_rows_are_built_again() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_anchor_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        for n in 0..50 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.set_sort(SortKey::Name, true);
+        let start = Instant::now();
+        while t.rows.len() < 50 && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let names = |t: &Tab| {
+            let mut v: Vec<String> = t.selected.iter().map(|p| fsutil::display_name(p)).collect();
+            v.sort();
+            v
+        };
+        // Reversed: Shift+Down goes on from the item clicked, now at 47.
+        t.click(2, false, false);
+        t.set_sort(SortKey::Name, false);
+        t.poll(&opts, false);
+        assert_eq!(t.cursor, Some(47));
+        t.move_cursor(48, true);
+        assert_eq!(names(&t), ["f01.txt", "f02.txt"]);
+        // Shift+click left the anchor elsewhere than the cursor.
+        t.click(47, false, false);
+        t.click(44, false, true);
+        t.set_sort(SortKey::Name, true);
+        t.poll(&opts, false);
+        t.move_cursor(4, true);
+        assert_eq!(names(&t), ["f02.txt", "f03.txt", "f04.txt"]);
+        // The anchor filtered out: Shift chooses from the cursor.
+        t.click(2, false, false);
+        t.click(5, false, true);
+        t.set_filter("*5.txt".into());
+        t.poll(&opts, false);
+        assert_eq!(t.cursor_path(), Some(base.join("f05.txt")));
+        t.move_cursor(1, true);
+        assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
         std::fs::remove_dir_all(&base).unwrap();
     }
 

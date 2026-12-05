@@ -238,8 +238,10 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
         }
     }
     tab.selected = selected;
-    if last.is_some() {
-        tab.cursor = last;
+    if let Some(i) = last {
+        // As in Explorer, Shift then goes on from where the band left the
+        // cursor.
+        tab.move_cursor_and_anchor(i);
     }
     // Drawn over the listing, clipped to it.
     let screen = rect.translate(view.min.to_vec2() - scroll);

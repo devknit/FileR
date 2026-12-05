@@ -1936,6 +1936,27 @@ fn the_rubber_band_chooses_where_a_click_would() {
 }
 
 #[test]
+fn shift_goes_on_from_the_rubber_band_as_in_explorer() {
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "bandanchor", 10);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let y = |k: f32| top + row_h * k;
+    let name_x = r.left() + 120.0;
+    h.click(Pos2::new(name_x, y(5.5)));
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor, Some(5), "the row clicked");
+    h.drag(Pos2::new(r.right() - 40.0, y(0.3)), Pos2::new(name_x, y(2.5)));
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor, Some(2));
+    // From the last row the band chose, not the row clicked before.
+    h.key(egui::Key::ArrowDown, Modifiers::SHIFT);
+    let mut names: Vec<String> = h.app.panel(id).unwrap().tab().selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["f02.txt", "f03.txt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn escape_while_renaming_keeps_the_old_name() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_rename_esc_{}", std::process::id()));
