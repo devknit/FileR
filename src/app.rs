@@ -1171,7 +1171,7 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
-            let image = crate::shell::item_image(&paths[0].to_string_lossy(), 96, true, true);
+            let image = crate::shell::item_image(&paths[0].to_string_lossy(), 96, true);
             let texts = [tr("drag.copy"), tr("drag.move"), tr("drag.link")];
             let out = crate::shell::drag_out(self.hwnd, &paths, image.as_ref(), &texts);
             ctx.request_repaint();
