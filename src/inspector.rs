@@ -487,7 +487,7 @@ impl Inspector {
         if let Some(rx) = &self.image_rx {
             let got = match rx.try_recv() {
                 Ok(img) => Some(img),
-                // The decoder gone (it stopped on this image): not shown.
+                // The decoding stopped on this image (it panicked): not shown.
                 Err(TryRecvError::Disconnected) => Some(None),
                 Err(TryRecvError::Empty) => None,
             };
@@ -1618,7 +1618,10 @@ impl<J: Send + 'static> OneAtATime<J> {
                     slot = wake.wait(slot).unwrap();
                 }
             };
-            work(job);
+            // An item that panics (a decoder falling over a broken image)
+            // is dropped, its asker told by its channel closing: the thread
+            // goes on with the others.
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
         });
         Self { next }
     }
@@ -1806,6 +1809,27 @@ mod tests {
         go_tx.send(()).unwrap();
         let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
         assert_eq!(done, [(1, 0), (2, 1), (3, 3)], "neither takes the place of the other; each one's last is decoded");
+    }
+
+    #[test]
+    fn the_images_after_one_that_panics_are_still_decoded() {
+        use super::OneAtATime;
+        use std::sync::mpsc::{channel, Sender};
+        use std::time::Duration;
+        let work = OneAtATime::new(|(n, tx): (u32, Sender<u32>)| {
+            if n == 0 {
+                panic!("a decoder falling over a broken image");
+            }
+            tx.send(n).unwrap();
+        });
+        let (tx, rx) = channel();
+        work.ask(1, (0, tx));
+        assert!(rx.recv_timeout(Duration::from_secs(10)).is_err(), "its asker is told it is not decoded");
+        for n in 1..=2 {
+            let (tx, rx) = channel();
+            work.ask(n as u64, (n, tx));
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(n), "the next ones are decoded");
+        }
     }
 
     #[test]
