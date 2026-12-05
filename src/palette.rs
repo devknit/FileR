@@ -5,6 +5,54 @@ use crate::theme::{glyph, icon_font, Palette};
 use crate::widgets::{self, chip, highlighted, paint_glyph, paint_switch};
 use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2};
 
+/// The rows of a palette, each with what choosing it does. A row and its
+/// target are added together, so the two never get out of step (a row
+/// running the action of another).
+pub struct Rows<T> {
+    rows: Vec<PRow>,
+    targets: Vec<T>,
+}
+
+impl<T> Default for Rows<T> {
+    fn default() -> Self {
+        Self { rows: Vec::new(), targets: Vec::new() }
+    }
+}
+
+impl<T> Rows<T> {
+    pub fn push(&mut self, row: PRow, target: T) {
+        self.rows.push(row);
+        self.targets.push(target);
+    }
+
+    /// The rows, to show.
+    pub fn rows(&self) -> &[PRow] {
+        &self.rows
+    }
+
+    /// What row `i` does.
+    pub fn get(&self, i: usize) -> Option<&T> {
+        self.targets.get(i)
+    }
+
+    /// The first row whose target is so.
+    pub fn position(&self, f: impl FnMut(&T) -> bool) -> Option<usize> {
+        self.targets.iter().position(f)
+    }
+
+    /// Each row, to change, with its target.
+    pub fn iter_mut(&mut self) -> impl Iterator<Item = (&mut PRow, &T)> {
+        self.rows.iter_mut().zip(&self.targets)
+    }
+}
+
+impl<T> std::ops::Index<usize> for Rows<T> {
+    type Output = T;
+    fn index(&self, i: usize) -> &T {
+        &self.targets[i]
+    }
+}
+
 #[derive(Clone)]
 pub enum RowIcon {
     None,
@@ -669,4 +717,23 @@ fn paint_footer(ui: &Ui, p: &Palette, rect: Rect, hints: &[(Vec<&'static str>, S
         x += lw + 18.0;
     }
     let _ = icon_font(1.0);
+}
+
+#[cfg(test)]
+mod rows_tests {
+    use super::{PRow, Rows};
+
+    #[test]
+    fn each_row_keeps_its_target() {
+        let mut rows = Rows::default();
+        rows.push(PRow { title: "a".into(), ..Default::default() }, 'a');
+        rows.push(PRow { title: "b".into(), ..Default::default() }, 'b');
+        assert_eq!(rows.rows().len(), 2);
+        assert_eq!(rows.get(1), Some(&'b'));
+        assert_eq!(rows.get(2), None);
+        assert_eq!(rows.position(|t| *t == 'b'), Some(1));
+        for (r, t) in rows.iter_mut() {
+            assert_eq!(r.title, t.to_string());
+        }
+    }
 }
