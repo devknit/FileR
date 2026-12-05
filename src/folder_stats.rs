@@ -28,9 +28,13 @@ pub struct FolderStats {
 
 impl FolderStats {
     pub fn new(ctx: &egui::Context) -> Self {
+        Self::with_workers(ctx, 2)
+    }
+
+    fn with_workers(ctx: &egui::Context, workers: usize) -> Self {
         let (tx, rx) = channel();
         let queue = Arc::new(Queue::default());
-        for _ in 0..2 {
+        for _ in 0..workers {
             let q = queue.clone();
             let tx = tx.clone();
             let ctx = ctx.clone();
@@ -72,8 +76,12 @@ impl FolderStats {
         self.map.insert(path.to_path_buf(), None);
         let mut q = self.queue.items.lock().unwrap();
         q.push((path.to_path_buf(), sizes));
+        // The oldest let go of: no longer taken for asked, so that they are
+        // asked for again when shown (they would stay blank otherwise).
         if q.len() > 3000 {
-            q.drain(..1500);
+            for (p, _) in q.drain(..1500) {
+                self.map.remove(&p);
+            }
         }
         self.queue.cv.notify_one();
         None
@@ -114,4 +122,25 @@ fn local_fixed(path: &Path) -> bool {
     }
     let root: String = s.chars().take(3).collect();
     crate::platform::drive_kind(&root) == crate::platform::DriveKind::Fixed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folders_let_go_of_from_a_long_queue_are_asked_for_again() {
+        // No workers: the queue only grows.
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 0);
+        let path = |i: usize| PathBuf::from(format!("C:/nowhere/{i}"));
+        for i in 0..3001 {
+            assert!(stats.get(&path(i), false).is_none());
+        }
+        assert_eq!(stats.queue.items.lock().unwrap().len(), 1501);
+        assert!(!stats.map.contains_key(&path(0)), "the oldest are let go of");
+        assert!(stats.map.contains_key(&path(3000)));
+        stats.get(&path(0), false);
+        let queued = stats.queue.items.lock().unwrap().iter().any(|(p, _)| *p == path(0));
+        assert!(queued, "asked for again");
+    }
 }

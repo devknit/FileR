@@ -49,13 +49,15 @@ struct Queue {
 }
 
 impl Queue {
-    fn push(&self, r: Job) {
+    /// Queues `r`; returns the jobs let go of to keep the queue short (the
+    /// oldest), which are asked for again when wanted.
+    #[must_use]
+    fn push(&self, r: Job) -> Vec<Job> {
         let mut q = self.items.lock().unwrap();
         q.push(r);
-        if q.len() > 4000 {
-            q.drain(..2000);
-        }
+        let dropped = if q.len() > 4000 { q.drain(..2000).collect() } else { Vec::new() };
         self.cv.notify_one();
+        dropped
     }
 
     /// Next job; `None` once the cache is gone and the worker should end.
@@ -197,14 +199,40 @@ impl IconCache {
         let overlay = matches!(k.0, IconKey::Overlay(_));
         self.textures.insert(k.clone(), None);
         let job = Job::Image { key: k, source: source.to_string(), thumb, need_alpha };
-        if thumb {
-            self.thumbs.push(job);
+        let dropped = if thumb {
+            self.thumbs.push(job)
         } else if overlay {
-            self.overlays.push(job);
+            self.overlays.push(job)
         } else {
-            self.icons.push(job);
-        }
+            self.icons.push(job)
+        };
+        self.forget(dropped);
         None
+    }
+
+    /// Jobs let go of unfinished: no longer taken for asked, so that they
+    /// are asked for again (they would stay blank otherwise).
+    fn forget(&mut self, dropped: Vec<Job>) {
+        for job in dropped {
+            match job {
+                Job::Image { key, .. } => {
+                    if self.textures.get(&key).is_some_and(|t| t.is_none()) {
+                        self.textures.remove(&key);
+                    }
+                }
+                Job::OverlayIndex(path) => match self.overlay_index.get(&path) {
+                    Some((0, _, true)) => {
+                        self.overlay_index.remove(&path);
+                    }
+                    Some(_) => {
+                        if let Some(e) = self.overlay_index.get_mut(&path) {
+                            e.2 = false;
+                        }
+                    }
+                    None => {}
+                },
+            }
+        }
     }
 
     /// Small icon for a list entry.
@@ -253,15 +281,18 @@ impl IconCache {
         }
         let index = match self.overlay_index.get_mut(&e.path) {
             Some((i, at, pending)) => {
+                let i = *i;
                 if !*pending && at.elapsed() > OVERLAY_TTL {
                     *pending = true;
-                    self.overlays.push(Job::OverlayIndex(e.path.clone()));
+                    let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
+                    self.forget(dropped);
                 }
-                *i
+                i
             }
             None => {
                 self.overlay_index.insert(e.path.clone(), (0, Instant::now(), true));
-                self.overlays.push(Job::OverlayIndex(e.path.clone()));
+                let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
+                self.forget(dropped);
                 0
             }
         };
@@ -346,6 +377,19 @@ pub fn recycle_bin_parsing_name() -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_long_queue_hands_back_what_it_lets_go_of() {
+        let q = Queue::default();
+        let job = |i: usize| Job::OverlayIndex(PathBuf::from(format!("C:/nowhere/{i}")));
+        for i in 0..4000 {
+            assert!(q.push(job(i)).is_empty());
+        }
+        let dropped = q.push(job(4000));
+        assert_eq!(dropped.len(), 2000);
+        assert!(matches!(&dropped[0], Job::OverlayIndex(p) if *p == PathBuf::from("C:/nowhere/0")), "the oldest first");
+        assert_eq!(q.items.lock().unwrap().len(), 2001);
+    }
 
     #[test]
     fn another_file_under_the_same_name_gets_another_stamp() {
