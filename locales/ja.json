@@ -132,6 +132,7 @@
   "status.copied": "{count} 個の項目をコピーしました",
   "status.cut": "{count} 個の項目を切り取りました",
   "status.clipboard_empty": "クリップボードにファイルがありません",
+  "status.clipboard_failed": "クリップボードに書き込めませんでした（ほかのアプリが使用中の可能性があります）",
   "status.path_copied": "{count} 件のパスをコピーしました",
   "palette.commands": "コマンドを選択...",
   "palette.goto": "フォルダーを開くか展開...",

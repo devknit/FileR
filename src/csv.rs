@@ -9,7 +9,9 @@ pub fn delimiter(ext: &str) -> Option<char> {
     }
 }
 
-/// A table: its first row is the header. Every row has `cols` fields.
+/// A table: its first row is the header. `cols` is the most fields a row
+/// has; a shorter row is taken as ending in empty fields (not filled: one
+/// very long row would fill every row).
 pub struct Table {
     pub rows: Vec<Vec<String>>,
     pub cols: usize,
@@ -17,8 +19,7 @@ pub struct Table {
 
 impl Table {
     /// Reads `text` (without carriage returns). A field in double quotes may
-    /// hold the delimiter, line breaks, and `""` for a quote. Rows shorter
-    /// than the longest are filled with empty fields.
+    /// hold the delimiter, line breaks, and `""` for a quote.
     pub fn parse(text: &str, delim: char) -> Self {
         let mut rows: Vec<Vec<String>> = Vec::new();
         let mut row: Vec<String> = Vec::new();
@@ -65,9 +66,6 @@ impl Table {
             rows.push(row);
         }
         let cols = rows.iter().map(|r| r.len()).max().unwrap_or(0);
-        for r in &mut rows {
-            r.resize(cols, String::new());
-        }
         Self { rows, cols }
     }
 }
@@ -110,14 +108,24 @@ mod tests {
     }
 
     #[test]
-    fn short_rows_are_filled_and_tabs_split_tsv() {
+    fn short_rows_are_left_short_and_tabs_split_tsv() {
         let t = Table::parse("a\tb\tc\n1\n", '\t');
         assert_eq!(t.cols, 3);
-        assert_eq!(t.rows[1], ["1", "", ""]);
+        assert_eq!(t.rows[1], ["1"]);
         let t = Table::parse("a,b", ',');
         assert_eq!(t.rows, [["a", "b"]], "no line break at the end");
         assert_eq!(Table::parse("", ',').rows.len(), 0);
         assert_eq!(Table::parse("a,\n", ',').rows, [["a", ""]], "an empty last field");
+    }
+
+    #[test]
+    fn one_very_long_row_does_not_fill_the_others() {
+        let mut text = "a,b\n".repeat(1000);
+        text.push_str(&",".repeat(99_999));
+        let t = Table::parse(&text, ',');
+        assert_eq!(t.cols, 100_000);
+        assert_eq!(t.rows.len(), 1001);
+        assert!(t.rows[..1000].iter().all(|r| r.len() == 2));
     }
 
     #[test]

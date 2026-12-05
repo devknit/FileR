@@ -132,6 +132,7 @@
   "status.copied": "Copied {count} items",
   "status.cut": "Cut {count} items",
   "status.clipboard_empty": "There are no files on the clipboard",
+  "status.clipboard_failed": "Could not put the files on the clipboard (another app may be using it)",
   "status.path_copied": "Copied {count} paths",
   "palette.commands": "Select a command...",
   "palette.goto": "Open or expand a folder...",

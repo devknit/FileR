@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::POINT;
+use windows_sys::Win32::Foundation::{GlobalFree, POINT};
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
@@ -586,11 +586,27 @@ unsafe fn global_from_bytes(bytes: &[u8]) -> *mut core::ffi::c_void {
         return h;
     }
     let p = GlobalLock(h) as *mut u8;
-    if !p.is_null() {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        GlobalUnlock(h);
+    if p.is_null() {
+        GlobalFree(h);
+        return null_mut();
     }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
+    GlobalUnlock(h);
     h
+}
+
+/// Hands `bytes` to the open clipboard as `format`. The clipboard owns the
+/// memory once it has taken it; memory it refused is freed here.
+unsafe fn put_on_clipboard(format: u32, bytes: &[u8]) -> bool {
+    let h = global_from_bytes(bytes);
+    if h.is_null() {
+        return false;
+    }
+    if SetClipboardData(format, h).is_null() {
+        GlobalFree(h);
+        return false;
+    }
+    true
 }
 
 fn drop_effect_format() -> u32 {
@@ -599,7 +615,8 @@ fn drop_effect_format() -> u32 {
 }
 
 /// Puts files on the system clipboard (CF_HDROP) so they can be pasted in
-/// Explorer and other apps. `cut` marks them as a move.
+/// Explorer and other apps. `cut` marks them as a move. False: the files
+/// are not on it (another app holds the clipboard, or it refused them).
 pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
     let mut list: Vec<u16> = Vec::new();
     for p in paths {
@@ -637,25 +654,27 @@ pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
     let text_bytes: Vec<u8> = text.iter().flat_map(|c| c.to_le_bytes()).collect();
 
     unsafe {
-        if OpenClipboard(null_mut()) == 0 {
+        // Another app may hold the clipboard for a moment.
+        let mut open = false;
+        for _ in 0..10 {
+            if OpenClipboard(null_mut()) != 0 {
+                open = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        if !open {
             return false;
         }
-        EmptyClipboard();
-        let h = global_from_bytes(&hdrop);
-        if !h.is_null() {
-            SetClipboardData(CF_HDROP, h);
-        }
-        let h = global_from_bytes(&effect.to_le_bytes());
-        if !h.is_null() {
-            SetClipboardData(drop_effect_format(), h);
-        }
-        let h = global_from_bytes(&text_bytes);
-        if !h.is_null() {
-            SetClipboardData(CF_UNICODETEXT, h);
+        let ok = EmptyClipboard() != 0
+            && put_on_clipboard(CF_HDROP as u32, &hdrop)
+            && put_on_clipboard(drop_effect_format(), &effect.to_le_bytes());
+        if ok {
+            put_on_clipboard(CF_UNICODETEXT as u32, &text_bytes);
         }
         CloseClipboard();
+        ok
     }
-    true
 }
 
 /// Text on the system clipboard.

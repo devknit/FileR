@@ -271,9 +271,9 @@ impl Cx<'_> {
             if let Some(kids) = kids {
                 let before = self.rows.len();
                 self.rows.push(Row { e: e.clone(), depth, hl: Vec::new() });
-                let mut c = Counts::default();
+                // The folder is not counted; its children that match are.
                 for k in &kids {
-                    self.push(k, depth + 1, &mut c);
+                    self.push(k, depth + 1, counts);
                 }
                 if self.rows.len() == before + 1 {
                     self.rows.pop();
@@ -447,5 +447,18 @@ mod tests {
         assert_eq!(b.rows.len(), 3);
         let b = Builder::default().build(&request(1, chunks()[..1].to_vec(), "zz", order), &|| false).unwrap();
         assert!(b.rows.is_empty());
+    }
+
+    #[test]
+    fn children_that_match_in_a_folder_that_does_not_are_counted() {
+        let order = Order { key: SortKey::Name, ascending: true, folders: FolderOrder::FoldersFirst };
+        let mut req = request(1, chunks()[..1].to_vec(), "fl", order);
+        let sub = PathBuf::from("C:/d0/sub");
+        let kids = vec![entry("C:/d0/sub/file3.txt", false, 1), entry("C:/d0/sub/other.md", false, 1)];
+        req.tree = Some(Tree { expanded: HashSet::from([sub.clone()]), children: HashMap::from([(sub, kids)]) });
+        let b = Builder::default().build(&req, &|| false).unwrap();
+        let names: Vec<&str> = b.rows.iter().map(|r| r.e.name.as_str()).collect();
+        assert_eq!(names, ["sub", "file3.txt", "file1.txt", "File2.txt", "file10.txt"]);
+        assert_eq!((b.counts.dirs, b.counts.files), (0, 4), "the folder kept for its child is not counted, the child is");
     }
 }

@@ -6,8 +6,8 @@ use crate::theme::{glyph, mono_font, Palette};
 use crate::widgets::{self, icon_button, paint_glyph};
 use egui::{Align2, Color32, ColorImage, FontId, Pos2, Rect, Sense, Stroke, TextureHandle, TextureOptions, Ui, Vec2};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::mpsc::{channel, Receiver};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 const IMAGE_LIMIT: u64 = 96 * 1024 * 1024;
 
@@ -424,11 +424,7 @@ impl Inspector {
                 // Larger than a texture can be, an image would stop the app
                 // when uploaded: it is shown scaled down.
                 let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
-                std::thread::spawn(move || {
-                    let img = image::open(&path).ok().map(|i| decoded(i, max_side));
-                    let _ = tx.send(img);
-                    ctx.request_repaint();
-                });
+                decoder().ask(DecodeJob { path, max_side, tx, ctx });
                 self.image_rx = Some(rx);
                 Content::Image
             }
@@ -804,12 +800,16 @@ impl Inspector {
                     // The row in the table: the header is 0, the data from 1.
                     let ri = n.unwrap_or(0);
                     let mut x = r.left() + gutter;
-                    for (c, (f, w)) in row.iter().zip(widths).enumerate() {
+                    for (c, w) in widths.iter().enumerate() {
                         let cell = Rect::from_min_size(Pos2::new(x, r.top()), Vec2::new(*w, r.height()));
                         x += w;
+                        if cell.left() > ui.clip_rect().right() {
+                            break;
+                        }
                         if !ui.is_rect_visible(cell) {
                             continue;
                         }
+                        let f = row.get(c).map_or("", String::as_str);
                         if cells.is_some_and(|((r0, c0), (r1, c1))| (r0..=r1).contains(&ri) && (c0..=c1).contains(&c)) {
                             ui.painter().rect_filled(cell, 0.0, sel_fill);
                         }
@@ -1544,6 +1544,69 @@ fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     Decoded { size: [rgba.width() as usize, rgba.height() as usize], full, rgba: rgba.into_raw(), color: ct.has_color(), alpha: ct.has_alpha() }
 }
 
+struct DecodeJob {
+    path: PathBuf,
+    max_side: u32,
+    tx: Sender<Option<Decoded>>,
+    ctx: egui::Context,
+}
+
+/// Decodes the images shown, one at a time. A decoding cannot be stopped:
+/// when the cursor moves on quickly, the images passed over while one is
+/// decoded are not decoded at all.
+fn decoder() -> &'static OneAtATime<DecodeJob> {
+    static DECODER: OnceLock<OneAtATime<DecodeJob>> = OnceLock::new();
+    DECODER.get_or_init(|| {
+        OneAtATime::new(|job: DecodeJob| {
+            let img = image::open(&job.path).ok().map(|i| decoded(i, job.max_side));
+            let _ = job.tx.send(img);
+            job.ctx.request_repaint();
+        })
+    })
+}
+
+/// Work done on one thread, an item at a time. Asked for while it works, an
+/// item replaces the one waiting: only the last one asked for is wanted.
+struct OneAtATime<J: Send + 'static> {
+    next: Arc<(Mutex<(Option<J>, bool)>, Condvar)>,
+}
+
+impl<J: Send + 'static> OneAtATime<J> {
+    fn new(work: impl Fn(J) + Send + 'static) -> Self {
+        let next = Arc::new((Mutex::new((None::<J>, false)), Condvar::new()));
+        let shared = next.clone();
+        std::thread::spawn(move || loop {
+            let job = {
+                let (lock, wake) = &*shared;
+                let mut slot = lock.lock().unwrap();
+                loop {
+                    if slot.1 {
+                        return;
+                    }
+                    if let Some(job) = slot.0.take() {
+                        break job;
+                    }
+                    slot = wake.wait(slot).unwrap();
+                }
+            };
+            work(job);
+        });
+        Self { next }
+    }
+
+    fn ask(&self, job: J) {
+        self.next.0.lock().unwrap().0 = Some(job);
+        self.next.1.notify_one();
+    }
+}
+
+impl<J: Send + 'static> Drop for OneAtATime<J> {
+    fn drop(&mut self) {
+        self.next.0.lock().unwrap().1 = true;
+        self.next.1.notify_one();
+    }
+}
+
 fn compose(src: &[u8], on: [bool; 4]) -> Vec<u8> {
     let colors: Vec<usize> = (0..3).filter(|&c| on[c]).collect();
     let mut out = Vec::with_capacity(src.len());
@@ -1636,5 +1699,37 @@ mod tests {
         }
         assert!(matches!(read_content(&dir.join("gone.txt"), false, "txt"), Content::Error(_)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn only_one_image_is_decoded_at_a_time_and_only_the_last_asked_for() {
+        use super::OneAtATime;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+        let running = Arc::new(AtomicUsize::new(0));
+        let most = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let (r, m, d) = (running.clone(), most.clone(), done.clone());
+        let work = OneAtATime::new(move |n: u32| {
+            let now = r.fetch_add(1, Ordering::SeqCst) + 1;
+            m.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            d.lock().unwrap().push(n);
+            r.fetch_sub(1, Ordering::SeqCst);
+        });
+        work.ask(1);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        for n in 2..=5 {
+            work.ask(n);
+        }
+        for _ in 0..100 {
+            if done.lock().unwrap().len() == 2 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert_eq!(*done.lock().unwrap(), [1, 5], "the ones asked for while 1 was decoded give way to the last");
+        assert_eq!(most.load(Ordering::SeqCst), 1);
     }
 }
