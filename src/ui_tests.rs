@@ -744,6 +744,40 @@ fn only_the_checkbox_and_name_columns_choose_items() {
 }
 
 #[test]
+fn a_click_between_two_rows_chooses_the_nearer_one() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_row_gap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let gap = h.ctx.style().spacing.item_spacing.y;
+    assert!(gap > 1.0, "the rows are apart");
+    let pitch = row_h + gap;
+    let name_x = r.left() + 120.0;
+    let wait = |h: &mut Harness| {
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+    };
+    // Just below the second row: still the second.
+    h.click(Pos2::new(name_x, top + pitch + row_h + gap * 0.25));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "the upper row");
+    // Just above the third row: the third.
+    h.click(Pos2::new(name_x, top + 2.0 * pitch - gap * 0.25));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("c")], "the lower row");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_dbl_area_{}", std::process::id()));
@@ -1018,6 +1052,53 @@ fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
     }
     h.step(Vec::new());
     assert_eq!(goto(&h).1, 1);
+}
+
+#[test]
+fn tab_and_ctrl_enter_in_the_goto_palette_take_folders_only() {
+    let mut h = Harness::new();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("filer_goto_file_{}", std::process::id()));
+    let _remove = Remove(dir.clone());
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    let query = format!("{}\\", dir.display());
+    let mut st = crate::palette::PaletteState::default();
+    st.query = query.clone();
+    h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+    let start = std::time::Instant::now();
+    while h.app.goto_list.as_ref().is_none_or(|g| g.slot.lock().unwrap().is_none()) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
+    let choose = |h: &mut Harness, i: usize| {
+        if let Some(crate::app::Popup::GoTo { st, .. }) = &mut h.app.overlay.popup {
+            st.select(i);
+        }
+        h.step(Vec::new());
+    };
+    let query_now = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::GoTo { st, .. }) => st.query.clone(),
+        _ => panic!("the palette is open"),
+    };
+    // The file (folders first): neither browses into it nor opens a panel.
+    let panels = h.app.panels.len();
+    choose(&mut h, 1);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), query, "Tab on a file");
+    h.key(egui::Key::Enter, Modifiers::COMMAND);
+    assert_eq!(query_now(&h), query, "Ctrl+Enter on a file");
+    assert_eq!(h.app.panels.len(), panels, "no panel for a file");
+    // The folder: Tab browses into it.
+    choose(&mut h, 0);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), format!("{}\\", dir.join("a").display()));
 }
 
 #[test]
