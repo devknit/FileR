@@ -679,7 +679,7 @@ pub fn clipboard_get_text() -> Option<String> {
 /// The text in clipboard memory: up to its nul, or its end when another
 /// program put it there without one.
 fn text_of(bytes: &[u8]) -> String {
-    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|c| *c != 0).collect();
+    let units: Vec<u16> = (0..bytes.len() / 2).map(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])).take_while(|c| *c != 0).collect();
     String::from_utf16_lossy(&units)
 }
 
