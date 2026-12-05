@@ -1592,6 +1592,37 @@ fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
 }
 
 #[test]
+fn several_paths_bookmarked_at_once_keep_their_order() {
+    use crate::app::BmOp;
+    use crate::bookmarks::{flatten, Bm, Place};
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_bm_order_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| dir.join(n)).collect();
+    for f in &files {
+        std::fs::write(f, b"x").unwrap();
+    }
+    // A path given twice and one that is not there are left out.
+    let given = vec![files[0].clone(), files[1].clone(), files[0].clone(), dir.join("gone.txt"), files[2].clone()];
+
+    // At the end.
+    h.app.bm_tree_mut().clear();
+    h.app.bookmark_op(BmOp::AddPaths(given.clone(), None, Place::After));
+    assert_eq!(flatten(h.app.bm_tree()), files);
+
+    // Into a folder.
+    h.app.bm_tree_mut().clear();
+    h.app.bm_tree_mut().push(Bm::Folder { name: "F".into(), items: Vec::new(), open: false });
+    h.app.bookmark_op(BmOp::AddPaths(given, Some(vec![0]), Place::Into));
+    let Some(Bm::Folder { items, open, .. }) = h.app.bm_tree().first() else { panic!("the folder is gone") };
+    assert!(*open);
+    assert_eq!(flatten(items), files);
+    h.app.bm_tree_mut().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn right_opens_folders_only_in_the_tree_view() {
     use crate::settings::ViewMode;
     use egui::Key;
