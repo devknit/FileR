@@ -392,7 +392,7 @@ pub struct App {
     /// A drag handed to Windows ate the button release; send egui one.
     inject_release: bool,
     /// Requests of FileRs started later (bring forward, new window, open).
-    instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Request>>,
+    instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Asked>>,
     /// The window last in the foreground: the one a request goes to.
     pub last_focused: egui::ViewportId,
     /// "Open in FileR" in Explorer's menus as last registered (and the
@@ -1076,13 +1076,14 @@ impl App {
     fn take_instance_requests(&mut self) {
         use crate::instance::Request;
         let Some(rx) = &self.instance_rx else { return };
-        let reqs: Vec<Request> = rx.try_iter().collect();
-        for req in reqs {
-            let path = match req {
+        let asked: Vec<crate::instance::Asked> = rx.try_iter().collect();
+        for a in asked {
+            let path = match &a.request {
                 Request::NewWindow => self.new_window_path(),
-                Request::Open(path) => path,
+                Request::Open(path) => path.clone(),
             };
             self.open_window(path);
+            a.done();
         }
     }
 

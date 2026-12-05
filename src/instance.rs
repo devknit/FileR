@@ -6,7 +6,8 @@
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::PathBuf;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::time::Duration;
 
 /// Waits for that process to end first (the FileR restarting after an update).
 pub const WAIT_PID_ARG: &str = "--wait-pid";
@@ -43,6 +44,56 @@ impl Request {
         }
     }
 }
+
+/// A request handed over, with the way to tell the FileR that sent it that
+/// it was handled.
+pub struct Asked {
+    pub request: Request,
+    answer: Sender<()>,
+}
+
+impl Asked {
+    pub fn done(self) {
+        let _ = self.answer.send(());
+    }
+}
+
+/// How long the running FileR's UI may take to handle a request before the
+/// sender is told it was taken anyway (the UI is busy, and handles it later).
+const HANDLED_WITHIN: Duration = Duration::from_secs(5);
+
+/// The answer of the running FileR: handled (or taken), or not (its UI is
+/// gone: the FileR is closing).
+const TAKEN: u8 = 1;
+const REFUSED: u8 = 0;
+
+/// What the sender of a request is told, by how its UI answered.
+fn answer_of(r: Result<(), RecvTimeoutError>) -> u8 {
+    match r {
+        Ok(()) | Err(RecvTimeoutError::Timeout) => TAKEN,
+        Err(RecvTimeoutError::Disconnected) => REFUSED,
+    }
+}
+
+/// A request as sent: its length, then the request.
+fn frame(req: &Request) -> Vec<u8> {
+    let body = req.encode();
+    let mut out = (body.len() as u32).to_le_bytes().to_vec();
+    out.extend(body);
+    out
+}
+
+/// The request of a whole frame (None while incomplete or malformed).
+fn unframe(bytes: &[u8]) -> Option<Option<Request>> {
+    let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+    if len > MAX_REQUEST {
+        return Some(None);
+    }
+    let body = bytes.get(4..4 + len)?;
+    Some(Request::decode(body))
+}
+
+const MAX_REQUEST: usize = 256 * 1024;
 
 /// What the command line asks, and the process to wait for first.
 /// `is_folder` decides whether an argument is a folder to open.
@@ -97,17 +148,21 @@ pub struct Server(isize);
 
 /// Becomes the running FileR, unless another one already is.
 pub fn claim() -> Option<Server> {
+    claim_pipe(&pipe_name())
+}
+
+fn claim_pipe(pipe: &str) -> Option<Server> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
-    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_INBOUND};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
-    let name = wide(&pipe_name());
+    let name = wide(pipe);
     let h = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
-            PIPE_ACCESS_INBOUND | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
             1,
-            0,
+            64,
             64 * 1024,
             0,
             std::ptr::null(),
@@ -118,50 +173,75 @@ pub fn claim() -> Option<Server> {
 
 impl Server {
     /// Takes the requests of FileRs started later, on a thread of its own:
-    /// each goes to `tx`, then `wake` (a repaint) has the UI handle it.
-    pub fn serve(self, tx: Sender<Request>, wake: impl Fn() + Send + 'static) {
-        use windows_sys::Win32::Foundation::{GetLastError, ERROR_PIPE_CONNECTED};
-        use windows_sys::Win32::Storage::FileSystem::ReadFile;
+    /// each goes to `tx`, then `wake` (a repaint) has the UI handle it. Each
+    /// sender is told whether the UI took it. Once the UI is gone (the
+    /// FileR is closing), the pipe is closed, so that the next FileR started
+    /// becomes the running one instead of waiting on it.
+    pub fn serve(self, tx: Sender<Asked>, wake: impl Fn() + Send + 'static) {
+        use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED};
+        use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
         use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
         let h = self.0;
         std::thread::spawn(move || loop {
             let pipe = h as windows_sys::Win32::Foundation::HANDLE;
             let connected = unsafe { ConnectNamedPipe(pipe, std::ptr::null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED };
+            let mut gone = false;
             if connected {
                 let mut msg = Vec::new();
                 let mut buf = [0u8; 4096];
-                loop {
+                let req = loop {
+                    if let Some(req) = unframe(&msg) {
+                        break req;
+                    }
                     let mut n = 0u32;
                     let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } != 0;
-                    if !ok || n == 0 || msg.len() > 256 * 1024 {
-                        break;
+                    if !ok || n == 0 {
+                        break None;
                     }
                     msg.extend_from_slice(&buf[..n as usize]);
-                }
-                if let Some(req) = Request::decode(&msg) {
-                    if tx.send(req).is_err() {
-                        return;
+                };
+                if let Some(request) = req {
+                    let (answer, handled) = channel();
+                    let reply = if tx.send(Asked { request, answer }).is_ok() {
+                        wake();
+                        answer_of(handled.recv_timeout(HANDLED_WITHIN))
+                    } else {
+                        REFUSED
+                    };
+                    gone = reply == REFUSED;
+                    let mut n = 0u32;
+                    unsafe {
+                        WriteFile(pipe, &reply, 1, &mut n, std::ptr::null_mut());
+                        FlushFileBuffers(pipe);
                     }
-                    wake();
                 }
             }
             unsafe {
                 DisconnectNamedPipe(pipe);
+                if gone {
+                    CloseHandle(pipe);
+                    return;
+                }
             }
         });
     }
 }
 
 /// Hands `req` to the running FileR, letting it come to the foreground.
-/// False when no FileR is running (or it does not answer).
+/// False when no FileR is running, or it did not take the request (it is
+/// closing, or does not answer).
 pub fn forward(req: &Request) -> bool {
-    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_BUSY, GENERIC_WRITE, INVALID_HANDLE_VALUE};
-    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, WriteFile, OPEN_EXISTING};
+    forward_to(&pipe_name(), req)
+}
+
+fn forward_to(pipe: &str, req: &Request) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{CreateFileW, ReadFile, WriteFile, OPEN_EXISTING};
     use windows_sys::Win32::System::Pipes::{GetNamedPipeServerProcessId, WaitNamedPipeW};
     use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-    let name = wide(&pipe_name());
+    let name = wide(pipe);
     for _ in 0..10 {
-        let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        let h = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
         if h == INVALID_HANDLE_VALUE {
             if unsafe { GetLastError() } != ERROR_PIPE_BUSY {
                 return false;
@@ -177,7 +257,7 @@ pub fn forward(req: &Request) -> bool {
                 AllowSetForegroundWindow(pid);
             }
         }
-        let bytes = req.encode();
+        let bytes = frame(req);
         let mut sent = 0usize;
         while sent < bytes.len() {
             let mut n = 0u32;
@@ -187,10 +267,20 @@ pub fn forward(req: &Request) -> bool {
             }
             sent += n as usize;
         }
+        // The answer comes once the UI handled the request (or within
+        // `HANDLED_WITHIN`); a FileR ending meanwhile breaks the pipe.
+        let mut reply = REFUSED;
+        if sent == bytes.len() {
+            let mut n = 0u32;
+            let ok = unsafe { ReadFile(h, &mut reply, 1, &mut n, std::ptr::null_mut()) } != 0;
+            if !ok || n != 1 {
+                reply = REFUSED;
+            }
+        }
         unsafe {
             CloseHandle(h);
         }
-        return sent == bytes.len();
+        return reply == TAKEN;
     }
     false
 }
@@ -263,6 +353,53 @@ pub use taskbar::set_jump_list;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_is_read_once_it_has_all_come() {
+        let req = Request::Open(PathBuf::from(r"C:\Work"));
+        let bytes = frame(&req);
+        assert_eq!(unframe(&bytes[..3]), None);
+        assert_eq!(unframe(&bytes[..bytes.len() - 1]), None);
+        assert_eq!(unframe(&bytes), Some(Some(req)));
+        // Too long to be a request: read no further.
+        assert_eq!(unframe(&u32::MAX.to_le_bytes()), Some(None));
+    }
+
+    #[test]
+    fn a_request_is_answered_once_handled_and_refused_once_the_ui_is_gone() {
+        let pipe = format!(r"\\.\pipe\FileR-test-{}", std::process::id());
+        let server = claim_pipe(&pipe).unwrap();
+        assert!(claim_pipe(&pipe).is_none(), "one running FileR");
+        let (tx, rx) = channel();
+        server.serve(tx, || {});
+        let ui = std::thread::spawn(move || {
+            let a: Asked = rx.recv().unwrap();
+            let req = a.request.clone();
+            a.done();
+            req
+        });
+        let req = Request::Open(PathBuf::from(r"C:\Work"));
+        assert!(forward_to(&pipe, &req), "handled");
+        // The UI is gone now (its receiver dropped).
+        assert_eq!(ui.join().unwrap(), req);
+        assert!(!forward_to(&pipe, &Request::NewWindow), "refused");
+        // The pipe is closed: the next FileR becomes the running one.
+        let start = std::time::Instant::now();
+        let mut next = None;
+        while next.is_none() && start.elapsed() < Duration::from_secs(5) {
+            next = claim_pipe(&pipe);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(next.is_some(), "the pipe is let go of");
+    }
+
+    #[test]
+    fn a_filer_whose_ui_is_gone_refuses_requests() {
+        assert_eq!(answer_of(Ok(())), TAKEN);
+        // Busy: the UI takes it later.
+        assert_eq!(answer_of(Err(RecvTimeoutError::Timeout)), TAKEN);
+        assert_eq!(answer_of(Err(RecvTimeoutError::Disconnected)), REFUSED);
+    }
 
     #[test]
     fn a_request_reads_back_as_sent() {
