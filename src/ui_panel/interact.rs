@@ -7,8 +7,10 @@ use super::column_ui::Pick;
 /// Common interactions of an item (row or tile). Returns true when it was
 /// double-clicked (or single-clicked with "single-click to open").
 /// `name` is where the item's name is (its column in the details): a slow
-/// second click there starts renaming.
-pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, name: Rect, pick: Pick) {
+/// second click there starts renaming. `shown` is where the item is drawn
+/// (a row takes presses a little beyond it, in the gaps between rows).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, shown: Rect, name: Rect, pick: Pick) {
     let e = tab.rows[i].e.clone();
     // An item a copy or move is working on takes nothing: no click, menu,
     // drag or drop until the job is done.
@@ -27,7 +29,7 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
     }
     if pick == Pick::Empty {
         empty_clicks(cx, tab, resp);
-        item_drop(ui, cx, tab, &e, resp);
+        item_drop(ui, cx, tab, &e, resp, shown);
         return;
     }
     let is_sel = tab.selected.contains(&e.path);
@@ -71,13 +73,14 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
-    item_drop(ui, cx, tab, &e, resp);
+    item_drop(ui, cx, tab, &e, resp, shown);
 }
 
 /// As in Explorer: a folder takes a drop into it, a program (or a shortcut
 /// to one) opens the items, any other file passes the drop on to the
-/// listing's folder. An item being dragged takes nothing.
-fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Response) {
+/// listing's folder. An item being dragged takes nothing. The tint is drawn
+/// over `shown`, the item as drawn.
+fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Response, shown: Rect) {
     let hovering = resp.dnd_hover_payload::<DragPaths>();
     let dropped = crate::tab::take_dropped_paths(resp);
     let payload = hovering.clone().or_else(|| dropped.clone());
@@ -99,11 +102,11 @@ fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Respo
         } else if let Some(f) = &into {
             tab.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), Some(f.clone()));
-            ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+            ui.painter().rect_filled(shown, rad, cx.pal.accent.gamma_multiply(0.35));
         } else if handler {
             tab.drag_over_item = true;
             crate::tab::set_launch_hint(ui.ctx(), e.path.clone());
-            ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+            ui.painter().rect_filled(shown, rad, cx.pal.accent.gamma_multiply(0.35));
         } else {
             tab.drag_over_file = true;
         }

@@ -15,6 +15,8 @@ struct Harness {
     pointer: Pos2,
     /// The commands the main window was sent, in every frame stepped.
     commands: Vec<egui::ViewportCommand>,
+    /// What the last frame stepped drew.
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl Harness {
@@ -58,7 +60,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new() };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new() };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -79,6 +81,7 @@ impl Harness {
         if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
             self.commands.extend(v.commands.iter().cloned());
         }
+        self.shapes = out.shapes;
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -775,6 +778,84 @@ fn a_click_between_two_rows_chooses_the_nearer_one() {
     wait(&mut h);
     assert_eq!(h.app.tab().targets(), vec![dir.join("c")], "the lower row");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_double_click_in_the_gap_below_a_folder_opens_it() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_gap_open_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let gap = h.ctx.style().spacing.item_spacing.y;
+    // Both presses just below the first row, in the gap.
+    h.move_to(Pos2::new(r.left() + 120.0, top + row_h + gap * 0.25));
+    h.button(true);
+    h.button(false);
+    h.button(true);
+    h.button(false);
+    for _ in 0..30 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("a"), "into the folder");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_drop_tint_covers_the_row_as_drawn() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_drop_tint_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+    let name_x = r.left() + 120.0;
+    // "a.txt" (below the folder) dragged over "sub", the button held.
+    let from = Pos2::new(name_x, top + pitch + row_h / 2.0);
+    let over = Pos2::new(name_x + 20.0, top + row_h / 2.0);
+    h.move_to(from);
+    h.button(true);
+    for k in 1..=12 {
+        let t = k as f32 / 12.0;
+        h.move_to(from + (over - from) * t);
+    }
+    h.step(Vec::new());
+    let tint = h.app.pal.accent.gamma_multiply(0.35);
+    fn rects(s: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match s {
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for c in &h.shapes {
+        rects(&c.shape, &mut all);
+    }
+    let tints: Vec<Rect> = all.iter().filter(|s| s.fill == tint && s.rect.contains(over)).map(|s| s.rect).collect();
+    // Back over "a.txt" itself before letting go: nothing moves.
+    h.move_to(from);
+    h.button(false);
+    h.step(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!tints.is_empty(), "the folder is tinted");
+    for t in tints {
+        assert!((t.height() - row_h).abs() < 0.01, "as high as the row: {t:?}");
+        assert!((t.top() - top).abs() < 0.01, "where the row starts: {t:?}");
+    }
 }
 
 #[test]
