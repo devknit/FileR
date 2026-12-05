@@ -1023,14 +1023,24 @@ mod tests {
     fn the_network_is_read_on_a_thread_that_is_kept() {
         use windows::Win32::System::Com::{CoGetApartmentType, APTTYPE, APTTYPEQUALIFIER, APTTYPE_MAINSTA, APTTYPE_STA};
         let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        // Each item found names the thread that read it.
+        fn read(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
+            for n in 0..2 {
+                let name = std::thread::current().name().unwrap_or_default().to_string();
+                found(NetItem { name, parsing: format!(r"\\PC{n}"), category: None });
+            }
+            Ok(())
+        }
         let reader = std::thread::spawn(|| {
-            let read = network_items();
+            let mut seen = Vec::new();
+            let read = read_on_sta(read, |so_far| seen.push(so_far.len())).unwrap();
             let (mut kind, mut qualifier) = (APTTYPE::default(), APTTYPEQUALIFIER::default());
             let apartment = unsafe { CoGetApartmentType(&mut kind, &mut qualifier) }.map(|()| kind);
-            (read.map(|v| v.len()), apartment)
+            (read.into_iter().map(|i| (i.name, i.parsing)).collect::<Vec<_>>(), seen, apartment)
         });
-        let (read, apartment) = reader.join().unwrap();
-        assert!(read.is_ok(), "{read:?}");
+        let (read, seen, apartment) = reader.join().unwrap();
+        assert_eq!(read, [("shell-sta".to_string(), r"\\PC0".to_string()), ("shell-sta".to_string(), r"\\PC1".to_string())]);
+        assert_eq!(seen, [1, 2], "everything found so far, each time");
         assert!(!matches!(apartment, Ok(APTTYPE_STA | APTTYPE_MAINSTA)), "the calling thread, which ends, took no COM: {apartment:?}");
     }
 }
@@ -1061,7 +1071,13 @@ pub fn network_items() -> std::io::Result<Vec<NetItem>> {
 /// seconds but only ends when discovery times out (about 30 s).
 /// Read on a thread of `spawn_sta`: the calling threads end once read, and
 /// COM would unload the shell's DLLs with them (#296).
-pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+pub fn network_items_with(found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
+    read_on_sta(read_network, found)
+}
+
+/// Runs `read` on a thread of `spawn_sta`, handing what it finds over to
+/// `found` on the calling thread.
+fn read_on_sta(read: fn(&mut dyn FnMut(NetItem)) -> std::io::Result<()>, mut found: impl FnMut(&[NetItem])) -> std::io::Result<Vec<NetItem>> {
     enum Read {
         Item(NetItem),
         Done(std::io::Result<()>),
@@ -1069,7 +1085,7 @@ pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<
     let (tx, rx) = std::sync::mpsc::channel();
     spawn_sta(std::time::Duration::ZERO, move || {
         let each = tx.clone();
-        let r = read_network(|item| {
+        let r = read(&mut |item| {
             let _ = each.send(Read::Item(item));
         });
         let _ = tx.send(Read::Done(r));
@@ -1089,7 +1105,7 @@ pub fn network_items_with(mut found: impl FnMut(&[NetItem])) -> std::io::Result<
 
 /// Calls `found` with each item of the Network folder as it turns up; on a
 /// thread with COM.
-fn read_network(mut found: impl FnMut(NetItem)) -> std::io::Result<()> {
+fn read_network(found: &mut dyn FnMut(NetItem)) -> std::io::Result<()> {
     use windows::Win32::System::Com::CoTaskMemFree;
     use windows::Win32::UI::Shell::PropertiesSystem::{PSGetPropertyKeyFromName, PROPERTYKEY};
     use windows::Win32::UI::Shell::{IEnumShellItems, IShellItem, IShellItem2, BHID_EnumItems, SIGDN_DESKTOPABSOLUTEPARSING, SIGDN_NORMALDISPLAY};
