@@ -2550,3 +2550,54 @@ fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
     assert!(h.app.overlay.popup.is_none(), "nothing to edit");
     assert!(h.app.held_bm_edit.is_none());
 }
+
+#[test]
+fn no_menu_opens_behind_a_dialog_asking() {
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use crate::ui_chrome::SideKey;
+    use egui::{Key, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let menus = |h: &Harness| h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == Order::Foreground && l.id != egui::Id::new("clash")).count());
+    let right_click = |h: &mut Harness| {
+        let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).expect("the bookmark's row");
+        h.move_to(r.center());
+        for pressed in [true, false] {
+            h.step(vec![Event::PointerButton { pos: r.center(), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    // Its menu opens; a click away closes it.
+    right_click(&mut h);
+    assert!(menus(&h) > 0, "the bookmark's menu opens");
+    h.click(Pos2::new(700.0, 600.0));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(menus(&h), 0);
+    // A name already there: the bookmark's menu does not open behind it.
+    let target = std::env::temp_dir().join("filer_dialog_menu").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    right_click(&mut h);
+    assert_eq!(menus(&h), 0, "no menu behind the question");
+    // Nor a click on the row behind it chooses it.
+    h.app.side_cursor = None;
+    let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).unwrap();
+    h.click(r.center());
+    assert_eq!(h.app.side_cursor, None, "the click does not reach the sidebar");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(progress.lock().unwrap().answer.is_some(), "the question still takes the keys");
+    h.app.jobs.clear();
+}

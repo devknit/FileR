@@ -881,6 +881,11 @@ impl App {
         if resp.dnd_hover_payload::<DragPaths>().is_some() && self.probe.kind(p) == Some(crate::probe::Kind::Folder) {
             self.place_drop(&resp, p, mods);
         }
+        // Not while a dialog asks (it takes the keys; what is chosen here
+        // would act behind it).
+        if self.dialog_open() {
+            return;
+        }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {
             if ui.button(tr("bookmarks.rename")).clicked() {
@@ -939,6 +944,11 @@ impl App {
             self.acts.push(Act::Bookmarks(BmOp::AddPaths(paths.0.clone(), Some(at.to_vec()), crate::bookmarks::Place::Into)));
         } else if resp.dnd_hover_payload::<DragPaths>().is_some() {
             ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
+        }
+        // Not while a dialog asks (it takes the keys; what is chosen here
+        // would act behind it).
+        if self.dialog_open() {
+            return;
         }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {

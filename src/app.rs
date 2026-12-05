@@ -470,6 +470,18 @@ pub struct App {
     persist: crate::persist::Persist,
 }
 
+/// While a dialog asks, the window behind it takes no clicks (as Windows
+/// disables the owner of a modal dialog), and an egui context menu open
+/// there closes: the dialog takes the keys, and what is behind would act
+/// unasked.
+fn block_behind_dialog(ctx: &Context) {
+    egui::Area::new(egui::Id::new("dialog_blocker")).order(egui::Order::Middle).fixed_pos(egui::Pos2::ZERO).show(ctx, |ui| {
+        ui.allocate_rect(ctx.screen_rect(), egui::Sense::click_and_drag());
+    });
+    // egui keeps its one context menu under this id (`egui::menu`).
+    ctx.data_mut(|d| d.remove::<egui::menu::BarState>(egui::Id::new("__egui::context_menu")));
+}
+
 /// A dialog over a window, which takes the keys while shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dialog {
@@ -2312,6 +2324,9 @@ impl App {
             });
         if bm_renaming && !self.bm_field_drawn {
             self.bm_renaming = None;
+        }
+        if self.button_dialog_open() {
+            block_behind_dialog(ctx);
         }
         if self.front_dialog() == Some(Dialog::Popup) && self.overlay.popup_in(vid) {
             self.draw_popups(ctx);
