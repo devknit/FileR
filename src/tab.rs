@@ -639,11 +639,8 @@ impl Tab {
         if self.held(Nav::To(path.clone())) {
             return;
         }
-        let old = std::mem::replace(&mut self.path, path.clone());
-        self.back.push(old.clone());
         self.forward.clear();
-        self.update_tail(&old);
-        self.change_path(path, None);
+        self.go(path, false, None);
     }
 
     /// Goes to `path` (as `navigate` does) and selects `item` in it.
@@ -655,11 +652,8 @@ impl Tab {
         if self.held(Nav::To(path.clone())) {
             return;
         }
-        let old = std::mem::replace(&mut self.path, path.clone());
-        self.back.push(old.clone());
         self.forward.clear();
-        self.update_tail(&old);
-        self.change_path(path, Some(item));
+        self.go(path, false, Some(item));
     }
 
     pub fn go_back(&mut self) {
@@ -667,10 +661,8 @@ impl Tab {
             return;
         }
         if let Some(p) = self.back.pop() {
-            let old = std::mem::replace(&mut self.path, p.clone());
-            self.forward.push(old.clone());
-            self.update_tail(&old);
-            self.change_path(p, Some(old));
+            let left = self.path.clone();
+            self.go(p, true, Some(left));
         }
     }
 
@@ -679,24 +671,32 @@ impl Tab {
             return;
         }
         if let Some(p) = self.forward.pop() {
-            let old = std::mem::replace(&mut self.path, p.clone());
-            self.back.push(old.clone());
-            self.update_tail(&old);
-            self.change_path(p, Some(old));
+            let left = self.path.clone();
+            self.go(p, false, Some(left));
         }
     }
 
     pub fn go_up(&mut self) {
-        let parent = if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
+        if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
             return;
-        } else {
-            fsutil::parent_dir(&self.path)
-        };
-        let old = std::mem::replace(&mut self.path, parent.clone());
-        self.back.push(old.clone());
+        }
+        let parent = fsutil::parent_dir(&self.path);
         self.forward.clear();
+        let left = self.path.clone();
+        self.go(parent, false, Some(left));
+    }
+
+    /// Goes to `path`, the folder left put on `forward` (going back) or on
+    /// `back`, and selects `select` there once read.
+    fn go(&mut self, path: PathBuf, onto_forward: bool, select: Option<PathBuf>) {
+        let old = std::mem::replace(&mut self.path, path.clone());
+        if onto_forward {
+            self.forward.push(old.clone());
+        } else {
+            self.back.push(old.clone());
+        }
         self.update_tail(&old);
-        self.change_path(parent, Some(old));
+        self.change_path(path, select);
     }
 
     pub fn set_view(&mut self, view: ViewMode) {
