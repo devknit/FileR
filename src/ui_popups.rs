@@ -6,7 +6,7 @@ use crate::commands::{self, Cat, Cmd};
 use crate::fsutil;
 use crate::i18n::{self, tr, trf};
 use crate::ops::OpKind;
-use crate::palette::{self, PEvent, PRow, RowIcon, RowRight, Spec};
+use crate::palette::{self, PEvent, PRow, RowIcon, RowRight, Rows, Spec};
 use crate::settings::{CharKeyAction, ClickSelect, NewTabShow, NewWindowShow, Startup, ViewMode};
 use crate::shell::MenuItem;
 use crate::tab::match_name;
@@ -458,8 +458,7 @@ impl App {
         } else {
             self.state.pinned_commands.clone()
         };
-        let mut rows: Vec<PRow> = Vec::new();
-        let mut targets: Vec<Option<Result<Cat, Cmd>>> = Vec::new();
+        let mut rows: Rows<Result<Cat, Cmd>> = Rows::default();
         let cmd_row = |info: &commands::Info, hl: Vec<(usize, usize)>, cat_label: bool| -> PRow {
             let title = tr(&format!("cmd.{}", info.id));
             PRow {
@@ -482,8 +481,7 @@ impl App {
                     icon: RowIcon::Glyph(cat.glyph()),
                     title: tr(cat.key()),
                     ..Default::default()
-                });
-                targets.push(Some(Ok(cat)));
+                }, Ok(cat));
                 if open {
                     let list: Vec<&commands::Info> = if cat == Cat::Quick {
                         pinned.iter().filter_map(|id| commands::by_id(id)).collect()
@@ -491,8 +489,7 @@ impl App {
                         commands::ALL.iter().filter(|i| i.cat == cat).collect()
                     };
                     for info in list {
-                        rows.push(PRow { indent: 22.0, ..cmd_row(info, Vec::new(), false) });
-                        targets.push(Some(Err(info.cmd)));
+                        rows.push(PRow { indent: 22.0, ..cmd_row(info, Vec::new(), false) }, Err(info.cmd));
                     }
                 }
             }
@@ -510,14 +507,13 @@ impl App {
             }
             scored.sort_by_key(|s| s.0);
             for (_, info, hl) in scored {
-                rows.push(cmd_row(info, hl, true));
-                targets.push(Some(Err(info.cmd)));
+                rows.push(cmd_row(info, hl, true), Err(info.cmd));
             }
         }
         let spec = self.spec("commands", tr("palette.commands"), self.basic_footer(), false);
-        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+        match palette::show(ctx, &self.pal, &mut st, &spec, rows.rows()) {
             PEvent::Close => return None,
-            PEvent::Activate(i) | PEvent::Right(i) | PEvent::Tab(i) | PEvent::CtrlEnter(i) => match targets.get(i).cloned().flatten() {
+            PEvent::Activate(i) | PEvent::Right(i) | PEvent::Tab(i) | PEvent::CtrlEnter(i) => match rows.get(i).cloned() {
                 Some(Ok(cat)) => {
                     open_cat = if open_cat == Some(cat) { None } else { Some(cat) };
                 }
@@ -531,12 +527,12 @@ impl App {
                 None => {}
             },
             PEvent::Action(i) => {
-                if let Some(Some(Err(cmd))) = targets.get(i) {
+                if let Some(Err(cmd)) = rows.get(i) {
                     return Some(Popup::KeyEdit { cmd: *cmd, st: palette::PaletteState::default(), capture: false, pending: None, from_list: false });
                 }
             }
             PEvent::TogglePin(i) => {
-                if let Some(Some(Err(cmd))) = targets.get(i) {
+                if let Some(Err(cmd)) = rows.get(i) {
                     let id = commands::info(*cmd).id.to_string();
                     let mut list = pinned.clone();
                     if let Some(k) = list.iter().position(|p| *p == id) {
@@ -557,8 +553,7 @@ impl App {
 
     fn goto_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut collapsed: std::collections::HashSet<&'static str>, mut nav: crate::app::GoNav) -> Option<Popup> {
         let q = st.query.trim().to_string();
-        let mut rows: Vec<PRow> = Vec::new();
-        let mut targets: Vec<GoTarget> = Vec::new();
+        let mut rows: Rows<GoTarget> = Rows::default();
         let looks_like_path = q.contains('\\') || q.contains('/') || q.contains(':') || q.starts_with('~') || q.starts_with('%');
         if q.is_empty() {
             // Network places are not asked every frame (a share that is gone
@@ -588,14 +583,12 @@ impl App {
             ];
             for (key, g, items) in sections {
                 let open = !collapsed.contains(key);
-                rows.push(PRow { header: true, expanded: open, icon: RowIcon::Glyph(g), title: tr(key), ..Default::default() });
-                targets.push(GoTarget::Header(key));
+                rows.push(PRow { header: true, expanded: open, icon: RowIcon::Glyph(g), title: tr(key), ..Default::default() }, GoTarget::Header(key));
                 if open {
                     for (path, name, bar) in items {
                         let tex = self.icons.item_icon(&icon_source(&path), 32);
                         let trail = if bar.is_some() { None } else { Some(compact(&path)) };
-                        rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, trail, bar, indent: 14.0, ..Default::default() });
-                        targets.push(GoTarget::Path(path));
+                        rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, trail, bar, indent: 14.0, ..Default::default() }, GoTarget::Path(path));
                     }
                 }
             }
@@ -621,19 +614,16 @@ impl App {
                 || !listing && entries.as_ref().is_some_and(|v| v.iter().any(|(p, _)| p.to_string_lossy().eq_ignore_ascii_case(&expanded.to_string_lossy())));
             if typed_exists {
                 let tex = self.icons.item_icon(&icon_source(&expanded), 32);
-                rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() });
-                targets.push(GoTarget::Path(expanded.clone()));
+                rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() }, GoTarget::Path(expanded.clone()));
             }
             if entries.is_none() {
-                rows.push(PRow { title: tr("palette.loading"), ..Default::default() });
-                targets.push(GoTarget::Nothing);
+                rows.push(PRow { title: tr("palette.loading"), ..Default::default() }, GoTarget::Nothing);
             }
             let skip = typed_exists.then_some(expanded.as_path());
             for (sub, name, hl) in goto_matches(entries.as_deref().map_or(&[], |v| v.as_slice()), &partial, skip) {
                 let tex = self.icons.item_icon(&icon_source(sub), 32);
                 let trail = if listing { None } else { Some(compact(&dir)) };
-                rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail, ..Default::default() });
-                targets.push(GoTarget::Path(sub.clone()));
+                rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail, ..Default::default() }, GoTarget::Path(sub.clone()));
             }
         } else {
             let mut pool: Vec<PathBuf> = self.state.recents.clone();
@@ -648,8 +638,7 @@ impl App {
                 let name = fsutil::display_name(&p);
                 if let Some(hl) = match_name(&ql, &name) {
                     let tex = self.icons.item_icon(&icon_source(&p), 32);
-                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail: Some(compact(&p)), ..Default::default() });
-                    targets.push(GoTarget::Path(p));
+                    rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail: Some(compact(&p)), ..Default::default() }, GoTarget::Path(p));
                 }
             }
         }
@@ -662,7 +651,7 @@ impl App {
         ];
         // After "up": the folder we came from is chosen.
         if let Some(want) = nav.select.take() {
-            if let Some(i) = targets.iter().position(|t| matches!(t, GoTarget::Path(p) if *p == want)) {
+            if let Some(i) = rows.position(|t| matches!(t, GoTarget::Path(p) if *p == want)) {
                 st.select(i);
             }
         }
@@ -675,9 +664,9 @@ impl App {
         let mut spec = self.spec("goto", tr("palette.goto"), footer, false);
         spec.nav = Some([!nav.back.is_empty(), !nav.forward.is_empty(), up_to.is_some()]);
         spec.folder = browsing.is_some();
-        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+        match palette::show(ctx, &self.pal, &mut st, &spec, rows.rows()) {
             PEvent::Close => return None,
-            PEvent::Activate(i) => match targets.get(i) {
+            PEvent::Activate(i) => match rows.get(i) {
                 Some(GoTarget::Header(k)) => {
                     if !collapsed.remove(k) {
                         collapsed.insert(k);
@@ -695,7 +684,7 @@ impl App {
                 Some(GoTarget::Nothing) | None => {}
             },
             PEvent::Tab(i) => {
-                if let Some(GoTarget::Path(p)) = targets.get(i) {
+                if let Some(GoTarget::Path(p)) = rows.get(i) {
                     nav.go(&mut st.query, format!("{}\\", p.display().to_string().trim_end_matches('\\')));
                 }
             }
@@ -716,7 +705,7 @@ impl App {
                 }
             }
             PEvent::CtrlEnter(i) => {
-                if let Some(GoTarget::Path(p)) = targets.get(i) {
+                if let Some(GoTarget::Path(p)) = rows.get(i) {
                     let p = p.clone();
                     self.split(p, false);
                     return None;
@@ -1100,8 +1089,7 @@ impl App {
 
     fn options_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, choice: Option<(u8, Rect, usize)>) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let mut ids = Vec::new();
-        let mut rows = Vec::new();
+        let mut rows: Rows<Opt> = Rows::default();
         let open_opt = choice.map(|(c, _, _)| OPTS[c as usize]);
         for o in OPTS {
             let mut row = self.option_row(o);
@@ -1110,8 +1098,7 @@ impl App {
                 row.hl = hl.unwrap_or_default();
                 row.reset = !self.opt_is_default(o);
                 row.open = open_opt == Some(o);
-                rows.push(row);
-                ids.push(o);
+                rows.push(row, o);
             }
         }
         let footer = vec![
@@ -1122,7 +1109,7 @@ impl App {
         ];
         let mut spec = self.spec("options", tr("palette.options"), footer, true);
         spec.inert = choice.is_some();
-        let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
+        let ev = palette::show(ctx, &self.pal, &mut st, &spec, rows.rows());
         // An open dropdown of choices owns the input.
         if let Some((ci, rect, mut sel)) = choice {
             let o = OPTS[ci as usize];
@@ -1152,14 +1139,14 @@ impl App {
         let mut choice = None;
         match ev {
             PEvent::Close => return None,
-            PEvent::Activate(i) if ids[i] == Opt::KeyBindings => {
+            PEvent::Activate(i) if rows[i] == Opt::KeyBindings => {
                 return Some(Popup::KeyList { st: palette::PaletteState::default() });
             }
-            PEvent::Activate(i) if ids[i] == Opt::IgnoredExtensions => {
+            PEvent::Activate(i) if rows[i] == Opt::IgnoredExtensions => {
                 return Some(Popup::IgnoredExtensions { st: palette::PaletteState::default(), probed: false });
             }
             PEvent::Activate(i) => {
-                let o = ids[i];
+                let o = rows[i];
                 let anchor = st.anchors.iter().find(|(r, _)| *r == i).map(|(_, rect)| *rect);
                 match (self.opt_choices(o), anchor) {
                     (Some(list), Some(rect)) => {
@@ -1170,10 +1157,10 @@ impl App {
                     _ => self.change_option(o, 0, None),
                 }
             }
-            PEvent::Left(i) => self.change_option(ids[i], -1, None),
-            PEvent::Right(i) => self.change_option(ids[i], 1, None),
-            PEvent::SetValue(i, v) => self.change_option(ids[i], 0, Some(v)),
-            PEvent::Reset(i) => self.reset_opt(ids[i]),
+            PEvent::Left(i) => self.change_option(rows[i], -1, None),
+            PEvent::Right(i) => self.change_option(rows[i], 1, None),
+            PEvent::SetValue(i, v) => self.change_option(rows[i], 0, Some(v)),
+            PEvent::Reset(i) => self.reset_opt(rows[i]),
             _ => {}
         }
         Some(Popup::Options { st, choice })
@@ -1182,8 +1169,7 @@ impl App {
     /// Every command with its keys: choosing one changes its keys.
     fn key_list_palette(&mut self, ctx: &Context, mut st: palette::PaletteState) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let mut rows = Vec::new();
-        let mut targets: Vec<Option<Cmd>> = Vec::new();
+        let mut rows: Rows<Option<Cmd>> = Rows::default();
         for cat in Cat::ALL {
             let mut header = Some(PRow { header: true, expanded: true, icon: RowIcon::Glyph(cat.glyph()), title: tr(cat.key()), ..Default::default() });
             for info in commands::ALL.iter().filter(|i| i.cat == cat) {
@@ -1196,8 +1182,7 @@ impl App {
                 // Searching: one list, each row with its category.
                 if q.is_empty() {
                     if let Some(h) = header.take() {
-                        rows.push(h);
-                        targets.push(None);
+                        rows.push(h, None);
                     }
                 }
                 rows.push(PRow {
@@ -1208,8 +1193,7 @@ impl App {
                     indent: if q.is_empty() { 14.0 } else { 0.0 },
                     category: (!q.is_empty()).then(|| (cat.glyph(), tr(cat.key()))),
                     ..Default::default()
-                });
-                targets.push(Some(info.cmd));
+                }, Some(info.cmd));
             }
         }
         // Opened: the first command, not its category.
@@ -1218,15 +1202,15 @@ impl App {
         }
         let mut spec = self.spec("keylist", tr("keys.list_placeholder"), self.basic_footer(), false);
         spec.title = Some(tr("keys.list_title"));
-        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+        match palette::show(ctx, &self.pal, &mut st, &spec, rows.rows()) {
             PEvent::Close => return Some(Popup::Options { st: palette::PaletteState::default(), choice: None }),
             PEvent::Activate(i) => {
-                if let Some(Some(cmd)) = targets.get(i) {
+                if let Some(Some(cmd)) = rows.get(i) {
                     return Some(Popup::KeyEdit { cmd: *cmd, st: palette::PaletteState::default(), capture: false, pending: None, from_list: true });
                 }
             }
             PEvent::Reset(i) => {
-                if let Some(Some(cmd)) = targets.get(i) {
+                if let Some(Some(cmd)) = rows.get(i) {
                     self.opts.key_bindings.remove(commands::info(*cmd).id);
                     self.save_options();
                 }
@@ -1281,8 +1265,7 @@ impl App {
             }
         }
         st.query.clear();
-        let mut rows = Vec::new();
-        let mut targets = Vec::new();
+        let mut rows = Rows::default();
         if let Some(k) = &pending {
             let names: Vec<String> = commands::conflicts(k, cmd).into_iter().map(|c| tr(&format!("cmd.{}", commands::info(c).id))).collect();
             rows.push(PRow {
@@ -1290,36 +1273,27 @@ impl App {
                 title: trf("keys.conflict", &[("key", &commands::chip(k)), ("names", &names.join(" / "))]),
                 enabled: false,
                 ..Default::default()
-            });
-            targets.push(Target::None);
-            rows.push(PRow { icon: RowIcon::Glyph(glyph::ACCEPT), title: tr("keys.replace"), ..Default::default() });
-            targets.push(Target::Replace);
-            rows.push(PRow { icon: RowIcon::Glyph(glyph::CLOSE), title: tr("keys.cancel"), ..Default::default() });
-            targets.push(Target::Cancel);
+            }, Target::None);
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::ACCEPT), title: tr("keys.replace"), ..Default::default() }, Target::Replace);
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::CLOSE), title: tr("keys.cancel"), ..Default::default() }, Target::Cancel);
         } else if capture {
-            rows.push(PRow { icon: RowIcon::Glyph(glyph::KEYBOARD), title: tr("keys.press"), desc: Some(tr("keys.press.desc")), ..Default::default() });
-            targets.push(Target::None);
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::KEYBOARD), title: tr("keys.press"), desc: Some(tr("keys.press.desc")), ..Default::default() }, Target::None);
         } else {
-            rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::KEYBOARD), title: tr("keys.assigned"), ..Default::default() });
-            targets.push(Target::None);
+            rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::KEYBOARD), title: tr("keys.assigned"), ..Default::default() }, Target::None);
             let all = commands::keys(cmd);
             for k in &all {
                 if commands::is_fixed(k) {
-                    rows.push(PRow { title: commands::chip(k), desc: Some(tr("keys.fixed")), enabled: false, indent: 14.0, ..Default::default() });
-                    targets.push(Target::None);
+                    rows.push(PRow { title: commands::chip(k), desc: Some(tr("keys.fixed")), enabled: false, indent: 14.0, ..Default::default() }, Target::None);
                 } else {
                     let taken = commands::parse_binding(k).is_some_and(|b| b.taken_by_listing());
                     let desc = if taken { format!("{}  |  {}", tr("keys.remove_hint"), tr("keys.taken")) } else { tr("keys.remove_hint") };
-                    rows.push(PRow { title: commands::chip(k), desc: Some(desc), action: Some(glyph::CLOSE), indent: 14.0, ..Default::default() });
-                    targets.push(Target::Remove(k.clone()));
+                    rows.push(PRow { title: commands::chip(k), desc: Some(desc), action: Some(glyph::CLOSE), indent: 14.0, ..Default::default() }, Target::Remove(k.clone()));
                 }
             }
             if all.is_empty() {
-                rows.push(PRow { title: tr("keys.none"), enabled: false, indent: 14.0, ..Default::default() });
-                targets.push(Target::None);
+                rows.push(PRow { title: tr("keys.none"), enabled: false, indent: 14.0, ..Default::default() }, Target::None);
             }
-            rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: tr("keys.add"), desc: Some(tr("keys.add.desc")), ..Default::default() });
-            targets.push(Target::Add);
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: tr("keys.add"), desc: Some(tr("keys.add.desc")), ..Default::default() }, Target::Add);
             let defaults: Vec<String> = commands::default_keyboard_keys(cmd).iter().map(|k| commands::chip(k)).collect();
             let defaults = if defaults.is_empty() { tr("keys.none") } else { defaults.join("  ") };
             rows.push(PRow {
@@ -1328,19 +1302,18 @@ impl App {
                 desc: Some(trf("keys.reset.desc", &[("keys", &defaults)])),
                 enabled: self.opts.key_bindings.contains_key(id),
                 ..Default::default()
-            });
-            targets.push(Target::Reset);
+            }, Target::Reset);
         }
         if let Some(want) = choose {
-            let at = targets.iter().position(|t| matches!((t, &want), (Target::Remove(_), Target::Remove(_)) | (Target::Add, Target::Add) | (Target::Cancel, Target::Cancel)));
-            let at = at.or_else(|| targets.iter().position(|t| matches!(t, Target::Add)));
+            let at = rows.position(|t| matches!((t, &want), (Target::Remove(_), Target::Remove(_)) | (Target::Add, Target::Add) | (Target::Cancel, Target::Cancel)));
+            let at = at.or_else(|| rows.position(|t| matches!(t, Target::Add)));
             if let Some(at) = at {
                 st.select(at);
             }
         }
         let mut spec = self.spec("keyedit", String::new(), self.basic_footer(), false);
         spec.title = Some(trf("keys.title", &[("name", &tr(&format!("cmd.{id}")))]));
-        let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
+        let ev = palette::show(ctx, &self.pal, &mut st, &spec, rows.rows());
         if capture {
             return Some(Popup::KeyEdit { cmd, st, capture, pending, from_list });
         }
@@ -1350,7 +1323,7 @@ impl App {
                 st.select(add_row(cmd));
             }
             PEvent::Close | PEvent::Back => return Some(back()),
-            PEvent::Activate(i) | PEvent::Action(i) => match targets.get(i) {
+            PEvent::Activate(i) | PEvent::Action(i) => match rows.get(i) {
                 Some(Target::Remove(k)) => {
                     commands::remove_key(&mut self.opts.key_bindings, cmd, k);
                     self.save_options();
@@ -1480,26 +1453,21 @@ impl App {
             }
             d.classes.iter().any(|c| c.name.to_lowercase().contains(&ql)).then(Vec::new)
         };
-        let mut rows = Vec::new();
-        let mut targets = Vec::new();
+        let mut rows = Rows::default();
         // A full DLL file name ("Example64.dll") can be added as typed.
         if ql.ends_with(".dll") && !is_listed(&q) && !q.contains(['\\', '/']) {
-            rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: trf("ignored.add", &[("name", &q)]), ..Default::default() });
-            targets.push(Target::Add(q.clone()));
+            rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: trf("ignored.add", &[("name", &q)]), ..Default::default() }, Target::Add(q.clone()));
         }
-        rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::CLOSE), title: tr("ignored.listed"), ..Default::default() });
-        targets.push(Target::None);
+        rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::CLOSE), title: tr("ignored.listed"), ..Default::default() }, Target::None);
         for name in &listed {
             if let Some(hl) = match_name(&ql, name) {
                 let desc = format!("{}  |  {}", tr("ignored.remove_hint"), self.ext_desc(find(name)));
-                rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title: name.clone(), hl, desc: Some(desc), indent: 14.0, ..Default::default() });
-                targets.push(Target::Remove(name.clone()));
+                rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title: name.clone(), hl, desc: Some(desc), indent: 14.0, ..Default::default() }, Target::Remove(name.clone()));
             }
         }
         match &scan {
             None => {
-                rows.push(PRow { title: tr("ignored.scanning"), enabled: false, indent: 14.0, ..Default::default() });
-                targets.push(Target::None);
+                rows.push(PRow { title: tr("ignored.scanning"), enabled: false, indent: 14.0, ..Default::default() }, Target::None);
             }
             Some(all) => {
                 use crate::shell_block::Role;
@@ -1508,16 +1476,14 @@ impl App {
                     ("ignored.windows", true),
                 ];
                 for (key, windows) in sections {
-                    rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::EXTENSION), title: tr(key), ..Default::default() });
-                    targets.push(Target::None);
+                    rows.push(PRow { header: true, expanded: true, icon: RowIcon::Glyph(glyph::EXTENSION), title: tr(key), ..Default::default() }, Target::None);
                     for d in all.iter().filter(|d| d.windows == windows && !is_listed(&d.file)) {
                         // Windows' own extensions are many; only list the menu ones.
                         if windows && !d.classes.iter().any(|c| c.roles.contains(&Role::ContextMenu)) {
                             continue;
                         }
                         let Some(hl) = matches(d) else { continue };
-                        rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: d.file.clone(), hl, desc: Some(self.ext_desc(Some(d))), indent: 14.0, ..Default::default() });
-                        targets.push(Target::Add(d.file.clone()));
+                        rows.push(PRow { icon: RowIcon::Glyph(glyph::ADD), title: d.file.clone(), hl, desc: Some(self.ext_desc(Some(d))), indent: 14.0, ..Default::default() }, Target::Add(d.file.clone()));
                     }
                 }
             }
@@ -1529,9 +1495,9 @@ impl App {
             title.push_str(&trf("ignored.sample", &[("name", name)]));
         }
         spec.title = Some(title);
-        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+        match palette::show(ctx, &self.pal, &mut st, &spec, rows.rows()) {
             PEvent::Close => return Some(Popup::Options { st: palette::PaletteState::default(), choice: None }),
-            PEvent::Activate(i) => match targets.get(i) {
+            PEvent::Activate(i) => match rows.get(i) {
                 Some(Target::Add(name)) => {
                     self.opts.ignored_shell_extensions.push(name.clone());
                     self.save_options();
@@ -1573,7 +1539,7 @@ impl App {
                 found = Some(None);
             }
         }
-        let mut rows = Vec::new();
+        let mut rows: Rows<Option<String>> = Rows::default();
         let message = match &found {
             None => trf("ignore_item.finding", &[("label", &label)]),
             Some(None) => trf("ignore_item.not_found", &[("label", &label)]),
@@ -1586,16 +1552,16 @@ impl App {
                 title: trf("ignore_item.ignore", &[("dll", dll)]),
                 desc: Some(format!("{}  |  {}", tr("ignore_item.ignore_desc"), self.ext_desc(info.as_ref()))),
                 ..Default::default()
-            });
+            }, Some(dll.clone()));
         }
         let last = if matches!(found, Some(None)) { "ignore_item.close" } else { "ignore_item.cancel" };
-        rows.push(PRow { icon: RowIcon::Glyph(glyph::CLOSE), title: tr(last), ..Default::default() });
+        rows.push(PRow { icon: RowIcon::Glyph(glyph::CLOSE), title: tr(last), ..Default::default() }, None);
         let mut spec = self.spec("ignore_item", message.clone(), self.basic_footer(), false);
         spec.title = Some(message);
-        match palette::show(ctx, &self.pal, &mut st, &spec, &rows) {
+        match palette::show(ctx, &self.pal, &mut st, &spec, rows.rows()) {
             PEvent::Close => return None,
             PEvent::Activate(i) => {
-                if let (Some(Some(dll)), 0) = (&found, i) {
+                if let Some(Some(dll)) = rows.get(i) {
                     if !self.opts.ignored_shell_extensions.iter().any(|l| l.eq_ignore_ascii_case(dll)) {
                         self.opts.ignored_shell_extensions.push(dll.clone());
                         self.save_options();
@@ -1626,8 +1592,7 @@ impl App {
         icons: std::collections::HashMap<Vec<usize>, egui::TextureHandle>,
     ) -> Option<Popup> {
         let q = st.query.trim().to_lowercase();
-        let mut rows = Vec::new();
-        let mut targets: Vec<(Vec<usize>, bool)> = Vec::new();
+        let mut rows: Rows<(Vec<usize>, bool)> = Rows::default();
         let icon_of = |path: &Vec<usize>| icons.get(path).map(|t| RowIcon::Tex(t.id())).unwrap_or(RowIcon::None);
         if q.is_empty() {
             // As in File Pilot, a submenu opens in place under its item,
@@ -1639,8 +1604,7 @@ impl App {
                 depth: usize,
                 expanded: &[Vec<usize>],
                 icon_of: &dyn Fn(&Vec<usize>) -> RowIcon,
-                rows: &mut Vec<PRow>,
-                targets: &mut Vec<(Vec<usize>, bool)>,
+                rows: &mut Rows<(Vec<usize>, bool)>,
             ) {
                 for (i, it) in items.iter().enumerate() {
                     path.push(i);
@@ -1657,26 +1621,23 @@ impl App {
                         right: verb_keys(&it.verb),
                         action: (!it.separator && verb_cmd(&it.verb).is_none()).then_some(glyph::BLOCKED),
                         ..Default::default()
-                    });
-                    targets.push((path.clone(), sub));
+                    }, (path.clone(), sub));
                     if open {
                         // A top-level group is set off by separators.
                         if depth == 0 {
-                            rows.push(PRow { separator: true, ..Default::default() });
-                            targets.push((Vec::new(), false));
+                            rows.push(PRow { separator: true, ..Default::default() }, (Vec::new(), false));
                         }
-                        tree(&it.submenu, path, depth + 1, expanded, icon_of, rows, targets);
+                        tree(&it.submenu, path, depth + 1, expanded, icon_of, rows);
                         if depth == 0 && !items.get(i + 1).is_some_and(|n| n.separator) {
-                            rows.push(PRow { separator: true, ..Default::default() });
-                            targets.push((Vec::new(), false));
+                            rows.push(PRow { separator: true, ..Default::default() }, (Vec::new(), false));
                         }
                     }
                     path.pop();
                 }
             }
-            tree(&items, &mut Vec::new(), 0, &stack, &icon_of, &mut rows, &mut targets);
+            tree(&items, &mut Vec::new(), 0, &stack, &icon_of, &mut rows);
         } else {
-            fn walk(items: &[MenuItem], path: &mut Vec<usize>, parent: &str, q: &str, rows: &mut Vec<PRow>, targets: &mut Vec<(Vec<usize>, bool)>) {
+            fn walk(items: &[MenuItem], path: &mut Vec<usize>, parent: &str, q: &str, rows: &mut Rows<(Vec<usize>, bool)>) {
                 for (i, it) in items.iter().enumerate() {
                     if it.separator {
                         continue;
@@ -1691,17 +1652,16 @@ impl App {
                                 enabled: it.enabled,
                                 action: verb_cmd(&it.verb).is_none().then_some(glyph::BLOCKED),
                                 ..Default::default()
-                            });
-                            targets.push((path.clone(), false));
+                            }, (path.clone(), false));
                         }
                     } else {
-                        walk(&it.submenu, path, &it.text, q, rows, targets);
+                        walk(&it.submenu, path, &it.text, q, rows);
                     }
                     path.pop();
                 }
             }
-            walk(&items, &mut Vec::new(), "", &q, &mut rows, &mut targets);
-            for (r, (p, _)) in rows.iter_mut().zip(&targets) {
+            walk(&items, &mut Vec::new(), "", &q, &mut rows);
+            for (r, (p, _)) in rows.iter_mut() {
                 r.icon = icon_of(p);
             }
         }
@@ -1709,12 +1669,12 @@ impl App {
         let mut spec = self.spec("context", tr("palette.context"), Vec::new(), true);
         spec.width = 250.0;
         spec.anchor = Some(anchor);
-        let ev = palette::show(ctx, &self.pal, &mut st, &spec, &rows);
+        let ev = palette::show(ctx, &self.pal, &mut st, &spec, rows.rows());
         let mut invoke: Option<Vec<usize>> = None;
         if let PEvent::Action(i) = ev {
             // An item inside a submenu belongs to the extension of the
             // top-level entry ("7-Zip ›").
-            if let Some(top) = targets.get(i).and_then(|(path, _)| path.first()).and_then(|&t| items.get(t)) {
+            if let Some(top) = rows.get(i).and_then(|(path, _)| path.first()).and_then(|&t| items.get(t)) {
                 let label = if top.submenu.is_empty() { top.text.clone() } else { format!("{} ›", top.text) };
                 let target = if paths.is_empty() {
                     crate::shell_menu::Target::Background(self.tab().path.clone())
@@ -1732,20 +1692,20 @@ impl App {
             }
             PEvent::Left(i) => {
                 // Collapse the submenu, or the one the item is in.
-                if let Some((path, _)) = targets.get(i).cloned() {
+                if let Some((path, _)) = rows.get(i).cloned() {
                     if let Some(pos) = stack.iter().position(|p| *p == path) {
                         stack.remove(pos);
                     } else if path.len() > 1 {
                         let parent = path[..path.len() - 1].to_vec();
                         stack.retain(|p| !p.starts_with(&parent));
-                        if let Some(row) = targets.iter().position(|(p, _)| *p == parent) {
+                        if let Some(row) = rows.position(|(p, _)| *p == parent) {
                             st.sel = row;
                         }
                     }
                 }
             }
             PEvent::Activate(i) | PEvent::Right(i) | PEvent::Tab(i) => {
-                if let Some((path, sub)) = targets.get(i).cloned() {
+                if let Some((path, sub)) = rows.get(i).cloned() {
                     if sub {
                         if st.query.trim().is_empty() {
                             // Toggle in place (Right only opens).
