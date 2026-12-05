@@ -8,8 +8,6 @@
 //! that builds menus, icons or overlays registers for itself (`com_init`).
 
 use std::cell::Cell;
-use std::ffi::OsStr;
-use std::os::windows::ffi::OsStrExt;
 use std::sync::OnceLock;
 
 use windows::core::{implement, IUnknown, GUID, PCWSTR};
@@ -18,9 +16,11 @@ use windows::Win32::System::Com::{
     CLSIDFromString, CoRegisterClassObject, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW, HKEY, HKEY_CLASSES_ROOT, KEY_READ, RRF_RT_REG_EXPAND_SZ,
+    RegEnumKeyExW, RegGetValueW, HKEY, HKEY_CLASSES_ROOT, RRF_RT_REG_EXPAND_SZ,
     RRF_RT_REG_SZ,
 };
+
+use crate::win::{open_key, wide, Owned};
 
 #[implement(IClassFactory)]
 struct Refuse;
@@ -94,10 +94,6 @@ pub fn register_on_this_thread() {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(Some(0)).collect()
-}
-
 /// CLSIDs (as "{...}") whose InprocServer32 file name is one of `dlls`
 /// (compared case-insensitively, by file name only).
 pub fn classes_of(dlls: &[String]) -> Vec<String> {
@@ -107,25 +103,24 @@ pub fn classes_of(dlls: &[String]) -> Vec<String> {
     }
     let mut found = Vec::new();
     unsafe {
-        let mut clsid_key = HKEY::default();
-        if RegOpenKeyExW(HKEY_CLASSES_ROOT, PCWSTR(wide("CLSID").as_ptr()), 0, KEY_READ, &mut clsid_key) != ERROR_SUCCESS {
+        let Some(clsid_key) = open_key(HKEY_CLASSES_ROOT, "CLSID") else {
             return found;
-        }
+        };
         let mut index = 0u32;
         loop {
             let mut name = [0u16; 256];
             let mut len = name.len() as u32;
-            let r = RegEnumKeyExW(clsid_key, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None);
+            let r = RegEnumKeyExW(*clsid_key, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None);
             if r != ERROR_SUCCESS {
                 break;
             }
             index += 1;
             let clsid = String::from_utf16_lossy(&name[..len as usize]);
-            let sub = wide(&format!("{clsid}\\InprocServer32"));
+            let sub = wide(format!("{clsid}\\InprocServer32"));
             let mut buf = [0u16; 520];
             let mut size = (buf.len() * 2) as u32;
             let ok = RegGetValueW(
-                clsid_key,
+                *clsid_key,
                 PCWSTR(sub.as_ptr()),
                 PCWSTR::null(),
                 RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
@@ -142,7 +137,6 @@ pub fn classes_of(dlls: &[String]) -> Vec<String> {
                 found.push(clsid);
             }
         }
-        let _ = RegCloseKey(clsid_key);
     }
     found
 }
@@ -207,27 +201,13 @@ pub struct ExtDll {
     pub classes: Vec<ExtClass>,
 }
 
-struct Key(HKEY);
-
-impl Drop for Key {
-    fn drop(&mut self) {
-        let _ = unsafe { RegCloseKey(self.0) };
-    }
-}
-
-fn open(root: HKEY, path: &str) -> Option<Key> {
-    let mut k = HKEY::default();
-    let w = wide(path);
-    (unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), 0, KEY_READ, &mut k) } == ERROR_SUCCESS).then_some(Key(k))
-}
-
-fn subkeys(k: &Key) -> Vec<String> {
+fn subkeys(k: &Owned<HKEY>) -> Vec<String> {
     let mut out = Vec::new();
     let mut index = 0u32;
     loop {
         let mut name = [0u16; 512];
         let mut len = name.len() as u32;
-        let r = unsafe { RegEnumKeyExW(k.0, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None) };
+        let r = unsafe { RegEnumKeyExW(**k, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None) };
         if r != ERROR_SUCCESS {
             break;
         }
@@ -238,13 +218,13 @@ fn subkeys(k: &Key) -> Vec<String> {
 }
 
 /// Default value of `sub` under `k` ("" = the key itself).
-fn default_value(k: &Key, sub: &str) -> Option<String> {
+fn default_value(k: &Owned<HKEY>, sub: &str) -> Option<String> {
     let w = wide(sub);
     let mut buf = [0u16; 1024];
     let mut size = (buf.len() * 2) as u32;
     let ok = unsafe {
         RegGetValueW(
-            k.0,
+            **k,
             if sub.is_empty() { PCWSTR::null() } else { PCWSTR(w.as_ptr()) },
             PCWSTR::null(),
             RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
@@ -283,9 +263,9 @@ pub fn scan_extensions() -> Vec<ExtDll> {
         ("{8895b1c6-b41f-4c1c-a562-0d564250836f}", Role::Preview),
         ("IconHandler", Role::Icon),
     ];
-    let mut scan_shellex = |shellex: &Key| {
+    let mut scan_shellex = |shellex: &Owned<HKEY>| {
         for (list, role) in handler_lists {
-            if let Some(l) = open(shellex.0, list) {
+            if let Some(l) = open_key(**shellex, list) {
                 for entry in subkeys(&l) {
                     let id = if entry.starts_with('{') { entry.clone() } else { default_value(&l, &entry).unwrap_or_default() };
                     add(&id, role);
@@ -299,19 +279,19 @@ pub fn scan_extensions() -> Vec<ExtDll> {
         }
     };
     let mut bases: Vec<String> = Vec::new();
-    if let Some(hkcr) = open(HKEY_CLASSES_ROOT, "") {
+    if let Some(hkcr) = open_key(HKEY_CLASSES_ROOT, "") {
         bases.extend(subkeys(&hkcr).into_iter().filter(|k| !k.eq_ignore_ascii_case("CLSID")));
     }
     bases.push("Directory\\Background".into());
-    if let Some(sfa) = open(HKEY_CLASSES_ROOT, "SystemFileAssociations") {
+    if let Some(sfa) = open_key(HKEY_CLASSES_ROOT, "SystemFileAssociations") {
         bases.extend(subkeys(&sfa).into_iter().map(|k| format!("SystemFileAssociations\\{k}")));
     }
     for base in &bases {
-        if let Some(shellex) = open(HKEY_CLASSES_ROOT, &format!("{base}\\shellex")) {
+        if let Some(shellex) = open_key(HKEY_CLASSES_ROOT, &format!("{base}\\shellex")) {
             scan_shellex(&shellex);
         }
     }
-    if let Some(ov) = open(
+    if let Some(ov) = open_key(
         windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers",
     ) {
@@ -323,7 +303,7 @@ pub fn scan_extensions() -> Vec<ExtDll> {
     }
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()).to_lowercase();
     let mut dlls: HashMap<String, ExtDll> = HashMap::new();
-    let Some(clsid_root) = open(HKEY_CLASSES_ROOT, "CLSID") else { return Vec::new() };
+    let Some(clsid_root) = open_key(HKEY_CLASSES_ROOT, "CLSID") else { return Vec::new() };
     for (clsid, r) in roles {
         let Some(path) = default_value(&clsid_root, &format!("{clsid}\\InprocServer32")) else { continue };
         let path = path.trim_matches('"').to_string();

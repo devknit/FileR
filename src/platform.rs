@@ -1,13 +1,13 @@
 //! Thin wrappers around the Win32 APIs FileR needs.
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{GlobalFree, POINT};
+use windows_sys::Win32::Foundation::POINT;
 use windows_sys::Win32::Storage::FileSystem::{
     GetDiskFreeSpaceExW, GetDriveTypeW, GetLogicalDrives, GetVolumeInformationW,
 };
@@ -16,13 +16,14 @@ use windows_sys::Win32::System::DataExchange::{
     RegisterClipboardFormatW, SetClipboardData,
 };
 use windows_sys::Win32::System::Diagnostics::Debug::{SetErrorMode, SEM_FAILCRITICALERRORS};
-use windows_sys::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Shell::{
     DragQueryFileW, ShellExecuteExW, ShellExecuteW, DROPFILES, SEE_MASK_INVOKEIDLIST,
     SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{SW_SHOW, SW_SHOWNORMAL};
+
+use crate::win::{wide, Locked};
 
 const CF_UNICODETEXT: u32 = 13;
 const CF_HDROP: u32 = 15;
@@ -31,10 +32,6 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
 const CREATE_NEW_CONSOLE: u32 = 0x10;
-
-fn wide(s: &OsStr) -> Vec<u16> {
-    s.encode_wide().chain(Some(0)).collect()
-}
 
 fn from_wide_buf(buf: &[u16]) -> String {
     let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
@@ -125,10 +122,10 @@ pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
         None => (path.to_path_buf(), String::new(), path.parent().map(Path::to_path_buf), SW_SHOWNORMAL, "open"),
     };
     let args = join_args(&args, extra);
-    let file = wide(target.as_os_str());
-    let verb = wide(OsStr::new(verb));
-    let args = (!args.is_empty()).then(|| wide(OsStr::new(&args)));
-    let dir = dir.map(|p| wide(p.as_os_str()));
+    let file = wide(target);
+    let verb = wide(verb);
+    let args = (!args.is_empty()).then(|| wide(&args));
+    let dir = dir.map(wide);
     let r = unsafe {
         ShellExecuteW(
             null_mut(),
@@ -157,8 +154,8 @@ fn join_args(own: &str, extra: &str) -> String {
 
 /// Shows the shell "Properties" dialog of a file or folder.
 pub fn show_properties(path: &Path) {
-    let file = wide(path.as_os_str());
-    let verb = wide(OsStr::new("properties"));
+    let file = wide(path);
+    let verb = wide("properties");
     unsafe {
         let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
         info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
@@ -216,7 +213,7 @@ fn kind_of(t: u32) -> DriveKind {
 
 /// Drive type of a root such as `C:\`.
 pub fn drive_kind(root: &str) -> DriveKind {
-    let w = wide(OsStr::new(root));
+    let w = wide(root);
     kind_of(unsafe { GetDriveTypeW(w.as_ptr()) })
 }
 
@@ -229,7 +226,7 @@ pub fn network_shares(server: &str) -> std::io::Result<Vec<PathBuf>> {
         WNetCloseEnum, WNetEnumResourceW, WNetOpenEnumW, NETRESOURCEW, RESOURCETYPE_DISK, RESOURCEUSAGE_CONTAINER, RESOURCE_GLOBALNET,
     };
     const ERROR_NO_MORE_ITEMS: u32 = 259;
-    let mut name = wide(OsStr::new(server));
+    let mut name = wide(server);
     let mut nr: NETRESOURCEW = unsafe { std::mem::zeroed() };
     nr.dwScope = RESOURCE_GLOBALNET;
     nr.dwUsage = RESOURCEUSAGE_CONTAINER;
@@ -272,19 +269,17 @@ pub fn network_shares(server: &str) -> std::io::Result<Vec<PathBuf>> {
 /// registry, so no network is touched; looked up once.
 pub fn wsl_installed() -> bool {
     use std::sync::OnceLock;
-    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, RegQueryInfoKeyW, HKEY, HKEY_CURRENT_USER, KEY_READ};
+    use windows_sys::Win32::System::Registry::RegQueryInfoKeyW;
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let key = wide(OsStr::new(r"Software\Microsoft\Windows\CurrentVersion\Lxss"));
-        let mut h: HKEY = null_mut();
-        if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, key.as_ptr(), 0, KEY_READ, &mut h) } != 0 {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        let Some(h) = crate::win::open_key(HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Lxss") else {
             return false;
-        }
+        };
         let mut subkeys = 0u32;
         let ok = unsafe {
-            RegQueryInfoKeyW(h, null_mut(), null_mut(), null_mut(), &mut subkeys, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
+            RegQueryInfoKeyW((*h).0, null_mut(), null_mut(), null_mut(), &mut subkeys, null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut())
         } == 0;
-        unsafe { RegCloseKey(h) };
         ok && subkeys > 0
     })
 }
@@ -293,7 +288,7 @@ pub fn wsl_installed() -> bool {
 /// mounted in, `\\server\share\`), lower-case without the last `\`.
 fn volume_of(path: &Path) -> String {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-    let w = wide(path.as_os_str());
+    let w = wide(path);
     let mut buf = [0u16; 1024];
     let ok = unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } != 0;
     let s = if ok {
@@ -381,7 +376,7 @@ pub fn list_drives() -> Vec<DriveInfo> {
         }
         let letter = (b'A' + i as u8) as char;
         let root = format!("{letter}:\\");
-        let w = wide(OsStr::new(&root));
+        let w = wide(&root);
         let kind = kind_of(unsafe { GetDriveTypeW(w.as_ptr()) });
         let mut label_buf = [0u16; 261];
         let ok = unsafe {
@@ -539,7 +534,7 @@ pub fn shell_type_name(ext: &str, dir: bool) -> Option<String> {
         return v;
     }
     let name = if dir { "folder".to_string() } else if ext.is_empty() { "file".to_string() } else { format!("file.{ext}") };
-    let w = wide(OsStr::new(&name));
+    let w = wide(&name);
     let mut info: SHFILEINFOW = unsafe { std::mem::zeroed() };
     let attr = if dir { FILE_ATTRIBUTE_DIRECTORY } else { FILE_ATTRIBUTE_NORMAL };
     let ok = unsafe { SHGetFileInfoW(w.as_ptr(), attr, &mut info, std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_TYPENAME | SHGFI_USEFILEATTRIBUTES) } != 0;
@@ -580,37 +575,19 @@ pub fn key_down(vk: i32) -> bool {
     (unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0
 }
 
-unsafe fn global_from_bytes(bytes: &[u8]) -> *mut core::ffi::c_void {
-    let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
-    if h.is_null() {
-        return h;
-    }
-    let p = GlobalLock(h) as *mut u8;
-    if p.is_null() {
-        GlobalFree(h);
-        return null_mut();
-    }
-    std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-    GlobalUnlock(h);
-    h
-}
-
 /// Hands `bytes` to the open clipboard as `format`. The clipboard owns the
 /// memory once it has taken it; memory it refused is freed here.
 unsafe fn put_on_clipboard(format: u32, bytes: &[u8]) -> bool {
-    let h = global_from_bytes(bytes);
-    if h.is_null() {
+    let Some(h) = crate::win::global_from_bytes(bytes) else { return false };
+    if SetClipboardData(format, (*h).0).is_null() {
         return false;
     }
-    if SetClipboardData(format, h).is_null() {
-        GlobalFree(h);
-        return false;
-    }
+    crate::win::hand_over(h);
     true
 }
 
 fn drop_effect_format() -> u32 {
-    let name = wide(OsStr::new("Preferred DropEffect"));
+    let name = wide("Preferred DropEffect");
     unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
@@ -684,15 +661,13 @@ pub fn clipboard_get_text() -> Option<String> {
             return None;
         }
         let h = GetClipboardData(CF_UNICODETEXT);
-        let p = if h.is_null() { null_mut() } else { GlobalLock(h) as *const u16 };
-        let text = (!p.is_null()).then(|| {
+        let text = Locked::new(windows::Win32::Foundation::HGLOBAL(h)).map(|l| {
+            let p = l.ptr() as *const u16;
             let mut len = 0;
             while *p.add(len) != 0 {
                 len += 1;
             }
-            let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, len));
-            GlobalUnlock(h);
-            s
+            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
         });
         CloseClipboard();
         text
@@ -723,13 +698,9 @@ pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
         }
         let mut cut = false;
         let he = GetClipboardData(drop_effect_format());
-        if !he.is_null() {
-            let p = GlobalLock(he) as *const u32;
-            if !p.is_null() {
-                let v = std::ptr::read_unaligned(p);
-                cut = v & 2 != 0 && v & 1 == 0;
-                GlobalUnlock(he);
-            }
+        if let Some(l) = Locked::new(windows::Win32::Foundation::HGLOBAL(he)) {
+            let v = std::ptr::read_unaligned(l.ptr() as *const u32);
+            cut = v & 2 != 0 && v & 1 == 0;
         }
         CloseClipboard();
         Some((paths, cut))
