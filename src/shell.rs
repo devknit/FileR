@@ -760,11 +760,10 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>, texts: &D
     use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
     unsafe {
         let (_pidls, data) = data_object(HWND(hwnd as *mut _), paths)?;
-        if let Some(img) = image {
-            if let (Ok(helper), Some(hbmp)) = (
-                CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER),
-                image_to_hbitmap(img),
-            ) {
+        // The bitmap is made only once there is a helper to take it.
+        let helper = image.and_then(|img| CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok().map(|h| (img, h)));
+        if let Some((img, helper)) = helper {
+            if let Some(hbmp) = image_to_hbitmap(img) {
                 // Lets the drop target show what the drop does ("Move to ...").
                 if let Ok(h2) = helper.cast::<IDragSourceHelper2>() {
                     let _ = h2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);

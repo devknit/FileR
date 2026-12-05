@@ -259,7 +259,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             } else {
                 let name_col = Rect::from_min_max(Pos2::new(cols.name().0, r.top()), Pos2::new(cols.name().1, r.bottom()));
                 let pick = resp.interact_pointer_pos().map_or(Pick::Item, |q| cols.pick(q.x));
-                item_interact(ui, cx, tab, i, &resp, name_col, pick);
+                item_interact(ui, cx, tab, i, &resp, row, name_col, pick);
             }
         }
     });
@@ -352,7 +352,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
-                item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
+                item_interact(ui, cx, tab, i, &resp, r, nr, Pick::Item);
             }
         }
     });
@@ -451,7 +451,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                     };
                     ui.painter().text(Pos2::new(nr.center().x, nr.bottom() + 2.0), Align2::CENTER_TOP, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
                 }
-                item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
+                item_interact(ui, cx, tab, i, &resp, r, nr, Pick::Item);
             }
         }
     });
