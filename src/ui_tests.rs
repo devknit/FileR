@@ -932,7 +932,14 @@ fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
 #[test]
 fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
     let mut h = Harness::new();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
     let dir = std::env::temp_dir().join(format!("filer_goto_up_{}", std::process::id()));
+    let _remove = Remove(dir.clone());
     for name in ["a", "b", "c"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();
     }
@@ -960,7 +967,12 @@ fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
     h.step(Vec::new());
     assert_eq!(goto(&h).2, None);
     assert_eq!(goto(&h).1, 2);
-    let _ = std::fs::remove_dir_all(&dir);
+    // Names are compared regardless of case, as Windows has them.
+    if let Some(crate::app::Popup::GoTo { nav, .. }) = &mut h.app.overlay.popup {
+        nav.select = Some(dir.join("B"));
+    }
+    h.step(Vec::new());
+    assert_eq!(goto(&h).1, 1);
 }
 
 #[test]

@@ -209,7 +209,7 @@ impl App {
         // After "up": the folder we came from is chosen once the listing is
         // read (and forgotten if the listing does not have it).
         if let Some(want) = nav.select.take_if(|_| !loading) {
-            if let Some(i) = rows.position(|t| matches!(t, GoTarget::Path(p) if *p == want)) {
+            if let Some(i) = rows.position(|t| matches!(t, GoTarget::Path(p) if fsutil::same_spelling(p, &want))) {
                 st.select(i);
             }
         }
