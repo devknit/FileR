@@ -121,7 +121,17 @@ impl App {
         let p = self.pal;
         let name = fsutil::display_name(&c.target);
         let dir = c.target.parent().map(fsutil::display_name).unwrap_or_default();
-        let msg = if c.src_dir && c.target_dir {
+        let msg = if let Some(other) = &c.chosen {
+            let other = other.display().to_string();
+            let key = if c.src_dir && c.target_dir {
+                "clash.chosen_folder"
+            } else if c.can_overwrite() {
+                "clash.chosen"
+            } else {
+                "clash.chosen_other_kind"
+            };
+            trf(key, &[("name", &name), ("dir", &dir), ("other", &other)])
+        } else if c.src_dir && c.target_dir {
             trf("clash.folder", &[("name", &name), ("dir", &dir)])
         } else if c.can_overwrite() {
             trf("clash.file", &[("name", &name), ("dir", &dir)])
@@ -132,7 +142,7 @@ impl App {
             let (len, modified) = file?;
             Some(format!("{}  {}", fsutil::format_size(len), modified.map(fsutil::format_time).unwrap_or_default()))
         };
-        let details = [("clash.source", describe(c.src_file)), ("clash.existing", describe(c.target_file))];
+        let details = [("clash.source", describe(c.src_file)), (if c.chosen.is_some() { "clash.chosen_item" } else { "clash.existing" }, describe(c.target_file))];
         let overwrite_label = tr(if c.src_dir && c.target_dir { "clash.merge" } else { "clash.overwrite" });
         use crate::ops::Choice;
         // The operation's only file: skipping it would be cancelling.

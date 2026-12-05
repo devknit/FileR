@@ -5,6 +5,7 @@
 
 use crate::fsutil;
 use crate::i18n::tr;
+use std::collections::HashMap;
 use std::fmt::Display;
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
@@ -72,6 +73,9 @@ pub struct Clash {
     /// in every frame the question is shown).
     pub src_file: Option<(u64, Option<std::time::SystemTime>)>,
     pub target_file: Option<(u64, Option<std::time::SystemTime>)>,
+    /// The name is not there yet but to be taken by this item, another of
+    /// those chosen (`target_dir` and `target_file` are of it).
+    pub chosen: Option<PathBuf>,
 }
 
 impl Clash {
@@ -397,12 +401,15 @@ impl Worker {
     /// What to do with `src`, whose name `target` already has. None: the
     /// job was cancelled while asking.
     fn resolve(&mut self, src: &Path, target: &Path, more: bool, alone: bool) -> Option<Choice> {
-        self.resolve_as(src, target, target, more, alone)
+        self.resolve_as(src, target, None, more, alone)
     }
 
-    /// `resolve`, with `target` to be what `existing` is (an item of the
-    /// same name, to be copied there first).
-    fn resolve_as(&mut self, src: &Path, target: &Path, existing: &Path, more: bool, alone: bool) -> Option<Choice> {
+    /// `resolve`, with `target` to be what `chosen` is (another chosen item
+    /// of the same name, to be copied there first). That is asked about
+    /// each time: answered for all, it would overwrite one chosen item with
+    /// another unasked.
+    fn resolve_as(&mut self, src: &Path, target: &Path, chosen: Option<&Path>, more: bool, alone: bool) -> Option<Choice> {
+        let existing = chosen.unwrap_or(target);
         let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
         let file = |p: &Path| fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (m.len(), m.modified().ok()));
         let clash = Clash {
@@ -413,8 +420,9 @@ impl Worker {
             alone,
             src_file: file(src),
             target_file: file(existing),
+            chosen: chosen.map(Path::to_path_buf),
         };
-        let choice = match self.policy {
+        let choice = match self.policy.filter(|_| chosen.is_none()) {
             Some(c) => c,
             None => {
                 {
@@ -430,7 +438,7 @@ impl Worker {
                     }
                     let answer = self.progress.lock().unwrap().answer.take();
                     if let Some((c, all)) = answer {
-                        if all {
+                        if all && chosen.is_none() {
                             self.policy = Some(c);
                         }
                         self.ctx.request_repaint();
@@ -484,10 +492,10 @@ impl Worker {
     fn transfer(&mut self, sources: &[PathBuf], dest: &Path, mv: bool) {
         let mut pending: Vec<(PathBuf, PathBuf, bool)> = Vec::new();
         // An item of another folder may have the name of one before it, not
-        // copied yet: its name is taken as if it were there.
-        let earlier = |pending: &[(PathBuf, PathBuf, bool)], target: &Path| {
-            pending.iter().rev().find(|(_, t, _)| fsutil::same_spelling(t, target)).map(|(s, _, _)| s.clone())
-        };
+        // copied yet: its name is taken as if it were there. By the name in
+        // lower case, as `fsutil::same_spelling` compares (all go to `dest`).
+        let mut taken: HashMap<String, PathBuf> = HashMap::new();
+        let key = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
         for (n, src) in sources.iter().enumerate() {
             if self.cancelled() {
                 return;
@@ -507,22 +515,22 @@ impl Worker {
                 .map(|m| fsutil::is_dir_md(&m))
                 .unwrap_or(false);
             let first = dest.join(name);
-            let before = earlier(&pending, &first);
-            let unique = |pending: &[(PathBuf, PathBuf, bool)]| {
-                fsutil::unique_target_but(dest, &name.to_string_lossy(), is_dir, |p| earlier(pending, p).is_some())
+            let before = taken.get(&key(&first)).cloned();
+            let unique = |taken: &HashMap<String, PathBuf>| {
+                fsutil::unique_target_but(dest, &name.to_string_lossy(), is_dir, |p| taken.contains_key(&key(p)))
             };
             let mut replace = false;
             let target = if same || (before.is_none() && fs::symlink_metadata(&first).is_err()) {
-                unique(&pending)
+                unique(&taken)
             } else {
-                let existing = before.clone().unwrap_or_else(|| first.clone());
-                match self.resolve_as(src, &first, &existing, is_dir || n + 1 < sources.len(), !is_dir && sources.len() == 1) {
+                let more = before.is_none() && (is_dir || n + 1 < sources.len());
+                match self.resolve_as(src, &first, before.as_deref(), more, !is_dir && sources.len() == 1) {
                     None => return,
                     Some(Choice::Skip) => {
                         self.progress.lock().unwrap().skipped += 1;
                         continue;
                     }
-                    Some(Choice::KeepBoth) => unique(&pending),
+                    Some(Choice::KeepBoth) => unique(&taken),
                     Some(Choice::Overwrite) => {
                         replace = true;
                         first
@@ -546,6 +554,7 @@ impl Worker {
                     }
                 }
             }
+            taken.insert(key(&target), src.clone());
             pending.push((src.clone(), target, replace));
         }
 
@@ -1044,6 +1053,7 @@ mod tests {
         assert_eq!(c.target, dst.join("a.txt"));
         assert!(!c.more && !c.alone && c.can_overwrite());
         assert_eq!(c.target_file.map(|f| f.0), Some(1));
+        assert_eq!(c.chosen, Some(src.join("x").join("a.txt")));
         wait(&job);
         assert!(errors(&job).is_empty(), "{:?}", errors(&job));
         assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "x");
@@ -1079,6 +1089,26 @@ mod tests {
         assert_eq!(job.progress.lock().unwrap().skipped, 1);
         fs::remove_file(dst.join("a.txt")).unwrap();
 
+        // Overwriting the rest, answered for all, still asks about the
+        // chosen items of the same name.
+        fs::write(src.join("b.txt"), "new").unwrap();
+        fs::write(dst.join("b.txt"), "old").unwrap();
+        let mut three = vec![src.join("b.txt")];
+        three.extend(both("a.txt"));
+        let job = start(OpKind::Copy, three, Some(dst.clone()), ctx.clone());
+        let c = answer(&job, Choice::Overwrite, true);
+        assert!(c.more && c.chosen.is_none());
+        let c = answer(&job, Choice::KeepBoth, false);
+        assert!(!c.more && c.chosen.is_some());
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "new");
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "x");
+        assert_eq!(fs::read_to_string(dst.join("a (2).txt")).unwrap(), "y");
+        for n in ["a.txt", "a (2).txt", "b.txt"] {
+            fs::remove_file(dst.join(n)).unwrap();
+        }
+
         // Folders: merged into the first.
         let job = start(OpKind::Copy, both("f"), Some(dst.clone()), ctx.clone());
         let c = answer(&job, Choice::Overwrite, false);
@@ -1099,6 +1129,21 @@ mod tests {
             assert_eq!(fs::read_to_string(other.join("a.txt")).unwrap(), "x");
             assert_eq!(fs::read_to_string(other.join("a (2).txt")).unwrap(), "y");
             assert!(!src.join("x").join("a.txt").exists() && !src.join("y").join("a.txt").exists());
+
+            // From two drives, the later on the target's: overwriting the
+            // earlier, it is moved after it is copied.
+            fs::write(other.join("a.txt"), "o").unwrap();
+            fs::write(src.join("y").join("a.txt"), "y").unwrap();
+            fs::remove_file(other.join("a (2).txt")).unwrap();
+            let sources = vec![other.join("a.txt"), src.join("y").join("a.txt")];
+            let job = start(OpKind::Move, sources, Some(dst.clone()), ctx.clone());
+            let c = answer(&job, Choice::Overwrite, false);
+            assert_eq!(c.chosen, Some(other.join("a.txt")));
+            wait(&job);
+            assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+            assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "y");
+            assert!(!other.join("a.txt").exists() && !src.join("y").join("a.txt").exists());
+            assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "nothing is left aside");
             fs::remove_dir_all(&other).unwrap();
         }
         fs::remove_dir_all(&base).unwrap();
