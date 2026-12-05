@@ -1,0 +1,430 @@
+//! Dialogs over the middle of the window, and the message at its bottom.
+
+use super::*;
+
+impl App {
+    // ------------------------------------------------------------ dialogs
+
+    /// The keyboard focus among the buttons of the dialog `key` (`enabled`
+    /// each): it starts on `default`; Left/Right and Tab/Shift+Tab move it,
+    /// wrapping round, past disabled buttons. Returns it, and whether Enter
+    /// or Space pressed it.
+    fn dialog_focus(&mut self, ctx: &Context, key: egui::Id, enabled: &[bool], default: usize) -> (usize, bool) {
+        let pass = ctx.cumulative_pass_nr();
+        let mut at = match self.overlay.dialog_focus {
+            Some((k, at, last)) if k == key && last + 1 >= pass => at,
+            _ => default,
+        };
+        let n = enabled.len();
+        let step = |from: usize, back: bool| {
+            let mut i = from;
+            for _ in 0..n {
+                i = if back { (i + n - 1) % n } else { (i + 1) % n };
+                if enabled[i] {
+                    return i;
+                }
+            }
+            from
+        };
+        let (back, forward, press) = ctx.input_mut(|i| {
+            let back = i.consume_key(Modifiers::SHIFT, Key::Tab) | i.consume_key(Modifiers::NONE, Key::ArrowLeft);
+            let forward = i.consume_key(Modifiers::NONE, Key::Tab) | i.consume_key(Modifiers::NONE, Key::ArrowRight);
+            let press = i.consume_key(Modifiers::NONE, Key::Enter) | i.consume_key(Modifiers::NONE, Key::Space);
+            (back, forward, press)
+        });
+        if enabled.get(at) != Some(&true) {
+            at = step(at, false);
+        }
+        if back {
+            at = step(at, true);
+        }
+        if forward {
+            at = step(at, false);
+        }
+        self.overlay.dialog_focus = Some((key, at, pass));
+        (at, press && enabled.get(at) == Some(&true))
+    }
+
+    pub fn draw_confirm(&mut self, ctx: &Context) {
+        let Some(c) = &self.overlay.confirm else { return };
+        let p = self.pal;
+        let bm_node = c.bookmark.as_deref().and_then(|at| crate::bookmarks::get(self.bm_tree(), at)).cloned();
+        let msg = if let Some(node) = &bm_node {
+            match node {
+                crate::bookmarks::Bm::Path(b) => trf("confirm.bookmark_one", &[("name", &b.label())]),
+                crate::bookmarks::Bm::Folder { name, items, .. } => {
+                    trf("confirm.bookmark_folder", &[("name", name), ("count", &crate::bookmarks::flatten(items).len())])
+                }
+            }
+        } else if c.not_trashed.is_some() {
+            if c.paths.len() == 1 {
+                trf("confirm.not_trashed_one", &[("name", &fsutil::display_name(&c.paths[0]))])
+            } else {
+                trf("confirm.not_trashed_many", &[("count", &c.paths.len())])
+            }
+        } else if c.paths.len() == 1 {
+            let name = fsutil::display_name(&c.paths[0]);
+            trf(if c.permanent { "confirm.delete_one" } else { "confirm.trash_one" }, &[("name", &name)])
+        } else {
+            trf(if c.permanent { "confirm.delete_many" } else { "confirm.trash_many" }, &[("count", &c.paths.len())])
+        };
+        let permanent = c.permanent;
+        let why = c.not_trashed.clone();
+        let mut result = None;
+        let key = egui::Id::new(("confirm", c.paths.len(), c.paths.first().cloned(), c.bookmark.is_some()));
+        let (focus, press) = self.dialog_focus(ctx, key, &[true, true], 0);
+        if press {
+            result = Some(focus == 0);
+        }
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, "confirm", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("confirm.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                if let Some(why) = &why {
+                    ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
+                }
+                if permanent {
+                    ui.colored_label(p.danger, tr("confirm.irreversible"));
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in [tr("common.ok"), tr("common.cancel")].iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            result = Some(i == 0);
+                        }
+                    }
+                });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(false);
+        }
+        if let Some(ok) = result {
+            ctx.request_repaint();
+            let c = self.overlay.confirm.take().unwrap();
+            if let Some(at) = c.bookmark {
+                if ok {
+                    self.bookmark_op(crate::app::BmOp::Remove(at));
+                }
+            } else if ok {
+                self.start_job(if c.permanent { OpKind::Delete } else { OpKind::Trash }, c.paths, None);
+            }
+        }
+    }
+
+    /// Asks what to do with an item whose name is already in the folder it
+    /// is copied or moved to: overwrite (merge a folder), keep both, skip,
+    /// or cancel the whole operation.
+    pub fn draw_clash(&mut self, ctx: &Context) {
+        let Some((job, c)) = self.jobs.iter().enumerate().find_map(|(i, j)| j.clash().map(|c| (i, c))) else { return };
+        let p = self.pal;
+        let name = fsutil::display_name(&c.target);
+        let dir = c.target.parent().map(fsutil::display_name).unwrap_or_default();
+        let msg = if c.src_dir && c.target_dir {
+            trf("clash.folder", &[("name", &name), ("dir", &dir)])
+        } else if c.can_overwrite() {
+            trf("clash.file", &[("name", &name), ("dir", &dir)])
+        } else {
+            trf("clash.other_kind", &[("name", &name), ("dir", &dir)])
+        };
+        let describe = |file: Option<(u64, Option<std::time::SystemTime>)>| -> Option<String> {
+            let (len, modified) = file?;
+            Some(format!("{}  {}", fsutil::format_size(len), modified.map(fsutil::format_time).unwrap_or_default()))
+        };
+        let details = [("clash.source", describe(c.src_file)), ("clash.existing", describe(c.target_file))];
+        let overwrite_label = tr(if c.src_dir && c.target_dir { "clash.merge" } else { "clash.overwrite" });
+        use crate::ops::Choice;
+        // The operation's only file: skipping it would be cancelling.
+        let mut buttons = vec![(overwrite_label, Some(Choice::Overwrite)), (tr("clash.keep_both"), Some(Choice::KeepBoth))];
+        if !c.alone {
+            buttons.push((tr("clash.skip"), Some(Choice::Skip)));
+        }
+        buttons.push((tr("common.cancel"), None));
+        let enabled: Vec<bool> = buttons.iter().map(|(_, choice)| *choice != Some(Choice::Overwrite) || c.can_overwrite()).collect();
+        let mut result: Option<Option<Choice>> = None;
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("clash", &c.target)), &enabled, 0);
+        if press {
+            result = Some(buttons[focus].1);
+        }
+        let mut all = self.overlay.clash_all;
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, "clash", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(480.0));
+                ui.label(egui::RichText::new(tr("clash.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                for (key, d) in &details {
+                    if let Some(d) = d {
+                        ui.colored_label(p.text_dim, format!("{}: {d}", tr(key)));
+                    }
+                }
+                if c.more {
+                    ui.add_space(6.0);
+                    let label = ui.painter().layout_no_wrap(tr("clash.all"), FontId::proportional(self.font_px()), p.text);
+                    let (r, resp) = ui.allocate_exact_size(Vec2::new(label.size().x + 26.0, label.size().y.max(18.0) + 4.0), Sense::click());
+                    widgets::paint_check(ui, &p, Rect::from_center_size(Pos2::new(r.left() + 8.0, r.center().y), Vec2::splat(14.0)), all);
+                    ui.painter().galley(Pos2::new(r.left() + 24.0, r.center().y - label.size().y / 2.0), label, p.text);
+                    if resp.clicked() {
+                        all = !all;
+                    }
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, (label, choice)) in buttons.iter().enumerate() {
+                        if ui.add_enabled(enabled[i], dialog_button(&p, label, i == focus)).clicked() {
+                            result = Some(*choice);
+                        }
+                    }
+                });
+        });
+        self.overlay.clash_all = all;
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(None);
+        }
+        match result {
+            Some(Some(choice)) => self.jobs[job].answer(choice, all && c.more),
+            Some(None) => self.jobs[job].cancel.store(true, std::sync::atomic::Ordering::Relaxed),
+            None => return,
+        }
+        // The next question starts unticked.
+        self.overlay.clash_all = false;
+        ctx.request_repaint();
+    }
+
+    /// Edits a bookmark: the name shown (empty: the folder's or file's
+    /// own), its path and the command-line arguments a file is opened with.
+    pub(super) fn bookmark_edit_dialog(&mut self, ctx: &Context, at: crate::bookmarks::BmPath, mut edit: crate::app::BmEdit) -> Option<Popup> {
+        let p = self.pal;
+        let screen = ctx.screen_rect();
+        let mut result = None;
+        let width = (screen.width() - 80.0).clamp(280.0, 460.0);
+        dialog_frame(ctx, "bookmark_edit", &p, self.opts.round_corners, |ui| {
+                ui.set_width(width);
+                ui.label(egui::RichText::new(tr("bookmarks.edit_title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(8.0);
+                let field = |ui: &mut egui::Ui, label: &str, text: &mut String, hint: &str| {
+                    ui.label(egui::RichText::new(label).color(p.text_dim));
+                    let te = ui.add(
+                        egui::TextEdit::singleline(text)
+                            .hint_text(egui::RichText::new(hint).color(p.text_dim))
+                            .background_color(p.bg)
+                            .margin(egui::Margin::symmetric(6, 4))
+                            .desired_width(width),
+                    );
+                    widgets::edit_menu(&te, text, true);
+                    ui.add_space(6.0);
+                    te
+                };
+                // Empty: the folder's or file's own name (shown as
+                // the hint), which follows the path.
+                let own = fsutil::display_name(std::path::Path::new(edit.path.trim().trim_matches('"')));
+                let name = field(ui, &tr("bookmarks.edit_name"), &mut edit.name, &own);
+                if edit.focus {
+                    // The whole name is chosen, as when renaming.
+                    name.request_focus();
+                    let id = name.id;
+                    if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                        let n = edit.name.chars().count();
+                        state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
+                        state.store(ui.ctx(), id);
+                    }
+                    edit.focus = false;
+                }
+                ui.add_space(-4.0);
+                ui.label(egui::RichText::new(tr("bookmarks.edit_name_note")).color(p.text_dim).size(self.font_px() * 0.85));
+                ui.add_space(6.0);
+                field(ui, &tr("bookmarks.edit_path"), &mut edit.path, "");
+                field(ui, &tr("bookmarks.edit_args"), &mut edit.args, &tr("bookmarks.edit_args_hint"));
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new(egui::RichText::new(tr("common.ok")).color(Color32::WHITE)).fill(p.accent).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                        result = Some(true);
+                    }
+                    if ui.add(egui::Button::new(tr("common.cancel")).min_size(Vec2::new(90.0, 28.0))).clicked() {
+                        result = Some(false);
+                    }
+                });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter)) {
+            result = Some(true);
+        }
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(false);
+        }
+        match result {
+            Some(true) => {
+                let path = edit.path.trim().trim_matches('"').trim();
+                if path.is_empty() {
+                    self.toast(tr("bookmarks.edit_no_path"), true);
+                    return Some(Popup::BookmarkEdit { at, edit });
+                }
+                let mut link = crate::bookmarks::Link::new(PathBuf::from(path));
+                link.set_name(&edit.name);
+                link.args = edit.args.trim().to_string();
+                self.bookmark_op(crate::app::BmOp::SetLink(at, link));
+                None
+            }
+            Some(false) => None,
+            None => Some(Popup::BookmarkEdit { at, edit }),
+        }
+    }
+
+    /// Offers a newer release: update and restart, or later.
+    pub fn draw_update(&mut self, ctx: &Context) {
+        let Some(rel) = &self.updater.offer else { return };
+        let p = self.pal;
+        let msg = trf("update.offer", &[("version", &rel.version), ("current", &crate::update::current())]);
+        let page = rel.page.clone();
+        let mut result = None;
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("update_offer", &rel.version)), &[true, true], 0);
+        if press {
+            result = Some(focus == 0);
+        }
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, "update_offer", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("update.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
+                    crate::update::open_page(&page);
+                }
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in [tr("update.now"), tr("update.later")].iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            result = Some(i == 0);
+                        }
+                    }
+                });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            result = Some(false);
+        }
+        if let Some(ok) = result {
+            let rel = self.updater.offer.take().unwrap();
+            if ok {
+                self.start_update(rel);
+            }
+        }
+    }
+
+    /// Google Drive needs Google Drive for desktop: install it (winget or
+    /// the download page) or start it.
+    pub fn draw_gdrive_prompt(&mut self, ctx: &Context) {
+        use crate::app::GdrivePrompt;
+        let Some((prompt, _)) = self.gdrive_prompt.clone() else { return };
+        let p = self.pal;
+        let (msg, buttons): (String, Vec<String>) = match &prompt {
+            GdrivePrompt::NotInstalled => (tr("gdrive.not_installed"), vec![tr("gdrive.install_winget"), tr("gdrive.download_page"), tr("gdrive.close")]),
+            GdrivePrompt::NotRunning(_) => (tr("gdrive.not_running"), vec![tr("gdrive.launch"), tr("gdrive.close")]),
+            GdrivePrompt::Uninstall => (tr("gdrive.uninstall_confirm"), vec![tr("gdrive.uninstall"), tr("common.cancel")]),
+        };
+        let mut chosen = None;
+        // Uninstalling cannot be undone: the focus starts on Cancel.
+        let default = if prompt == GdrivePrompt::Uninstall { buttons.len() - 1 } else { 0 };
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("gdrive_prompt", &msg)), &vec![true; buttons.len()], default);
+        if press {
+            chosen = Some(focus);
+        }
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, "gdrive_prompt", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("place.gdrive")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in buttons.iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            chosen = Some(buttons.len() - 1);
+        }
+        let Some(i) = chosen else { return };
+        self.gdrive_prompt = None;
+        match (&prompt, i) {
+            (GdrivePrompt::NotInstalled, 0) => match crate::gdrive_desktop::install() {
+                Ok(()) => self.toast(tr("gdrive.installing"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            (GdrivePrompt::NotInstalled, 1) => crate::update::open_page(crate::gdrive_desktop::DOWNLOAD_PAGE),
+            (GdrivePrompt::Uninstall, 0) => match crate::gdrive_desktop::uninstall() {
+                Ok(()) => self.toast(tr("gdrive.uninstalling"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            (GdrivePrompt::NotRunning(exe), 0) => match crate::gdrive_desktop::launch(exe) {
+                Ok(()) => self.toast(tr("gdrive.launched"), false),
+                Err(e) => self.toast(trf("gdrive.start_failed", &[("error", &e)]), true),
+            },
+            _ => {}
+        }
+    }
+
+    /// A window with locked tabs is closing while other windows stay: move
+    /// the tabs to another window, close without them, or keep the window.
+    pub fn draw_close_prompt(&mut self, ctx: &Context) {
+        let Some(vid) = self.close_prompt else { return };
+        let p = self.pal;
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        let count: usize = ids.iter().filter_map(|id| self.panel(*id)).map(|pn| pn.tabs.iter().filter(|t| t.locked).count()).sum();
+        let msg = trf("close_locked.message", &[("count", &count)]);
+        let buttons = [tr("close_locked.carry"), tr("close_locked.discard"), tr("common.cancel")];
+        let mut chosen = None;
+        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("close_prompt", vid)), &[true; 3], 0);
+        if press {
+            chosen = Some(focus);
+        }
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, "close_prompt", &p, self.opts.round_corners, |ui| {
+                ui.set_max_width((screen.width() - 80.0).min(460.0));
+                ui.label(egui::RichText::new(tr("close_locked.title")).color(p.text).size(self.font_px() * 1.15));
+                ui.add_space(6.0);
+                ui.label(&msg);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    for (i, b) in buttons.iter().enumerate() {
+                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                            chosen = Some(i);
+                        }
+                    }
+                });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            chosen = Some(2);
+        }
+        let Some(i) = chosen else { return };
+        self.close_prompt = None;
+        if i < 2 {
+            self.close_request = Some((vid, i == 0));
+        }
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    pub fn draw_toast(&mut self, ctx: &Context) {
+        let Some((msg, err, _)) = &self.overlay.toast else { return };
+        let p = self.pal;
+        let screen = ctx.screen_rect();
+        egui::Area::new(egui::Id::new("toast"))
+            .order(egui::Order::Tooltip)
+            .anchor(Align2::CENTER_BOTTOM, Vec2::new(0.0, -50.0))
+            .interactable(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.popup)
+                    .stroke(Stroke::new(1.0_f32, if *err { p.danger } else { p.border }))
+                    .corner_radius(widgets::radius(self.opts.round_corners, 6))
+                    .inner_margin(egui::Margin::symmetric(14, 8))
+                    .show(ui, |ui| {
+                        ui.set_max_width(screen.width() * 0.7);
+                        ui.label(egui::RichText::new(msg).color(if *err { p.danger } else { p.text }));
+                    });
+            });
+    }
+}
