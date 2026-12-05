@@ -632,6 +632,50 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
 }
 
 #[test]
+fn arrows_as_a_slow_click_rename_starts_do_not_move_to_another_item() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_slowclick_arrow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let second = Pos2::new(r.left() + 120.0, top + row_h * 1.5);
+    for key in [egui::Key::ArrowDown, egui::Key::ArrowUp] {
+        h.click(second);
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+        h.click(second);
+        for _ in 0..120 {
+            if h.app.tab().renaming.is_some() {
+                break;
+            }
+            h.step(Vec::new());
+        }
+        assert!(h.app.tab().renaming.is_some(), "{key:?}: renaming started");
+        // The key comes in the frame right after renaming started.
+        h.key(key, Modifiers::NONE);
+        let tab = h.app.panel(id).unwrap().tab();
+        assert_eq!(tab.renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("b")), "{key:?}: still renaming the clicked item");
+        assert_eq!(tab.cursor, Some(1), "{key:?}: the cursor stays");
+        assert_eq!(tab.targets(), vec![dir.join("b")], "{key:?}: the selection stays");
+        let field = egui::Id::new(("rename", tab.id));
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "{key:?}: the field has the keys");
+        h.app.tab_mut().renaming = None;
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn only_the_checkbox_and_name_columns_choose_items() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_pick_{}", std::process::id()));
