@@ -244,6 +244,7 @@ t("error.name_invalid", "This name cannot be used", "この名前は使用でき
 t("error.name_chars", 'A file name can\'t contain any of: \\ / : * ? " < > |', 'ファイル名に次の文字は使えません: \\ / : * ? " < > |')
 t("error.name_trailing", "A name can't end with a period or a space", "名前の末尾にピリオドや空白は使えません")
 t("error.into_itself", "A folder can't be copied or moved into itself", "フォルダーをそれ自身の中にコピー/移動することはできません")
+t("error.menu_mixed_folders", "Items in different folders have no menu together: select those of one folder", "別々のフォルダーにある項目には、まとめてメニューを出せません。1 つのフォルダーの項目を選んでください")
 t("error.symlink_skipped", "Skipped symbolic link", "シンボリックリンクはスキップしました")
 t("error.path_not_found", "Path not found: {path}", "パスが見つかりません: {path}")
 t("error.exists", '"{name}" already exists', "「{name}」は既に存在します")

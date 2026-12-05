@@ -2736,6 +2736,9 @@ impl App {
             Target::Background(dir)
         } else if paths.is_empty() {
             return;
+        } else if crate::shell::common_parent(&paths).is_none() {
+            self.toast(tr("error.menu_mixed_folders"), true);
+            return;
         } else {
             Target::Items(paths.clone())
         };
