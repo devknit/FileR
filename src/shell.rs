@@ -62,11 +62,54 @@ pub fn flush_own_clipboard() {
 
 /// Initializes COM for the calling thread (single-threaded apartment).
 pub fn com_init() {
+    #[cfg(test)]
+    pin_loaded_dlls();
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     // Ignored shell extensions are kept out of every thread that talks to the shell.
     crate::shell_block::register_on_this_thread();
+}
+
+/// Tests pin every DLL loaded from now on, so that none is unloaded. A
+/// thread with COM ends after each test, and with it COM unloads the shell
+/// extensions it loaded, while threads of their own still run in them
+/// (TortoiseGit's): the process crashes, or hangs while Windows reports it.
+#[cfg(test)]
+fn pin_loaded_dlls() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        #[repr(C)]
+        struct Loaded {
+            flags: u32,
+            full_name: *const core::ffi::c_void,
+            base_name: *const core::ffi::c_void,
+            base: *const u8,
+            size: u32,
+        }
+        type Notify = unsafe extern "system" fn(u32, *const Loaded, *mut core::ffi::c_void);
+        type Register = unsafe extern "system" fn(u32, Notify, *mut core::ffi::c_void, *mut *mut core::ffi::c_void) -> i32;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetModuleHandleExW(flags: u32, address: *const u8, module: *mut isize) -> i32;
+            fn GetModuleHandleW(name: *const u16) -> isize;
+            fn GetProcAddress(module: isize, name: *const u8) -> *const core::ffi::c_void;
+        }
+        const LOADED: u32 = 1;
+        const PIN_FROM_ADDRESS: u32 = 0x1 | 0x4;
+        unsafe extern "system" fn notify(reason: u32, data: *const Loaded, _: *mut core::ffi::c_void) {
+            if reason == LOADED {
+                let mut module = 0isize;
+                unsafe { GetModuleHandleExW(PIN_FROM_ADDRESS, (*data).base, &mut module) };
+            }
+        }
+        let ntdll = unsafe { GetModuleHandleW(wide("ntdll.dll").as_ptr()) };
+        let register = unsafe { GetProcAddress(ntdll, c"LdrRegisterDllNotification".as_ptr().cast()) };
+        assert!(!register.is_null(), "LdrRegisterDllNotification");
+        let register: Register = unsafe { std::mem::transmute(register) };
+        let mut cookie = std::ptr::null_mut();
+        unsafe { register(0, notify, std::ptr::null_mut(), &mut cookie) };
+    });
 }
 
 /// Runs `work` on a thread of its own, named `name`, with COM. Then keeps
@@ -855,6 +898,22 @@ fn set_drop_description(data: &windows::Win32::System::Com::IDataObject, kind: i
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dlls_loaded_in_tests_stay_loaded() {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> isize;
+            fn FreeLibrary(module: isize) -> i32;
+            fn GetModuleHandleW(name: *const u16) -> isize;
+        }
+        com_init();
+        let name = wide("pdh.dll");
+        let module = unsafe { LoadLibraryW(name.as_ptr()) };
+        assert_ne!(module, 0);
+        unsafe { FreeLibrary(module) };
+        assert_ne!(unsafe { GetModuleHandleW(name.as_ptr()) }, 0, "still loaded");
+    }
 
     #[test]
     fn items_of_different_folders_have_no_menu_together() {
