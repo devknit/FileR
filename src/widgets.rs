@@ -304,6 +304,14 @@ pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
     let given = resp.id.with("focus_given");
     // Each window counts its own passes.
     let pass = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    if *focus != FieldFocus::Held {
+        // The IME on from the frame the field is shown, not only once it
+        // has the focus (a frame or a key later): a letter typed meanwhile
+        // goes through it, as in Explorer (#357).
+        let to_global = ctx.layer_transform_to_global(resp.layer_id).unwrap_or_default();
+        let cursor = egui::Rect::from_min_size(resp.rect.left_top(), Vec2::new(1.0, resp.rect.height()));
+        ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * resp.rect, cursor_rect: to_global * cursor }));
+    }
     if *focus == FieldFocus::Held {
         if arrow_pressed(ctx) && resp.has_focus() && ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(given)) == Some((pass.0, pass.1.wrapping_sub(1))) {
             *focus = FieldFocus::Again;

@@ -17,6 +17,8 @@ struct Harness {
     commands: Vec<egui::ViewportCommand>,
     /// What the last frame stepped drew.
     shapes: Vec<egui::epaint::ClippedShape>,
+    /// Whether the last frame stepped turned the IME on.
+    ime: bool,
 }
 
 impl Harness {
@@ -60,7 +62,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new() };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -82,6 +84,7 @@ impl Harness {
             self.commands.extend(v.commands.iter().cloned());
         }
         self.shapes = out.shapes;
+        self.ime = out.platform_output.ime.is_some();
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -2203,6 +2206,66 @@ fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
     assert!(h.app.tab().filter.is_empty(), "nothing filtered");
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(h.app.tab().renaming.is_none());
+    assert!(dir.join("b.txt").exists(), "the name is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_ime_is_on_from_the_frame_a_rename_field_is_shown() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    let right = |pressed| Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    h.step(Vec::new());
+    assert!(!h.ime, "off in the sidebar");
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(Vec::new());
+    assert!(h.ime, "on in the frame the bookmark's field is shown");
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled), Event::Ime(egui::ImeEvent::Commit("か".into()))]);
+    assert!(h.ime, "kept on");
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("か".to_string()), "the IME's letters replace the name");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(!h.ime, "off again");
+
+    let dir = std::env::temp_dir().join(format!("filer_rename_ime_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.txt", "b.txt"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    h.app.side_focus = false;
+    h.app.tab_mut().move_cursor(1, false);
+    h.step(Vec::new());
+    assert!(!h.ime, "off in the listing");
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    assert!(h.ime, "on in the frame the item's field is shown");
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled), Event::Ime(egui::ImeEvent::Commit("か".into()))]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("か.txt".to_string()), "the IME's letters replace the name");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // With an arrow as it is shown (the focus given a frame later).
+    h.app.tab_mut().start_rename();
+    h.step(vec![right(true)]);
+    assert!(h.ime, "on with an arrow");
+    h.step(vec![right(false)]);
+    assert!(h.ime, "on until the focus is given");
+    h.step(Vec::new());
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled), Event::Ime(egui::ImeEvent::Commit("か".into()))]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("か.txt".to_string()), "the IME's letters go in after an arrow");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(!h.ime, "off once it ends");
     assert!(dir.join("b.txt").exists(), "the name is kept");
     let _ = std::fs::remove_dir_all(&dir);
 }
