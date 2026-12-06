@@ -102,6 +102,61 @@ pub struct Doc {
     /// The images, held from when the document is first shown until it is
     /// dropped (another file shown).
     held: std::sync::OnceLock<images::Held>,
+    /// How large each chunk was last drawn: those out of view are not drawn
+    /// (egui_commonmark parses a chunk each time it draws it), only given
+    /// room.
+    layout: Box<std::sync::Mutex<Layout>>,
+}
+
+/// The sizes the chunks of a document were drawn at, and what they were
+/// drawn for.
+#[derive(Default)]
+struct Layout {
+    /// What they were drawn for (`layout_key`): another lays them all out
+    /// again.
+    key: Option<[u32; 5]>,
+    sizes: Vec<Option<Size>>,
+    /// The chunks drawn last.
+    #[cfg(test)]
+    drawn: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+struct Size {
+    size: egui::Vec2,
+    /// Drawn twice at this size (or at a size of its own each time,
+    /// `UNSETTLED_MOST` times on end), with no image in it still loading and
+    /// in a pass not discarded (a table's first, laid out again): it stays
+    /// so out of view.
+    settled: bool,
+    /// How many times on end it was drawn at a size of its own.
+    changed: u8,
+}
+
+/// How many times on end a chunk is drawn again (each frame) for being
+/// drawn at another size each time, at most: then it is taken at the last.
+const UNSETTLED_MOST: u8 = 10;
+
+impl Size {
+    /// The size of a chunk drawn at `size`, drawn at `before` last; `busy`
+    /// when an image in it is loading or the pass is discarded. And whether
+    /// to draw it again next frame to settle it.
+    fn drawn(before: Option<Size>, size: egui::Vec2, busy: bool) -> (Size, bool) {
+        let same = before.is_some_and(|b| b.size == size);
+        let changed = if same { 0 } else { before.map_or(0, |b| b.changed).saturating_add(1) };
+        let given_up = changed >= UNSETTLED_MOST;
+        (Size { size, settled: (same || given_up) && !busy, changed }, !same && !given_up)
+    }
+}
+
+/// What the chunks of a document are laid out for: the width of the text,
+/// its size, its face, the pixels per point and the language (whose fonts
+/// take the CJK text: `theme::install_fonts`).
+fn layout_key(width: f32, body: f32, serif: bool, ppp: f32, lang: &str) -> [u32; 5] {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    lang.hash(&mut h);
+    [width.to_bits(), body.to_bits(), u32::from(serif), ppp.to_bits(), h.finish() as u32]
 }
 
 pub struct Chunk {
@@ -347,7 +402,7 @@ pub fn prepare(text: &str) -> Doc {
         anchor = Some(a);
     }
     cut(at, body.len(), anchor);
-    Doc { chunks, local_links, images, held: Default::default() }
+    Doc { chunks, local_links, images, held: Default::default(), layout: Default::default() }
 }
 
 /// The URI egui_commonmark loads image `dest` by, in a document whose
@@ -413,28 +468,84 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
     if delta != egui::Vec2::ZERO || ui.input(|i| i.pointer.hover_pos().is_some_and(|p| area.contains(p)) && (i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed())) {
         *goto = None;
     }
+    // The images above the heading of `goto`, and whether some were loading
+    // before this frame: one read while it is drawn may be taken (shown) by
+    // a chunk below it, one above it still drawn as loading.
+    let above: Vec<String> = match doc.chunks.iter().position(|c| c.anchor.is_some() && *goto == c.anchor) {
+        Some(n) => doc.chunks[..n].iter().flat_map(|c| &c.images).map(|d| image_uri(&scheme, d)).collect(),
+        None => Vec::new(),
+    };
+    let loading_before = images::loading(above.iter().map(String::as_str));
     let mut clicked = None;
     let view_w = ui.available_width();
+    let width = (view_w - 32.0).max(40.0);
+    let mut guard = doc.layout.lock().unwrap_or_else(|e| e.into_inner());
+    let layout = &mut *guard;
+    let key = layout_key(width, body, t.serif && serif, ui.ctx().pixels_per_point(), &crate::i18n::current());
+    if layout.key != Some(key) || layout.sizes.len() != doc.chunks.len() {
+        layout.key = Some(key);
+        layout.sizes = vec![None; doc.chunks.len()];
+    }
+    #[cfg(test)]
+    layout.drawn.clear();
     egui::ScrollArea::both().id_salt("insp_markdown").auto_shrink([false, false]).show(ui, |ui| {
         egui::Frame::new().inner_margin(egui::Margin::symmetric(16, 12)).show(ui, |ui| {
-            let width = (view_w - 32.0).max(40.0);
+            let spacing = ui.spacing().item_spacing.y;
+            // Drawn up to half a view out of it, to be ready when scrolled to.
+            let view = ui.clip_rect();
+            let near = view.expand2(egui::vec2(0.0, view.height() * 0.5));
+            // The room of the chunks passed over since the last drawn (with
+            // the spacing after each): given at once.
+            let mut skipped: Option<egui::Vec2> = None;
+            let give_room = |ui: &mut Ui, skipped: &mut Option<egui::Vec2>| {
+                if let Some(s) = skipped.take() {
+                    let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, f32::INFINITY));
+                    ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect), |ui| ui.set_min_size(egui::vec2(s.x, (s.y - spacing).max(0.0))));
+                }
+            };
+            let mut y = ui.cursor().top();
+            let mut unsettled = false;
             for (n, c) in doc.chunks.iter().enumerate() {
-                let top = ui.cursor().top();
-                // Each chunk at the width shown (text wraps there; only what
-                // cannot wrap, wide tables, goes past it, to scroll to), with
-                // an id of its own: tables and code blocks number theirs from
-                // 0 in each `show`, and would share their state.
-                let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, f32::INFINITY));
-                ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect).id_salt(n), |ui| {
-                    egui_commonmark::CommonMarkViewer::new()
-                        .default_implicit_uri_scheme(scheme.clone())
-                        .max_image_width(Some(width as usize))
-                        .default_width(Some(width as usize))
-                        .show(ui, cache, &c.text);
-                });
-                // Each `show` first sets every hook back to not clicked.
-                if clicked.is_none() {
-                    clicked = c.links.iter().find(|l| cache.get_link_hook(l) == Some(true)).cloned();
+                let top;
+                // Text is chosen (and copied) only in view, as egui does it:
+                // its labels out of view leave the choice.
+                match layout.sizes[n] {
+                    Some(s) if s.settled && (y + s.size.y < near.top() || y > near.bottom()) => {
+                        top = y;
+                        let room = skipped.get_or_insert(egui::Vec2::ZERO);
+                        *room = egui::vec2(room.x.max(s.size.x), room.y + s.size.y + spacing);
+                        y += s.size.y + spacing;
+                    }
+                    before => {
+                        give_room(ui, &mut skipped);
+                        top = ui.cursor().top();
+                        // Each chunk at the width shown (text wraps there; only
+                        // what cannot wrap, wide tables, goes past it, to scroll
+                        // to), with an id of its own: tables and code blocks
+                        // number theirs from 0 in each `show`, and would share
+                        // their state.
+                        let rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, f32::INFINITY));
+                        let drawn = ui.allocate_new_ui(egui::UiBuilder::new().max_rect(rect).id_salt(n), |ui| {
+                            egui_commonmark::CommonMarkViewer::new()
+                                .default_implicit_uri_scheme(scheme.clone())
+                                .max_image_width(Some(width as usize))
+                                .default_width(Some(width as usize))
+                                .show(ui, cache, &c.text);
+                        });
+                        let size = drawn.response.rect.size();
+                        let uris: Vec<String> = c.images.iter().map(|d| image_uri(&scheme, d)).collect();
+                        let loading = images::loading(uris.iter().map(String::as_str));
+                        let (now, again) = Size::drawn(before, size, loading || ui.ctx().will_discard());
+                        unsettled |= again;
+                        layout.sizes[n] = Some(now);
+                        y = ui.cursor().top();
+                        #[cfg(test)]
+                        layout.drawn.push(n);
+                        // Each `show` first sets every hook back to not clicked.
+                        if clicked.is_none() {
+                            clicked = c.links.iter().find(|l| cache.get_link_hook(l) == Some(true)).cloned();
+                        }
+                    }
                 }
                 if c.anchor.is_some() && *goto == c.anchor {
                     let r = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top - 8.0), egui::vec2(1.0, 1.0));
@@ -442,11 +553,16 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
                     // Images above it, still loading, would move it down
                     // once loaded: scrolled to again until they are (those
                     // below it do not move it).
-                    let above: Vec<String> = doc.chunks[..n].iter().flat_map(|c| &c.images).map(|d| image_uri(&scheme, d)).collect();
-                    if !images::loading(above.iter().map(String::as_str)) {
+                    if !loading_before && !images::loading(above.iter().map(String::as_str)) {
                         *goto = None;
                     }
                 }
+            }
+            give_room(ui, &mut skipped);
+            // Drawn again next frame to settle (an image loading asks for
+            // that itself, once read).
+            if unsettled {
+                ui.ctx().request_repaint();
             }
         });
         // After the chunks: a scroll area in them (a wide code block) would
@@ -667,7 +783,236 @@ mod tests {
             draw(&ctx, &mut cache, Some(&doc), &dir, &mut None);
             frames.push(start.elapsed().as_secs_f64() * 1000.0);
         }
-        println!("text {} bytes, {} chunks of {bytes} bytes, prepared in {prepared:?}, frames (ms) {frames:.1?}", text.len(), doc.chunks.len());
+        // Then scrolled down, a view at a time.
+        let id = draw_with(&ctx, &mut cache, Some(&doc), &dir, &mut None, Vec::new());
+        let mut scrolled = Vec::new();
+        for n in 1..=10 {
+            scroll_to(&ctx, id, n as f32 * 600.0);
+            let start = std::time::Instant::now();
+            draw(&ctx, &mut cache, Some(&doc), &dir, &mut None);
+            scrolled.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("text {} bytes, {} chunks of {bytes} bytes, prepared in {prepared:?}, frames (ms) {frames:.1?}, scrolled (ms) {scrolled:.1?}", text.len(), doc.chunks.len());
+    }
+
+    fn scroll_to(ctx: &egui::Context, id: egui::Id, y: f32) {
+        let mut state = egui::scroll_area::State::load(ctx, id).unwrap();
+        state.offset.y = y;
+        state.store(ctx, id);
+    }
+
+    /// The texts drawn in `out`, with where they are (on the screen).
+    fn texts(out: &egui::FullOutput) -> Vec<(String, egui::Rect)> {
+        fn put(shape: &egui::Shape, to: &mut Vec<(String, egui::Rect)>) {
+            match shape {
+                egui::Shape::Text(t) => to.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| put(s, to)),
+                _ => {}
+            }
+        }
+        let mut to = Vec::new();
+        out.shapes.iter().for_each(|c| put(&c.shape, &mut to));
+        to
+    }
+
+    struct Frame {
+        /// The texts drawn, with where they are in the document (from its
+        /// top).
+        texts: Vec<(String, egui::Rect)>,
+        /// How far it is scrolled.
+        offset: f32,
+        /// The scroll area.
+        id: egui::Id,
+        copied: Vec<String>,
+        /// Whether it asks to be drawn again at once.
+        repaint: bool,
+    }
+
+    /// Draws `doc` in a view `size` points large at `ppp` pixels per point.
+    fn frame(ctx: &egui::Context, cache: &mut egui_commonmark::CommonMarkCache, doc: &super::Doc, size: egui::Vec2, ppp: f32, goto: &mut Option<String>, events: Vec<egui::Event>) -> Frame {
+        let mut input = egui::RawInput { max_texture_side: Some(1024), screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), events, ..Default::default() };
+        input.viewports.entry(egui::ViewportId::ROOT).or_default().native_pixels_per_point = Some(ppp);
+        let mut panel = egui::Id::NULL;
+        let out = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                panel = ui.id();
+                super::show(ui, cache, doc, &std::env::temp_dir(), &theme("auto", false), 14.0, false, goto, egui::Vec2::ZERO);
+            });
+        });
+        let id = panel.with(egui::Id::new("insp_markdown"));
+        let offset = egui::scroll_area::State::load(ctx, id).map_or(0.0, |s| s.offset.y);
+        let copied = out.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None }).collect();
+        let repaint = out.viewport_output.get(&egui::ViewportId::ROOT).is_some_and(|v| v.repaint_delay.is_zero());
+        Frame { texts: texts(&out).into_iter().map(|(t, r)| (t, r.translate(egui::vec2(0.0, offset)))).collect(), offset, id, copied, repaint }
+    }
+
+    /// The texts of `doc` laid out in full, `width` wide at `ppp`: in a
+    /// view as high as all of it (egui paints only what is in view).
+    fn laid_out_in_full(text: &str, width: f32, ppp: f32) -> Vec<(String, egui::Rect)> {
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let doc = prepare(text);
+        let texts = frame(&ctx, &mut cache, &doc, egui::vec2(width, 2.0e6), ppp, &mut None, Vec::new()).texts;
+        assert_eq!(drawn(&doc).len(), doc.chunks.len());
+        texts
+    }
+
+    fn drawn(doc: &super::Doc) -> Vec<usize> {
+        doc.layout.lock().unwrap().drawn.clone()
+    }
+
+    #[test]
+    fn only_the_chunks_in_view_are_drawn() {
+        let doc = prepare(&changelog(1000));
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let size = egui::vec2(800.0, 600.0);
+        frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new());
+        assert_eq!(drawn(&doc).len(), 3001, "all drawn at first, to know their sizes");
+        for _ in 0..3 {
+            frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new());
+        }
+        let texts = frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).texts;
+        assert!(drawn(&doc).len() < 40, "{:?} drawn", drawn(&doc));
+        assert_eq!(drawn(&doc)[0], 0);
+        assert!(texts.iter().any(|(t, _)| t == "Changelog"));
+        // Scrolled to the end: what is there is drawn.
+        let id = frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).id;
+        scroll_to(&ctx, id, 1.0e7);
+        frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new());
+        let texts = frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).texts;
+        assert!(drawn(&doc).len() < 40 && drawn(&doc).contains(&3000), "{:?} drawn", drawn(&doc));
+        assert!(texts.iter().any(|(t, _)| t == "1.1.0"), "the last version");
+    }
+
+    #[test]
+    fn a_document_laid_out_asks_to_be_drawn_no_more() {
+        let doc = prepare(&changelog(300));
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let size = egui::vec2(800.0, 600.0);
+        assert!(frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).repaint, "drawn again to settle");
+        // egui asks for some frames of its own at first.
+        let mut frames = 1;
+        while frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).repaint {
+            frames += 1;
+            assert!(frames < 20, "asks to be drawn again on and on");
+        }
+        for _ in 0..5 {
+            assert!(!frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).repaint);
+        }
+    }
+
+    #[test]
+    fn a_chunk_drawn_at_another_size_each_time_is_taken_at_the_last_in_the_end() {
+        use super::{Size, UNSETTLED_MOST};
+        let mut size = None;
+        let mut again_for = 0;
+        for n in 0..30 {
+            let (s, again) = Size::drawn(size, egui::vec2(100.0, 10.0 + (n % 2) as f32), false);
+            if again {
+                again_for += 1;
+            }
+            assert_eq!(s.settled, !again, "{n}");
+            size = Some(s);
+        }
+        assert_eq!(again_for, UNSETTLED_MOST - 1, "drawn again a few times, then no more");
+        // Settled at once by a size that stays, and no longer once it changes
+        // (with the count begun again).
+        let (s, again) = Size::drawn(size, egui::vec2(100.0, 11.0), false);
+        assert!(s.settled && !again);
+        let (s, again) = Size::drawn(Some(s), egui::vec2(100.0, 20.0), false);
+        assert!(!s.settled && again);
+        // An image loading in it: not settled, but not drawn again for that
+        // (the image asks for that, once read).
+        let (s, again) = Size::drawn(Some(s), egui::vec2(100.0, 20.0), true);
+        assert!(!s.settled && !again);
+    }
+
+    #[test]
+    fn chunks_are_laid_out_again_in_another_language() {
+        let key = |lang| super::layout_key(400.0, 14.0, false, 1.25, lang);
+        assert_eq!(key("ja"), key("ja"));
+        assert_ne!(key("ja"), key("zh-CN"), "other fonts for CJK text");
+        assert_ne!(key("ja"), key("ko"));
+        assert_ne!(key("en"), key("zh-TW"));
+        assert_ne!(super::layout_key(400.0, 14.0, false, 1.0, "ja"), key("ja"));
+    }
+
+    #[test]
+    fn chunks_out_of_view_keep_their_room_at_each_width_and_scale() {
+        let text = changelog(300);
+        let doc = prepare(&text);
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        // Narrowed, then on a monitor of another scale, then widened back.
+        for (w, ppp) in [(800.0, 1.0), (430.0, 1.0), (430.0, 1.25), (800.0, 1.0)] {
+            let size = egui::vec2(w, 600.0);
+            let full = laid_out_in_full(&text, w, ppp);
+            for _ in 0..4 {
+                frame(&ctx, &mut cache, &doc, size, ppp, &mut None, Vec::new());
+            }
+            for y in [3000.0, 15_000.0, 1.0e7] {
+                let id = frame(&ctx, &mut cache, &doc, size, ppp, &mut None, Vec::new()).id;
+                scroll_to(&ctx, id, y);
+                frame(&ctx, &mut cache, &doc, size, ppp, &mut None, Vec::new());
+                let Frame { texts, offset, .. } = frame(&ctx, &mut cache, &doc, size, ppp, &mut None, Vec::new());
+                assert!(drawn(&doc).len() < 60, "{:?} drawn", drawn(&doc));
+                assert!(texts.iter().any(|(_, r)| r.top() > offset + 100.0 && r.bottom() < offset + 500.0), "something in view at {offset}");
+                for (t, r) in &texts {
+                    assert!(full.iter().any(|(ft, fr)| ft == t && (fr.top() - r.top()).abs() < 0.5), "{t:?} at {} ({w} wide at {ppp}, scrolled to {offset}) is not where it is laid out in full", r.top());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_heading_far_down_is_gone_to_without_drawing_all() {
+        let text = changelog(1000);
+        let doc = prepare(&text);
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let size = egui::vec2(800.0, 600.0);
+        let full = laid_out_in_full(&text, 800.0, 1.0);
+        for _ in 0..4 {
+            frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new());
+        }
+        // "fixed", "fixed-1", ...: the 901st "Fixed".
+        let heading = full.iter().filter(|(t, _)| t == "Fixed").nth(900).unwrap().1;
+        let mut goto = Some("fixed-900".to_string());
+        let mut texts = Vec::new();
+        let mut offset = 0.0;
+        for _ in 0..90 {
+            Frame { texts, offset, .. } = frame(&ctx, &mut cache, &doc, size, 1.0, &mut goto, Vec::new());
+            assert!(drawn(&doc).len() < 60, "{:?} drawn", drawn(&doc));
+        }
+        assert_eq!(goto, None);
+        let shown = texts.iter().find(|(t, r)| t == "Fixed" && (r.top() - heading.top()).abs() < 0.5);
+        assert!(shown.is_some(), "the heading drawn where it is laid out in full");
+        assert!(heading.top() - offset > 0.0 && heading.top() - offset < 60.0, "at the top of the view: {} {offset}", heading.top());
+    }
+
+    #[test]
+    fn text_chosen_over_chunks_is_copied() {
+        let doc = prepare(&changelog(300));
+        let ctx = egui::Context::default();
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let size = egui::vec2(800.0, 600.0);
+        let mut texts = Vec::new();
+        for _ in 0..4 {
+            texts = frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, Vec::new()).texts;
+        }
+        // From "### Added" of the first version to "### Fixed".
+        let at = |text: &str| texts.iter().find(|(t, _)| t.starts_with(text)).unwrap().1;
+        let (from, to) = (at("A feature of").left_center() + egui::vec2(1.0, 0.0), at("Another one.").right_center() - egui::vec2(1.0, 0.0));
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        for events in [vec![egui::Event::PointerMoved(from)], vec![button(from, true)], vec![egui::Event::PointerMoved(to)], vec![button(to, false)], vec![]] {
+            frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, events);
+        }
+        let copied = frame(&ctx, &mut cache, &doc, size, 1.0, &mut None, vec![egui::Event::Copy]).copied.concat();
+        for part in ["A feature of", "Fixed", "A bug in", "Another one"] {
+            assert!(copied.contains(part), "{part:?} in {copied:?}");
+        }
     }
 
     #[test]
@@ -820,6 +1165,42 @@ mod tests {
         }
         draw_until_shown(&ctx, &mut cache, &doc, &dir, &mut None, "/below.png");
         drop(first);
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_image_out_of_view_is_given_its_room_once_read() {
+        let dir = image_dir("out_of_view");
+        let ctx = egui::Context::default();
+        super::install_image_loaders(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let doc = prepare(&format!("{}![tall](tall.png)\n\n# After\n", changelog(100)));
+        let at = doc.chunks.iter().position(|c| !c.images.is_empty()).unwrap();
+        let room = |doc: &super::Doc| doc.layout.lock().unwrap().sizes[at].map(|s| (s.size.y, s.settled));
+        {
+            // Read once the document has settled, far out of view.
+            let _gate = super::images::GATE.lock().unwrap_or_else(|e| e.into_inner());
+            for _ in 0..4 {
+                draw(&ctx, &mut cache, Some(&doc), &dir, &mut None);
+            }
+            assert_eq!(room(&doc).map(|r| r.1), Some(false), "not settled while the image is read");
+            assert!(drawn(&doc).contains(&at) && drawn(&doc).len() < 60, "{:?}", drawn(&doc));
+        }
+        draw_until_shown(&ctx, &mut cache, &doc, &dir, &mut None, "/tall.png");
+        for _ in 0..3 {
+            draw(&ctx, &mut cache, Some(&doc), &dir, &mut None);
+        }
+        let (h, settled) = room(&doc).unwrap();
+        assert!(settled && h > 1000.0, "{h} {settled}");
+        assert!(!drawn(&doc).contains(&at), "{:?}", drawn(&doc));
+        // Gone to the heading below it: past the image, as far as the view
+        // goes.
+        let spacing = ctx.style().spacing.item_spacing.y;
+        let top: f32 = doc.layout.lock().unwrap().sizes[..at].iter().map(|s| s.unwrap().size.y + spacing).sum();
+        let mut goto = Some("after".to_string());
+        let offset = draw_until_gone_to(&ctx, &mut cache, &doc, &dir, &mut goto);
+        assert!(offset > top + 1024.0 - 600.0, "{offset} {top}");
         drop(doc);
         let _ = std::fs::remove_dir_all(&dir);
     }
