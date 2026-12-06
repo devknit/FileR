@@ -571,7 +571,9 @@ impl Worker {
             if mv && same {
                 continue;
             }
-            if fsutil::is_within(dest, src) {
+            // Given by a short (8.3) name, a folder is seen by its long one.
+            let real = fs::symlink_metadata(src).ok().filter(|m| entry_of(m) == Entry::Folder).and_then(|_| fs::canonicalize(src).ok());
+            if fsutil::is_within(dest, src) || real.is_some_and(|r| fsutil::is_within(dest, &r)) {
                 self.error(src, tr("error.into_itself"));
                 continue;
             }
@@ -647,7 +649,7 @@ impl Worker {
             self.copied_from = mv.then(Vec::new);
             self.copied_to = (!replace).then(Vec::new);
             self.merge_policy = None;
-            let ok = self.copy_tree(&src, &target, replace, each);
+            let ok = self.copy_tree(&src, &src, &target, replace, each);
             let (from, to) = (self.copied_from.take(), self.copied_to.take());
             // Called off while copying (the item or the whole job): what
             // was copied goes; the source stays. What was there before
@@ -681,8 +683,8 @@ impl Worker {
     /// Copies `src` to `dst`. With `replace`, `dst` may be there already: a
     /// file is replaced, a folder merged into (its clashes asked about;
     /// with `each`, whatever was answered for all: it is another of the
-    /// items chosen).
-    fn copy_tree(&mut self, src: &Path, dst: &Path, replace: bool, each: bool) -> bool {
+    /// items chosen). `src` is in the chosen `item` (or is it).
+    fn copy_tree(&mut self, item: &Path, src: &Path, dst: &Path, replace: bool, each: bool) -> bool {
         if self.cancelled() || self.item_cancelled(None) {
             return false;
         }
@@ -721,7 +723,22 @@ impl Worker {
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
                 if merge && fs::symlink_metadata(&target).is_ok() {
-                    let choice = self.resolve(&child, &target, each, true, false);
+                    // Merged into the item itself (`x\f\f` merged into
+                    // `x\f`, its `f` into `x\f\f`): it would be written into
+                    // as it is read. Not asked: only what was answered for
+                    // all, keeping both or skipping, goes on.
+                    let choice = if merges_into(&child, &target, item) {
+                        match if each { self.merge_policy } else { self.policy } {
+                            Some(c @ (Choice::KeepBoth | Choice::Skip)) => Some(c),
+                            _ => {
+                                self.error(&child, tr("error.into_itself"));
+                                ok = false;
+                                continue;
+                            }
+                        }
+                    } else {
+                        self.resolve(&child, &target, each, true, false)
+                    };
                     let unique = || {
                         let is_dir = e.metadata().is_ok_and(|m| fsutil::is_dir_md(&m));
                         fsutil::unique_target(dst, &e.file_name().to_string_lossy(), is_dir)
@@ -738,7 +755,7 @@ impl Worker {
                         }
                     }
                 }
-                if !self.copy_tree(&child, &target, child_replace, each) {
+                if !self.copy_tree(item, &child, &target, child_replace, each) {
                     ok = false;
                 }
             }
@@ -999,6 +1016,13 @@ fn entry_of(md: &fs::Metadata) -> Entry {
     }
 }
 
+/// Whether the folder `src` merged into `dst` would be merged into `item`:
+/// `dst` is that folder (not a link to it), spelled however.
+fn merges_into(src: &Path, dst: &Path, item: &Path) -> bool {
+    let folder = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| entry_of(&m) == Entry::Folder);
+    folder(src) && folder(dst) && fsutil::same_place(dst, item)
+}
+
 /// Removes `path` for good: a folder with what it holds, a link (to a folder
 /// or a file) by itself, a read-only one too.
 fn remove_entry(path: &Path) -> std::io::Result<()> {
@@ -1125,6 +1149,23 @@ mod tests {
         let c = next_clash(job);
         job.answer(choice, all);
         c
+    }
+
+    /// Answers each clash with `choice` until the job is done; returns
+    /// what was asked about.
+    fn answer_each(job: &Job, choice: Choice) -> Vec<PathBuf> {
+        let mut asked = Vec::new();
+        for _ in 0..1000 {
+            if job.progress.lock().unwrap().finished {
+                return asked;
+            }
+            if let Some(c) = job.clash() {
+                job.answer(choice, false);
+                asked.push(c.target);
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("job did not finish");
     }
 
     /// Holds the copy of `file` (`false`: lets it go on).
@@ -1508,6 +1549,119 @@ mod tests {
         assert!(job.progress.lock().unwrap().errors.is_empty());
         assert_eq!(fs::read_to_string(f.join("only_new (2).txt")).unwrap(), "n2");
         assert_eq!(fs::read_to_string(f.join("sub (2)").join("skip.txt")).unwrap(), "new");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_folder_merged_into_one_holding_it_is_not_written_into() {
+        let base = base("into_holder");
+        let x = base.join("src");
+        let item = x.join("f").join("f");
+        let ctx = egui::Context::default();
+        // Moved there spelled otherwise: the same.
+        let upper = PathBuf::from(x.to_string_lossy().to_uppercase());
+        for (kind, dest) in [(OpKind::Copy, x.clone()), (OpKind::Move, upper)] {
+            fs::create_dir_all(item.join("f")).unwrap();
+            fs::write(item.join("g.txt"), "outer").unwrap();
+            fs::write(item.join("f").join("g.txt"), "inner").unwrap();
+            fs::write(item.join("f").join("a.txt"), "a").unwrap();
+            // `x\f\f` merged into `x\f`: its `f` would be merged into
+            // `x\f\f`, itself. Not asked about.
+            let job = start(kind, vec![item.clone()], Some(dest.clone()), ctx.clone());
+            let asked = answer_each(&job, Choice::Overwrite);
+            assert_eq!(asked, [dest.join("f")], "{kind:?}");
+            let e = job.progress.lock().unwrap().errors.clone();
+            assert_eq!(e, [format!("{}: {}", item.join("f").display(), tr("error.into_itself"))], "{kind:?}");
+            assert!(job.items().iter().all(|i| i.state == ItemState::Failed), "{kind:?}");
+            assert_eq!(fs::read_to_string(item.join("g.txt")).unwrap(), "outer", "{kind:?}: the item stays as it was");
+            assert_eq!(fs::read_to_string(item.join("f").join("g.txt")).unwrap(), "inner", "{kind:?}");
+            assert_eq!(fs::read_to_string(item.join("f").join("a.txt")).unwrap(), "a", "{kind:?}");
+            assert!(!item.join("a.txt").exists(), "{kind:?}");
+            assert_eq!(fs::read_to_string(x.join("f").join("g.txt")).unwrap(), "outer", "{kind:?}: the rest is copied");
+            fs::remove_dir_all(x.join("f")).unwrap();
+        }
+
+        // Merged into folders holding it, not into itself: moved.
+        let item = x.join("f").join("f").join("f");
+        fs::create_dir_all(item.join("f")).unwrap();
+        fs::write(item.join("f").join("h.txt"), "h").unwrap();
+        let job = start(OpKind::Move, vec![item.clone()], Some(x.clone()), ctx.clone());
+        assert_eq!(answer_each(&job, Choice::Overwrite), [x.join("f"), x.join("f").join("f")]);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(fs::read_to_string(x.join("f").join("f").join("h.txt")).unwrap(), "h");
+        assert!(!item.exists());
+        fs::remove_dir_all(x.join("f")).unwrap();
+
+        // Keeping both for all, answered before: kept both, beside the item.
+        let item = x.join("f").join("f");
+        fs::create_dir_all(item.join("f")).unwrap();
+        fs::write(item.join("e.txt"), "e").unwrap();
+        fs::write(item.join("f").join("g.txt"), "inner").unwrap();
+        fs::write(x.join("f").join("e.txt"), "old").unwrap();
+        let job = start(OpKind::Copy, vec![item.clone()], Some(x.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        assert_eq!(answer(&job, Choice::KeepBoth, true).target, x.join("f").join("e.txt"));
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(fs::read_to_string(x.join("f").join("f (2)").join("g.txt")).unwrap(), "inner");
+        assert_eq!(fs::read_dir(&item).unwrap().count(), 2, "the item stays as it was");
+        fs::remove_dir_all(x.join("f")).unwrap();
+
+        // A link there to a file in the item: the link is overwritten.
+        fs::create_dir_all(&item).unwrap();
+        fs::write(item.join("g.txt"), "outer").unwrap();
+        fs::write(item.join("l.txt"), "new").unwrap();
+        if std::os::windows::fs::symlink_file(item.join("g.txt"), x.join("f").join("l.txt")).is_ok() {
+            let job = start(OpKind::Copy, vec![item.clone()], Some(x.clone()), ctx);
+            assert_eq!(answer_each(&job, Choice::Overwrite), [x.join("f"), x.join("f").join("l.txt")]);
+            assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+            assert!(!fs::symlink_metadata(x.join("f").join("l.txt")).unwrap().file_type().is_symlink());
+            assert_eq!(fs::read_to_string(x.join("f").join("l.txt")).unwrap(), "new");
+            assert_eq!(fs::read_to_string(item.join("g.txt")).unwrap(), "outer");
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// `path` by its short (8.3) name, if it has one.
+    fn short_name(path: &Path) -> Option<PathBuf> {
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        let mut buf = vec![0u16; 1024];
+        let n = unsafe { GetShortPathNameW(wide.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } as usize;
+        let short = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+        (n > 0 && n < buf.len() && short.file_name() != path.file_name()).then_some(short)
+    }
+
+    #[test]
+    fn a_folder_given_by_its_short_name_is_not_copied_into_itself() {
+        let base = base("short");
+        let x = base.join("src");
+        let long = "Long folder name";
+        let item = x.join(long).join(long);
+        fs::create_dir_all(item.join(long)).unwrap();
+        fs::write(item.join("g.txt"), "outer").unwrap();
+        fs::write(item.join(long).join("g.txt"), "inner").unwrap();
+        // Short names may be off on the drive.
+        let Some(short) = short_name(&item) else {
+            fs::remove_dir_all(&base).unwrap();
+            return;
+        };
+        let ctx = egui::Context::default();
+
+        // Into a folder in it.
+        let job = start(OpKind::Copy, vec![short.clone()], Some(item.join(long)), ctx.clone());
+        wait(&job);
+        let e = job.progress.lock().unwrap().errors.clone();
+        assert_eq!(e, [format!("{}: {}", short.display(), tr("error.into_itself"))]);
+        assert_eq!(fs::read_dir(item.join(long)).unwrap().count(), 1);
+
+        // Merged into the folder holding it: not into itself.
+        let job = start(OpKind::Copy, vec![short.clone()], Some(x.clone()), ctx);
+        assert_eq!(answer_each(&job, Choice::Overwrite).len(), 1);
+        let e = job.progress.lock().unwrap().errors.clone();
+        assert_eq!(e, [format!("{}: {}", short.join(long).display(), tr("error.into_itself"))]);
+        assert_eq!(fs::read_to_string(item.join("g.txt")).unwrap(), "outer", "the item stays as it was");
+        assert_eq!(fs::read_to_string(x.join(long).join("g.txt")).unwrap(), "outer");
         fs::remove_dir_all(&base).unwrap();
     }
 
