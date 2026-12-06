@@ -1,6 +1,7 @@
 //! The command, GoTo and context menu palettes.
 
 use super::*;
+use crate::ui_chrome::small_icon_px;
 
 impl App {
     // ------------------------------------------------------------ commands
@@ -105,6 +106,7 @@ impl App {
     pub(super) fn goto_palette(&mut self, ctx: &Context, mut st: palette::PaletteState, mut collapsed: std::collections::HashSet<&'static str>, mut nav: crate::app::GoNav) -> Option<Popup> {
         let q = st.query.trim().to_string();
         let mut rows: Rows<GoTarget> = Rows::default();
+        let icon_px = small_icon_px(ctx.pixels_per_point());
         let looks_like_path = q.contains('\\') || q.contains('/') || q.contains(':') || q.starts_with('~') || q.starts_with('%');
         // The browsed folder is still being read (on a thread).
         let mut loading = false;
@@ -139,7 +141,7 @@ impl App {
                 rows.push(PRow { header: true, expanded: open, icon: RowIcon::Glyph(g), title: tr(key), ..Default::default() }, GoTarget::Header(key));
                 if open {
                     for (path, name, bar) in items {
-                        let tex = self.icons.item_icon(&icon_source(&path), 32);
+                        let tex = self.icons.item_icon(&icon_source(&path), icon_px);
                         let trail = if bar.is_some() { None } else { Some(compact(&path)) };
                         rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, trail, bar, indent: 14.0, ..Default::default() }, GoTarget::Path(path));
                     }
@@ -166,7 +168,7 @@ impl App {
             let typed_exists = server_only && !slash
                 || !listing && entries.as_ref().is_some_and(|v| v.iter().any(|(p, _)| p.to_string_lossy().eq_ignore_ascii_case(&expanded.to_string_lossy())));
             if typed_exists {
-                let tex = self.icons.item_icon(&icon_source(&expanded), 32);
+                let tex = self.icons.item_icon(&icon_source(&expanded), icon_px);
                 rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: expanded.display().to_string(), ..Default::default() }, GoTarget::Path(expanded.clone()));
             }
             loading = entries.is_none();
@@ -175,7 +177,7 @@ impl App {
             }
             let skip = typed_exists.then_some(expanded.as_path());
             for (sub, name, hl) in goto_matches(entries.as_deref().map_or(&[], |v| v.as_slice()), &partial, skip) {
-                let tex = self.icons.item_icon(&icon_source(sub), 32);
+                let tex = self.icons.item_icon(&icon_source(sub), icon_px);
                 let trail = if listing { None } else { Some(compact(&dir)) };
                 rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail, ..Default::default() }, GoTarget::Path(sub.clone()));
             }
@@ -191,7 +193,7 @@ impl App {
                 }
                 let name = fsutil::display_name(&p);
                 if let Some(hl) = match_name(&ql, &name) {
-                    let tex = self.icons.item_icon(&icon_source(&p), 32);
+                    let tex = self.icons.item_icon(&icon_source(&p), icon_px);
                     rows.push(PRow { icon: RowIcon::Tex(tex.unwrap_or_default()), title: name, hl, trail: Some(compact(&p)), ..Default::default() }, GoTarget::Path(p));
                 }
             }

@@ -2,6 +2,7 @@
 //! tab menus, and the menu of a closed window's tabs beside it.
 
 use super::*;
+use crate::ui_chrome::small_icon_px;
 use crate::app::{Closed, ClosedTab, SubMenu};
 
 /// The menu of the closed tabs and windows.
@@ -32,8 +33,8 @@ impl App {
         DItem::new(tr("closed.menu")).keys("\u{203A}").on(!self.closed_tabs.is_empty())
     }
 
-    fn closed_tab_item(&mut self, t: &ClosedTab) -> DItem {
-        DItem::new(fsutil::display_name(&t.path)).tex(self.icons.item_icon(&icon_source(&t.path), 32))
+    fn closed_tab_item(&mut self, ctx: &Context, t: &ClosedTab) -> DItem {
+        DItem::new(fsutil::display_name(&t.path)).tex(self.icons.item_icon(&icon_source(&t.path), small_icon_px(ctx.pixels_per_point())))
     }
 
     /// The menus of the closed tabs and windows open beside a menu (`subs`:
@@ -54,7 +55,7 @@ impl App {
                 Some(Closed::Window(w)) => {
                     let mut items = vec![DItem::new(tr("closed.restore_window")).g(glyph::RESTORE), DItem::sep()];
                     for t in w.tabs() {
-                        items.push(self.closed_tab_item(t));
+                        items.push(self.closed_tab_item(ctx, t));
                     }
                     let back = left(ctx);
                     match self.dropdown(ctx, WINDOW, s.pos, &mut s.sel, &items) {
@@ -81,7 +82,7 @@ impl App {
             let mut items = Vec::new();
             for c in &list {
                 items.push(match c {
-                    Closed::Tab(t) => self.closed_tab_item(t),
+                    Closed::Tab(t) => self.closed_tab_item(ctx, t),
                     Closed::Window(w) => DItem::new(trf("closed.window", &[("count", &w.tabs().count().to_string())])).g(glyph::MAXIMIZE).keys("\u{203A}"),
                 });
             }

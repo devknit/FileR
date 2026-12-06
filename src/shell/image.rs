@@ -85,8 +85,28 @@ pub fn item_image(path: &str, size: u32, thumbnail: bool) -> Option<Image> {
             .ok()?;
         let img = bitmap_to_image(hbmp);
         let _ = DeleteObject(hbmp);
-        img
+        // A thumbnail may come larger than asked for (the next size Windows
+        // keeps: 768 for 384 or 512): kept in the size asked for.
+        if thumbnail {
+            img.map(|img| fit_within(img, size))
+        } else {
+            img
+        }
     }
+}
+
+/// `img` scaled down to no side longer than `size`, its shape kept (as it
+/// is when it fits).
+fn fit_within(img: Image, size: u32) -> Image {
+    let longest = img.width.max(img.height);
+    if longest <= size as usize || size == 0 || img.rgba.len() != img.width * img.height * 4 {
+        return img;
+    }
+    let s = size as f64 / longest as f64;
+    let (w, h) = (((img.width as f64 * s).round() as u32).max(1), ((img.height as f64 * s).round() as u32).max(1));
+    let buf = image::RgbaImage::from_raw(img.width as u32, img.height as u32, img.rgba).unwrap_or_default();
+    let small = image::imageops::thumbnail(&buf, w, h);
+    Image { width: w as usize, height: h as usize, rgba: small.into_raw() }
 }
 
 pub(super) unsafe fn icon_to_image(icon: HICON) -> Option<Image> {
@@ -133,6 +153,37 @@ pub(super) unsafe fn image_to_hbitmap(img: &Image) -> Option<HBITMAP> {
 mod tests {
     use super::*;
     use crate::shell::com_init;
+
+    #[test]
+    fn a_thumbnail_comes_no_larger_than_asked_for() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        com_init();
+        let dir = std::env::temp_dir().join(format!("filer_thumb_size_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("photo.jpg");
+        image::RgbImage::from_pixel(1200, 900, image::Rgb([40, 120, 200])).save(&path).unwrap();
+        let source = path.to_string_lossy();
+        // Windows keeps 768 for these, and gave it as it is.
+        for size in [256u32, 384, 512, 640] {
+            let img = item_image(&source, size, true).expect("a thumbnail");
+            assert!(img.width.max(img.height) <= size as usize, "asked for {size}: {}x{}", img.width, img.height);
+            assert!((img.width as i64 * 3 - img.height as i64 * 4).abs() <= 4, "its shape kept at {size}: {}x{}", img.width, img.height);
+            assert_eq!(img.rgba.len(), img.width * img.height * 4);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_larger_image_is_scaled_down_to_fit_and_a_smaller_one_kept() {
+        let img = |w: usize, h: usize| Image { width: w, height: h, rgba: vec![255; w * h * 4] };
+        let s = fit_within(img(768, 576), 384);
+        assert_eq!((s.width, s.height, s.rgba.len()), (384, 288, 384 * 288 * 4));
+        let s = fit_within(img(576, 768), 512);
+        assert_eq!((s.width, s.height), (384, 512));
+        let s = fit_within(img(200, 100), 256);
+        assert_eq!((s.width, s.height), (200, 100), "not made larger");
+    }
 
     #[test]
     fn icons_for_files_and_virtual_folders() {
