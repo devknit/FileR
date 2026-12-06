@@ -981,26 +981,116 @@ impl App {
 mod tests {
     use super::*;
 
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Kind {
+        /// In `flags!`.
+        Flag,
+        /// In `choices!`.
+        Choice,
+        /// Neither: the six functions' own arms.
+        Other,
+    }
+
+    /// Every option and its kind, in a match with no `_`: an option added to
+    /// `Opt` and not here does not compile.
+    macro_rules! every_opt {
+        ($($o:ident: $k:ident),* $(,)?) => {
+            fn kind(o: Opt) -> Kind {
+                match o {
+                    $(Opt::$o => Kind::$k,)*
+                }
+            }
+
+            const EVERY_OPT: &[Opt] = &[$(Opt::$o),*];
+        };
+    }
+
+    every_opt! {
+        Language: Other,
+        FontSize: Other,
+        InspectorFontSize: Other,
+        Spacing: Other,
+        Animations: Flag,
+        RoundCorners: Flag,
+        FollowSystem: Flag,
+        ColorScheme: Other,
+        AlternatingRows: Flag,
+        InactiveDim: Other,
+        ShowExtensions: Flag,
+        ShowHidden: Flag,
+        ShowSystem: Flag,
+        Breadcrumbs: Flag,
+        FolderSizes: Flag,
+        Thumbnails: Choice,
+        CacheSize: Other,
+        StoreRecents: Choice,
+        SelectionBoxes: Flag,
+        SingleClick: Flag,
+        SidebarSingleClick: Flag,
+        DoubleClickParent: Flag,
+        ClickSelect: Choice,
+        ShowTooltips: Flag,
+        Overscroll: Flag,
+        ReverseScroll: Flag,
+        SmoothScroll: Flag,
+        SidebarSmoothScroll: Flag,
+        CharKey: Choice,
+        NewTab: Choice,
+        NewWindow: Choice,
+        ExplorerMenu: Flag,
+        Startup: Choice,
+        ConfirmDelete: Flag,
+        CheckUpdates: Flag,
+        KeyBindings: Other,
+        IgnoredExtensions: Other,
+        LocaleFolder: Other,
+        ThemeFolder: Other,
+    }
+
+    /// Every value of an enum, from a match with no `_`: a value added to the
+    /// enum and not here does not compile.
+    macro_rules! every_value {
+        ($t:ty { $($v:ident),* $(,)? }) => {{
+            fn known(v: $t) {
+                match v {
+                    $(<$t>::$v => (),)*
+                }
+            }
+            let _ = known;
+            [$(<$t>::$v),*]
+        }};
+    }
+
+    /// Every option is in the palette once, and is in `flags!`, in
+    /// `choices!` or in neither, as `every_opt!` says.
     #[test]
     fn every_option_is_defined_in_one_place() {
         let d = crate::settings::Options::default();
-        let others = [
-            Opt::Language,
-            Opt::FontSize,
-            Opt::InspectorFontSize,
-            Opt::Spacing,
-            Opt::ColorScheme,
-            Opt::InactiveDim,
-            Opt::CacheSize,
-            Opt::KeyBindings,
-            Opt::IgnoredExtensions,
-            Opt::LocaleFolder,
-            Opt::ThemeFolder,
-        ];
-        for o in OPTS {
-            let kinds = [flag(o, &d).is_some(), choice_name(o, &d).is_some(), others.contains(&o)];
-            assert_eq!(kinds.iter().filter(|k| **k).count(), 1, "{o:?}");
+        assert_eq!(OPTS.len(), EVERY_OPT.len());
+        for o in EVERY_OPT {
+            assert_eq!(OPTS.iter().filter(|p| *p == o).count(), 1, "{o:?}");
+            assert_eq!(flag(*o, &d).is_some(), kind(*o) == Kind::Flag, "{o:?}");
+            assert_eq!(choice_list(*o, &d).is_some(), kind(*o) == Kind::Choice, "{o:?}");
         }
+    }
+
+    /// The list of each option chosen from a list has every value of its
+    /// enum, once.
+    #[test]
+    fn every_value_is_in_its_list() {
+        fn same<T: PartialEq + std::fmt::Debug>(list: &[(T, &str)], every: &[T]) {
+            assert_eq!(list.len(), every.len(), "{every:?}");
+            for v in every {
+                assert_eq!(list.iter().filter(|(l, _)| l == v).count(), 1, "{v:?}");
+            }
+        }
+        same(&CLICK_SELECT, &every_value!(ClickSelect { Name, Row }));
+        same(&THUMBS, &every_value!(crate::settings::Thumbnails { Always, LocalDisk, Never }));
+        same(&RECENTS, &every_value!(crate::settings::StoreRecents { Persistent, Session, Off }));
+        same(&NEW_WINDOW, &every_value!(NewWindowShow { ThisPc, Home }));
+        same(&NEW_TAB, &every_value!(NewTabShow { Current, Home, ThisPc }));
+        same(&STARTUP, &every_value!(Startup { LastSession, Home, ThisPc }));
+        same(&CHAR_KEY, &every_value!(CharKeyAction { TypeInFilter, JumpToName, Ignore }));
     }
 
     /// Changing an option (on or off, or chosen from a list) changes one
