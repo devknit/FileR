@@ -1943,7 +1943,7 @@ mod tests {
 
     #[test]
     fn each_folder_keeps_how_it_was_last_shown() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         crate::views::clear();
         crate::views::set_default(crate::views::View::default());
         let ctx = egui::Context::default();
@@ -1982,7 +1982,7 @@ mod tests {
 
     #[test]
     fn tree_folders_are_read_off_the_ui_thread() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_tree_{}", std::process::id()));
         let (sub, inner) = (base.join("sub"), base.join("sub").join("inner"));
@@ -2012,7 +2012,7 @@ mod tests {
 
     #[test]
     fn shift_chooses_from_the_same_item_after_the_rows_are_built_again() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_anchor_{}", std::process::id()));
         std::fs::create_dir_all(&base).unwrap();
@@ -2059,7 +2059,7 @@ mod tests {
 
     #[test]
     fn rows_sorted_by_a_count_are_sorted_again_as_folders_are_counted() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_by_count_{}", std::process::id()));
         // Folders and files in each folder.
@@ -2157,7 +2157,7 @@ mod tests {
 
     #[test]
     fn the_counts_known_sort_the_rows_however_many_wait_to_be_counted() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_by_count_many_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2223,7 +2223,7 @@ mod tests {
 
     #[test]
     fn the_folders_let_go_of_before_they_are_counted_are_asked_for_again() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_by_count_again_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2279,7 +2279,7 @@ mod tests {
 
     #[test]
     fn shift_goes_on_from_the_same_item_after_the_folder_is_read_again() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_anchor_reload_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2326,7 +2326,7 @@ mod tests {
 
     #[test]
     fn the_cursor_moved_while_the_rows_are_built_stays_with_the_anchor() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_anchor_late_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2360,7 +2360,7 @@ mod tests {
 
     #[test]
     fn shift_goes_on_from_an_item_in_the_folder_after_the_items_below_are_found_again() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_anchor_below_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2401,7 +2401,7 @@ mod tests {
 
     #[test]
     fn items_out_of_sight_are_not_chosen() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_unseen_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2453,7 +2453,7 @@ mod tests {
 
     #[test]
     fn the_cursor_stays_on_an_item_a_copy_works_on() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_busy_cursor_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2497,7 +2497,7 @@ mod tests {
 
     #[test]
     fn settled_only_once_the_rows_have_what_the_walk_found() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_settled_{}", std::process::id()));
         let sub = base.join("sub");
@@ -2542,7 +2542,7 @@ mod tests {
 
     #[test]
     fn reading_the_folder_again_keeps_what_the_walk_found_until_it_is_found_again() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_walk_{}", std::process::id()));
         let sub = base.join("sub");
@@ -2716,7 +2716,7 @@ mod tests {
 
     #[test]
     fn the_items_chosen_below_stay_when_walked_again_before_the_folder_is_read() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_walk_first_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2766,7 +2766,6 @@ mod tests {
     #[test]
     fn files_saved_by_another_program_are_shown_with_their_new_size() {
         use std::io::Write;
-        let _guard = crate::views_test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_saved_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2774,7 +2773,12 @@ mod tests {
         let (a, b) = (base.join("a.txt"), base.join("b.txt"));
         std::fs::write(&a, "x").unwrap();
         std::fs::write(&b, "x").unwrap();
-        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        // The views are only read as the tab opens: not held for the
+        // seconds of polling (the UI tests wait for them).
+        let mut t = {
+            let _guard = crate::test_lock();
+            Tab::new(&ctx, base.clone(), ViewMode::Details)
+        };
         let opts = ListOptions { show_hidden: false, show_system: false };
         let size_of = |t: &Tab, p: &Path| t.entries.iter().find(|e| e.path == p).map(|e| e.size);
         // Polled as the app does while nothing happens: once a second.
@@ -2805,7 +2809,7 @@ mod tests {
 
     #[test]
     fn what_is_asked_of_the_folder_left_does_not_watch_the_next_one() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_left_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2843,7 +2847,6 @@ mod tests {
     #[test]
     fn a_file_written_over_does_not_walk_the_folders_below_again() {
         use std::io::Write;
-        let _guard = crate::views_test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_log_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -2852,7 +2855,10 @@ mod tests {
         let (log, deep) = (base.join("log.txt"), sub.join("deep.txt"));
         std::fs::write(&log, "x").unwrap();
         std::fs::write(&deep, "x").unwrap();
-        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let mut t = {
+            let _guard = crate::test_lock();
+            Tab::new(&ctx, base.clone(), ViewMode::Details)
+        };
         let opts = ListOptions { show_hidden: false, show_system: false };
         t.toggle_subfolders();
         let start = Instant::now();

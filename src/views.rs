@@ -184,7 +184,7 @@ mod tests {
 
     #[test]
     fn folders_use_their_own_then_an_inherited_then_the_default_view() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         clear();
         set_default(View::default());
         let base = PathBuf::from(r"C:\views_test");
@@ -212,7 +212,7 @@ mod tests {
 
     #[test]
     fn the_default_view_is_the_factory_one_unless_set() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         clear();
         reset_default();
         let dir = PathBuf::from(r"C:\views_default_test");

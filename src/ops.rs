@@ -1674,6 +1674,8 @@ mod tests {
 
     #[test]
     fn a_folder_merged_into_one_holding_it_is_not_written_into() {
+        // The language held as the message is made and told.
+        let _lock = crate::test_lock();
         let base = base("into_holder");
         let x = base.join("src");
         let item = x.join("f").join("f");
@@ -1755,6 +1757,8 @@ mod tests {
 
     #[test]
     fn a_folder_given_by_its_short_name_is_not_copied_into_itself() {
+        // The language held as the message is made and told.
+        let _lock = crate::test_lock();
         let base = base("short");
         let x = base.join("src");
         let long = "Long folder name";
