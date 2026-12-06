@@ -336,8 +336,11 @@ impl App {
             let resp = if narrow { resp.on_hover_text(title) } else { resp };
             if resp.drag_started() && self.wins.tab_drag.is_none() {
                 // From the window's top-left corner, for a window that follows the pointer.
-                let grab = resp.interact_pointer_pos().map_or(Vec2::new(120.0, 20.0), |p| p.to_vec2());
-                let in_tab = resp.interact_pointer_pos().map_or(Vec2::new(40.0, 14.0), |p| p - tr_rect.min);
+                // Where the tab was pressed: the drag starts only once the
+                // pointer has moved on from there.
+                let pressed = ui.input(|inp| inp.pointer.press_origin()).or(resp.interact_pointer_pos());
+                let grab = pressed.map_or(Vec2::new(120.0, 20.0), |p| p.to_vec2());
+                let in_tab = pressed.map_or(Vec2::new(40.0, 14.0), |p| p - tr_rect.min);
                 self.wins.tab_drag = Some(crate::wins::TabDragState { drag: crate::tab::TabDrag { panel: id, index: i }, grab, floating: None, in_tab });
             }
             if close_resp.is_some_and(|c| c.clicked()) || resp.middle_clicked() {
