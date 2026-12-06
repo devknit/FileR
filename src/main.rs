@@ -190,16 +190,31 @@ fn main() -> eframe::Result {
             .with_icon(app_icon()),
         ..Default::default()
     };
-    // Back where it was when last closed, if that is still on a screen.
+    // Back where it was when last closed, if that is still on a screen:
+    // created near there, then moved in pixels before it shows (see
+    // `wins::Place`), and maximized there.
     let mut options = options;
-    if let Some(g) = state.window.filter(|g| platform::on_a_monitor(g.pos, g.size) && g.size[0] >= 200.0 && g.size[1] >= 150.0) {
-        options.viewport = options.viewport.with_position(g.pos).with_inner_size(g.size).with_maximized(g.maximized);
+    // Saved by an older version (in points): placed by egui as it did.
+    let scale = platform::primary_scale();
+    let mut place = None;
+    if let Some(g) = state.window.filter(|g| g.size[0] >= 200.0 && g.size[1] >= 150.0) {
+        match g.restore_at() {
+            settings::RestoreAt::Pixels(px) if platform::on_a_monitor(px, g.size) => {
+                let at = wins::Place::at(px);
+                options.viewport = options.viewport.with_position(at.create_at(scale)).with_inner_size(g.size);
+                place = Some((px, g.maximized));
+            }
+            settings::RestoreAt::Points(p) if platform::on_a_monitor(settings::points_to_px(p, scale), g.size) => {
+                options.viewport = options.viewport.with_position(p).with_inner_size(g.size).with_maximized(g.maximized);
+            }
+            _ => {}
+        }
     }
 
 
     eframe::run_native(
         "FileR",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts, state, start, server)))),
+        Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts, state, start, server, place)))),
     )
 }

@@ -313,21 +313,66 @@ impl SidebarLayout {
     }
 }
 
-/// The place and size of a window (points), and whether it was maximized
-/// (then `pos` / `size` are those it goes back to when restored).
+/// The place and size of a window, and whether it was maximized (then
+/// `pos` / `size` are those it goes back to when restored).
+///
+/// The place is kept in physical pixels (`pos_px`): those are the same on
+/// every monitor, while a point is as large as its monitor's scale makes
+/// it. `pos` (points of the window's own monitor) is still written for
+/// older versions; when `pos_px` is missing (a file saved by one), the
+/// window is placed by `pos` as those versions did (see `restore_at`).
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 pub struct WindowGeometry {
     pub pos: [f32; 2],
+    /// Points of the window's own monitor.
     pub size: [f32; 2],
     pub maximized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos_px: Option<[i32; 2]>,
 }
 
-/// A window other than the main one: its panels, place and size (points).
+impl WindowGeometry {
+    /// Where to put the window back (see `restore_at`).
+    pub fn restore_at(&self) -> RestoreAt {
+        restore_at(self.pos_px, Some(self.pos)).unwrap_or(RestoreAt::Points(self.pos))
+    }
+}
+
+/// A window other than the main one: its panels, place and size (see
+/// `WindowGeometry`: the place in pixels, `pos` in points for older
+/// versions, the size in the window's own points).
 #[derive(Clone, Serialize, Deserialize, Debug)]
 pub struct SavedWindow {
     pub session: SavedNode,
     pub pos: Option<[f32; 2]>,
     pub size: Option<[f32; 2]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pos_px: Option<[i32; 2]>,
+}
+
+impl SavedWindow {
+    /// Where to put the window back (see `restore_at`).
+    pub fn restore_at(&self) -> Option<RestoreAt> {
+        restore_at(self.pos_px, self.pos)
+    }
+}
+
+/// Where a saved window goes back to: its top-left corner in physical
+/// pixels, or, saved by an older version, in points (given to egui as
+/// those versions did: what they meant depends on the monitors).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RestoreAt {
+    Pixels([i32; 2]),
+    Points([f32; 2]),
+}
+
+fn restore_at(px: Option<[i32; 2]>, points: Option<[f32; 2]>) -> Option<RestoreAt> {
+    px.map(RestoreAt::Pixels).or(points.map(RestoreAt::Points))
+}
+
+/// A point in points (at `scale` pixels per point) in physical pixels.
+pub fn points_to_px(p: [f32; 2], scale: f32) -> [i32; 2] {
+    [(p[0] * scale).round() as i32, (p[1] * scale).round() as i32]
 }
 
 /// How many recent places are kept.
@@ -358,7 +403,7 @@ pub struct State {
     /// The windows from the front to the back at exit: 0 is the main one,
     /// `k` is `windows[k - 1]`.
     pub window_order: Vec<usize>,
-    /// Where the main window was and how large (points), when last closed.
+    /// Where the main window was and how large, when last closed.
     pub window: Option<WindowGeometry>,
     pub sidebar_visible: Option<bool>,
     pub sidebar_width: Option<f32>,
@@ -716,7 +761,7 @@ mod tests {
         // This one only went to another folder and moved its window.
         let mut mine = base.clone();
         mine.recents = vec![p("C:/c"), p("C:/a")];
-        mine.window = Some(WindowGeometry { pos: [1.0, 2.0], size: [3.0, 4.0], maximized: false });
+        mine.window = Some(WindowGeometry { pos: [1.0, 2.0], size: [3.0, 4.0], maximized: false, pos_px: None });
         let merged = merge_state(&disk, &mine, &base);
         assert_eq!(merged.bookmark_tree.as_ref().map(|t| t.len()), Some(1), "the other's bookmark stays");
         assert_eq!(merged.pinned_commands, vec!["x".to_string(), "y".to_string()]);
@@ -806,5 +851,32 @@ mod tests {
         let read: Options = load_json("probe.json");
         assert_eq!(read, saved, "read back as saved");
         assert!(!config_dir().unwrap().join("probe.json").exists(), "no file written");
+    }
+
+    #[test]
+    fn a_window_place_is_read_in_pixels_and_from_older_files_in_points() {
+        // Saved by an older version: points only, placed by those.
+        let old: State = serde_json::from_str(r#"{"window":{"pos":[100.0,-800.0],"size":[1100.0,680.0],"maximized":false},"windows":[{"session":{"Panel":{"tabs":[],"active":0}},"pos":[40.0,-600.0],"size":[900.0,500.0]}]}"#).unwrap();
+        let g = old.window.expect("read");
+        assert_eq!(g.pos_px, None);
+        assert_eq!(g.restore_at(), RestoreAt::Points([100.0, -800.0]));
+        assert_eq!(old.windows[0].restore_at(), Some(RestoreAt::Points([40.0, -600.0])));
+        // Saved now: the pixels win over the points, and older versions
+        // still find the points.
+        let g = WindowGeometry { pos: [64.0, -691.2], size: [1100.0, 680.0], maximized: true, pos_px: Some([80, -864]) };
+        let text = serde_json::to_string(&g).unwrap();
+        let again: WindowGeometry = serde_json::from_str(&text).unwrap();
+        assert_eq!(again, g);
+        assert_eq!(again.restore_at(), RestoreAt::Pixels([80, -864]));
+        #[derive(Deserialize)]
+        struct Older {
+            pos: [f32; 2],
+        }
+        assert_eq!(serde_json::from_str::<Older>(&text).unwrap().pos, [64.0, -691.2]);
+        let w = SavedWindow { session: SavedNode::Panel { tabs: Vec::new(), active: 0 }, pos: Some([10.0, 20.0]), size: None, pos_px: Some([-5, 7]) };
+        let w: SavedWindow = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
+        assert_eq!(w.restore_at(), Some(RestoreAt::Pixels([-5, 7])));
+        assert_eq!(SavedWindow { pos: None, pos_px: None, ..w }.restore_at(), None);
+        assert_eq!(points_to_px([10.0, -20.0], 1.25), [13, -25]);
     }
 }

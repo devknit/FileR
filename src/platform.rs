@@ -88,9 +88,15 @@ pub fn wheel_scroll_lines() -> Option<u32> {
     }
 }
 
+/// Also makes the process aware of each monitor's scale, as winit does
+/// once its event loop starts: the place of the window to restore is
+/// worked out before that, and an unaware process sees the screen in
+/// points of the system's scale.
 pub fn init_process() {
+    use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 }
 
@@ -503,14 +509,55 @@ pub fn screen_to_client(hwnd: isize, x: i32, y: i32) -> (i32, i32) {
     (p.x, p.y)
 }
 
-/// Whether a window at `pos` with `size` (points) would show on a monitor:
-/// the middle of its title bar must be on one.
-pub fn on_a_monitor(pos: [f32; 2], size: [f32; 2]) -> bool {
+/// Pixels per point of the primary monitor: what egui turns the position
+/// of a window to create into pixels by.
+pub fn primary_scale() -> f32 {
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+    let (mut x, mut y) = (96u32, 96u32);
+    let ok = unsafe { GetDpiForMonitor(MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut x, &mut y) } == 0;
+    if ok && x > 0 {
+        x as f32 / 96.0
+    } else {
+        1.0
+    }
+}
+
+/// Whether a window at `pos` (pixels) with `size` (points) would show on a
+/// monitor: the middle of its title bar must be on one.
+pub fn on_a_monitor(pos: [i32; 2], size: [f32; 2]) -> bool {
     use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONULL};
-    let scale = unsafe { windows_sys::Win32::UI::HiDpi::GetDpiForSystem() } as f32 / 96.0;
-    let x = (pos[0] + size[0] / 2.0) * scale;
-    let y = (pos[1] + 10.0) * scale;
+    let scale = primary_scale();
+    let x = pos[0] as f32 + size[0] / 2.0 * scale;
+    let y = pos[1] as f32 + 10.0 * scale;
     unsafe { !MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONULL).is_null() }
+}
+
+/// Moves a hidden window's top-left corner to `at` (pixels), then maximizes
+/// it there if asked (on the monitor it is on now), keeping it hidden.
+/// Moved onto a monitor of another scale, the window is resized for it
+/// (winit keeps its size in points), and may be moved again: then it is
+/// moved once more.
+pub fn place_hidden(hwnd: isize, at: [i32; 2], maximized: bool) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE};
+    if hwnd == 0 {
+        return;
+    }
+    for _ in 0..2 {
+        if window_rect(hwnd).is_some_and(|(l, t, _, _)| [l, t] == at) {
+            break;
+        }
+        unsafe {
+            SetWindowPos(hwnd as _, std::ptr::null_mut(), at[0], at[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+    if maximized {
+        // As winit maximizes a hidden window.
+        unsafe {
+            ShowWindow(hwnd as _, SW_MAXIMIZE);
+            ShowWindow(hwnd as _, SW_HIDE);
+        }
+    }
 }
 
 /// The shell's name for a kind of file ("テキスト ドキュメント") by its

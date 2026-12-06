@@ -556,8 +556,15 @@ pub enum GdrivePrompt {
 }
 
 impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>, server: Option<crate::instance::Server>) -> Self {
-        let mut app = Self::with_context(cc.egui_ctx.clone(), window_handle(cc), opts, state, start);
+    /// `place`: where the main window goes (pixels) and whether maximized,
+    /// when back where it was (see `main`).
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>, server: Option<crate::instance::Server>, place: Option<([i32; 2], bool)>) -> Self {
+        let hwnd = window_handle(cc);
+        // Still hidden (shown once drawn): moved in pixels before it shows.
+        if let Some((at, maximized)) = place {
+            platform::place_hidden(hwnd, at, maximized);
+        }
+        let mut app = Self::with_context(cc.egui_ctx.clone(), hwnd, opts, state, start);
         if let Some(server) = server {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
@@ -619,14 +626,23 @@ impl App {
             let active = panels[0].id;
             app.panels.extend(panels);
             let size = w.size.map_or(crate::wins::WINDOW_SIZE, |s| egui::Vec2::new(s[0], s[1]));
+            let (at, place) = match w.restore_at() {
+                Some(crate::settings::RestoreAt::Pixels(px)) => {
+                    let place = crate::wins::Place::at(px);
+                    (Some(place.create_at(platform::primary_scale())), Some(place))
+                }
+                Some(crate::settings::RestoreAt::Points(p)) => (Some(Pos2::new(p[0], p[1])), None),
+                None => (None, None),
+            };
             let vid = app.wins.new_vid();
             app.wins.list.push(crate::wins::Win {
                 vid,
                 st: crate::wins::WinState { root, active_panel: active, ..Default::default() },
-                builder: crate::wins::window_builder(w.pos.map(|p| Pos2::new(p[0], p[1])), size),
+                builder: crate::wins::window_builder(at, size),
                 closing: false,
                 hidden_frames: Some(0),
                 focus_on_show: false,
+                place,
             });
         }
         let order: Vec<usize> = saved_order.iter().filter_map(|k| restored.get(*k).copied().flatten()).collect();
@@ -1125,13 +1141,15 @@ impl App {
             self.state.window_order = platform::front_to_back(&handles);
             self.state.windows = (1..self.wins.list.len())
                 .map(|i| {
-                    let ppp = self.ctx.pixels_per_point();
-                    let outer = platform::window_rect(self.wins.list[i].st.hwnd).map(|(l, t, r, b)| egui::Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
-                    let inner = outer;
+                    // The size in the window's own points (it is shown at
+                    // its monitor's scale), the place in pixels.
+                    let ppp = self.ppp_of(&self.ctx, i);
+                    let outer = platform::window_rect(self.wins.list[i].st.hwnd);
                     crate::settings::SavedWindow {
                         session: crate::persist::save_node(&self.wins.list[i].st.root, &self.panels),
-                        pos: outer.map(|r| [r.min.x, r.min.y]),
-                        size: inner.map(|r| [r.width(), r.height()]),
+                        pos: outer.map(|(l, t, _, _)| [l as f32 / ppp, t as f32 / ppp]),
+                        size: outer.map(|(l, t, r, b)| [(r - l) as f32 / ppp, (b - t) as f32 / ppp]),
+                        pos_px: outer.map(|(l, t, _, _)| [l, t]),
                     }
                 })
                 .collect();
@@ -1520,7 +1538,10 @@ impl App {
         }
         match (outer, inner) {
             (Some(o), Some(r)) if !maximized && !self.fullscreen => {
-                self.geometry = Some(crate::settings::WindowGeometry { pos: [o.min.x, o.min.y], size: [r.width(), r.height()], maximized: false });
+                // The place in pixels too: the same on every monitor.
+                let ppp = ctx.pixels_per_point();
+                let pos_px = platform::window_rect(self.hwnd).map_or_else(|| crate::settings::points_to_px([o.min.x, o.min.y], ppp), |(l, t, _, _)| [l, t]);
+                self.geometry = Some(crate::settings::WindowGeometry { pos: [o.min.x, o.min.y], size: [r.width(), r.height()], maximized: false, pos_px: Some(pos_px) });
             }
             _ => {
                 if let Some(g) = &mut self.geometry {

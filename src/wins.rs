@@ -71,11 +71,13 @@ pub struct Win {
     pub hidden_frames: Option<u8>,
     /// Brought to the foreground when it shows (one the user opened).
     pub focus_on_show: bool,
+    /// Where the window goes, until it is there (see `settle_place`).
+    pub place: Option<Place>,
 }
 
 impl Win {
     pub fn main() -> Self {
-        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false }
+        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false, place: None }
     }
 }
 
@@ -164,6 +166,65 @@ impl WinManager {
 
 pub const WINDOW_SIZE: Vec2 = Vec2::new(1100.0, 680.0);
 
+/// Where a window goes on the screen: a point in physical pixels (the
+/// same on every monitor) and an offset from it in the window's points,
+/// taken at the scale of the monitor the window is on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Place {
+    pub anchor: [i32; 2],
+    pub offset: Vec2,
+}
+
+impl Place {
+    pub fn at(anchor: [i32; 2]) -> Self {
+        Self { anchor, offset: Vec2::ZERO }
+    }
+
+    /// The window's top-left corner in physical pixels, for a window at
+    /// `ppp` pixels per point.
+    pub fn px(&self, ppp: f32) -> [i32; 2] {
+        [(self.anchor[0] as f32 + self.offset.x * ppp).round() as i32, (self.anchor[1] as f32 + self.offset.y * ppp).round() as i32]
+    }
+
+    /// The position to create the window at (points): egui turns it into
+    /// pixels by the primary monitor's scale (`primary`), which puts the
+    /// window on the right monitor, then again by the scale of the monitor
+    /// it is on, which puts it elsewhere when the two differ (corrected by
+    /// `settle_place`).
+    pub fn create_at(&self, primary: f32) -> Pos2 {
+        Pos2::new(self.anchor[0] as f32 / primary, self.anchor[1] as f32 / primary) + self.offset
+    }
+}
+
+/// The position to give egui (in the points of a window at `ppp`, which it
+/// turns into pixels by that) to move a window whose top-left corner is at
+/// `now` (physical pixels) to `target`; None when it is there.
+pub fn place_step(now: Pos2, target: [i32; 2], ppp: f32) -> Option<Pos2> {
+    let off = (now.x - target[0] as f32).abs().max((now.y - target[1] as f32).abs());
+    (off >= 0.5).then(|| Pos2::new(target[0] as f32 / ppp, target[1] as f32 / ppp))
+}
+
+/// Where a window opened from another one goes: below and right of
+/// `corner` (that window's top-left corner, pixels; None: the screen's), but
+/// not right over another window's corner (`corners`) (two opened in a row).
+/// `ppp`: pixels per point there, to compare the corners by.
+pub fn cascade(corner: Option<[i32; 2]>, corners: &[[i32; 2]], ppp: f32) -> Place {
+    let mut place = match corner {
+        Some(c) => Place { anchor: c, offset: Vec2::splat(32.0) },
+        None => Place { anchor: [0, 0], offset: Vec2::splat(80.0) },
+    };
+    let near = |p: [i32; 2]| corners.iter().any(|c| Vec2::new((c[0] - p[0]) as f32, (c[1] - p[1]) as f32).length() < 8.0 * ppp);
+    while near(place.px(ppp)) {
+        place.offset += Vec2::splat(32.0);
+    }
+    place
+}
+
+/// How many frames a new window may stay hidden while it is moved to its
+/// place: shown then wherever it is.
+const PLACE_FRAMES: u8 = 8;
+
+/// A window's builder, created at `at` (points: see `Place::create_at`).
 pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
     let b = ViewportBuilder::default()
         .with_title("FileR")
@@ -281,8 +342,8 @@ impl App {
         r
     }
 
-    /// Opens a window holding `tab`, its top-left corner at `at` (screen points).
-    pub fn new_window(&mut self, tab: Tab, at: Pos2) -> ViewportId {
+    /// Opens a window holding `tab`, its top-left corner at `at`.
+    pub fn new_window(&mut self, tab: Tab, at: Place) -> ViewportId {
         let panel = Panel::new(tab);
         let id = panel.id;
         self.panels.push(panel);
@@ -290,10 +351,11 @@ impl App {
         self.wins.list.push(Win {
             vid,
             st: WinState { root: Node::Leaf(id), active_panel: id, ..Default::default() },
-            builder: window_builder(Some(at), WINDOW_SIZE),
+            builder: window_builder(Some(at.create_at(crate::platform::primary_scale())), WINDOW_SIZE),
             closing: false,
             hidden_frames: Some(0),
             focus_on_show: true,
+            place: Some(at),
         });
         vid
     }
@@ -301,15 +363,10 @@ impl App {
     /// Opens a window on `path`, a little below and right of the window
     /// last in the foreground.
     pub fn open_window(&mut self, path: std::path::PathBuf) -> ViewportId {
-        let ppp = self.ctx.pixels_per_point();
         let i = self.focused_window();
-        let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp));
-        let corners: Vec<Pos2> = (0..self.wins.list.len()).filter_map(corner).collect();
-        let mut at = corner(i).unwrap_or(Pos2::new(48.0, 48.0)) + Vec2::splat(32.0);
-        // Not right over another window (two opened in a row).
-        while corners.iter().any(|c| (*c - at).length() < 8.0) {
-            at += Vec2::splat(32.0);
-        }
+        let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| [l, t]);
+        let corners: Vec<[i32; 2]> = (0..self.wins.list.len()).filter_map(corner).collect();
+        let at = cascade(corner(i), &corners, self.ppp_of(&self.ctx, i));
         let view = self.tab().view;
         let tab = Tab::new(&self.ctx, path, view);
         self.new_window(tab, at)
@@ -320,15 +377,40 @@ impl App {
     fn show_when_drawn(&mut self, ctx: &Context, i: usize) {
         let w = &mut self.wins.list[i];
         let Some(n) = w.hidden_frames else { return };
-        if n < 2 {
+        if n < 2 || (w.place.is_some() && n < PLACE_FRAMES) {
             w.hidden_frames = Some(n + 1);
             ctx.request_repaint();
             return;
         }
         w.hidden_frames = None;
+        w.place = None;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
         if w.focus_on_show {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
+    }
+
+    /// Moves window `i`, still hidden, to its place in pixels: egui turns
+    /// the position a window is created at into pixels by the primary
+    /// monitor's scale and then again by the scale of the monitor the window
+    /// is on, which puts it elsewhere when those differ. A window following a
+    /// dragged tab is moved by the drag.
+    fn settle_place(&mut self, ctx: &Context, i: usize) {
+        let following = self.wins.tab_drag.is_some_and(|d| d.floating == Some(self.wins.list[i].vid));
+        let outer = ctx.input(|inp| inp.viewport().outer_rect);
+        let w = &mut self.wins.list[i];
+        let Some(place) = w.place else { return };
+        let Some(outer) = outer.filter(|_| w.hidden_frames.is_some() && !following && !ctx.embed_viewports()) else {
+            w.place = None;
+            return;
+        };
+        let ppp = ctx.pixels_per_point();
+        match place_step(outer.min * ppp, place.px(ppp), ppp) {
+            None => w.place = None,
+            Some(p) => {
+                ctx.send_viewport_cmd(ViewportCommand::OuterPosition(p));
+                ctx.request_repaint();
+            }
         }
     }
 
@@ -347,6 +429,7 @@ impl App {
             }
             let (vid, builder) = (self.wins.list[i].vid, self.wins.list[i].builder.clone());
             ctx.show_viewport_immediate(vid, builder, |ctx, _| {
+                self.settle_place(ctx, i);
                 self.activate(i);
                 if self.hwnd == 0 {
                     self.hwnd = self.unclaimed_window(ctx);
@@ -415,9 +498,11 @@ impl App {
     /// rename goes on in the main window.
     pub fn adopt_window(&mut self, ctx: &Context, k: usize) {
         self.activate(0);
-        // In the main window's points: it takes the place.
-        let ppp = self.ppp_of(ctx, 0);
-        let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
+        // The place in the main window's points (egui turns it into pixels
+        // by those), the size in window k's (the main window has those once
+        // it is on k's monitor).
+        let (ppp, theirs) = (self.ppp_of(ctx, 0), self.ppp_of(ctx, k));
+        let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| (Pos2::new(l as f32 / ppp, t as f32 / ppp), Vec2::new((r - l) as f32 / theirs, (b - t) as f32 / theirs)));
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
         self.panels.retain(|p| !ids.contains(&p.id));
@@ -442,9 +527,9 @@ impl App {
         }
         self.window_gone(self.wins.list[k].vid);
         self.wins.list.remove(k);
-        if let Some(r) = outer {
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(r.min));
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(r.size()));
+        if let Some((at, size)) = outer {
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(at));
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(size));
         }
     }
 
@@ -592,7 +677,8 @@ impl App {
                     // The new window shows the tab first in its strip: put
                     // that under the pointer, where it was grabbed.
                     td.grab = self.first_tab_offset() + td.in_tab;
-                    let vid = self.new_window(tab, at - td.grab);
+                    let ppp = ctx.pixels_per_point();
+                    let vid = self.new_window(tab, Place { anchor: [(at.x * ppp).round() as i32, (at.y * ppp).round() as i32], offset: -td.grab });
                     let new_panel = self.panels.last().map(|p| p.id).unwrap_or(0);
                     td.drag = TabDrag { panel: new_panel, index: 0 };
                     td.floating = Some(vid);
@@ -751,7 +837,55 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use super::{Win, WinManager, WinState, window_builder, WINDOW_SIZE};
+    use super::{cascade, place_step, Place, Win, WinManager, WinState, window_builder, WINDOW_SIZE};
+    use egui::{Pos2, Vec2};
+
+    /// Where egui puts a window created at `points`: turned into pixels by
+    /// the primary monitor's scale, then again by the scale of the monitor
+    /// the window lands on (`egui_winit::create_winit_window_attributes`
+    /// and `apply_viewport_builder_to_window`).
+    fn egui_creates(points: Pos2, primary: f32, landed: f32) -> (Pos2, Pos2) {
+        (points * primary, points * landed)
+    }
+
+    #[test]
+    fn a_window_created_on_a_monitor_of_another_scale_lands_elsewhere_until_moved_in_pixels() {
+        // The primary monitor at 125 %, the one above it (y < 0) at 100 %:
+        // a window restored at (100, -900) pixels.
+        let (primary, upper) = (1.25, 1.0);
+        let place = Place::at([100, -900]);
+        let (created, moved) = egui_creates(place.create_at(primary), primary, upper);
+        assert_eq!(created, Pos2::new(100.0, -900.0), "created on the right monitor");
+        assert_eq!(moved, Pos2::new(80.0, -720.0), "then moved by egui with the monitor's own scale");
+        // Moved back to its place in pixels, in that window's points.
+        let step = place_step(moved, place.px(upper), upper).expect("not there");
+        assert_eq!(step * upper, Pos2::new(100.0, -900.0));
+        assert_eq!(place_step(step * upper, place.px(upper), upper), None, "there now");
+        // On a monitor of the same scale nothing moves.
+        let (created, moved) = egui_creates(place.create_at(1.0), 1.0, 1.0);
+        assert_eq!(created, moved);
+        assert_eq!(place_step(moved, place.px(1.0), 1.0), None);
+    }
+
+    #[test]
+    fn a_place_offset_in_points_is_taken_at_the_scale_of_the_monitor_the_window_is_on() {
+        // A torn-off tab: the pointer in pixels, the tab's corner in points.
+        let place = Place { anchor: [500, -300], offset: Vec2::new(-280.0, -20.0) };
+        assert_eq!(place.px(1.0), [220, -320]);
+        assert_eq!(place.px(1.25), [150, -325]);
+        assert_eq!(place.px(1.5), [80, -330]);
+        assert_eq!(Place::at([-7, 3]).px(1.75), [-7, 3], "a pixel place does not scale");
+    }
+
+    #[test]
+    fn a_window_opened_from_another_one_steps_past_the_windows_there() {
+        let alone = cascade(Some([100, 100]), &[[100, 100]], 1.25);
+        assert_eq!(alone.px(1.25), [140, 140]);
+        // One opened already there: the next one goes further.
+        let next = cascade(Some([100, 100]), &[[100, 100], [140, 140]], 1.25);
+        assert_eq!(next.px(1.25), [180, 180]);
+        assert_eq!(cascade(None, &[], 1.0).px(1.0), [80, 80]);
+    }
 
     #[test]
     fn each_window_opened_gets_a_viewport_of_its_own() {
@@ -766,7 +900,7 @@ mod tests {
     fn the_focused_window_falls_back_to_the_main_one() {
         let mut w = WinManager::new();
         let vid = w.new_vid();
-        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false });
+        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false, place: None });
         assert_eq!(w.focused(), 0, "nothing in the foreground yet");
         w.last_focused = vid;
         assert_eq!(w.focused(), 1);

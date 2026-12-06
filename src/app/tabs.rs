@@ -159,9 +159,9 @@ impl App {
         let at = self.ctx.input(|i| i.pointer.latest_pos()).unwrap_or_default();
         let (x, y) = platform::cursor_pos();
         let ppp = self.ctx.pixels_per_point();
-        let screen = if cfg!(test) { at } else { Pos2::new(x as f32 / ppp, y as f32 / ppp) };
+        let screen = if cfg!(test) { [(at.x * ppp).round() as i32, (at.y * ppp).round() as i32] } else { [x, y] };
         // The new window's tab under the pointer.
-        self.new_window(tab, screen - self.first_tab_offset() - egui::Vec2::new(40.0, 14.0));
+        self.new_window(tab, crate::wins::Place { anchor: screen, offset: -(self.first_tab_offset() + egui::Vec2::new(40.0, 14.0)) });
         if !copy {
             self.remove_if_empty(from);
         }

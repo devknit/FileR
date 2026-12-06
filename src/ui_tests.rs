@@ -242,7 +242,7 @@ fn guides_of_a_window_with_one_panel_are_those_of_a_panel_alone() {
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
     // Another window has panels of its own.
-    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     h.step(Vec::new());
     let first = h.app.panels[0].id;
     let mut zones: Vec<TabZone> = h.app.tab_guides_of(first).iter().map(|g| g.zone).collect();
@@ -1059,7 +1059,7 @@ fn closing_and_opening_again_tabs_stay_in_their_window() {
     let ctx = h.ctx.clone();
     let main = h.app.panels[0].id;
     h.app.panel_mut(main).unwrap().tabs = vec![crate::tab::Tab::new(&ctx, dir.clone(), crate::settings::ViewMode::Details)];
-    h.app.new_window(crate::tab::Tab::new(&ctx, a.clone(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.app.new_window(crate::tab::Tab::new(&ctx, a.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     h.step(Vec::new());
     let other = h.app.wins.list[1].st.active_panel;
     h.app.closed_tabs.clear();
@@ -1881,7 +1881,7 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     for _ in 0..3 {
         h.step(Vec::new());
     }
-    let open = |h: &mut Harness| h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    let open = |h: &mut Harness| h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     let text = |h: &Harness| h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone());
     h.app.side_focus = true;
     h.app.side_cursor = Some(SideKey::Bm(vec![1]));
@@ -1929,7 +1929,7 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
 fn hiding_the_sidebar_takes_the_keys_from_it_in_every_window() {
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     h.app.side_focus = true;
     h.app.wins.list[1].st.side_focus = true;
     h.app.exec(Cmd::ToggleQuickAccess);
@@ -1945,7 +1945,7 @@ fn the_main_window_taking_over_another_takes_where_its_keys_go() {
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
     for (main, other) in [(false, true), (true, false)] {
-        h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+        h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
         h.app.side_focus = main;
         h.app.side_cursor = main.then(|| SideKey::Bm(vec![0]));
         h.app.wins.list[1].st.side_focus = other;
@@ -2796,7 +2796,7 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
     // A window closing, then the main one closing (it takes over the other).
     for main_closes in [false, true] {
         let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
-        let vid = h.app.new_window(tab, Pos2::new(40.0, 40.0));
+        let vid = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
         h.step(Vec::new());
         // A context menu shown there, and another still being built for it
         // (tokens the shell never gave out: closing them does nothing).
