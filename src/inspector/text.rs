@@ -1,7 +1,7 @@
 use super::*;
 
 impl Inspector {
-    pub(super) fn text_body(&mut self, bui: &mut Ui, f: &mut View, lines: &[String], encoding: &str, truncated: &bool) {
+    pub(super) fn text_body(&mut self, bui: &mut Ui, f: &mut View, lines: &[String], encoding: &str, truncated: &bool, wrapped: &std::sync::Mutex<Wrapped>) {
         let (p, body, font_px, step, sel_fill, focused) = (f.p, f.body, f.font_px, f.step, f.sel_fill, f.focused);
         let (pressed, down, pointer, shift, now) = (f.pressed, f.down, f.pointer, f.shift, f.now);
         let mono = f.mono.clone();
@@ -93,19 +93,55 @@ impl Inspector {
             ui.scroll_to_rect_animation(target, None, egui::style::ScrollAnimation::none());
         };
         if wrap {
+            let mut wrapped = wrapped.lock().unwrap_or_else(|e| e.into_inner());
             egui::ScrollArea::vertical().id_salt("insp_text").auto_shrink([false, false]).drag_to_scroll(false).show(bui, |ui| {
                 let w = (ui.available_width() - gutter).max(20.0);
                 self.wrap_w = w;
-                for (n, l) in &shown {
-                    let galley = ui.painter().layout(l.to_string(), mono.clone(), p.text, w);
-                    let (r, _) = ui.allocate_exact_size(Vec2::new(gutter + w, galley.size().y.max(row_h)), Sense::hover());
-                    if let Some(c) = scroll_caret.filter(|c| c.line == *n) {
+                let key = ([w, font_px, ui.ctx().pixels_per_point()], crate::i18n::current());
+                if wrapped.key.as_ref() != Some(&key) || wrapped.heights.len() != lines.len() {
+                    wrapped.key = Some(key);
+                    wrapped.heights = vec![None; lines.len()];
+                }
+                let layout = |ui: &Ui, n: usize| ui.painter().layout(lines[n].clone(), mono.clone(), p.text, w);
+                // Where each line shown starts (from the top of the text),
+                // and where the text ends: the lines are laid out only to
+                // know their heights, once, then only those in view.
+                let spacing = ui.spacing().item_spacing.y;
+                let mut tops = Vec::with_capacity(shown.len() + 1);
+                let mut y = 0.0;
+                for (n, _) in &shown {
+                    tops.push(y);
+                    let h = *wrapped.heights[*n].get_or_insert_with(|| layout(ui, *n).size().y.max(row_h));
+                    y += h + spacing;
+                }
+                tops.push(y);
+                let height = |k: usize| tops[k + 1] - tops[k] - spacing;
+                let origin = ui.cursor().min;
+                let view = ui.clip_rect();
+                let first = tops[1..].partition_point(|&t| origin.y + t - spacing < view.top());
+                let end = tops[..shown.len()].partition_point(|&t| origin.y + t <= view.bottom()).max(first);
+                let row_w = gutter + w;
+                if let Some(c) = scroll_caret {
+                    let k = nums.partition_point(|&m| m < c.line);
+                    if nums.get(k) == Some(&c.line) {
+                        let r = Rect::from_min_size(Pos2::new(origin.x, origin.y + tops[k]), Vec2::new(row_w, height(k)));
+                        let galley = layout(ui, c.line);
                         let cr = caret_rect(&galley, text_origin(&galley, r, gutter, row_h), c.ch);
                         to_caret(ui, cr, cr);
                     }
-                    if ui.is_rect_visible(r) {
-                        draw_line(ui, *n, galley, r);
-                    }
+                }
+                // The room of the lines above and below those in view (the
+                // spacing after it given by the next).
+                if first > 0 {
+                    ui.allocate_exact_size(Vec2::new(row_w, tops[first] - spacing), Sense::hover());
+                }
+                for (k, (n, _)) in shown.iter().enumerate().take(end).skip(first) {
+                    let galley = layout(ui, *n);
+                    let (r, _) = ui.allocate_exact_size(Vec2::new(row_w, height(k)), Sense::hover());
+                    draw_line(ui, *n, galley, r);
+                }
+                if end < shown.len() {
+                    ui.allocate_exact_size(Vec2::new(row_w, tops[shown.len()] - tops[end] - spacing), Sense::hover());
                 }
                 scroll_by_keys(ui);
             });
@@ -181,4 +217,12 @@ impl Inspector {
             status.push(tr("inspector.truncated"));
         }
     }
+}
+
+/// The heights of a text's lines wrapped (each once laid out), and the width,
+/// font size, scale and language (its fallback fonts) they are for.
+#[derive(Default)]
+pub(super) struct Wrapped {
+    key: Option<([f32; 3], String)>,
+    heights: Vec<Option<f32>>,
 }

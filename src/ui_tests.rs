@@ -4383,6 +4383,72 @@ fn up_and_down_go_by_the_wrapped_rows() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Wrapped, only the lines in view are laid out each frame (#470), and
+/// they are drawn where they would be with all laid out.
+#[test]
+fn the_wrapped_text_lays_out_only_the_lines_in_view() {
+    use egui::Key;
+    fn lines_drawn(s: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect)>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text().starts_with("line ") => {
+                let r = t.galley.rect.translate(t.pos.to_vec2());
+                if clip.intersects(r) {
+                    out.push((t.galley.text().to_string(), r));
+                }
+            }
+            egui::Shape::Vec(v) => v.iter().for_each(|s| lines_drawn(s, clip, out)),
+            _ => {}
+        }
+    }
+    let drawn = |h: &Harness| {
+        let mut out = Vec::new();
+        for c in &h.shapes {
+            lines_drawn(&c.shape, c.clip_rect, &mut out);
+        }
+        out.sort_by(|a, b| a.1.top().total_cmp(&b.1.top()));
+        out
+    };
+    let mut h = Harness::new();
+    // Under the 256 KB read (`TEXT_LIMIT`), wrapped long lines among them.
+    let text: String = (0..15_000).map(|n| if n % 100 == 5 { format!("line {n} {}\n", "word ".repeat(60)) } else { format!("line {n}\n") }).collect();
+    assert!(text.len() < crate::textload::TEXT_LIMIT as usize);
+    let dir = file_in_inspector(&mut h, "many.txt", &text);
+    h.app.active_mut().inspector.as_mut().unwrap().wrap = true;
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let galleys = |h: &Harness| h.ctx.fonts(|f| f.num_galleys_in_cache());
+    assert!(galleys(&h) < 2000, "{} galleys laid out", galleys(&h));
+    // Rows in order, one under the other, the long line taking several.
+    let check = |h: &Harness, from: usize| {
+        let d = drawn(h);
+        assert!(d.len() > 5, "{} lines drawn", d.len());
+        for (k, (t, _)) in d.iter().enumerate() {
+            assert!(t.starts_with(&format!("line {} ", from + k)) || *t == format!("line {}", from + k), "{t} drawn as line {}", from + k);
+        }
+        for w in d.windows(2) {
+            assert!(w[0].1.bottom() <= w[1].1.top() + 0.5, "{} over {}", w[0].0, w[1].0);
+        }
+        d
+    };
+    let d = check(&h, 0);
+    assert!(d.iter().any(|(t, r)| t.starts_with("line 5 ") && r.height() > 30.0), "the long line is wrapped");
+    // The caret taken to the end shows it, past the lines laid out once.
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::End, Modifiers::CTRL);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let first = h.app.active().inspector.as_ref().unwrap().first_drawn();
+    let d = check(&h, first);
+    assert_eq!(d.last().unwrap().0, "line 14999");
+    assert!(galleys(&h) < 2000, "{} galleys laid out", galleys(&h));
+    h.key(Key::Home, Modifiers::CTRL);
+    h.step(Vec::new());
+    assert_eq!(h.app.active().inspector.as_ref().unwrap().first_drawn(), 0);
+    check(&h, 0);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_text_scrolls_to_follow_the_caret() {
     use egui::Key;
