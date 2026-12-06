@@ -1939,12 +1939,29 @@ fn the_google_drive_submenu_without_room_at_the_right_opens_at_the_left() {
     // At the left of a wide window: at the right of the menu. Near its
     // right edge: at the left of the menu. In a window too narrow for
     // either: at the side with more room, at the window's edge.
+    // Its items change while it is open, as when the status of Google Drive
+    // (checked on a thread of its own) comes in: for a frame it is placed
+    // for the width drawn before. The menus are read once they stay put.
+    let installed = crate::gdrive_desktop::Status { exe: Some(PathBuf::from("GoogleDriveFS.exe")), running: true, drives: Vec::new() };
     for (w, x, way) in [(1100.0, 10.0, 0), (1100.0, 1000.0, 1), (480.0, 10.0, 2)] {
+        *h.app.gdrive_status.lock().unwrap() = crate::gdrive_desktop::Status::default();
         h.app.overlay.popup = Some(Popup::Hamburger { pos: Pos2::new(x, 40.0), sel: 7, sub: Some(0) });
-        for _ in 0..4 {
+        for _ in 0..3 {
             step(&mut h, w);
         }
-        let (main, sub) = (area(&h, "hamburger"), area(&h, "hamburger_gdrive"));
+        *h.app.gdrive_status.lock().unwrap() = installed.clone();
+        let mut last = None;
+        let mut frames = 0;
+        let (main, sub) = loop {
+            step(&mut h, w);
+            frames += 1;
+            let now = (area(&h, "hamburger"), area(&h, "hamburger_gdrive"));
+            if last == Some(now) {
+                break now;
+            }
+            assert!(frames < 10, "the menus settle, in {w} at {x}: {now:?}");
+            last = Some(now);
+        };
         let at = format!("in {w} at {x}: {main:?} {sub:?}");
         match way {
             0 => assert!(sub.left() >= main.right() - 4.5, "at the right, {at}"),
