@@ -178,8 +178,16 @@ pub fn drop_sources(paths: Vec<PathBuf>, dest: &Path, mods: egui::Modifiers) -> 
 /// `DragPaths`. egui's `dnd_release_payload::<T>()` removes *any* payload
 /// before checking its type, which would silently swallow a dragged tab.
 pub fn take_dropped_paths(resp: &egui::Response) -> Option<std::sync::Arc<DragPaths>> {
-    if egui::DragAndDrop::has_payload_of_type::<DragPaths>(&resp.ctx) {
-        resp.dnd_release_payload::<DragPaths>()
+    take_dropped::<DragPaths>(resp)
+}
+
+/// Takes the payload dropped on `resp` if it is a `P` and the left button
+/// was let go. egui ends a drag when any button is let go: another button
+/// clicked while the left one drags cancels it (as in Explorer) instead of
+/// dropping there.
+pub fn take_dropped<P: std::any::Any + Send + Sync>(resp: &egui::Response) -> Option<std::sync::Arc<P>> {
+    if egui::DragAndDrop::has_payload_of_type::<P>(&resp.ctx) && resp.ctx.input(|i| i.pointer.primary_released()) {
+        resp.dnd_release_payload::<P>()
     } else {
         None
     }
