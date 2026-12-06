@@ -200,6 +200,10 @@ struct LoadResult {
     gen: u64,
     result: Result<Vec<Entry>, String>,
     mtime: Option<SystemTime>,
+    /// The items' `items_sign` (a folder of files), and how long they took
+    /// to read.
+    items: Option<u64>,
+    took: Duration,
     /// What was found so far; more follows (the network).
     partial: bool,
     /// The expanded tree folders asked for, and those read.
@@ -326,8 +330,13 @@ pub struct Tab {
     pub load_started: Instant,
     dir_mtime: Option<SystemTime>,
     last_check: Instant,
+    /// The `items_sign` of the items listed, how often they are read again
+    /// to see that one changed, and when they were last.
+    dir_sign: Option<u64>,
+    sign_every: Duration,
+    last_sign: Instant,
     /// The folder's time of change being asked (off the UI thread).
-    mtime_rx: Option<Receiver<(PathBuf, Option<SystemTime>)>>,
+    mtime_rx: Option<Receiver<Seen>>,
     pub expanded: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Entry>>,
     tree_tx: Sender<TreeRead>,
@@ -340,6 +349,56 @@ pub struct Tab {
     pub locked: bool,
     /// Moves asked of the tab while locked, to make in a new tab.
     pub redirect: Vec<Nav>,
+}
+
+/// What the watch found of the folder (see `poll`).
+struct Seen {
+    path: PathBuf,
+    mtime: Option<SystemTime>,
+    /// The items' `items_sign`, when they were read too, and how long that
+    /// took.
+    items: Option<(Option<u64>, Duration)>,
+}
+
+/// How often the items are read again to see that one changed, at the
+/// least, and in times the reading takes (so a large or slow folder is not
+/// read all the time).
+const SIGN_EVERY: Duration = Duration::from_millis(1000);
+const SIGN_TIMES: u32 = 20;
+
+/// Whether the items of `path` are read again to see that one changed: a
+/// folder of files, on a drive or shared (`\\server\share\...`); not This
+/// PC, the Network, a server's shares (`\\server`) nor the top of WSL
+/// (`\\wsl.localhost`, read as a server's).
+fn signed(path: &Path) -> bool {
+    !fsutil::is_this_pc(path) && !fsutil::is_network(path) && fsutil::unc_server(path).is_none()
+}
+
+/// What an item is like (name, size, time, attributes), for `items_sign`.
+fn item_sign(e: &Entry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (&e.path, e.is_dir, e.size, e.modified, e.hidden, e.system).hash(&mut h);
+    h.finish()
+}
+
+/// What the items of a folder are like, to see that one changed: a file
+/// written over where it is (an editor saving it) leaves the folder's time
+/// as it was. The order of the items does not count.
+fn items_sign(entries: &[Entry]) -> u64 {
+    entries.iter().map(item_sign).fold(0, u64::wrapping_add)
+}
+
+/// `items_sign` of the items of `path` as `fsutil::read_dir` reads them,
+/// without keeping them.
+fn folder_sign(path: &Path) -> Option<u64> {
+    let mut sign = 0u64;
+    for entry in std::fs::read_dir(path).ok()? {
+        let Ok(entry) = entry else { continue };
+        let Ok(md) = entry.metadata() else { continue };
+        sign = sign.wrapping_add(item_sign(&Entry::from_metadata(entry.path(), &md)));
+    }
+    Some(sign)
 }
 
 /// Listings up to this many items are built while the frame waits.
@@ -453,6 +512,9 @@ impl Tab {
             load_started: Instant::now(),
             dir_mtime: None,
             last_check: Instant::now(),
+            dir_sign: None,
+            sign_every: SIGN_EVERY,
+            last_sign: Instant::now(),
             mtime_rx: None,
             expanded: HashSet::new(),
             children: HashMap::new(),
@@ -515,6 +577,25 @@ impl Tab {
     /// found below stay in sight until walked again; otherwise (F5, after
     /// an operation) the walk starts over, so nothing gone stays listed.
     fn read_again(&mut self, keep_walk: bool) {
+        self.read_folder();
+        if self.subfolders {
+            if keep_walk && self.walk.is_some() {
+                self.renew_walk();
+            } else {
+                if self.select_after_load.is_some() || self.rename_after_load.is_some() {
+                    // Another item is chosen once read.
+                    self.reselect = None;
+                } else if self.walk.is_some() {
+                    self.keep_below();
+                }
+                self.start_walk();
+            }
+        }
+    }
+
+    /// Reads the folder's own items (and the tree folders expanded), off
+    /// the UI thread; what the walk found stays as it is.
+    fn read_folder(&mut self) {
         self.load_gen += 1;
         let gen = self.load_gen;
         let path = self.path.clone();
@@ -528,6 +609,7 @@ impl Tab {
         let found_before: Vec<Entry> = if fsutil::is_network(&path) { self.entries.iter().filter(|e| e.kind.is_some()).map(|e| (**e).clone()).collect() } else { Vec::new() };
         self.load_started = Instant::now();
         std::thread::spawn(move || {
+            let read_from = Instant::now();
             let mtime = if fsutil::is_this_pc(&path) {
                 None
             } else {
@@ -546,7 +628,7 @@ impl Tab {
                 };
                 let (tx2, ctx2) = (tx.clone(), ctx.clone());
                 let r = crate::shell::network_items_with(|so_far| {
-                    let _ = tx2.send(LoadResult { gen, result: Ok(merged(so_far)), mtime: None, partial: true, tree_asked: Vec::new(), children: Vec::new() });
+                    let _ = tx2.send(LoadResult { gen, result: Ok(merged(so_far)), mtime: None, items: None, took: Duration::ZERO, partial: true, tree_asked: Vec::new(), children: Vec::new() });
                     ctx2.request_repaint();
                 });
                 match r {
@@ -557,23 +639,15 @@ impl Tab {
             } else {
                 fsutil::read_dir(&path).map_err(|e| e.to_string())
             };
+            let took = read_from.elapsed();
+            let items = match &result {
+                Ok(v) if signed(&path) => Some(items_sign(v)),
+                _ => None,
+            };
             let children = tree_asked.iter().filter_map(|p| fsutil::read_dir(p).ok().map(|c| (p.clone(), c))).collect();
-            let _ = tx.send(LoadResult { gen, result, mtime, partial: false, tree_asked, children });
+            let _ = tx.send(LoadResult { gen, result, mtime, items, took, partial: false, tree_asked, children });
             ctx.request_repaint();
         });
-        if self.subfolders {
-            if keep_walk && self.walk.is_some() {
-                self.renew_walk();
-            } else {
-                if self.select_after_load.is_some() || self.rename_after_load.is_some() {
-                    // Another item is chosen once read.
-                    self.reselect = None;
-                } else if self.walk.is_some() {
-                    self.keep_below();
-                }
-                self.start_walk();
-            }
-        }
     }
 
     pub fn refresh(&mut self) {
@@ -618,6 +692,10 @@ impl Tab {
         self.select_after_load = select;
         self.rename_after_load = None;
         self.dir_mtime = None;
+        self.dir_sign = None;
+        self.sign_every = SIGN_EVERY;
+        // What is being asked of the folder left is not waited for.
+        self.mtime_rx = None;
         self.dirty = true;
         self.reload();
     }
@@ -1001,13 +1079,26 @@ impl Tab {
         }
         self.take_next_walk();
         // Asked off the UI thread (a drive that does not answer would stall
-        // it), and again only once answered.
+        // it), and again only once answered. The folder's time changes as
+        // items come and go; the items are read too (less often when that
+        // takes long) to see one written over where it is. Only that changed
+        // (a file written over), the items below are not walked again: a
+        // log written all the time would keep the walk going.
         if let Some(rx) = &self.mtime_rx {
             match rx.try_recv() {
-                Ok((path, m)) => {
+                Ok(seen) => {
                     self.mtime_rx = None;
-                    if path == self.path && self.loading.is_none() && self.renaming.is_none() && m != self.dir_mtime {
-                        self.read_again(true);
+                    if seen.path == self.path {
+                        if let Some((_, took)) = seen.items {
+                            self.sign_every = SIGN_EVERY.max(took * SIGN_TIMES);
+                        }
+                        if self.loading.is_none() && self.renaming.is_none() {
+                            if seen.mtime != self.dir_mtime {
+                                self.read_again(true);
+                            } else if seen.items.is_some_and(|(s, _)| s != self.dir_sign) {
+                                self.read_folder();
+                            }
+                        }
                     }
                 }
                 Err(TryRecvError::Empty) => {}
@@ -1022,11 +1113,20 @@ impl Tab {
             && self.last_check.elapsed() > Duration::from_millis(1000)
         {
             self.last_check = Instant::now();
+            let items = self.dir_sign.is_some() && self.last_sign.elapsed() >= self.sign_every;
+            if items {
+                self.last_sign = Instant::now();
+            }
             let (tx, rx) = channel();
             let (path, ctx) = (self.path.clone(), self.ctx.clone());
             std::thread::spawn(move || {
-                let m = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                let _ = tx.send((path, m));
+                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+                let items = items.then(|| {
+                    let from = Instant::now();
+                    let sign = folder_sign(&path);
+                    (sign, from.elapsed())
+                });
+                let _ = tx.send(Seen { path, mtime, items });
                 ctx.request_repaint();
             });
             self.mtime_rx = Some(rx);
@@ -1206,6 +1306,9 @@ impl Tab {
     }
     fn apply_load(&mut self, res: LoadResult, opts: &ListOptions, stats: Option<&mut crate::folder_stats::FolderStats>) {
         self.dir_mtime = res.mtime;
+        self.dir_sign = res.items;
+        self.sign_every = SIGN_EVERY.max(res.took * SIGN_TIMES);
+        self.last_sign = Instant::now();
         match res.result {
             Ok(entries) => {
                 self.error = None;
@@ -2496,6 +2599,130 @@ mod tests {
         std::fs::remove_dir_all(&base).unwrap();
         let want = ((true, false), true, Some(deep.clone()), Some(top.clone()));
         assert_eq!(seen, [want.clone(), want]);
+    }
+
+    #[test]
+    fn files_saved_by_another_program_are_shown_with_their_new_size() {
+        use std::io::Write;
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_saved_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (a, b) = (base.join("a.txt"), base.join("b.txt"));
+        std::fs::write(&a, "x").unwrap();
+        std::fs::write(&b, "x").unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let size_of = |t: &Tab, p: &Path| t.entries.iter().find(|e| e.path == p).map(|e| e.size);
+        // Polled as the app does while nothing happens: once a second.
+        let wait_for = |t: &mut Tab, p: &Path, size: u64| {
+            let start = Instant::now();
+            while size_of(t, p) != Some(size) && start.elapsed() < Duration::from_secs(10) {
+                t.poll(&opts, true, None);
+                std::thread::sleep(Duration::from_millis(1000));
+            }
+            size_of(t, p)
+        };
+        assert_eq!(wait_for(&mut t, &a, 1), Some(1));
+        let folder_time = std::fs::metadata(&base).unwrap().modified().unwrap();
+        // Written over where it is (the folder's time does not change).
+        let mut f = std::fs::OpenOptions::new().write(true).open(&a).unwrap();
+        f.write_all(b"written over").unwrap();
+        drop(f);
+        assert_eq!(std::fs::metadata(&base).unwrap().modified().unwrap(), folder_time);
+        let in_place = wait_for(&mut t, &a, 12);
+        // Written to a file of its own, put in place of the item.
+        let tmp = base.join("b.txt.tmp");
+        std::fs::write(&tmp, "replaced").unwrap();
+        std::fs::rename(&tmp, &b).unwrap();
+        let replaced = wait_for(&mut t, &b, 8);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!((in_place, replaced), (Some(12), Some(8)));
+    }
+
+    #[test]
+    fn what_is_asked_of_the_folder_left_does_not_watch_the_next_one() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_left_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (a, b) = (base.join("a"), base.join("b"));
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut t = Tab::new(&ctx, a.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let settle = |t: &mut Tab| {
+            let start = Instant::now();
+            while t.loading.is_some() && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false, None);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle(&mut t);
+        // The items of `a` being read (slowly) as the tab goes to `b`.
+        let slow = |path: &Path| Seen { path: path.to_path_buf(), mtime: None, items: Some((Some(0), Duration::from_secs(2))) };
+        let (tx, rx) = channel();
+        t.mtime_rx = Some(rx);
+        t.navigate(b.clone());
+        settle(&mut t);
+        let dropped = tx.send(slow(&a)).is_err();
+        t.poll(&opts, false, None);
+        let every_after_move = t.sign_every;
+        // Answered for `a` once in `b`: `b` is read again as often as before.
+        let (tx, rx) = channel();
+        t.mtime_rx = Some(rx);
+        tx.send(slow(&a)).unwrap();
+        t.poll(&opts, false, None);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!((dropped, every_after_move, t.sign_every), (true, SIGN_EVERY, SIGN_EVERY));
+    }
+
+    #[test]
+    fn a_file_written_over_does_not_walk_the_folders_below_again() {
+        use std::io::Write;
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_log_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        let (log, deep) = (base.join("log.txt"), sub.join("deep.txt"));
+        std::fs::write(&log, "x").unwrap();
+        std::fs::write(&deep, "x").unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.toggle_subfolders();
+        let start = Instant::now();
+        while !(t.index_of(&deep).is_some() && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false, None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let i = t.index_of(&deep).unwrap();
+        t.click(i, false, false);
+        let walk = t.walk.as_ref().map(|w| Arc::as_ptr(&w.results));
+        let size_of = |t: &Tab| t.entries.iter().find(|e| e.path == log).map(|e| e.size);
+        // A log written to where it is, as the app polls (once a second).
+        let mut walked_again = false;
+        let start = Instant::now();
+        let mut n = 0u64;
+        while start.elapsed() < Duration::from_secs(6) {
+            n += 1;
+            let mut f = std::fs::OpenOptions::new().append(true).open(&log).unwrap();
+            f.write_all(b"y").unwrap();
+            drop(f);
+            t.poll(&opts, true, None);
+            walked_again |= t.renewing() || t.walk.as_ref().map(|w| Arc::as_ptr(&w.results)) != walk;
+            std::thread::sleep(Duration::from_millis(1000));
+        }
+        let settle = Instant::now();
+        while !t.settled() && settle.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false, None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let seen = (walked_again, size_of(&t).is_some_and(|s| s > 1 && s <= 1 + n), t.cursor_path(), t.sel.set.clone(), t.index_of(&deep).is_some());
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(seen, (false, true, Some(deep.clone()), HashSet::from([deep.clone()]), true));
     }
 
     #[test]
