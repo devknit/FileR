@@ -275,8 +275,8 @@ pub fn has_drop_handler(ext: &str) -> bool {
 /// effect the handler took (0: refused).
 pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<u32> {
     use windows::Win32::Foundation::POINTL;
-    use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
-    use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_CONTROL, MK_LBUTTON, MK_SHIFT};
+    use windows::Win32::System::Ole::IDropTarget;
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     unsafe {
         // What is dropped: all of them, from whatever folders.
@@ -296,19 +296,37 @@ pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: b
         let mut cur = windows::Win32::Foundation::POINT::default();
         let _ = GetCursorPos(&mut cur);
         let pt = POINTL { x: cur.x, y: cur.y };
-        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
-        let mut effect: DROPEFFECT = all;
-        drop_target.DragEnter(&data, MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
-        if effect.0 == 0 {
-            let _ = drop_target.DragLeave();
-            return Ok(0);
-        }
-        let mut effect = all;
-        drop_target.DragOver(MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
-        let mut effect = all;
-        drop_target.Drop(&data, MODIFIERKEYS_FLAGS(keys), pt, &mut effect)?;
-        Ok(effect.0)
+        hand_drop(&drop_target, &data, keys, pt)
     }
+}
+
+/// Drags `data` onto `target` and drops it there (with the modifier `keys`
+/// at `pt`), calling the target as `DoDragDrop` does. Returns the effect the
+/// target took (0: refused). A target that refuses (none of copy, move and
+/// link) or fails once entered is left (`DragLeave`), not dropped on; one
+/// that fails on entering was never entered.
+unsafe fn hand_drop(target: &windows::Win32::System::Ole::IDropTarget, data: &windows::Win32::System::Com::IDataObject, keys: u32, pt: windows::Win32::Foundation::POINTL) -> windows::core::Result<u32> {
+    use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_LBUTTON};
+    let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+    let mut effect: DROPEFFECT = all;
+    target.DragEnter(data, MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
+    if effect.0 & all.0 == 0 {
+        let _ = target.DragLeave();
+        return Ok(0);
+    }
+    let mut effect = all;
+    if let Err(e) = target.DragOver(MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect) {
+        let _ = target.DragLeave();
+        return Err(e);
+    }
+    if effect.0 & all.0 == 0 {
+        let _ = target.DragLeave();
+        return Ok(0);
+    }
+    let mut effect = all;
+    target.Drop(data, MODIFIERKEYS_FLAGS(keys), pt, &mut effect)?;
+    Ok(effect.0)
 }
 
 #[cfg(test)]
@@ -360,5 +378,66 @@ mod tests {
         assert_eq!(long(&carried(&same)), long(&same));
         let mixed = [dir.join("aaa"), dir.join("sub").join("b.txt"), dir.join("a.txt")];
         assert_eq!(long(&carried(&mixed)), long(&mixed));
+    }
+
+    /// A drop target that answers as told and notes what it is called with.
+    #[windows::core::implement(windows::Win32::System::Ole::IDropTarget)]
+    struct Target {
+        enter: Result<u32, windows::core::HRESULT>,
+        over: Result<u32, windows::core::HRESULT>,
+        calls: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
+    }
+
+    impl Target_Impl {
+        fn answer(&self, name: &'static str, with: Result<u32, windows::core::HRESULT>, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
+            self.calls.borrow_mut().push(name);
+            let e = with.map_err(windows::core::Error::from)?;
+            unsafe { *effect = windows::Win32::System::Ole::DROPEFFECT(e) };
+            Ok(())
+        }
+    }
+
+    impl windows::Win32::System::Ole::IDropTarget_Impl for Target_Impl {
+        fn DragEnter(&self, _: Option<&windows::Win32::System::Com::IDataObject>, _: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS, _: &windows::Win32::Foundation::POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
+            self.answer("DragEnter", self.enter, effect)
+        }
+        fn DragOver(&self, _: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS, _: &windows::Win32::Foundation::POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
+            self.answer("DragOver", self.over, effect)
+        }
+        fn DragLeave(&self) -> windows::core::Result<()> {
+            self.calls.borrow_mut().push("DragLeave");
+            Ok(())
+        }
+        fn Drop(&self, _: Option<&windows::Win32::System::Com::IDataObject>, _: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS, _: &windows::Win32::Foundation::POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
+            self.answer("Drop", self.over, effect)
+        }
+    }
+
+    #[test]
+    fn a_drop_is_handed_over_only_when_the_target_takes_it() {
+        use windows::Win32::Foundation::{E_UNEXPECTED, POINTL};
+        use windows::Win32::System::Ole::IDropTarget;
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        com_init();
+        let (_pidls, data) = unsafe { data_object(HWND::default(), &[std::env::temp_dir()]) }.unwrap();
+        let run = |enter: Result<u32, windows::core::HRESULT>, over: Result<u32, windows::core::HRESULT>| {
+            let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let target: IDropTarget = Target { enter, over, calls: calls.clone() }.into();
+            let r = unsafe { hand_drop(&target, &data, 0, POINTL::default()) }.map_err(|e| e.code());
+            let calls = calls.borrow().clone();
+            (r, calls)
+        };
+        // Taken: copy.
+        assert_eq!(run(Ok(1), Ok(1)), (Ok(1), vec!["DragEnter", "DragOver", "Drop"]));
+        // Refused on entering: it is left.
+        assert_eq!(run(Ok(0), Ok(1)), (Ok(0), vec!["DragEnter", "DragLeave"]));
+        // Refused over it: it is left, not dropped on.
+        assert_eq!(run(Ok(1), Ok(0)), (Ok(0), vec!["DragEnter", "DragOver", "DragLeave"]));
+        // Only scrolling over it: none of copy, move and link.
+        assert_eq!(run(Ok(1), Ok(0x8000_0000)), (Ok(0), vec!["DragEnter", "DragOver", "DragLeave"]));
+        // Failed over it: it is left all the same.
+        assert_eq!(run(Ok(1), Err(E_UNEXPECTED)), (Err(E_UNEXPECTED), vec!["DragEnter", "DragOver", "DragLeave"]));
+        // Failed on entering: never entered, so not left.
+        assert_eq!(run(Err(E_UNEXPECTED), Ok(1)), (Err(E_UNEXPECTED), vec!["DragEnter"]));
     }
 }
