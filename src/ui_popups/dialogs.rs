@@ -45,6 +45,41 @@ impl App {
         (at, press && enabled.get(at) == Some(&true))
     }
 
+    /// A dialog of a title, a message and a row of buttons, over the middle
+    /// of the window. The keys move among the buttons (`dialog_focus`, from
+    /// `default`); Escape chooses the last one (the one that gives up).
+    /// `more` draws what goes under the message. Returns the button chosen.
+    #[allow(clippy::too_many_arguments)]
+    fn button_dialog(&mut self, ctx: &Context, id: &str, key: egui::Id, title: &str, msg: &str, buttons: &[String], default: usize, more: impl FnOnce(&mut egui::Ui)) -> Option<usize> {
+        let p = self.pal;
+        let title_px = self.font_px() * 1.15;
+        let mut chosen = None;
+        let (focus, press) = self.dialog_focus(ctx, key, &vec![true; buttons.len()], default);
+        if press {
+            chosen = Some(focus);
+        }
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, id, &p, self.opts.round_corners, |ui| {
+            ui.set_max_width((screen.width() - 80.0).min(460.0));
+            ui.label(egui::RichText::new(title).color(p.text).size(title_px));
+            ui.add_space(6.0);
+            ui.label(msg);
+            more(ui);
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                for (i, b) in buttons.iter().enumerate() {
+                    if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                        chosen = Some(i);
+                    }
+                }
+            });
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            chosen = Some(buttons.len() - 1);
+        }
+        chosen
+    }
+
     pub fn draw_confirm(&mut self, ctx: &Context) {
         let Some(c) = &self.overlay.confirm else { return };
         let p = self.pal;
@@ -70,36 +105,18 @@ impl App {
         };
         let permanent = c.permanent;
         let why = c.not_trashed.clone();
-        let mut result = None;
         let key = egui::Id::new(("confirm", c.paths.len(), c.paths.first().cloned(), c.bookmark.is_some()));
-        let (focus, press) = self.dialog_focus(ctx, key, &[true, true], 0);
-        if press {
-            result = Some(focus == 0);
-        }
-        let screen = ctx.screen_rect();
-        dialog_frame(ctx, "confirm", &p, self.opts.round_corners, |ui| {
-                ui.set_max_width((screen.width() - 80.0).min(460.0));
-                ui.label(egui::RichText::new(tr("confirm.title")).color(p.text).size(self.font_px() * 1.15));
-                ui.add_space(6.0);
-                ui.label(&msg);
+        let buttons = [tr("common.ok"), tr("common.cancel")];
+        let result = self
+            .button_dialog(ctx, "confirm", key, &tr("confirm.title"), &msg, &buttons, 0, |ui| {
                 if let Some(why) = &why {
                     ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
                 }
                 if permanent {
                     ui.colored_label(p.danger, tr("confirm.irreversible"));
                 }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    for (i, b) in [tr("common.ok"), tr("common.cancel")].iter().enumerate() {
-                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                            result = Some(i == 0);
-                        }
-                    }
-                });
-        });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            result = Some(false);
-        }
+            })
+            .map(|i| i == 0);
         if let Some(ok) = result {
             ctx.request_repaint();
             let c = self.overlay.confirm.take().unwrap();
@@ -289,32 +306,15 @@ impl App {
         let p = self.pal;
         let msg = trf("update.offer", &[("version", &rel.version), ("current", &crate::update::current())]);
         let page = rel.page.clone();
-        let mut result = None;
-        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("update_offer", &rel.version)), &[true, true], 0);
-        if press {
-            result = Some(focus == 0);
-        }
-        let screen = ctx.screen_rect();
-        dialog_frame(ctx, "update_offer", &p, self.opts.round_corners, |ui| {
-                ui.set_max_width((screen.width() - 80.0).min(460.0));
-                ui.label(egui::RichText::new(tr("update.title")).color(p.text).size(self.font_px() * 1.15));
-                ui.add_space(6.0);
-                ui.label(&msg);
+        let key = egui::Id::new(("update_offer", &rel.version));
+        let buttons = [tr("update.now"), tr("update.later")];
+        let result = self
+            .button_dialog(ctx, "update_offer", key, &tr("update.title"), &msg, &buttons, 0, |ui| {
                 if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
                     crate::update::open_page(&page);
                 }
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    for (i, b) in [tr("update.now"), tr("update.later")].iter().enumerate() {
-                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                            result = Some(i == 0);
-                        }
-                    }
-                });
-        });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            result = Some(false);
-        }
+            })
+            .map(|i| i == 0);
         if let Some(ok) = result {
             let rel = self.updater.offer.take().unwrap();
             if ok {
@@ -328,37 +328,15 @@ impl App {
     pub fn draw_gdrive_prompt(&mut self, ctx: &Context) {
         use crate::app::GdrivePrompt;
         let Some((prompt, _)) = self.overlay.gdrive_prompt.clone() else { return };
-        let p = self.pal;
         let (msg, buttons): (String, Vec<String>) = match &prompt {
             GdrivePrompt::NotInstalled => (tr("gdrive.not_installed"), vec![tr("gdrive.install_winget"), tr("gdrive.download_page"), tr("gdrive.close")]),
             GdrivePrompt::NotRunning(_) => (tr("gdrive.not_running"), vec![tr("gdrive.launch"), tr("gdrive.close")]),
             GdrivePrompt::Uninstall => (tr("gdrive.uninstall_confirm"), vec![tr("gdrive.uninstall"), tr("common.cancel")]),
         };
-        let mut chosen = None;
         // Uninstalling cannot be undone: the focus starts on Cancel.
         let default = if prompt == GdrivePrompt::Uninstall { buttons.len() - 1 } else { 0 };
-        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("gdrive_prompt", &msg)), &vec![true; buttons.len()], default);
-        if press {
-            chosen = Some(focus);
-        }
-        let screen = ctx.screen_rect();
-        dialog_frame(ctx, "gdrive_prompt", &p, self.opts.round_corners, |ui| {
-                ui.set_max_width((screen.width() - 80.0).min(460.0));
-                ui.label(egui::RichText::new(tr("place.gdrive")).color(p.text).size(self.font_px() * 1.15));
-                ui.add_space(6.0);
-                ui.label(&msg);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    for (i, b) in buttons.iter().enumerate() {
-                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                            chosen = Some(i);
-                        }
-                    }
-                });
-        });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            chosen = Some(buttons.len() - 1);
-        }
+        let key = egui::Id::new(("gdrive_prompt", &msg));
+        let chosen = self.button_dialog(ctx, "gdrive_prompt", key, &tr("place.gdrive"), &msg, &buttons, default, |_| {});
         let Some(i) = chosen else { return };
         self.overlay.gdrive_prompt = None;
         match (&prompt, i) {
@@ -383,35 +361,13 @@ impl App {
     /// the tabs to another window, close without them, or keep the window.
     pub fn draw_close_prompt(&mut self, ctx: &Context) {
         let Some(vid) = self.overlay.close_prompt else { return };
-        let p = self.pal;
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
         let count: usize = ids.iter().filter_map(|id| self.panel(*id)).map(|pn| pn.tabs.iter().filter(|t| t.locked).count()).sum();
         let msg = trf("close_locked.message", &[("count", &count)]);
         let buttons = [tr("close_locked.carry"), tr("close_locked.discard"), tr("common.cancel")];
-        let mut chosen = None;
-        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("close_prompt", vid)), &[true; 3], 0);
-        if press {
-            chosen = Some(focus);
-        }
-        let screen = ctx.screen_rect();
-        dialog_frame(ctx, "close_prompt", &p, self.opts.round_corners, |ui| {
-                ui.set_max_width((screen.width() - 80.0).min(460.0));
-                ui.label(egui::RichText::new(tr("close_locked.title")).color(p.text).size(self.font_px() * 1.15));
-                ui.add_space(6.0);
-                ui.label(&msg);
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    for (i, b) in buttons.iter().enumerate() {
-                        if ui.add(dialog_button(&p, b, i == focus)).clicked() {
-                            chosen = Some(i);
-                        }
-                    }
-                });
-        });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            chosen = Some(2);
-        }
+        let key = egui::Id::new(("close_prompt", vid));
+        let chosen = self.button_dialog(ctx, "close_prompt", key, &tr("close_locked.title"), &msg, &buttons, 0, |_| {});
         let Some(i) = chosen else { return };
         self.overlay.close_prompt = None;
         if i < 2 {

@@ -1,5 +1,6 @@
 //! Files dragged: the card under the pointer, and the hand-off to
-//! Windows' drag and drop outside the window.
+//! Windows' drag and drop outside the window. Files dropped on the window
+//! from other programs are taken in `file_ops` (`handle_os_drop`).
 
 use super::*;
 
