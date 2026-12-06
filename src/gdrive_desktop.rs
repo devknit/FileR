@@ -40,6 +40,7 @@ pub fn status(drives: &[DriveInfo]) -> Status {
 /// The app's drives among the drives: local ones with its folder at the
 /// top (only a name looked up: nothing is downloaded).
 fn drives_of(drives: &[DriveInfo]) -> Vec<PathBuf> {
+    let Some(_ask) = crate::platform::drive_ask() else { return Vec::new() };
     drives
         .iter()
         .filter(|d| d.kind == crate::platform::DriveKind::Fixed && d.root.join(MARKER).is_dir())
