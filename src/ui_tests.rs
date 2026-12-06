@@ -490,6 +490,117 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
 }
 
 #[test]
+fn rows_sorted_again_by_a_count_do_not_pull_back_what_the_wheel_scrolled() {
+    use crate::tab::SortKey;
+    let mut h = Harness::new();
+    // Remembers the view of the folder (shared with the tab tests).
+    let _views = crate::views_test_lock();
+    let dir = std::env::temp_dir().join(format!("filer_count_wheel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for k in 0..80usize {
+        let d = dir.join(format!("d{k:02}"));
+        std::fs::create_dir_all(&d).unwrap();
+        for n in 0..(k * 7 % 23) {
+            std::fs::write(d.join(format!("f{n}.txt")), b"x").unwrap();
+        }
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 80);
+    // Sorted by the files, most first (kept for the folder).
+    {
+        let t = h.app.panel_mut(id).unwrap().tab_mut();
+        t.set_sort(SortKey::Files, false);
+        t.remember_view();
+    }
+    let first = dir.join("d13");
+    let start = std::time::Instant::now();
+    while h.app.panel(id).unwrap().tab().rows.first().map(|r| &r.e.path) != Some(&first) && start.elapsed() < std::time::Duration::from_secs(10) {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    let names = |h: &Harness| h.app.panel(id).unwrap().tab().rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+    assert_eq!(names(&h)[0], "d13", "{:?}", names(&h));
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    // The row drawn highest in the listing (not the names in the path).
+    let top_row = |h: &Harness| -> usize {
+        let rows = names(h);
+        h.shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.pos.y >= top - 2.0 && t.pos.y >= c.clip_rect.top() - 2.0 => rows.iter().position(|n| n.as_str() == t.galley.text()),
+                _ => None,
+            })
+            .min()
+            .expect("rows drawn")
+    };
+    // Into the last folder and back: it is chosen again, in sight.
+    let last = h.app.panel(id).unwrap().tab().rows.last().unwrap().e.path.clone();
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(last.clone());
+    for _ in 0..20 {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.app.panel_mut(id).unwrap().tab_mut().go_back();
+    h.wait_listed(id, 80);
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor_path(), Some(last.clone()));
+    let bottom = top_row(&h);
+    assert!(bottom > 30, "scrolled down to it: {bottom}");
+    // The wheel moves the rows up a little (the item chosen out of sight).
+    h.move_to(Pos2::new(r.left() + 120.0, top + 60.0));
+    for _ in 0..2 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE }]);
+    }
+    h.step(Vec::new());
+    let scrolled = top_row(&h);
+    assert!(scrolled < bottom, "the wheel scrolled: {bottom} -> {scrolled}");
+    // Sorted again (the chosen folder goes to the top): left where it is.
+    h.app.panel_mut(id).unwrap().tab_mut().set_sort(SortKey::Files, true);
+    for _ in 0..10 {
+        h.step(Vec::new());
+    }
+    assert_eq!(names(&h)[0], "d00");
+    assert_eq!(top_row(&h), scrolled, "not pulled back to the chosen folder");
+    // The same with smooth scrolling (the area scrolls itself, over frames).
+    h.app.opts.smooth_scroll = true;
+    h.app.panel_mut(id).unwrap().tab_mut().remember_view();
+    let last = h.app.panel(id).unwrap().tab().rows.last().unwrap().e.path.clone();
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(last.clone());
+    for _ in 0..20 {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    h.app.panel_mut(id).unwrap().tab_mut().go_back();
+    h.wait_listed(id, 80);
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor_path(), Some(last));
+    let bottom = top_row(&h);
+    h.move_to(Pos2::new(r.left() + 120.0, top + 60.0));
+    for _ in 0..2 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, 1.0), modifiers: Modifiers::NONE }]);
+    }
+    for _ in 0..30 {
+        h.step(Vec::new());
+    }
+    let scrolled = top_row(&h);
+    assert!(scrolled < bottom, "the wheel scrolled: {bottom} -> {scrolled}");
+    h.app.panel_mut(id).unwrap().tab_mut().set_sort(SortKey::Files, false);
+    for _ in 0..10 {
+        h.step(Vec::new());
+    }
+    assert_eq!(names(&h)[0], "d13");
+    assert_eq!(top_row(&h), scrolled, "not pulled back (smooth)");
+    crate::views::clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_band_icons_{}", std::process::id()));

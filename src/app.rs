@@ -994,10 +994,11 @@ impl App {
         // What the running jobs work on (shown and kept from other operations).
         crate::ops::set_busy(self.jobs.iter().flat_map(|j| j.busy()).collect());
         let lo = self.list_opts();
+        self.stats.poll();
         for p in &mut self.panels {
             let act = p.active;
             for (i, t) in p.tabs.iter_mut().enumerate() {
-                t.poll(&lo, i == act);
+                t.poll(&lo, i == act, Some(&mut self.stats));
             }
         }
         // Record visited folders as recents.
@@ -1023,7 +1024,6 @@ impl App {
         }
         self.icons.configure(self.opts.thumbnails, self.opts.cache_mb);
         self.icons.poll(&self.ctx);
-        self.stats.poll();
         let shown: Vec<&Path> = self.panels.iter().flat_map(|p| p.tabs.iter().map(|t| t.path.as_path())).collect();
         self.stats.keep_below(&shown, Instant::now());
         self.poll_menus();

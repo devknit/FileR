@@ -32,6 +32,18 @@ fn scroll_offset(ui: &Ui, id: egui::Id, cursor: Option<usize>, want: bool, item_
     }
 }
 
+/// Where the area `id` is scrolled to along `axis` (before it is shown).
+fn offset_now(ui: &Ui, id: egui::Id, axis: usize) -> Option<f32> {
+    egui::scroll_area::State::load(ui.ctx(), id).map(|s| s.offset[axis])
+}
+
+/// Scrolled by hand in a frame, not to the cursor (`auto`): a wheel step
+/// (`wheel`), or the offset moved otherwise (the smooth wheel, the scroll
+/// bar) from `before` to `after`.
+fn by_hand(auto: bool, wheel: bool, before: Option<f32>, after: f32) -> bool {
+    wheel || (!auto && before.is_some_and(|b| (after - b).abs() > 0.5))
+}
+
 /// The wheel by whole items (as Explorer does), with smooth scrolling off:
 /// over `hover`, the area itself no longer scrolls by the wheel; each notch
 /// moves the offset along `axis` by `per_notch` items of `pitch`, to an
@@ -119,8 +131,10 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     let scroll_id = egui::Id::new(("rows", tab.id));
     // show_rows puts the item spacing between rows: that is the pitch.
     let pitch = row_h + ui.spacing().item_spacing.y;
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor(), tab.scroll_to_cursor, pitch, body.height())
-        .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, wheel_lines(pitch, body.height())));
+    let auto = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor(), tab.scroll_to_cursor, pitch, body.height());
+    let wheel = if auto.is_none() { wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, wheel_lines(pitch, body.height())) } else { None };
+    let before = offset_now(ui, area_id(ui, scroll_id), 1);
+    let offset = auto.or(wheel);
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let mut area = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false])
@@ -265,6 +279,9 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
     remember_wheel_max(ui, &out, 1);
+    if by_hand(auto.is_some(), wheel.is_some(), before, out.state.offset.y) {
+        tab.scrolled_by_hand();
+    }
     // The band chooses an item where a click would (the option), in the
     // content's coordinates (the listing does not scroll sideways).
     let live: Vec<(f32, f32)> = cols.live_spans(body.left(), body.right()).into_iter().map(|(a, b)| (a - body.left(), b - body.left())).collect();
@@ -296,19 +313,24 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
         // A drag in the listing selects with a rubber band (or moves items),
         // it does not scroll.
         .drag_to_scroll(false);
+    let (mut auto, mut wheel) = (false, false);
+    let before = offset_now(ui, area_id(ui, scroll_id), 0);
     if tab.scroll_to_cursor {
         if let (Some(c), Some(state)) = (tab.cursor(), egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
             let x = (c / rows_per_col) as f32 * col_w;
             let off = state.offset.x;
             if x < off {
                 area_sc = area_sc.horizontal_scroll_offset(x);
+                auto = true;
             } else if x + col_w > off + body.width() {
                 area_sc = area_sc.horizontal_scroll_offset(x + col_w - body.width());
+                auto = true;
             }
         }
         tab.scroll_to_cursor = false;
     } else if let Some(x) = wheel_step(ui, cx.opts, area_id(ui, scroll_id), 0, body, col_w, 1.0) {
         area_sc = area_sc.horizontal_scroll_offset(x);
+        wheel = true;
     }
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let renaming = tab.renaming.as_ref().map(|r| r.path.clone());
@@ -358,6 +380,9 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
     remember_wheel_max(ui, &out, 0);
+    if by_hand(auto, wheel, before, out.state.offset.x) {
+        tab.scrolled_by_hand();
+    }
     rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(ncols as f32 * col_w, 0.0), &|i, band| {
         let (c, rr) = (i / rows_per_col, i % rows_per_col);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h)))
@@ -386,8 +411,10 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
     let scroll_id = egui::Id::new(("tiles", tab.id));
     let cursor_row = tab.cursor().map(|c| c / per_row);
     let pitch = tile_h + ui.spacing().item_spacing.y;
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height())
-        .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, 1.0));
+    let auto = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height());
+    let wheel = if auto.is_none() { wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, 1.0) } else { None };
+    let before = offset_now(ui, area_id(ui, scroll_id), 1);
+    let offset = auto.or(wheel);
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
     let mut sa = egui::ScrollArea::vertical().id_salt(scroll_id).auto_shrink([false, false])
@@ -457,6 +484,9 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
     });
     debug_assert_eq!(out.id, area_id(ui, scroll_id), "scroll area id");
     remember_wheel_max(ui, &out, 1);
+    if by_hand(auto.is_some(), wheel.is_some(), before, out.state.offset.y) {
+        tab.scrolled_by_hand();
+    }
     rubber_band(ui, cx, tab, &bg, body, out.id, Vec2::new(0.0, nrows as f32 * pitch), &|i, band| {
         let (row, c) = (i / per_row, i % per_row);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0)))
