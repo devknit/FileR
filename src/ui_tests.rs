@@ -864,6 +864,84 @@ fn another_button_pressed_in_another_window_stops_the_drag_of_that_window() {
 }
 
 #[test]
+fn a_drag_whose_release_went_elsewhere_lets_the_left_button_go_in_its_own_window() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PeekMessageW, MSG, PM_REMOVE, WM_LBUTTONUP, WM_MOUSEFIRST, WM_MOUSELAST, WM_MOUSEMOVE};
+    // Windows' drag and drop takes the release (as `primary_button_down`
+    // finds here, the button not held): the window the item was dragged
+    // from lets the left button go in its egui. The main window by its
+    // input; another by its native window, eframe calling `raw_input_hook`
+    // for the main window only.
+    let posted = |hwnd: isize| {
+        let mut got = Vec::new();
+        let mut msg: MSG = unsafe { std::mem::zeroed() };
+        while unsafe { PeekMessageW(&mut msg, hwnd as _, WM_MOUSEFIRST, WM_MOUSELAST, PM_REMOVE) } != 0 {
+            got.push(msg.message);
+        }
+        got
+    };
+    let dir = std::env::temp_dir().join(format!("filer_release_elsewhere_{}", std::process::id()));
+    for vid in [egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("another window")] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let win = crate::platform::ButtonTestWindow::new();
+        let mut h = Harness::new();
+        h.hook = false;
+        let id = h.app.panels[0].id;
+        h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(id, 2);
+        h.app.hwnd = win.0;
+        // In window `vid`; the main window's input goes past
+        // `raw_input_hook` before, and is kept to see what it was given.
+        let run = |h: &mut Harness, events: Vec<Event>| {
+            let mut main = RawInput::default();
+            eframe::App::raw_input_hook(&mut h.app, &h.ctx, &mut main);
+            h.time += 1.0 / 60.0;
+            let raw = RawInput {
+                viewport_id: vid,
+                viewports: std::iter::once((vid, egui::ViewportInfo::default())).collect(),
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))),
+                time: Some(h.time),
+                modifiers: h.mods,
+                events,
+                ..Default::default()
+            };
+            let app = &mut h.app;
+            let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+            main.events
+        };
+        let r = h.app.panel_rect(id);
+        let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+        let row_h = h.app.row_h(16.0);
+        let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+        let file = Pos2::new(r.left() + 120.0, top + pitch + row_h / 2.0);
+        posted(win.0);
+        run(&mut h, vec![Event::PointerMoved(file)]);
+        run(&mut h, vec![Event::PointerButton { pos: file, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+        let mut main = Vec::new();
+        for k in 1..=12 {
+            main.extend(run(&mut h, vec![Event::PointerMoved(file + Vec2::new(0.0, 6.0 * k as f32))]));
+        }
+        main.extend(run(&mut h, Vec::new()));
+        let released = main.iter().any(|e| matches!(e, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }));
+        let got = posted(win.0);
+        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx), "{vid:?}: the drag goes on");
+        if vid == egui::ViewportId::ROOT {
+            assert!(released, "the main window: no release given");
+            assert!(got.is_empty(), "the main window: posted {got:?}");
+        } else {
+            assert!(!released, "another window: a release given to the main window");
+            assert_eq!(got, [WM_MOUSEMOVE, WM_MOUSEMOVE, WM_LBUTTONUP], "another window: the release not posted to it");
+        }
+        h.app.hwnd = 0;
+        drop(h);
+        drop(win);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn another_button_cancels_the_rubber_band_and_a_column_moved_by_its_header() {
     use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
     // Drag with the left button through `path`; at its middle point, click

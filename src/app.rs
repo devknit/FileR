@@ -553,8 +553,9 @@ pub struct App {
     explorer_menu_applied: Option<(bool, String)>,
     /// The pointer left the window during a drag: one frame without the
     /// drag card is shown first, since the window is not repainted while
-    /// Windows runs the drag.
-    handoff_pending: bool,
+    /// Windows runs the drag. Kept for the window the pointer left: each
+    /// window draws the drag in turn.
+    handoff_pending: Option<egui::ViewportId>,
     /// A drag handed to Windows came back over the window: no new hand-off
     /// until egui has seen the pointer inside again.
     drag_returned: bool,
@@ -890,7 +891,7 @@ impl App {
             drag_cancelled: false,
             instance_rx: None,
             explorer_menu_applied: None,
-            handoff_pending: false,
+            handoff_pending: None,
             drag_returned: false,
             last_paths: HashMap::new(),
             wins: crate::wins::WinManager::new(),

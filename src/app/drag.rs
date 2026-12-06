@@ -23,7 +23,7 @@ impl App {
     /// over so other programs can take the files.
     pub(super) fn draw_drag(&mut self, ctx: &Context) {
         let hint = crate::tab::take_drop_hint(ctx);
-        let outside = std::mem::take(&mut self.handoff_pending);
+        let outside = self.handoff_pending.take_if(|v| *v == ctx.viewport_id()).is_some();
         let Some(payload) = egui::DragAndDrop::payload::<crate::tab::DragPaths>(ctx) else { return };
         let Some(pointer) = ctx.input(|i| i.pointer.latest_pos()) else { return };
         if !ctx.input(|i| i.pointer.primary_down()) {
@@ -33,9 +33,7 @@ impl App {
         if self.hwnd != 0 && !platform::primary_button_down() {
             // The button is up although egui thinks it is held (its release
             // went elsewhere): end the drag instead of carrying it on.
-            egui::DragAndDrop::clear_payload(ctx);
-            ctx.stop_dragging();
-            self.inject_release = true;
+            self.end_left_drag(ctx);
             ctx.request_repaint();
             return;
         }
@@ -58,7 +56,7 @@ impl App {
                 return;
             }
             if !outside {
-                self.handoff_pending = true;
+                self.handoff_pending = Some(ctx.viewport_id());
                 ctx.request_repaint();
                 return;
             }
@@ -73,9 +71,7 @@ impl App {
                 platform::capture_mouse(self.hwnd);
                 return;
             }
-            egui::DragAndDrop::clear_payload(ctx);
-            ctx.stop_dragging();
-            self.inject_release = true;
+            self.end_left_drag(ctx);
             match out {
                 Ok(o) => {
                     if o.effect != 0 {
@@ -134,6 +130,22 @@ impl App {
                     painter.galley(r.min + egui::vec2(5.0, 2.0), galley, egui::Color32::from_gray(20));
                 }
             }
+        }
+    }
+
+    /// Ends the drag whose release went elsewhere (Windows' drag and drop
+    /// takes it), and lets the left button go in the window's egui, which
+    /// would take it as still held: the next move would drag what is under
+    /// the pointer. In the main window, by its input (`raw_input_hook`);
+    /// in another, by its native window, as eframe gives no hook there (a
+    /// release put in the main window's input stays there).
+    pub(super) fn end_left_drag(&mut self, ctx: &Context) {
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.stop_dragging();
+        if ctx.viewport_id() == egui::ViewportId::ROOT {
+            self.inject_release = true;
+        } else {
+            platform::post_left_release(self.hwnd);
         }
     }
 
