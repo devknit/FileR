@@ -211,7 +211,7 @@ impl App {
         let head = Rect::from_min_max(card.min, Pos2::new(card.right(), card.top() + 26.0));
         painter.rect(card, widgets::radius(round, 4), p.bg, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
         painter.rect_filled(head.shrink(1.0), widgets::radius(round, 4), p.chrome);
-        if let Some(t) = self.icons.item_icon(&icon_source(&path), 16) {
+        if let Some(t) = self.icons.item_icon(&icon_source(&path), small_icon_px(ctx.pixels_per_point())) {
             painter.image(t, Rect::from_center_size(Pos2::new(head.left() + 18.0, head.center().y), Vec2::splat(16.0)), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
         }
         let text_r = Rect::from_min_max(Pos2::new(head.left() + 32.0, head.top()), Pos2::new(head.right() - 26.0, head.bottom()));
@@ -1279,6 +1279,13 @@ pub fn icon_source(path: &Path) -> String {
     }
 }
 
+/// Pixels to make a 16 pt location icon in at `ppp` pixels per point: 32,
+/// as the tabs, menus and sidebar ask for (so they share one image), up to
+/// 200 %; above that, as many as it is drawn in.
+pub(crate) fn small_icon_px(ppp: f32) -> u32 {
+    ((16.0 * ppp).ceil() as u32).max(32)
+}
+
 
 /// A drop guide shown while a tab is dragged.
 #[derive(Clone, Copy, Debug)]
@@ -1481,5 +1488,15 @@ mod tests {
         assert_eq!(side_wheel_target(&tops, 82.0, 9.0, 1000.0), 152.0, "not after the last row");
         assert_eq!(side_wheel_target(&tops, 30.0, 3.0, 100.0), 100.0, "not beyond the range");
         assert_eq!(side_wheel_target(&[], 40.0, 3.0, 100.0), 40.0, "no rows: stays");
+    }
+
+    #[test]
+    fn a_small_location_icon_is_made_for_the_scale_and_shared_with_the_tabs() {
+        // Not drawn larger than made (16 px drawn at 20 px at 125 %).
+        for ppp in [1.0, 1.25, 1.5, 2.0, 2.5, 3.0] {
+            assert!(small_icon_px(ppp) as f32 >= 16.0 * ppp, "at {ppp}");
+        }
+        // The same image the tab strip asks for (32) up to 200 %.
+        assert_eq!([1.0, 1.25, 2.0, 2.5].map(small_icon_px), [32, 32, 32, 40]);
     }
 }
