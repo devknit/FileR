@@ -485,7 +485,7 @@ impl App {
         }
         let w = &self.wins.list[i];
         let fullscreen = self.fullscreen_of(i);
-        let (rect, maximized) = if fullscreen { w.normal? } else { crate::platform::normal_place(self.hwnd_of(i))? };
+        let (rect, maximized) = if fullscreen { w.normal? } else { crate::app::win_ops::normal_place(self.hwnd_of(i))? };
         Some(Placement { rect, maximized: maximized || w.maximize, fullscreen })
     }
 
@@ -549,7 +549,7 @@ impl App {
     /// its tabs were dragged away). `ppp`: the window's own pixels per
     /// point (its size is kept in those).
     fn closed_window_of(&self, i: usize, ppp: f32) -> Option<ClosedWindow> {
-        let mut root = self.root_of(i).clone();
+        let (place, mut root) = self.window_to_keep(i);
         let mut active_panel = if i == self.wins.cur { self.active_panel } else { self.wins.list[i].st.active_panel };
         let mut ids = Vec::new();
         root.leaves(&mut ids);
@@ -571,7 +571,6 @@ impl App {
         if !panels.iter().any(|p| p.0 == active_panel) {
             active_panel = panels[0].0;
         }
-        let place = self.placement_of(i);
         let (pos_px, size) = (place.map(|p| p.pos_px()), place.map(|p| p.size(ppp)));
         Some(ClosedWindow { root, panels, active_panel, pos_px, size, maximized: place.is_some_and(|p| p.maximized) })
     }

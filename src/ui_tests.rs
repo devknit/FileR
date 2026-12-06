@@ -2961,6 +2961,684 @@ fn drag_inspector_edge_resizes_and_double_click_resets() {
     assert_ne!(h.app.inspector_h, INSPECTOR_H);
 }
 
+/// A window kept in memory for the inspector's fitting (#415): at `rect`
+/// on a work area of 1920 x 1040 pixels (a monitor of 1920 x 1080), its
+/// least size 520 x 320.
+fn fake_window(rect: (i32, i32, i32, i32), free: bool) {
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { rect, normal: rect, work: (0, 0, 1920, 1040), monitor: (0, 0, 1920, 1080), free, maximized: false, min: (520, 320) }));
+}
+
+fn fake_rect() -> (i32, i32, i32, i32) {
+    crate::app::win_ops::WINDOW.get().unwrap().rect
+}
+
+fn move_fake(dx: i32, dy: i32) {
+    let w = crate::app::win_ops::WINDOW.get().unwrap();
+    let r = w.rect;
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { rect: (r.0 + dx, r.1 + dy, r.2 + dx, r.3 + dy), ..w }));
+}
+
+thread_local! {
+    /// Pixels per point of the window kept in memory.
+    static FAKE_PPP: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+}
+
+impl Harness {
+    /// Steps a frame with the screen as large as the window kept in memory
+    /// (at `FAKE_PPP` pixels a point).
+    fn step_fake(&mut self) {
+        let r = fake_rect();
+        let ppp = FAKE_PPP.get();
+        self.time += 1.0 / 60.0;
+        let mut raw = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new((r.2 - r.0) as f32 / ppp, (r.3 - r.1) as f32 / ppp))),
+            time: Some(self.time),
+            ..Default::default()
+        };
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { native_pixels_per_point: Some(ppp), ..Default::default() });
+        let app = &mut self.app;
+        let _ = self.ctx.run(raw, |ctx| app.frame(ctx));
+    }
+
+    /// The listing's width and height beside / above panel `id`'s inspector.
+    fn listing_size(&self, id: u64) -> (f32, f32) {
+        use crate::app::{inspector_extent, INSPECTOR_MIN_H, INSPECTOR_MIN_W, TITLE_H};
+        let r = self.app.panel_rect(id);
+        let (w, h) = (r.width(), r.height() - TITLE_H);
+        match self.app.panel(id).unwrap().inspector.as_ref().map(|i| i.below) {
+            None => (w, h),
+            Some(false) => (w - inspector_extent(w, self.app.inspector_w, INSPECTOR_MIN_W), h),
+            Some(true) => (w, h - inspector_extent(h, self.app.inspector_h, INSPECTOR_MIN_H)),
+        }
+    }
+}
+
+#[test]
+fn inspector_widens_the_window_and_narrows_it_back_when_asked() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    let start = (100, 100, 1200, 600);
+    fake_window(start, true);
+    h.step_fake();
+    let listing = h.listing_size(id);
+
+    // Off (the default): the panel narrows, the window stays.
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+
+    // On: the window widens on the right and the listing keeps its width;
+    // closed, the window is as it was. Again and again.
+    h.app.opts.inspector_grows_window = true;
+    for n in 0..5 {
+        h.app.exec(Cmd::ToggleInspector);
+        h.step_fake();
+        h.step_fake();
+        let r = fake_rect();
+        assert!(r.2 > start.2 && (r.0, r.1, r.3) == (start.0, start.1, start.3), "#{n}: {r:?}");
+        assert!((h.listing_size(id).0 - listing.0).abs() <= 1.0, "#{n}: {:?} {listing:?}", h.listing_size(id));
+        h.app.exec(Cmd::ToggleInspector);
+        h.step_fake();
+        h.step_fake();
+        assert_eq!(fake_rect(), start, "#{n}");
+        assert_eq!(h.listing_size(id), listing, "#{n}");
+    }
+
+    // Below the listing: the window lengthens, the listing keeps its
+    // height; moved to the right, the window is as wide as there and as
+    // high as before.
+    h.app.exec(Cmd::ToggleInspectorLayout);
+    h.step_fake();
+    h.step_fake();
+    let r = fake_rect();
+    assert!(r.3 > start.3 && (r.0, r.1, r.2) == (start.0, start.1, start.2), "{r:?}");
+    assert!((h.listing_size(id).1 - listing.1).abs() <= 1.0, "{:?} {listing:?}", h.listing_size(id));
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    let r = fake_rect();
+    assert!(r.2 > start.2 && r.3 == start.3, "{r:?}");
+    assert!((h.listing_size(id).0 - listing.0).abs() <= 1.0);
+    // Closed from its own close button's place (the panel menu's checkbox
+    // and the button close it as the key does).
+    h.app.panel_mut(id).unwrap().show_or_hide_inspector();
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+
+    // Its size dragged meanwhile: closing narrows the window by its size
+    // then, the listing keeping its width.
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    h.app.inspector_w = 0.3;
+    h.step_fake();
+    let wide = h.listing_size(id).0;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert!((h.listing_size(id).0 - wide).abs() <= 1.0, "{:?} {wide}", h.listing_size(id));
+    assert!(fake_rect().2 > start.2, "narrowed by the inspector, not put back: {:?}", fake_rect());
+    h.app.inspector_w = crate::app::INSPECTOR_W;
+}
+
+#[test]
+fn inspector_leaves_a_maximized_or_snapped_window_and_the_work_area_as_they_are() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.opts.inspector_grows_window = true;
+
+    // Snapped: the panel narrows as without the option.
+    let start = (0, 0, 960, 1040);
+    fake_window(start, false);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+    // Freed, closing it does not narrow the window (it did not grow it).
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { free: true, ..crate::app::win_ops::WINDOW.get().unwrap() }));
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+
+    // Near the right edge of the work area: moved left, not past its left
+    // edge, and grown only as far as it fits.
+    let start = (1000, 100, 1800, 700);
+    fake_window(start, true);
+    h.step_fake();
+    let listing = h.listing_size(id);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    let r = fake_rect();
+    assert!(r.2 == 1920 && r.0 < start.0 && r.0 >= 0, "{r:?}");
+    assert!((h.listing_size(id).0 - listing.0).abs() <= 1.0);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start, "back where it was");
+
+    let start = (100, 100, 1800, 700);
+    fake_window(start, true);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), (0, 100, 1920, 700), "as wide as the work area");
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+}
+
+#[test]
+fn inspector_widening_the_window_goes_to_its_panel_alone() {
+    let mut h = Harness::new();
+    h.app.opts.inspector_grows_window = true;
+    let start = (100, 100, 1300, 780);
+    fake_window(start, true);
+    h.app.exec(Cmd::SplitRight);
+    h.step_fake();
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    h.app.active_panel = a;
+    h.step_fake();
+    let (wa, wb) = (h.listing_size(a), h.listing_size(b));
+    let ratio = format!("{:?}", h.app.root);
+    for _ in 0..3 {
+        h.app.exec(Cmd::ToggleInspector);
+        h.step_fake();
+        h.step_fake();
+        assert!(fake_rect().2 > start.2);
+        assert!((h.listing_size(a).0 - wa.0).abs() <= 1.0, "{:?} {wa:?}", h.listing_size(a));
+        assert!((h.listing_size(b).0 - wb.0).abs() <= 1.0, "{:?} {wb:?}", h.listing_size(b));
+        h.app.exec(Cmd::ToggleInspector);
+        h.step_fake();
+        h.step_fake();
+        assert_eq!(fake_rect(), start);
+        assert_eq!(format!("{:?}", h.app.root), ratio, "the split as it was");
+    }
+}
+
+#[test]
+fn inspector_narrows_a_window_moved_since_back_to_its_size_and_saves_it_so() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.opts.inspector_grows_window = true;
+    let start = (100, 100, 1100, 600);
+    fake_window(start, true);
+    h.step_fake();
+    let listing = h.listing_size(id);
+    let size = |r: (i32, i32, i32, i32)| (r.2 - r.0, r.3 - r.1);
+
+    // Grown, moved, closed: back to its size, where it is now.
+    for n in 0..3 {
+        h.app.exec(Cmd::ToggleInspector);
+        h.step_fake();
+        h.step_fake();
+        assert!(size(fake_rect()).0 > size(start).0);
+        move_fake(150, 80);
+        h.step_fake();
+        h.app.exec(Cmd::ToggleInspector);
+        h.step_fake();
+        h.step_fake();
+        let r = fake_rect();
+        assert_eq!(size(r), size(start), "#{n}");
+        assert_eq!((r.0, r.1), (start.0 + 150 * (n + 1), start.1 + 80 * (n + 1)), "#{n}");
+        assert_eq!(h.listing_size(id), listing, "#{n}");
+    }
+
+    // Grown, moved and saved: kept at its size before (the inspector is
+    // not kept), where it is now.
+    fake_window(start, true);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    move_fake(-60, 40);
+    h.step_fake();
+    let kept = h.app.window_to_keep(0).0.unwrap();
+    assert_eq!(kept.rect, (start.0 - 60, start.1 + 40, start.2 - 60, start.3 + 40));
+    assert!(!kept.maximized);
+    // Maximized meanwhile: kept maximized, going back to its size before.
+    crate::app::win_ops::maximize();
+    let kept = h.app.window_to_keep(0).0.unwrap();
+    assert!(kept.maximized);
+    assert_eq!(size(kept.rect), size(start));
+    // Sized since: kept narrowed by the inspector's size, as closing it
+    // narrows the window.
+    crate::app::win_ops::restore();
+    let grown = size(fake_rect());
+    let r = fake_rect();
+    crate::app::win_ops::set_window_rect(0, (r.0, r.1, r.2 + 100, r.3));
+    h.step_fake();
+    let kept = size(h.app.window_to_keep(0).0.unwrap().rect);
+    assert!(kept.0 > size(start).0 && kept.0 < grown.0 + 100, "{kept:?}");
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    assert_eq!(size(fake_rect()), kept, "as closing it leaves it");
+}
+
+#[test]
+fn inspector_opened_maximized_grows_where_the_window_goes_back_to() {
+    use crate::app::win_ops::{maximize, restore};
+    let mut h = Harness::new();
+    h.app.opts.inspector_grows_window = true;
+    let start = (100, 100, 1100, 600);
+    fake_window(start, true);
+    h.app.exec(Cmd::SplitRight);
+    h.step_fake();
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    h.app.active_panel = b;
+    h.step_fake();
+    let (la, lb) = (h.listing_size(a), h.listing_size(b));
+    let tree = format!("{:?}", h.app.root);
+    let normal = || crate::app::win_ops::WINDOW.get().unwrap().normal;
+
+    // Opened maximized: the window keeps its size, the panel narrows, the
+    // splits stay; back from maximized, it is as large as it was and the
+    // inspector, the listings as large as before.
+    maximize();
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), (0, 0, 1920, 1040));
+    assert_eq!(format!("{:?}", h.app.root), tree);
+    assert!(normal().2 > start.2 && (normal().0, normal().1, normal().3) == (start.0, start.1, start.3), "{:?}", normal());
+    restore();
+    h.step_fake();
+    h.step_fake();
+    assert!((h.listing_size(a).0 - la.0).abs() <= 1.0 && (h.listing_size(b).0 - lb.0).abs() <= 1.0, "{:?} {:?}", h.listing_size(a), h.listing_size(b));
+    // Closed then: as it was.
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+    assert_eq!(format!("{:?}", h.app.root), tree);
+
+    // Opened and closed maximized: where it goes back to is as it was.
+    maximize();
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    assert_eq!(normal(), start);
+    restore();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+    assert_eq!(format!("{:?}", h.app.root), tree);
+
+    // Grown, maximized, closed: back from maximized, as it was.
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert!(fake_rect().2 > start.2);
+    maximize();
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(normal(), start);
+    restore();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+    assert_eq!(format!("{:?}", h.app.root), tree);
+
+    // Opened maximized and kept: saved as without the inspector.
+    maximize();
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    let kept = h.app.window_to_keep(0).0.unwrap();
+    assert!(kept.maximized);
+    assert_eq!(kept.rect, start);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    restore();
+    h.step_fake();
+}
+
+#[test]
+fn inspector_in_full_screen_grows_the_window_once_out_of_it() {
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.opts.inspector_grows_window = true;
+    let start = (100, 100, 1100, 600);
+    fake_window(start, true);
+    h.step_fake();
+    let listing = h.listing_size(id);
+    // Full screen (the window kept in memory stays where it goes back to).
+    h.app.wins.list[0].normal = Some((start, false));
+    h.app.fullscreen = true;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start, "not in full screen");
+    assert_eq!(h.app.window_to_keep(0).0.unwrap().rect, start);
+    leave_full_screen(&mut h, start);
+    assert!(fake_rect().2 > start.2, "out of it: grown");
+    assert!((h.listing_size(id).0 - listing.0).abs() <= 1.0);
+    // Closed in full screen: narrowed back once out of it.
+    h.app.wins.list[0].normal = Some((fake_rect(), false));
+    h.app.fullscreen = true;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    assert!(fake_rect().2 > start.2);
+    assert_eq!(h.app.window_to_keep(0).0.unwrap().rect, start, "saved as without the inspector");
+    let back = fake_rect();
+    leave_full_screen(&mut h, back);
+    assert_eq!(fake_rect(), start);
+    // Opened and closed in full screen: nothing.
+    h.app.wins.list[0].normal = Some((start, false));
+    h.app.fullscreen = true;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    leave_full_screen(&mut h, start);
+    assert_eq!(fake_rect(), start);
+
+    // Maximized, then full screen, opened there: out of it, maximized
+    // still (winit puts back where it goes back to as it leaves full
+    // screen); back from maximized, grown; closed, as it was.
+    crate::app::win_ops::maximize();
+    h.step_fake();
+    h.app.wins.list[0].normal = Some((start, true));
+    h.app.fullscreen = true;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    let w = crate::app::win_ops::WINDOW.get().unwrap();
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { rect: w.monitor, ..w }));
+    h.app.fullscreen = false;
+    h.step_fake();
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { rect: w.work, normal: start, ..w }));
+    settle_out_of_full_screen(&mut h);
+    crate::app::win_ops::restore();
+    h.step_fake();
+    h.step_fake();
+    assert!(fake_rect().2 > start.2, "{:?}", fake_rect());
+    assert!((h.listing_size(id).0 - listing.0).abs() <= 1.0);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+}
+
+/// Out of full screen: a frame with the window still over the screen (winit
+/// puts it back once the frame is over), then back at `back`.
+fn leave_full_screen(h: &mut Harness, back: (i32, i32, i32, i32)) {
+    let w = crate::app::win_ops::WINDOW.get().unwrap();
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { rect: w.monitor, ..w }));
+    h.app.fullscreen = false;
+    h.step_fake();
+    crate::app::win_ops::WINDOW.set(Some(crate::app::win_ops::FakeWindow { rect: back, ..w }));
+    settle_out_of_full_screen(h);
+}
+
+/// The frames let pass out of full screen before the growth is put, and
+/// one more.
+fn settle_out_of_full_screen(h: &mut Harness) {
+    for _ in 0..4 {
+        h.step_fake();
+    }
+}
+
+/// Full screen: what the window goes back to is where it is (the window
+/// kept in memory stays there).
+fn enter_full_screen(h: &mut Harness) {
+    h.app.wins.list[0].normal = Some((fake_rect(), false));
+    h.app.fullscreen = true;
+    h.step_fake();
+}
+
+#[test]
+fn inspector_closed_in_full_screen_and_opened_again_there_fits_the_window_once_out_of_it() {
+    use crate::app::win_ops::{FakeWindow, WINDOW};
+    let mut h = Harness::new();
+    h.app.opts.inspector_grows_window = true;
+    let start = (100, 100, 1100, 600);
+    fake_window(start, true);
+    h.app.exec(Cmd::SplitRight);
+    h.step_fake();
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    h.app.active_panel = b;
+    h.step_fake();
+    let (la, lb) = (h.listing_size(a), h.listing_size(b));
+    let tree = format!("{:?}", h.app.root);
+    let near = |x: (f32, f32), y: (f32, f32)| (x.0 - y.0).abs() <= 1.0 && (x.1 - y.1).abs() <= 1.0;
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    let grown = fake_rect();
+    assert!(grown.2 > start.2);
+
+    // Closed in full screen and opened again the same way: as it is.
+    enter_full_screen(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    assert_eq!(h.app.window_to_keep(0).0.unwrap().rect, start);
+    assert_eq!(format!("{:?}", h.app.window_to_keep(0).1), tree);
+    leave_full_screen(&mut h, grown);
+    assert_eq!(fake_rect(), grown);
+    assert!(near(h.listing_size(a), la) && near(h.listing_size(b), lb), "{:?} {:?}", h.listing_size(a), h.listing_size(b));
+
+    // Closed and opened below: out of it, as wide as at first and taller,
+    // the listing as large (the one beside as wide).
+    enter_full_screen(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspectorLayout);
+    h.step_fake();
+    assert_eq!(h.app.window_to_keep(0).0.unwrap().rect, start);
+    assert_eq!(format!("{:?}", h.app.window_to_keep(0).1), tree);
+    leave_full_screen(&mut h, grown);
+    let taller = fake_rect();
+    assert_eq!((taller.0, taller.2), (start.0, start.2), "{taller:?}");
+    assert!(taller.3 - taller.1 > start.3 - start.1, "{taller:?}");
+    assert!((h.listing_size(a).0 - la.0).abs() <= 1.0 && near(h.listing_size(b), lb), "{:?} {:?}", h.listing_size(a), h.listing_size(b));
+
+    // Moved to the right there: out of it, as grown at first.
+    enter_full_screen(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    leave_full_screen(&mut h, taller);
+    assert_eq!(fake_rect(), grown);
+    assert!(near(h.listing_size(a), la) && near(h.listing_size(b), lb), "{:?} {:?}", h.listing_size(a), h.listing_size(b));
+
+    // Closed, opened below and closed again there: out of it, as it was.
+    enter_full_screen(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspectorLayout);
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspectorLayout);
+    h.step_fake();
+    assert_eq!(h.app.window_to_keep(0).0.unwrap().rect, start);
+    leave_full_screen(&mut h, grown);
+    assert_eq!(fake_rect(), start);
+    assert_eq!(format!("{:?}", h.app.root), tree);
+
+    // Closed the frame after full screen, the window not back yet:
+    // narrowed once it is.
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), grown);
+    enter_full_screen(&mut h);
+    let w = WINDOW.get().unwrap();
+    WINDOW.set(Some(FakeWindow { rect: w.monitor, ..w }));
+    h.app.fullscreen = false;
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    WINDOW.set(Some(FakeWindow { rect: grown, ..w }));
+    settle_out_of_full_screen(&mut h);
+    assert_eq!(fake_rect(), start);
+    assert_eq!(format!("{:?}", h.app.root), tree);
+}
+
+#[test]
+fn inspector_fits_a_window_maximized_over_the_whole_monitor_once_out_of_full_screen() {
+    use crate::app::win_ops::{maximize, restore, FakeWindow, WINDOW};
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.opts.inspector_grows_window = true;
+    let start = (100, 100, 1100, 600);
+    fake_window(start, true);
+    // The taskbar hides itself: the work area is the whole monitor, and
+    // so is the window maximized.
+    let w = WINDOW.get().unwrap();
+    WINDOW.set(Some(FakeWindow { work: w.monitor, ..w }));
+    h.step_fake();
+    let listing = h.listing_size(id);
+    let normal = || WINDOW.get().unwrap().normal;
+    let full_screen_maximized = |h: &mut Harness| {
+        h.app.wins.list[0].normal = Some((normal(), true));
+        h.app.fullscreen = true;
+        h.step_fake();
+    };
+
+    // Opened maximized, closed in full screen: out of it (maximized
+    // still), where it goes back to is as it was.
+    maximize();
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    assert!(normal().2 > start.2);
+    full_screen_maximized(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    leave_full_screen(&mut h, w.monitor);
+    assert_eq!(normal(), start);
+    restore();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+
+    // The same, back from maximized just out of full screen: as it was.
+    maximize();
+    h.step_fake();
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    full_screen_maximized(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.app.fullscreen = false;
+    h.step_fake();
+    restore();
+    settle_out_of_full_screen(&mut h);
+    assert_eq!(fake_rect(), start);
+
+    // Opened in full screen: out of it, where it goes back to grows; back
+    // from maximized, grown, the listing as large; closed, as it was.
+    maximize();
+    h.step_fake();
+    full_screen_maximized(&mut h);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    leave_full_screen(&mut h, w.monitor);
+    assert!(normal().2 > start.2, "{:?}", normal());
+    restore();
+    h.step_fake();
+    h.step_fake();
+    assert!(fake_rect().2 > start.2);
+    assert!((h.listing_size(id).0 - listing.0).abs() <= 1.0);
+    h.app.exec(Cmd::ToggleInspector);
+    h.step_fake();
+    h.step_fake();
+    assert_eq!(fake_rect(), start);
+}
+
+#[test]
+fn inspector_in_a_split_window_at_125_percent_narrows_it_back_exactly() {
+    let mut h = Harness::new();
+    h.app.opts.inspector_grows_window = true;
+    FAKE_PPP.set(1.25);
+    let start = (100, 100, 1301, 601);
+    fake_window(start, true);
+    h.app.exec(Cmd::SplitRight);
+    h.step_fake();
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    for (n, id) in [b, a, b].into_iter().enumerate() {
+        h.app.active_panel = id;
+        h.step_fake();
+        let (la, lb) = (h.listing_size(a), h.listing_size(b));
+        let tree = format!("{:?}", h.app.root);
+        let cmd = if n == 1 { Cmd::ToggleInspectorLayout } else { Cmd::ToggleInspector };
+        h.app.exec(cmd);
+        h.step_fake();
+        h.step_fake();
+        assert_ne!(fake_rect(), start, "#{n}");
+        assert!((h.listing_size(a).0 - la.0).abs() <= 1.0 && (h.listing_size(b).0 - lb.0).abs() <= 1.0, "#{n}");
+        assert!((h.listing_size(id).1 - if id == a { la.1 } else { lb.1 }).abs() <= 1.0, "#{n}");
+        h.app.exec(cmd);
+        h.step_fake();
+        h.step_fake();
+        assert_eq!(fake_rect(), start, "#{n}");
+        assert_eq!(format!("{:?}", h.app.root), tree, "#{n}");
+    }
+    FAKE_PPP.set(1.0);
+}
+
+#[test]
+fn growth_for_the_inspector_keeps_the_listing_and_the_window_kept_is_as_before() {
+    use crate::app::{growth_for, grown_rect, inspector_extent, ungrow, Grown, INSPECTOR_MAX, INSPECTOR_MIN, INSPECTOR_MIN_W};
+    for listing in [200.0, 300.0, 640.0, 777.0, 1500.0] {
+        for share in [INSPECTOR_MIN, 0.3, 0.42, 0.5, 0.77, INSPECTOR_MAX] {
+            let d = growth_for(listing, share, INSPECTOR_MIN_W);
+            assert!((listing + d - inspector_extent(listing + d, share, INSPECTOR_MIN_W) - listing).abs() < 0.01, "{listing} {share} {d}");
+        }
+    }
+    let work = (0, 0, 1920, 1040);
+    assert_eq!(grown_rect((100, 50, 900, 650), (300, 0), work), (100, 50, 1200, 650));
+    assert_eq!(grown_rect((100, 50, 900, 650), (0, 300), work), (100, 50, 900, 950));
+    assert_eq!(grown_rect((100, 50, 900, 650), (0, 600), work), (100, 0, 900, 1040), "moved up as it must");
+    assert_eq!(grown_rect((1500, 50, 1900, 650), (300, 0), work), (1220, 50, 1920, 650));
+    assert_eq!(grown_rect((0, 0, 1920, 1040), (300, 300), work), (0, 0, 1920, 1040));
+    assert_eq!(grown_rect((-50, 0, 1000, 600), (2000, 0), work), (-50, 0, 1870, 600), "not moved right, as wide as the work area");
+    // A window on the monitor above (its work area above the main one's).
+    assert_eq!(grown_rect((100, -1000, 900, -400), (0, 600), (0, -1080, 1920, 0)), (100, -1080, 900, 0));
+
+    // Saved while grown, a window is kept as closing its inspector would
+    // leave it (the inspector is not kept): as it was before, where it is
+    // now if only moved; else narrowed by the inspector's size now.
+    let split = || crate::layout::Node::Split { vertical: false, ratio: 0.6, a: Box::new(crate::layout::Node::Leaf(1)), b: Box::new(crate::layout::Node::Leaf(2)) };
+    let ratio = |n: &crate::layout::Node| match n {
+        crate::layout::Node::Split { ratio, .. } => *ratio,
+        _ => 0.0,
+    };
+    let rects = [(1, Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(599.0, 600.0))), (2, Rect::from_min_max(Pos2::new(600.0, 0.0), Pos2::new(1600.0, 600.0)))];
+    let g = Grown { below: false, before: (0, 0, 1000, 600), after: (0, 0, 1600, 600), share: 0.4, ratios: vec![(Vec::new(), 0.5, 0.6)], put: crate::app::Put::Window, closing: false, prior: None };
+    let shares = (0.4, 0.45);
+    let mut root = split();
+    assert_eq!(ungrow((0, 0, 1600, 600), &mut root, &rects, &[(2, &g)], shares, 1.0), (0, 0, 1000, 600));
+    assert_eq!(ratio(&root), 0.5);
+    let mut root = split();
+    assert_eq!(ungrow((300, 200, 1900, 800), &mut root, &rects, &[(2, &g)], shares, 1.0), (300, 200, 1300, 800), "moved");
+    assert_eq!(ratio(&root), 0.5);
+    // Sized since (the window, or the inspector's share): narrowed by the
+    // inspector's size now (0.3 of the panel's 1000 points: 300).
+    let mut root = split();
+    assert_eq!(ungrow((0, 0, 1600, 600), &mut root, &rects, &[(2, &g)], (0.3, 0.45), 1.0), (0, 0, 1300, 600));
+    assert!((ratio(&root) - 600.0 / 1300.0).abs() < 0.001, "{}", ratio(&root));
+    let mut root = split();
+    assert_eq!(ungrow((0, 0, 1700, 600), &mut root, &rects, &[(2, &g)], shares, 1.25), (0, 0, 1200, 600), "400 points at 125%");
+}
+
 impl Harness {
     /// Press and release `key` with `mods`.
     fn key(&mut self, key: egui::Key, mods: Modifiers) {

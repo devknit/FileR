@@ -284,6 +284,8 @@
   "opt.font_size.desc": "Determines the scale of the whole UI.",
   "opt.inspector_font_size": "Inspector Font Size",
   "opt.inspector_font_size.desc": "Font size used to display text contents in the inspector.",
+  "opt.inspector_grows_window": "Inspector Widens the Window",
+  "opt.inspector_grows_window.desc": "Opening the inspector widens the window by its size instead of narrowing the panel (lengthens it when the inspector is below), and closing it narrows the window by as much again. Maximized or full screen, the size the window goes back to changes instead. Not while it is snapped.",
   "opt.animations": "Animations",
   "opt.animations.desc": "Applies animations to new popups, view scrolling and the text cursor.",
   "opt.show_tooltips": "Show Tooltips",

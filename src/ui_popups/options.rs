@@ -8,6 +8,7 @@ enum Opt {
     Language,
     FontSize,
     InspectorFontSize,
+    InspectorGrowsWindow,
     Spacing,
     Animations,
     RoundCorners,
@@ -47,10 +48,11 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language, Check Updates and the last four are FileR's own.
-const OPTS: [Opt; 39] = [
+const OPTS: [Opt; 40] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
+    Opt::InspectorGrowsWindow,
     Opt::Spacing,
     Opt::Animations,
     Opt::RoundCorners,
@@ -149,6 +151,7 @@ macro_rules! flags {
 
 flags! {
     Animations => animations,
+    InspectorGrowsWindow => inspector_grows_window,
     ShowTooltips => show_tooltips,
     Overscroll => overscroll,
     ReverseScroll => reverse_scroll,
@@ -252,6 +255,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::Language => "opt.language",
         Opt::FontSize => "opt.font_size",
         Opt::InspectorFontSize => "opt.inspector_font_size",
+        Opt::InspectorGrowsWindow => "opt.inspector_grows_window",
         Opt::Spacing => "opt.spacing",
         Opt::Animations => "opt.animations",
         Opt::ShowTooltips => "opt.show_tooltips",
@@ -1009,6 +1013,7 @@ mod tests {
         Language: Other,
         FontSize: Other,
         InspectorFontSize: Other,
+        InspectorGrowsWindow: Flag,
         Spacing: Other,
         Animations: Flag,
         RoundCorners: Flag,

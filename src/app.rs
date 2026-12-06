@@ -47,6 +47,12 @@ pub struct Panel {
     /// The inspector last closed: how it showed files, for when it opens
     /// again.
     closed_inspector: Option<Inspector>,
+    /// Where the inspector was (None: closed; else whether below) before it
+    /// was last opened, closed or moved, until the window is fitted to it
+    /// (see `App::fit_window_to_inspectors`).
+    inspector_was: Option<Option<bool>>,
+    /// The window grew for the inspector open (see `Grown`).
+    grown: Option<Grown>,
     /// Rows per column (list view) / columns per row (icon views) from the last frame.
     pub grid: (usize, usize),
     pub page_rows: usize,
@@ -62,6 +68,8 @@ impl Panel {
             active: 0,
             inspector: None,
             closed_inspector: None,
+            inspector_was: None,
+            grown: None,
             grid: (1, 1),
             page_rows: 20,
             pointer: Default::default(),
@@ -71,6 +79,7 @@ impl Panel {
     /// Shows the inspector below the listing or to its right; closes it when
     /// it is there already.
     pub fn toggle_inspector(&mut self, below: bool) {
+        self.note_inspector();
         match &mut self.inspector {
             Some(i) if i.below == below => self.close_inspector(),
             Some(i) => i.below = below,
@@ -94,10 +103,18 @@ impl Panel {
     }
 
     pub fn close_inspector(&mut self) {
+        self.note_inspector();
         if let Some(mut i) = self.inspector.take() {
             i.clear();
             self.closed_inspector = Some(i);
         }
+    }
+
+    /// Keeps where the inspector is before it changes (the first change
+    /// since the window was last fitted to it).
+    fn note_inspector(&mut self) {
+        let now = self.inspector.as_ref().map(|i| i.below);
+        self.inspector_was.get_or_insert(now);
     }
 
     pub fn tab(&self) -> &Tab {
@@ -108,6 +125,37 @@ impl Panel {
         let i = self.active.min(self.tabs.len() - 1);
         &mut self.tabs[i]
     }
+}
+
+/// How a window grew for a panel's inspector, to narrow it again as it
+/// closes: below the listing (taller) or on its right (wider), the
+/// window's rectangle (pixels; where it goes back to, maximized or full
+/// screen) before and after, the inspector's share of the panel then, the
+/// splits changed so that the panel took all of it (`give_growth`), where
+/// the growth is, whether the inspector closed in full screen (the
+/// window narrowed back once out of it), and, opened again the other way
+/// there, the growth this one takes the place of once out of it (`before`
+/// and `after` are without it).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Grown {
+    pub below: bool,
+    pub before: (i32, i32, i32, i32),
+    pub after: (i32, i32, i32, i32),
+    pub share: f32,
+    pub ratios: Vec<(Vec<bool>, f32, f32)>,
+    pub put: Put,
+    pub closing: bool,
+    pub prior: Option<Box<Grown>>,
+}
+
+/// Where a window's growth for an inspector is: on the window (and its
+/// splits), on where it goes back to from maximized (the splits once back
+/// there), or nowhere yet (full screen: put once out of it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Put {
+    Window,
+    Back,
+    Waiting,
 }
 
 pub enum Popup {
@@ -465,6 +513,11 @@ pub struct App {
     pub clipboard: Option<(Vec<PathBuf>, bool)>,
     pub cut_set: HashSet<PathBuf>,
     pub fullscreen: bool,
+    /// Whether each window was in full screen last frame, and the frames
+    /// left since it went out of it (see `fit_window_to_inspectors`).
+    pub fs_seen: HashMap<egui::ViewportId, (bool, u8)>,
+    /// The current window went out of full screen a few frames ago.
+    pub fs_just_left: bool,
     pub filter_focus: bool,
     /// Width of each detail column by id (see `columns`; the name column
     /// takes the rest).
@@ -814,6 +867,8 @@ impl App {
             clipboard: None,
             cut_set: HashSet::new(),
             fullscreen: false,
+            fs_seen: HashMap::new(),
+            fs_just_left: false,
             filter_focus: false,
             col_w,
             col_order,
@@ -1272,20 +1327,21 @@ impl App {
             // is shown at its monitor's scale), where it goes back to when
             // maximized, minimized or full screen.
             let ppp = self.ppp_of(&self.ctx, 0);
-            if let Some(p) = self.placement_of(0) {
+            let (place, root) = self.window_to_keep(0);
+            if let Some(p) = place {
                 let size = p.size(ppp);
                 let pos_px = p.pos_px();
                 self.state.window = Some(crate::settings::WindowGeometry { pos: [pos_px[0] as f32 / ppp, pos_px[1] as f32 / ppp], size: [size.x, size.y], maximized: p.maximized, pos_px: Some(pos_px) });
             }
-            self.state.session = Some(crate::persist::save_node(&self.root, &self.panels));
+            self.state.session = Some(crate::persist::save_node(&root, &self.panels));
             let handles: Vec<isize> = (0..self.wins.list.len()).map(|i| self.hwnd_of(i)).collect();
             self.state.window_order = platform::front_to_back(&handles);
             self.state.windows = (1..self.wins.list.len())
                 .map(|i| {
                     let ppp = self.ppp_of(&self.ctx, i);
-                    let place = self.placement_of(i);
+                    let (place, root) = self.window_to_keep(i);
                     crate::settings::SavedWindow {
-                        session: crate::persist::save_node(&self.wins.list[i].st.root, &self.panels),
+                        session: crate::persist::save_node(&root, &self.panels),
                         pos: place.map(|p| [p.rect.0 as f32 / ppp, p.rect.1 as f32 / ppp]),
                         size: place.map(|p| p.size(ppp)).map(|s| [s.x, s.y]),
                         pos_px: place.map(|p| p.pos_px()),
@@ -1713,6 +1769,7 @@ impl App {
         self.draw_drag(ctx);
         self.draw_file_cross(ctx);
         self.apply_acts();
+        self.fit_window_to_inspectors(ctx);
         self.overlay.stay_in(vid);
 
         self.open_redirects();
@@ -1743,6 +1800,557 @@ impl App {
         platform::stack_windows(&handles);
         self.wins.restack = None;
     }
+
+    /// Fits the current window to the inspectors of its panels opened,
+    /// closed or moved since the last frame: one that grew the window for
+    /// its inspector narrows it again as the inspector closes (or moves),
+    /// and with `Options::inspector_grows_window`, an inspector opened
+    /// grows it, the panel keeping its listing's size. Maximized or full
+    /// screen, the window keeps its size: where it goes back to grows (or
+    /// narrows) instead.
+    fn fit_window_to_inspectors(&mut self, ctx: &Context) {
+        // Out of full screen, winit puts the window back (and where it goes
+        // back to) once the frame is over: a few frames are let pass first.
+        let seen = self.fs_seen.entry(ctx.viewport_id()).or_insert((self.fullscreen, 0));
+        if seen.0 && !self.fullscreen {
+            seen.1 = FULL_SCREEN_SETTLE;
+        } else if seen.1 > 0 {
+            seen.1 -= 1;
+        }
+        seen.0 = self.fullscreen;
+        self.fs_just_left = seen.1 > 0;
+        if self.fs_just_left {
+            ctx.request_repaint();
+        }
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        let ppp = self.ppp_of(ctx, self.wins.cur);
+        for id in ids {
+            self.settle_growth(id, ppp);
+            let Some(p) = self.panel_mut(id) else { continue };
+            let Some(was) = p.inspector_was.take() else { continue };
+            let now = p.inspector.as_ref().map(|i| i.below);
+            if was == now {
+                continue;
+            }
+            self.shrink_for_inspector(id, ppp);
+            if let Some(below) = now.filter(|_| self.opts.inspector_grows_window) {
+                self.grow_for_inspector(id, below, ppp);
+            }
+        }
+    }
+
+    /// The current window's state, for the inspector's fitting: None while
+    /// it is hidden, minimized or snapped beside others (left as it is).
+    /// Just out of full screen, it counts as in it still.
+    fn window_state(&self) -> Option<WinFit> {
+        if self.wins.list.get(self.wins.cur).is_none_or(|w| w.hidden_frames.is_some()) {
+            return None;
+        }
+        if self.fullscreen || self.fs_just_left {
+            Some(WinFit::FullScreen)
+        } else if win_ops::sized_freely(self.hwnd) {
+            Some(WinFit::Free)
+        } else if win_ops::is_maximized(self.hwnd) {
+            Some(WinFit::Maximized)
+        } else {
+            None
+        }
+    }
+
+    /// Where the current window goes back to (pixels): in full screen (or
+    /// just out of it), as last seen out of it; else its placement.
+    fn back_rect(&self) -> Option<(i32, i32, i32, i32)> {
+        if self.window_state() == Some(WinFit::FullScreen) {
+            self.wins.list.get(self.wins.cur)?.normal.map(|n| n.0)
+        } else {
+            win_ops::normal_place(self.hwnd).map(|n| n.0)
+        }
+    }
+
+    /// The panels of the current window laid out in a window at `rect`
+    /// (pixels) at `ppp` pixels per point.
+    fn layout_at(&self, rect: (i32, i32, i32, i32), ppp: f32) -> Vec<(u64, Rect)> {
+        layout_at(&self.root, rect, ppp, if self.sidebar_visible { self.sidebar_w } else { 0.0 })
+    }
+
+    /// Puts the growth of panel `id`'s window, kept for later, on it once
+    /// it can: on the window once back to its size from maximized (the
+    /// splits too), on the window or where it goes back to once out of
+    /// full screen, and the narrowing for an inspector closed in full
+    /// screen once out of it.
+    fn settle_growth(&mut self, id: u64, ppp: f32) {
+        let Some(g) = self.panel(id).and_then(|p| p.grown.clone()) else { return };
+        if g.put == Put::Window && !g.closing {
+            return;
+        }
+        let state = self.window_state();
+        if matches!(state, None | Some(WinFit::FullScreen)) {
+            return;
+        }
+        if g.closing {
+            if let Some(p) = self.panel_mut(id) {
+                p.grown = None;
+            }
+            self.narrow_back(id, g, ppp);
+            return;
+        }
+        let mut g = g;
+        // The window, or where it goes back to, is as the growth this one
+        // took the place of (closed in full screen) left it, or as before.
+        let from = g.prior.as_ref().map_or(g.before, |p| p.after);
+        let undo = |root: &mut Node, g: &Grown| {
+            if let Some(p) = g.prior.as_ref().filter(|p| p.put == Put::Window) {
+                put_splits(root, &p.ratios, true);
+            }
+        };
+        let keep = match (g.put, state) {
+            (Put::Back, Some(WinFit::Free)) => {
+                put_splits(&mut self.root, &g.ratios, false);
+                g.put = Put::Window;
+                true
+            }
+            (Put::Back, _) => true,
+            (Put::Waiting, Some(WinFit::Free)) => match win_ops::window_rect(self.hwnd).and_then(|w| moved_like(w, from, g.after)) {
+                Some(to) => {
+                    win_ops::set_window_rect(self.hwnd, to);
+                    undo(&mut self.root, &g);
+                    put_splits(&mut self.root, &g.ratios, false);
+                    g.put = Put::Window;
+                    true
+                }
+                None => false,
+            },
+            (Put::Waiting, _) => match win_ops::normal_place(self.hwnd).and_then(|n| moved_like(n.0, from, g.after)) {
+                Some(to) => {
+                    win_ops::set_normal_rect(self.hwnd, to);
+                    undo(&mut self.root, &g);
+                    g.put = Put::Back;
+                    true
+                }
+                None => false,
+            },
+            (Put::Window, _) => true,
+        };
+        g.prior = None;
+        if let Some(p) = self.panel_mut(id) {
+            p.grown = keep.then_some(g);
+        }
+    }
+
+    /// Grows the current window for panel `id`'s inspector opened `below`
+    /// (else on the right), so that its listing keeps its size, as far as
+    /// the work area of its monitor allows (see `grown_rect`). Maximized,
+    /// where it goes back to grows instead (as large as its listing is
+    /// there), the splits once it is back; full screen, that is done once
+    /// out of it. Opened again in full screen where it closed there (the
+    /// window not narrowed yet), the growth is kept; opened the other way,
+    /// it takes the place of that growth.
+    fn grow_for_inspector(&mut self, id: u64, below: bool, ppp: f32) {
+        let Some(state) = self.window_state() else { return };
+        let prior = self.panel_mut(id).and_then(|p| p.grown.take_if(|g| g.closing));
+        if let Some(mut g) = prior.clone().filter(|g| g.below == below) {
+            g.closing = false;
+            if let Some(p) = self.panel_mut(id) {
+                p.grown = Some(g);
+            }
+            return;
+        }
+        let (share, min) = if below { (self.inspector_h, INSPECTOR_MIN_H) } else { (self.inspector_w, INSPECTOR_MIN_W) };
+        let shares = (self.inspector_w, self.inspector_h);
+        let Some(work) = win_ops::work_area(self.hwnd) else { return };
+        // The window (or where it goes back to) and the panels' tree as
+        // they would be without the growth closed in full screen.
+        let mut root = self.root.clone();
+        let (win, rects) = if state == WinFit::Free {
+            let Some(win) = win_ops::window_rect(self.hwnd) else { return };
+            (win, self.panel_rects.clone())
+        } else {
+            let Some(back) = self.back_rect() else { return };
+            let back = match &prior {
+                Some(g) => ungrow(back, &mut root, &self.layout_at(back, ppp), &[(id, g)], shares, ppp),
+                None => back,
+            };
+            (back, layout_at(&root, back, ppp, if self.sidebar_visible { self.sidebar_w } else { 0.0 }))
+        };
+        let Some(r) = rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { return };
+        let listing = if below { r.height() - TITLE_H } else { r.width() };
+        let px = (growth_for(listing, share, min) * ppp).round() as i32;
+        let to = grown_rect(win, if below { (0, px) } else { (px, 0) }, work);
+        if to == win && prior.is_none() {
+            return;
+        }
+        let (after, put) = match state {
+            WinFit::Free => {
+                let Some(after) = win_ops::set_window_rect(self.hwnd, to) else { return };
+                (after, Put::Window)
+            }
+            WinFit::Maximized => {
+                win_ops::set_normal_rect(self.hwnd, to);
+                (to, Put::Back)
+            }
+            WinFit::FullScreen => (to, Put::Waiting),
+        };
+        let size = |r: (i32, i32, i32, i32)| if below { r.3 - r.1 } else { r.2 - r.0 };
+        let got = (size(after) - size(win)) as f32 / ppp;
+        let ratios = if put == Put::Window {
+            give_growth(&mut self.root, &rects, id, !below, got)
+        } else {
+            give_growth(&mut root, &rects, id, !below, got)
+        };
+        if let Some(p) = self.panel_mut(id) {
+            p.grown = Some(Grown { below, before: win, after, share, ratios, put, closing: false, prior: prior.map(Box::new) });
+        }
+    }
+
+    /// Narrows the current window again as panel `id`'s inspector, which
+    /// grew it, closes or moves (see `narrow_back`); in full screen, once
+    /// out of it.
+    fn shrink_for_inspector(&mut self, id: u64, ppp: f32) {
+        let Some(g) = self.panel_mut(id).and_then(|p| p.grown.take()) else { return };
+        if self.window_state() == Some(WinFit::FullScreen) {
+            // Not put yet: the growth it took the place of is on the window
+            // still.
+            let g = if g.put == Put::Waiting { g.prior.map(|p| *p) } else { Some(g) };
+            if let Some(p) = self.panel_mut(id) {
+                p.grown = g.map(|g| Grown { closing: true, ..g });
+            }
+            return;
+        }
+        self.narrow_back(id, g, ppp);
+    }
+
+    /// Narrows the current window (maximized, where it goes back to) for
+    /// panel `id`'s inspector `g` closed or moved: back to its size and
+    /// splits before if only moved since (neither it nor the inspector
+    /// sized), else by the inspector's size (see `ungrow`). Nothing while
+    /// it is minimized or snapped.
+    fn narrow_back(&mut self, id: u64, g: Grown, ppp: f32) {
+        let g = match g.put {
+            Put::Waiting => match g.prior {
+                Some(p) => *p,
+                None => return,
+            },
+            _ => g,
+        };
+        let shares = (self.inspector_w, self.inspector_h);
+        match self.window_state() {
+            Some(WinFit::Free) => {
+                // Grown only where it goes back to (back from maximized
+                // since, not seen yet): its splits are as before.
+                let splits = g.put == Put::Window;
+                let Some(win) = win_ops::window_rect(self.hwnd) else { return };
+                if let Some(to) = moved_back(win, &g, shares) {
+                    win_ops::set_window_rect(self.hwnd, to);
+                    if splits {
+                        put_splits(&mut self.root, &g.ratios, true);
+                    }
+                    return;
+                }
+                let Some(r) = self.panel_rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { return };
+                let listing = if g.below { r.height() - TITLE_H } else { r.width() };
+                let to = narrowed(win, &g, listing, shares, ppp);
+                let Some(after) = win_ops::set_window_rect(self.hwnd, to) else { return };
+                if splits {
+                    let size = |r: (i32, i32, i32, i32)| if g.below { r.3 - r.1 } else { r.2 - r.0 };
+                    let lost = (size(win) - size(after)) as f32 / ppp;
+                    give_growth(&mut self.root, &self.panel_rects, id, !g.below, -lost);
+                }
+            }
+            Some(WinFit::Maximized) => {
+                let Some(back) = self.back_rect() else { return };
+                let rects = self.layout_at(back, ppp);
+                let to = ungrow(back, &mut self.root, &rects, &[(id, &g)], shares, ppp);
+                win_ops::set_normal_rect(self.hwnd, to);
+            }
+            _ => {}
+        }
+    }
+
+    /// Where window `i` goes back to and its panels' tree, with their
+    /// inspectors closed (they are not kept): narrowed back as closing the
+    /// inspectors that grew it would (see `ungrow`), maximized or full
+    /// screen too (where it goes back to). What is saved of it.
+    pub fn window_to_keep(&self, i: usize) -> (Option<crate::wins::Placement>, Node) {
+        let mut root = if i == self.wins.cur { self.root.clone() } else { self.wins.list[i].st.root.clone() };
+        let Some(mut p) = self.placement_of(i) else { return (None, root) };
+        let mut ids = Vec::new();
+        root.leaves(&mut ids);
+        // One not put yet: the growth it took the place of, if any, is.
+        let grown: Vec<(u64, &Grown)> = ids
+            .iter()
+            .filter_map(|id| {
+                let g = self.panel(*id)?.grown.as_ref()?;
+                Some((*id, if g.put == Put::Waiting { g.prior.as_deref()? } else { g }))
+            })
+            .collect();
+        if grown.is_empty() {
+            return (Some(p), root);
+        }
+        let ppp = self.ppp_of(&self.ctx, i);
+        let rects = layout_at(&root, p.rect, ppp, if self.sidebar_visible { self.sidebar_w } else { 0.0 });
+        p.rect = ungrow(p.rect, &mut root, &rects, &grown, (self.inspector_w, self.inspector_h), ppp);
+        (Some(p), root)
+    }
+}
+
+/// Frames let pass after a window leaves full screen before its growth for
+/// an inspector is put on it (see `App::fit_window_to_inspectors`).
+const FULL_SCREEN_SETTLE: u8 = 3;
+
+/// What a window is, for the inspector's fitting (see
+/// `App::window_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WinFit {
+    Free,
+    Maximized,
+    FullScreen,
+}
+
+/// Least size of a window (points), as its builder gives it.
+const WINDOW_MIN: (f32, f32) = (520.0, 320.0);
+
+/// The panels of `root` laid out in a window at `rect` (pixels) at `ppp`
+/// pixels per point, beside a sidebar `side_w` points wide (as
+/// `App::draw` lays them out).
+pub fn layout_at(root: &Node, rect: (i32, i32, i32, i32), ppp: f32, side_w: f32) -> Vec<(u64, Rect)> {
+    let size = egui::Vec2::new((rect.2 - rect.0) as f32 / ppp, (rect.3 - rect.1) as f32 / ppp);
+    let content = Rect::from_min_max(Pos2::new(side_w, 0.0), size.to_pos2());
+    let mut rects = Vec::new();
+    root.layout(content, &mut Vec::new(), &mut rects, &mut Vec::new());
+    rects
+}
+
+/// `to` moved as far as `now` is from `from`, if `now` is as large as
+/// `from` (pixels: left, top, right, bottom).
+fn moved_like(now: (i32, i32, i32, i32), from: (i32, i32, i32, i32), to: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    let size = |r: (i32, i32, i32, i32)| (r.2 - r.0, r.3 - r.1);
+    if size(now) != size(from) {
+        return None;
+    }
+    let (dx, dy) = (now.0 - from.0, now.1 - from.1);
+    Some((to.0 + dx, to.1 + dy, to.2 + dx, to.3 + dy))
+}
+
+/// Where a window at `win` (pixels) goes back to as the inspector that
+/// grew it (`g`) closes, if it was only moved since: its size before, as
+/// far from where it was then as it moved. None if it or the inspector
+/// (`shares`: the inspector's shares now, on the right / below) was sized.
+pub fn moved_back(win: (i32, i32, i32, i32), g: &Grown, shares: (f32, f32)) -> Option<(i32, i32, i32, i32)> {
+    let share = if g.below { shares.1 } else { shares.0 };
+    if share != g.share {
+        return None;
+    }
+    moved_like(win, g.after, g.before)
+}
+
+/// Puts the splits `ratios` changed for an inspector on `root`: as they
+/// were before (`back`) or after, those not changed since.
+fn put_splits(root: &mut Node, ratios: &[(Vec<bool>, f32, f32)], back: bool) {
+    for (path, before, after) in ratios {
+        let (from, to) = if back { (*after, *before) } else { (*before, *after) };
+        if let Some(r) = root.ratio_mut(path).filter(|r| **r == from) {
+            *r = to;
+        }
+    }
+}
+
+/// A window at `win` (pixels) narrowed (shortened, below) by the size of
+/// the inspector `g` grew it for, the inspector's listing `listing` points
+/// across, at `ppp` pixels per point: not under its least size.
+fn narrowed(win: (i32, i32, i32, i32), g: &Grown, listing: f32, shares: (f32, f32), ppp: f32) -> (i32, i32, i32, i32) {
+    let (share, min) = if g.below { (shares.1, INSPECTOR_MIN_H) } else { (shares.0, INSPECTOR_MIN_W) };
+    let px = (inspector_extent(listing, share, min) * ppp).round() as i32;
+    if g.below {
+        (win.0, win.1, win.2, (win.3 - px).max(win.1 + (WINDOW_MIN.1 * ppp).round() as i32).min(win.3))
+    } else {
+        (win.0, win.1, (win.2 - px).max(win.0 + (WINDOW_MIN.0 * ppp).round() as i32).min(win.2), win.3)
+    }
+}
+
+/// `rect` (a window's or where it goes back to, pixels) and its panels'
+/// tree `root` (laid out there as `rects`, at `ppp` pixels per point) with
+/// the inspectors of `grown` (by panel) closed, as closing them would
+/// leave them: back to the size and splits before for each that only
+/// moved the window since, else narrowed by the inspector's size now. The
+/// splits of one that grew only where the window goes back to are as
+/// before already.
+pub fn ungrow(mut rect: (i32, i32, i32, i32), root: &mut Node, rects: &[(u64, Rect)], grown: &[(u64, &Grown)], shares: (f32, f32), ppp: f32) -> (i32, i32, i32, i32) {
+    let mut left = grown.to_vec();
+    while let Some(k) = left.iter().position(|(_, g)| moved_back(rect, g, shares).is_some()) {
+        let (_, g) = left.remove(k);
+        rect = moved_back(rect, g, shares).unwrap_or(rect);
+        if g.put == Put::Window {
+            put_splits(root, &g.ratios, true);
+        }
+    }
+    for (id, g) in left {
+        let Some(r) = rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { continue };
+        let listing = if g.below { r.height() - TITLE_H } else { r.width() };
+        let to = narrowed(rect, g, listing, shares, ppp);
+        if g.put == Put::Window {
+            let size = |r: (i32, i32, i32, i32)| if g.below { r.3 - r.1 } else { r.2 - r.0 };
+            give_growth(root, rects, id, !g.below, -((size(rect) - size(to)) as f32 / ppp));
+        }
+        rect = to;
+    }
+    rect
+}
+
+/// What the inspector's fitting asks of the window: Windows', or in tests
+/// a window kept in memory (`win_ops::FakeWindow`) for the thread, the
+/// real one's while none is.
+#[cfg(not(test))]
+pub(crate) use crate::platform as win_ops;
+
+#[cfg(test)]
+pub(crate) mod win_ops {
+    use crate::platform;
+
+    /// A window (pixels: left, top, right, bottom), where it goes back to
+    /// when maximized, its monitor's work area and whole, at the size the user gave
+    /// it (`free`) or maximized (neither: snapped), and its least size,
+    /// which Windows keeps it from going under.
+    #[derive(Clone, Copy, Debug)]
+    pub struct FakeWindow {
+        pub rect: (i32, i32, i32, i32),
+        pub normal: (i32, i32, i32, i32),
+        pub work: (i32, i32, i32, i32),
+        pub monitor: (i32, i32, i32, i32),
+        pub free: bool,
+        pub maximized: bool,
+        pub min: (i32, i32),
+    }
+
+    thread_local! {
+        pub static WINDOW: std::cell::Cell<Option<FakeWindow>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub fn sized_freely(hwnd: isize) -> bool {
+        WINDOW.get().map_or_else(|| platform::sized_freely(hwnd), |w| w.free && !w.maximized)
+    }
+
+    pub fn is_maximized(hwnd: isize) -> bool {
+        WINDOW.get().map_or_else(|| platform::is_maximized(hwnd), |w| w.maximized)
+    }
+
+    pub fn window_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        WINDOW.get().map_or_else(|| platform::window_rect(hwnd), |w| Some(w.rect))
+    }
+
+    pub fn work_area(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+        WINDOW.get().map_or_else(|| platform::work_area(hwnd), |w| Some(w.work))
+    }
+
+    pub fn normal_place(hwnd: isize) -> Option<((i32, i32, i32, i32), bool)> {
+        WINDOW.get().map_or_else(|| platform::normal_place(hwnd), |w| Some((if w.maximized { w.normal } else { w.rect }, w.maximized)))
+    }
+
+    pub fn set_window_rect(hwnd: isize, r: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+        let Some(mut w) = WINDOW.get() else { return platform::set_window_rect(hwnd, r) };
+        w.rect = (r.0, r.1, r.2.max(r.0 + w.min.0), r.3.max(r.1 + w.min.1));
+        WINDOW.set(Some(w));
+        Some(w.rect)
+    }
+
+    pub fn set_normal_rect(hwnd: isize, r: (i32, i32, i32, i32)) {
+        match WINDOW.get() {
+            Some(w) => WINDOW.set(Some(FakeWindow { normal: r, ..w })),
+            None => platform::set_normal_rect(hwnd, r),
+        }
+    }
+
+    /// Maximized on its work area, going back to where it is.
+    pub fn maximize() {
+        let w = WINDOW.get().unwrap();
+        WINDOW.set(Some(FakeWindow { normal: w.rect, rect: w.work, maximized: true, ..w }));
+    }
+
+    /// Back from maximized to where it goes back to.
+    pub fn restore() {
+        let w = WINDOW.get().unwrap();
+        WINDOW.set(Some(FakeWindow { rect: w.normal, maximized: false, ..w }));
+    }
+}
+
+/// Points to grow a panel by for its inspector, so that its listing keeps
+/// `listing` points beside (or above) it: the inspector's extent in the
+/// panel grown (see `inspector_extent`).
+pub fn growth_for(listing: f32, share: f32, min: f32) -> f32 {
+    // The listing's extent grows with the panel's (by steps of a point at
+    // most): the least whole number of points that leaves it as large.
+    let kept = |d: f32| listing + d - inspector_extent(listing + d, share, min);
+    let (mut lo, mut hi) = (0.0f32, (listing * 20.0).max(4.0 * min).ceil());
+    while hi - lo > 1.0 {
+        let mid = ((lo + hi) / 2.0).floor();
+        if kept(mid) + 0.01 >= listing {
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    if kept(lo) + 0.01 >= listing {
+        lo
+    } else {
+        hi
+    }
+}
+
+/// A window's rectangle `win` (pixels: left, top, right, bottom) grown by
+/// `grow` (right, down) within `work`, its monitor's work area: moved left
+/// (up) as far as it must to stay in it, not past its edge, and grown only
+/// as far as it fits. A window as large as the work area already does not
+/// grow.
+pub fn grown_rect(win: (i32, i32, i32, i32), grow: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let axis = |lo: i32, hi: i32, d: i32, wlo: i32, whi: i32| -> (i32, i32) {
+        let size = hi - lo;
+        if d <= 0 || size >= whi - wlo {
+            return (lo, hi);
+        }
+        let want = (size + d).min(whi - wlo);
+        let lo2 = if lo + want > whi { (whi - want).max(wlo.min(lo)) } else { lo };
+        (lo2, lo2 + want.min((whi - lo2).max(size)))
+    };
+    let (l, r) = axis(win.0, win.2, grow.0, work.0, work.2);
+    let (t, b) = axis(win.1, win.3, grow.1, work.1, work.3);
+    (l, t, r, b)
+}
+
+/// Gives panel `id` all of `d` points its window grew by (lost, below
+/// zero), across (in width; else in height), the other panels keeping
+/// their sizes: the splits on the way to it, side by side (across) or
+/// stacked, are changed, as `rects` (the panels before) lay them out. The
+/// splits changed: their paths, and their ratios before and after.
+pub fn give_growth(root: &mut Node, rects: &[(u64, Rect)], id: u64, across: bool, d: f32) -> Vec<(Vec<bool>, f32, f32)> {
+    type Changed = Vec<(Vec<bool>, f32, f32)>;
+    fn walk(n: &mut Node, rects: &[(u64, Rect)], id: u64, across: bool, d: f32, path: &mut Vec<bool>, out: &mut Changed) -> Option<(Rect, bool)> {
+        match n {
+            Node::Leaf(p) => rects.iter().find(|(r, _)| r == p).map(|(_, r)| (*r, *p == id)),
+            Node::Split { vertical, ratio, a, b } => {
+                path.push(false);
+                let ra = walk(a, rects, id, across, d, path, out);
+                path.pop();
+                path.push(true);
+                let rb = walk(b, rects, id, across, d, path, out);
+                path.pop();
+                let ((ra, ina), (rb, inb)) = (ra?, rb?);
+                if *vertical != across && (ina || inb) {
+                    let ext = |r: Rect| if across { r.width() } else { r.height() };
+                    let a_ext = ext(ra) + crate::layout::GAP;
+                    let whole = a_ext + ext(rb);
+                    let to = ((a_ext + if ina { d } else { 0.0 }) / (whole + d)).clamp(0.1, 0.9);
+                    if to != *ratio {
+                        out.push((path.clone(), *ratio, to));
+                        *ratio = to;
+                    }
+                }
+                Some((ra.union(rb), ina || inb))
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(root, rects, id, across, d, &mut Vec::new(), &mut out);
+    out
 }
 
 /// How long close requests sent together are gathered.

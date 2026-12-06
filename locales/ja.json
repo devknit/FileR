@@ -284,6 +284,8 @@
   "opt.font_size.desc": "UI 全体の大きさを決めます。",
   "opt.inspector_font_size": "インスペクターのフォント サイズ",
   "opt.inspector_font_size.desc": "インスペクターでテキストを表示するときの文字サイズ。",
+  "opt.inspector_grows_window": "インスペクターでウィンドウを広げる",
+  "opt.inspector_grows_window.desc": "インスペクターを開くとき、パネルを狭めずに、その分だけウィンドウを広げます（下に開くときは縦に伸ばします）。閉じると、その分だけ狭めます。最大化・全画面のときは、元に戻したときの大きさを変えます。スナップしているときは変えません。",
   "opt.animations": "アニメーション",
   "opt.animations.desc": "ポップアップの表示やスクロール、テキストカーソルにアニメーションを付けます。",
   "opt.show_tooltips": "ツールチップを表示",
