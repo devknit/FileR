@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub use images::install as install_image_loaders;
+pub(crate) use images::readable_from;
 
 /// The themes in menu order: "auto", the light ones, then the dark ones.
 pub const THEMES: [&str; 9] = ["auto", "github_light", "solarized_light", "medium", "newsprint", "github_dark", "solarized_dark", "dracula", "nord"];

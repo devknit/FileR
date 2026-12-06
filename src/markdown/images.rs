@@ -67,11 +67,17 @@ fn paths_for(uri: &str, origins: &[Origin]) -> Vec<PathBuf> {
         }
         None => file_paths(uri),
     };
-    let allowed = |p: &Path| {
-        let v = volume(p);
-        on_a_drive(p) || (!v.is_empty() && origins.iter().any(|o| volume(&o.dir) == v))
-    };
+    let allowed = |p: &Path| on_a_drive(p) || origins.iter().any(|o| readable_from(&o.dir, p));
     candidates.into_iter().filter(|p| allowed(p)).collect()
+}
+
+/// Whether a document in `dir` reads (or looks up) `path`: one on a drive of
+/// this computer, or on the share the document is on. Not one on another
+/// computer, which would be connected to (and given the user's credentials)
+/// only for what the document names.
+pub(crate) fn readable_from(dir: &Path, path: &Path) -> bool {
+    let v = volume(path);
+    on_a_drive(path) || (!v.is_empty() && volume(dir) == v)
 }
 
 /// Whether `path` is on a drive (`C:`), not a share.

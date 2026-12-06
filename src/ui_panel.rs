@@ -192,9 +192,9 @@ impl App {
                 crate::inspector::Event::ThemeMenu(anchor) => {
                     self.acts.push(Act::Popup(Popup::MarkdownTheme { anchor, sel: 0 }));
                 }
-                crate::inspector::Event::Reveal(target) => {
+                crate::inspector::Event::Reveal { target, dir } => {
                     let tab = panels[pi].tab_mut();
-                    if target.is_dir() {
+                    if dir {
                         tab.navigate(target);
                     } else if let Some(dir) = target.parent() {
                         tab.navigate_select(dir.to_path_buf(), target);
