@@ -291,6 +291,61 @@ fn dragged_tab_is_held_where_it_was_pressed() {
 }
 
 #[test]
+fn only_the_left_button_drags_a_tab_or_the_window() {
+    use crate::ui_chrome::SideKey;
+    use egui::ViewportCommand;
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        let mut h = Harness::new();
+        h.app.exec(Cmd::NewTab);
+        h.step(Vec::new());
+        let id = h.app.panels[0].id;
+        let press = |h: &mut Harness, pressed: bool| {
+            let ev = Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE };
+            h.step(vec![ev]);
+        };
+        let from = h.tab_center(id, 1);
+        h.move_to(from);
+        press(&mut h, true);
+        for k in 1..=6 {
+            h.move_to(from + Vec2::new(0.0, 10.0 * k as f32));
+        }
+        assert!(h.app.wins.tab_drag.is_none(), "{button:?}: the tab is not dragged");
+        press(&mut h, false);
+        h.step(Vec::new());
+        h.step(Vec::new());
+        assert_eq!(h.app.wins.list.len(), 1, "{button:?}: no window torn off");
+        assert_eq!(h.app.panel(id).unwrap().tabs.len(), 2, "{button:?}: both tabs stay");
+        // The strip's empty space and the sidebar's title move the window
+        // only with the left button.
+        let spaces: Vec<Rect> = h.app.title_rects.iter().filter(|r| r.width() > 60.0).copied().collect();
+        assert_eq!(spaces.len(), 2, "the strip's and the sidebar's: {spaces:?}");
+        for at in spaces.iter().map(|r| r.center()) {
+            h.commands.clear();
+            h.move_to(at);
+            press(&mut h, true);
+            for k in 1..=6 {
+                h.move_to(at + Vec2::new(4.0 * k as f32, 0.0));
+            }
+            press(&mut h, false);
+            h.step(Vec::new());
+            assert!(!h.commands.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "{button:?} at {at:?}: {:?}", h.commands);
+            h.drag(at, at + Vec2::new(24.0, 0.0));
+            assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "the left button at {at:?}: {:?}", h.commands);
+        }
+        // Nor does it pick up a sidebar section to move.
+        let header = h.app.side_rows.iter().find(|r| matches!(r.key, SideKey::Header(_))).map(|r| r.rect.center()).expect("a header");
+        h.move_to(header);
+        press(&mut h, true);
+        for k in 1..=6 {
+            h.move_to(header + Vec2::new(0.0, 6.0 * k as f32));
+        }
+        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx), "{button:?}: no section picked up");
+        press(&mut h, false);
+        h.step(Vec::new());
+    }
+}
+
+#[test]
 fn dragged_tab_leaves_its_strip_until_dropped() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);

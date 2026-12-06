@@ -10,7 +10,7 @@ use crate::layout::Splitter;
 use crate::tab::DragPaths;
 use crate::theme::glyph;
 use crate::widgets::{self, paint_glyph, paint_icon_button};
-use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, Pos2, Rect, ResizeDirection, Sense, Stroke, TextureId, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, CursorIcon, FontId, PointerButton, Pos2, Rect, ResizeDirection, Sense, Stroke, TextureId, Ui, Vec2};
 use std::path::{Path, PathBuf};
 
 const CONTROL_W: f32 = 46.0;
@@ -334,7 +334,7 @@ impl App {
                 close_resp
             };
             let resp = if narrow { resp.on_hover_text(title) } else { resp };
-            if resp.drag_started() && self.wins.tab_drag.is_none() {
+            if resp.drag_started_by(PointerButton::Primary) && self.wins.tab_drag.is_none() {
                 // From the window's top-left corner, for a window that follows the pointer.
                 // Where the tab was pressed: the drag starts only once the
                 // pointer has moved on from there.
@@ -402,7 +402,7 @@ impl App {
         if drag.width() > 4.0 {
             let dr = ui.interact(drag, ui.id().with(("drag", id)), Sense::click_and_drag());
             self.title_rects.push(drag);
-            if dr.drag_started() {
+            if dr.drag_started_by(PointerButton::Primary) {
                 self.acts.push(Act::StartDrag);
             }
             if widgets::double_clicked(&dr) {
@@ -468,10 +468,10 @@ impl App {
         for s in splitters {
             ui.painter().rect_filled(s.rect.shrink2(if s.vertical { Vec2::new(0.0, 2.0) } else { Vec2::new(2.0, 0.0) }), 0.0, self.pal.chrome);
             let resp = ui.interact(s.rect, ui.id().with(("split", s.path.clone())), Sense::drag());
-            if resp.hovered() || resp.dragged() {
+            if resp.hovered() || resp.dragged_by(PointerButton::Primary) {
                 ui.ctx().set_cursor_icon(if s.vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
             }
-            if resp.dragged() {
+            if resp.dragged_by(PointerButton::Primary) {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     let ratio = if s.vertical {
                         (pos.y - s.parent.top()) / s.parent.height()
@@ -489,10 +489,10 @@ impl App {
     fn sidebar_resizer(&mut self, ui: &mut Ui, side: Rect) {
         let r = Rect::from_min_max(Pos2::new(side.right() - 2.0, side.top() + TITLE_H), Pos2::new(side.right() + 3.0, side.bottom()));
         let resp = ui.interact(r, ui.id().with("side_resize"), Sense::drag());
-        if resp.hovered() || resp.dragged() {
+        if resp.hovered() || resp.dragged_by(PointerButton::Primary) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
-        if resp.dragged() {
+        if resp.dragged_by(PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 self.sidebar_w = (pos.x - side.left()).clamp(140.0, 480.0);
             }
@@ -520,7 +520,7 @@ impl App {
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(cursor);
             }
-            if resp.drag_started() {
+            if resp.drag_started_by(PointerButton::Primary) {
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
             }
         }
@@ -536,7 +536,7 @@ impl App {
         let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + TITLE_H));
         let dr = ui.interact(drag, ui.id().with("side_drag"), Sense::click_and_drag());
         self.title_rects.push(drag);
-        if dr.drag_started() {
+        if dr.drag_started_by(PointerButton::Primary) {
             self.acts.push(Act::StartDrag);
         }
         if widgets::double_clicked(&dr) {
@@ -639,7 +639,7 @@ impl App {
         if resp.clicked() || resp.secondary_clicked() {
             self.side_choose(SideKey::Header(sec));
         }
-        if resp.drag_started() {
+        if resp.drag_started_by(PointerButton::Primary) {
             resp.dnd_set_drag_payload(SideSection(sec));
         }
         if egui::DragAndDrop::has_payload_of_type::<SideSection>(ui.ctx()) {
@@ -709,7 +709,7 @@ impl App {
             if resp.clicked() || resp.secondary_clicked() {
                 self.side_choose(key);
             }
-            if resp.drag_started() {
+            if resp.drag_started_by(PointerButton::Primary) {
                 resp.dnd_set_drag_payload(SideItem(sec, item.key.clone()));
             }
             if egui::DragAndDrop::has_payload_of_type::<SideItem>(ui.ctx()) {
@@ -1019,7 +1019,7 @@ impl App {
     /// folder (its middle).
     fn bm_drag_and_drop(&mut self, ui: &Ui, resp: &egui::Response, at: &[usize], folder: bool) {
         use crate::bookmarks::Place;
-        if resp.drag_started() {
+        if resp.drag_started_by(PointerButton::Primary) {
             resp.dnd_set_drag_payload(BmDrag(at.to_vec()));
         }
         if !egui::DragAndDrop::has_payload_of_type::<BmDrag>(ui.ctx()) {
