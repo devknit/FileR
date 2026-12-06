@@ -873,6 +873,8 @@ impl App {
         self.icons.configure(self.opts.thumbnails, self.opts.cache_mb);
         self.icons.poll(&self.ctx);
         self.stats.poll();
+        let shown: Vec<&Path> = self.panels.iter().flat_map(|p| p.tabs.iter().map(|t| t.path.as_path())).collect();
+        self.stats.keep_below(&shown, Instant::now());
         self.poll_menus();
         self.poll_new_file();
         self.poll_jobs();
