@@ -1809,10 +1809,22 @@ fn tab_reaches_each_open_inspector_after_its_listing() {
     assert_eq!(at(&h), "a");
 }
 
+/// A folder of its own for a test's file `name` (the tests run side by side:
+/// two with the same name would change and remove each other's).
+fn inspector_dir(name: &str) -> PathBuf {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    std::env::temp_dir().join(format!("filer_insp_{}_{}_{n}", name.replace('.', "_"), std::process::id()))
+}
+
 /// A folder with `name` holding `text`, shown in the first panel with the
 /// file under the cursor and the inspector open.
-fn file_in_inspector(h: &mut Harness, name: &str, text: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("filer_insp_{}_{}", name.replace('.', "_"), std::process::id()));
+fn file_in_inspector(h: &mut Harness, name: &str, text: impl AsRef<[u8]>) -> PathBuf {
+    show_in_inspector(h, inspector_dir(name), name, text)
+}
+
+/// `dir` holding `name` with `text`, shown as `file_in_inspector` does.
+fn show_in_inspector(h: &mut Harness, dir: PathBuf, name: &str, text: impl AsRef<[u8]>) -> PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(name), text).unwrap();
     let id = h.app.panels[0].id;
@@ -1911,11 +1923,11 @@ fn a_csv_shown_as_a_table_gains_rows_and_columns() {
 fn a_file_read_slowly_and_changed_each_second_is_still_shown_as_it_changes() {
     let mut h = Harness::new();
     let name = "slow_read.txt";
-    let dir = std::env::temp_dir().join(format!("filer_insp_{}_{}", name.replace('.', "_"), std::process::id()));
+    let dir = inspector_dir(name);
     let file = dir.join(name);
     // Reading it takes longer than the time between its changes.
     crate::inspector::read_slowly(&file, std::time::Duration::from_millis(1500));
-    let dir = file_in_inspector(&mut h, name, "v0");
+    let dir = show_in_inspector(&mut h, dir, name, "v0");
     assert_eq!(inspector_shows(&h), "v0");
     let start = std::time::Instant::now();
     let (mut n, mut seen) = (0, Vec::new());
@@ -1971,6 +1983,74 @@ fn a_file_that_cannot_be_read_again_for_a_moment_keeps_what_was_shown() {
         assert_eq!(inspector_shows(&h), "before", "not an error in place of the text");
     }
     assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "after, longer"), "read again at the next check: {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f5_shows_why_the_file_in_the_inspector_cannot_be_read() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "f5held.txt", "before");
+    {
+        // Held by another that lets no one else read it.
+        let _held = std::fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("f5held.txt")).unwrap();
+        step_for(&mut h, 1.5, |_| false);
+        assert_eq!(inspector_shows(&h), "before", "unchanged, it is not read again");
+        h.app.exec(Cmd::Refresh);
+        assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(error)"), "F5 says it cannot be read: {:?}", inspector_shows(&h));
+    }
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "before"), "shown again once it can be read: {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_again_for_long_is_read_less_often_and_says_so() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "locked.txt", "before");
+    let file = dir.join("locked.txt");
+    let failing = |h: &Harness| h.app.active().inspector.as_ref().unwrap().cannot_read_again();
+    {
+        let mut held = std::fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(&file).unwrap();
+        held.write_all(b"after, longer").unwrap();
+        held.flush().unwrap();
+        let reads = inspector_reads(&h);
+        step_for(&mut h, 7.0, |_| false);
+        let tried = inspector_reads(&h) - reads;
+        assert!((2..=4).contains(&tried), "tried {tried} times in 7 seconds");
+        assert_eq!(inspector_shows(&h), "before");
+        assert!(failing(&h), "the footer says it cannot be read again");
+    }
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "after, longer"), "read again in a while: {:?}", inspector_shows(&h));
+    assert!(!failing(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_image_that_cannot_be_read_again_for_a_moment_stays_shown() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let png = |side: u32| {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(side, side, image::Rgba([10, 20, 30, 40])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        bytes
+    };
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "held.png", png(2));
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().image_size();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(size(&h), [2, 2]);
+    {
+        let mut held = std::fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(dir.join("held.png")).unwrap();
+        held.write_all(&png(3)).unwrap();
+        held.flush().unwrap();
+        step_for(&mut h, 3.5, |_| false);
+        assert_eq!(inspector_shows(&h), "(image)", "the image stays, not shown as a file it cannot show");
+        assert_eq!(size(&h), [2, 2]);
+    }
+    assert!(step_for(&mut h, 5.0, |h| size(h) == [3, 3]), "read again at the next check: {:?}", size(&h));
+    assert_eq!(inspector_shows(&h), "(image)");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

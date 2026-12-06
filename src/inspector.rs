@@ -198,6 +198,15 @@ impl Drop for Inspector {
     }
 }
 
+/// What decoding an image gave: the image, a file that is not one (or is
+/// broken), or a file that could not be opened (another has it, letting no
+/// one read it), and why.
+enum Decode {
+    Image(Decoded),
+    Broken,
+    Unreadable(String),
+}
+
 /// A decoded image: unmultiplied RGBA, and which channels its file has.
 struct Decoded {
     size: [usize; 2],
@@ -219,7 +228,7 @@ pub struct Inspector {
     content: Content,
     image: Option<TextureHandle>,
     image_size: [usize; 2],
-    image_rx: Option<Receiver<Option<Decoded>>>,
+    image_rx: Option<Receiver<Decode>>,
     content_rx: Option<Receiver<Content>>,
     /// The size and time of change of what is shown, as last known: from
     /// the listing, or asked off the UI thread now and then.
@@ -238,9 +247,17 @@ pub struct Inspector {
     pending: bool,
     /// The reading under way is of what is shown: it stays shown until then.
     reloading: bool,
-    /// Read again, it could not be read (another had it, letting no one
-    /// read it): what was shown stays, and it is read at the next check.
-    retry: bool,
+    /// F5 asked for it to be read again: if that reading fails, why is
+    /// shown (in place of what was).
+    f5: bool,
+    /// The reading under way is the one F5 asked for.
+    shows_why: bool,
+    /// The times over it could not be read (another had it, letting no one
+    /// read it), and why the last time: what was shown stays, and it is read
+    /// again at `retry_at`, a while longer each time.
+    failures: u32,
+    failure: Option<String>,
+    retry_at: Option<std::time::Instant>,
     /// How many times what is shown was read (or decoded).
     #[cfg(test)]
     reads: usize,
@@ -316,7 +333,11 @@ impl Inspector {
             read_again: false,
             pending: false,
             reloading: false,
-            retry: false,
+            f5: false,
+            shows_why: false,
+            failures: 0,
+            failure: None,
+            retry_at: None,
             #[cfg(test)]
             reads: 0,
             source: None,
@@ -390,6 +411,52 @@ impl Inspector {
     #[cfg(test)]
     pub fn reads(&self) -> usize {
         self.reads
+    }
+
+    /// The size of the image shown.
+    #[cfg(test)]
+    pub fn image_size(&self) -> [usize; 2] {
+        self.image_size
+    }
+
+    /// Read again, what is shown could not be, some times over: the footer
+    /// says so.
+    #[cfg(test)]
+    pub fn cannot_read_again(&self) -> bool {
+        self.cannot_read_again_why().is_some()
+    }
+
+    /// Why what is shown could not be read again, when it could not be some
+    /// times over and is still shown (not the error in its place).
+    fn cannot_read_again_why(&self) -> Option<&str> {
+        self.failure.as_deref().filter(|_| self.failures >= 2 && !matches!(self.content, Content::Error(_)))
+    }
+
+    /// What is shown was read (or decoded): it is no longer read again for
+    /// having failed.
+    fn read_well(&mut self) {
+        self.shows_why = false;
+        self.failures = 0;
+        self.failure = None;
+        self.retry_at = None;
+    }
+
+    /// What is shown could not be read (or opened, for an image): read
+    /// again, what was shown stays, unless F5 asked for it; else why is
+    /// shown. It is read again in a while, longer each time it fails.
+    fn read_failed(&mut self, why: String) {
+        let kept = std::mem::take(&mut self.reloading) && !self.shows_why;
+        self.shows_why = false;
+        self.failures += 1;
+        self.retry_at = Some(std::time::Instant::now() + CHECK_EVERY * 2u32.pow((self.failures - 1).min(4)));
+        if !kept {
+            self.image = None;
+            self.source = None;
+            self.uploaded = None;
+            self.let_go_of_places();
+            self.content = Content::Error(why.clone());
+        }
+        self.failure = Some(why);
     }
 
     /// What is shown, in short: the text's lines, the folder's items, or
@@ -588,6 +655,7 @@ impl Inspector {
     fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
         self.unload();
         self.reloading = false;
+        self.f5 = false;
         #[cfg(test)]
         {
             self.reads += e.is_some() as usize;
@@ -613,7 +681,11 @@ impl Inspector {
     /// until then, and so do the zoom, the filter and the scrolling.
     fn reload(&mut self, ctx: &egui::Context, e: &Entry) {
         let was_image = self.image_rx.is_some() || self.source.is_some();
-        if self.shown_as_image(e) != was_image {
+        let image = self.shown_as_image(e);
+        // Why it could not be read, or that it is not shown, stays until
+        // it is read (and then is no longer read for nothing).
+        let nothing_kept = matches!(self.content, Content::Error(_) | Content::Binary);
+        if image != was_image && !nothing_kept {
             self.load(ctx, Some(e));
             return;
         }
@@ -622,7 +694,8 @@ impl Inspector {
             self.reads += 1;
         }
         self.reloading = true;
-        if was_image {
+        self.shows_why = std::mem::take(&mut self.f5);
+        if image {
             self.forget_image();
             self.decode_later(ctx, e);
         } else {
@@ -651,7 +724,18 @@ impl Inspector {
     /// as a drive may not answer), or F5 was pressed. While it is being
     /// read, once that is done.
     fn reload_if_changed(&mut self, ctx: &egui::Context, e: &Entry) {
-        let mut again = std::mem::take(&mut self.read_again);
+        let f5 = std::mem::take(&mut self.read_again);
+        self.f5 |= f5;
+        let mut again = f5;
+        if let Some(at) = self.retry_at {
+            let now = std::time::Instant::now();
+            if now >= at {
+                self.retry_at = None;
+                again = true;
+            } else {
+                ctx.request_repaint_after(at - now);
+            }
+        }
         let listed = stamp_of(e);
         if listed != self.listed {
             self.listed = listed;
@@ -665,7 +749,6 @@ impl Inspector {
                 Ok((path, now)) => {
                     self.stamp_rx = None;
                     if Some(&path) == self.path.as_ref() {
-                        again |= std::mem::take(&mut self.retry);
                         if let Some(now) = now.filter(|&n| Some(n) != self.stamp) {
                             again |= self.stamp.is_some();
                             self.stamp = Some(now);
@@ -725,10 +808,7 @@ impl Inspector {
 
     /// Reads a folder or a file off the UI thread; `Loading` until then.
     fn read_later(&mut self, ctx: &egui::Context, e: &Entry) -> Content {
-        let (tx, rx) = channel();
-        let job = ReadJob { path: e.path.clone(), is_dir: e.is_dir, ext: e.ext.clone(), tx, ctx: ctx.clone() };
-        readers().ask(&e.path, self.id, job);
-        self.content_rx = Some(rx);
+        self.content_rx = Some(ask_to_read(self.id, ReadJob { path: e.path.clone(), is_dir: e.is_dir, ext: e.ext.clone(), ctx: ctx.clone() }));
         Content::Loading(std::time::Instant::now())
     }
 
@@ -755,31 +835,36 @@ impl Inspector {
             self.last_check = std::time::Instant::now();
             self.read_again = false;
             self.pending = false;
-            self.retry = false;
+            self.read_well();
             self.load(ui.ctx(), entry);
         }
         if let Some(rx) = &self.image_rx {
             let got = match rx.try_recv() {
                 Ok(img) => Some(img),
                 // The decoding stopped on this image (it panicked): not shown.
-                Err(TryRecvError::Disconnected) => Some(None),
+                Err(TryRecvError::Disconnected) => Some(Decode::Broken),
                 Err(TryRecvError::Empty) => None,
             };
             if let Some(img) = got {
                 self.image_rx = None;
-                self.reloading = false;
-                // Read again, an image is made anew (and may no longer be one).
-                self.uploaded = None;
-                match img {
-                    Some(img) => {
-                        self.image_size = img.full;
-                        self.source = Some(img);
-                        self.content = Content::Image;
-                    }
-                    None => {
-                        self.image = None;
-                        self.source = None;
-                        self.content = Content::Binary;
+                if let Decode::Unreadable(why) = img {
+                    self.read_failed(why);
+                } else {
+                    self.reloading = false;
+                    self.read_well();
+                    // Read again, an image is made anew (and may no longer be one).
+                    self.uploaded = None;
+                    match img {
+                        Decode::Image(img) => {
+                            self.image_size = img.full;
+                            self.source = Some(img);
+                            self.content = Content::Image;
+                        }
+                        _ => {
+                            self.image = None;
+                            self.source = None;
+                            self.content = Content::Binary;
+                        }
                     }
                 }
             }
@@ -789,12 +874,16 @@ impl Inspector {
         if let Some(rx) = self.content_rx.as_ref().filter(|_| !(self.reloading && self.drag.is_some())) {
             if let Some(content) = read_result(rx) {
                 self.content_rx = None;
-                if !std::mem::take(&mut self.reloading) {
-                    self.content = content;
-                } else if matches!(content, Content::Error(_)) {
-                    self.retry = true;
-                } else {
-                    self.take_reloaded(content);
+                match content {
+                    Content::Error(why) => self.read_failed(why),
+                    content => {
+                        self.read_well();
+                        if std::mem::take(&mut self.reloading) {
+                            self.take_reloaded(content);
+                        } else {
+                            self.content = content;
+                        }
+                    }
                 }
             }
         }
@@ -1028,11 +1117,17 @@ impl Inspector {
                 self.outline = !self.outline;
             }
         }
+        let failing = self.cannot_read_again_why();
         fui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if let Some(z) = &zoom_label {
                 let (r, _) = ui.allocate_exact_size(Vec2::new(44.0, 24.0), Sense::hover());
                 ui.painter().rect_filled(r, widgets::radius(round, 4), p.accent);
                 ui.painter().text(r.center(), Align2::CENTER_CENTER, z, FontId::proportional(12.0), Color32::WHITE);
+            }
+            if let Some(why) = failing {
+                ui.label(egui::RichText::new(tr("inspector.cannot_read_again")).color(p.danger))
+                    .on_hover_text(format!("{why}\n{}", tr("inspector.cannot_read_again_tip")));
+                ui.add_space(6.0);
             }
             for s in status.iter().rev() {
                 ui.label(egui::RichText::new(s).color(p.text));
@@ -1339,22 +1434,36 @@ struct ReadJob {
     path: PathBuf,
     is_dir: bool,
     ext: String,
-    tx: Sender<Content>,
     ctx: egui::Context,
+}
+
+/// Reads `job` off the UI thread, for the inspector `from`: what it shows
+/// comes by the receiver.
+fn ask_to_read(from: u64, job: ReadJob) -> Receiver<Content> {
+    let (tx, rx) = channel();
+    // A file read slowly (in the tests) is read on a thread of its own: the
+    // others on its drive do not wait for it.
+    #[cfg(test)]
+    if let Some(d) = slow_reads().lock().unwrap().iter().find(|(p, _)| *p == job.path).map(|(_, d)| *d) {
+        std::thread::spawn(move || {
+            std::thread::sleep(d);
+            let _ = tx.send(read_content(&job.path, job.is_dir, &job.ext));
+            job.ctx.request_repaint();
+        });
+        return rx;
+    }
+    readers().ask(&job.path.clone(), from, (job, tx));
+    rx
 }
 
 /// Reads the folders and files shown (other than images), one at a time on
 /// each drive: a drive that does not answer holds up only its own, and when
 /// the cursor moves on over it, only the last one waits to be read.
-fn readers() -> &'static Lanes<ReadJob> {
-    static READERS: OnceLock<Lanes<ReadJob>> = OnceLock::new();
+fn readers() -> &'static Lanes<(ReadJob, Sender<Content>)> {
+    static READERS: OnceLock<Lanes<(ReadJob, Sender<Content>)>> = OnceLock::new();
     READERS.get_or_init(|| {
-        Lanes::new(|job: ReadJob| {
-            #[cfg(test)]
-            if let Some(d) = slow_reads().lock().unwrap().iter().find(|(p, _)| *p == job.path).map(|(_, d)| *d) {
-                std::thread::sleep(d);
-            }
-            let _ = job.tx.send(read_content(&job.path, job.is_dir, &job.ext));
+        Lanes::new(|(job, tx): (ReadJob, Sender<Content>)| {
+            let _ = tx.send(read_content(&job.path, job.is_dir, &job.ext));
             job.ctx.request_repaint();
         })
     })
@@ -1363,7 +1472,7 @@ fn readers() -> &'static Lanes<ReadJob> {
 struct DecodeJob {
     path: PathBuf,
     max_side: u32,
-    tx: Sender<Option<Decoded>>,
+    tx: Sender<Decode>,
     ctx: egui::Context,
 }
 
@@ -1407,7 +1516,12 @@ fn decoder() -> &'static OneAtATime<DecodeJob> {
     static DECODER: OnceLock<OneAtATime<DecodeJob>> = OnceLock::new();
     DECODER.get_or_init(|| {
         OneAtATime::new(|job: DecodeJob| {
-            let img = image::open(&job.path).ok().map(|i| decoded(i, job.max_side));
+            // A file that cannot be opened is told from one that is not an
+            // image: it may be read once another lets go of it.
+            let img = match image::ImageReader::open(&job.path) {
+                Ok(reader) => reader.decode().map_or(Decode::Broken, |i| Decode::Image(decoded(i, job.max_side))),
+                Err(err) => Decode::Unreadable(err.to_string()),
+            };
             let _ = job.tx.send(img);
             job.ctx.request_repaint();
         })
@@ -1505,6 +1619,28 @@ mod tests {
             _ => panic!("not text"),
         }
         assert!(matches!(read_content(&dir.join("gone.txt"), false, "txt"), Content::Error(_)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_read_slowly_holds_up_no_other_on_its_drive() {
+        use super::{ask_to_read, read_slowly, Content, ReadJob};
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("filer_insp_slow_lane_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (slow, quick) = (dir.join("slow.txt"), dir.join("quick.txt"));
+        std::fs::write(&slow, "slow").unwrap();
+        std::fs::write(&quick, "quick").unwrap();
+        read_slowly(&slow, Duration::from_millis(3000));
+        let job = |path: &std::path::Path| ReadJob { path: path.to_path_buf(), is_dir: false, ext: "txt".into(), ctx: egui::Context::default() };
+        let slow_rx = ask_to_read(u64::MAX - 1, job(&slow));
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        let got = ask_to_read(u64::MAX - 2, job(&quick)).recv_timeout(Duration::from_secs(10)).unwrap();
+        assert!(matches!(got, Content::Text { .. }));
+        assert!(start.elapsed() < Duration::from_millis(1500), "waited {:?} for the slow one", start.elapsed());
+        assert!(slow_rx.try_recv().is_err(), "the slow one is still being read");
+        assert!(matches!(slow_rx.recv_timeout(Duration::from_secs(10)).unwrap(), Content::Text { .. }));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -165,6 +165,8 @@
   "inspector.fit": "Fit to view",
   "inspector.actual_size": "Actual size",
   "inspector.none": "Nothing to inspect",
+  "inspector.cannot_read_again": "Cannot read again",
+  "inspector.cannot_read_again_tip": "Tried again now and then. F5 reads it again now.",
   "inspector.items": "{count} items",
   "inspector.lines": "{count} lines",
   "inspector.truncated": "(beginning only)",
