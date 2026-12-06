@@ -162,11 +162,32 @@ pub fn busy_of(path: &Path) -> Option<f32> {
 
 /// As `busy_of`, with what the item is to its job.
 pub fn busy_info(path: &Path) -> Option<(f32, Role)> {
+    #[cfg(test)]
+    if let Some(found) = TEST_BUSY.with(|t| t.borrow().as_ref().map(|b| find_busy(b, path))) {
+        return found;
+    }
     let b = BUSY.lock().ok()?;
+    find_busy(&b, path)
+}
+
+fn find_busy(b: &[(PathBuf, f32, Role)], path: &Path) -> Option<(f32, Role)> {
     if b.is_empty() {
         return None;
     }
     b.iter().find(|(p, ..)| p == path).or_else(|| b.iter().find(|(p, ..)| path.starts_with(p))).map(|(_, f, r)| (*f, *r))
+}
+
+// The items busy for a test's thread alone, in place of `BUSY` (which the
+// UI tests running alongside set every frame).
+#[cfg(test)]
+thread_local! {
+    static TEST_BUSY: std::cell::RefCell<Option<Vec<(PathBuf, f32, Role)>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Makes `items` the busy ones for this thread (`None`: back to `BUSY`).
+#[cfg(test)]
+pub fn set_busy_here(items: Option<Vec<(PathBuf, f32, Role)>>) {
+    TEST_BUSY.with(|t| *t.borrow_mut() = items);
 }
 
 pub struct Job {
