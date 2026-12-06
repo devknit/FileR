@@ -354,7 +354,7 @@ impl App {
             } else if resp.secondary_clicked() {
                 let pos = resp.interact_pointer_pos().unwrap_or(tr_rect.left_bottom());
                 self.acts.push(Act::ActivateTab(id, i));
-                self.acts.push(Act::Popup(Popup::TabMenu { panel: id, tab: i, pos, sel: 0 }));
+                self.acts.push(Act::Popup(Popup::TabMenu { panel: id, tab: i, pos, sel: 0, subs: Vec::new() }));
             }
             if resp.dnd_hover_payload::<DragPaths>().is_some() {
                 crate::tab::set_drop_hint(ui.ctx(), Some(path.clone()));
@@ -407,7 +407,7 @@ impl App {
             }
             if dr.secondary_clicked() {
                 let pos = dr.interact_pointer_pos().unwrap_or(drag.left_bottom());
-                self.acts.push(Act::Popup(Popup::StripMenu { panel: id, pos, sel: 0 }));
+                self.acts.push(Act::Popup(Popup::StripMenu { panel: id, pos, sel: 0, subs: Vec::new() }));
             }
         }
         active_rect

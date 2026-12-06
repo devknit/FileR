@@ -135,9 +135,10 @@ pub enum Popup {
     },
     /// `sub`: the Google Drive menu beside it is open (its chosen item).
     Hamburger { pos: Pos2, sel: usize, sub: Option<usize> },
-    TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize },
+    /// `subs`: the menus of the closed tabs and windows open beside it.
+    TabMenu { panel: u64, tab: usize, pos: Pos2, sel: usize, subs: Vec<SubMenu> },
     /// The menu of the tab strip's empty space.
-    StripMenu { panel: u64, pos: Pos2, sel: usize },
+    StripMenu { panel: u64, pos: Pos2, sel: usize, subs: Vec<SubMenu> },
     /// The sidebar's menu: what a section shows, and which sections show.
     SidebarMenu { section: Option<&'static str>, pos: Pos2, sel: usize },
     /// The menu of a details column header.
@@ -159,6 +160,15 @@ pub enum Popup {
     BookmarkEdit { at: crate::bookmarks::BmPath, edit: BmEdit },
 }
 
+/// A menu opened beside an item of another menu: where, its chosen item,
+/// and the item of the menu before it that it opened from.
+#[derive(Clone, Copy, Debug)]
+pub struct SubMenu {
+    pub pos: Pos2,
+    pub sel: usize,
+    pub from: usize,
+}
+
 /// A tab closed, as it was, to open again: where it was (its panel and
 /// place) and what it showed.
 #[derive(Clone, Debug)]
@@ -173,13 +183,15 @@ pub struct ClosedTab {
     pub folder_order: crate::tab::FolderOrder,
     pub back: Vec<PathBuf>,
     pub forward: Vec<PathBuf>,
+    pub locked: bool,
 }
 
 impl ClosedTab {
-    fn of(panel: u64, index: usize, t: &Tab) -> Self {
+    pub(crate) fn of(panel: u64, index: usize, t: &Tab) -> Self {
         Self {
             panel,
             index,
+            locked: t.locked,
             path: t.path.clone(),
             view: t.view,
             zoom: t.zoom,
@@ -199,11 +211,79 @@ impl ClosedTab {
         t.folder_order = self.folder_order;
         t.back = self.back.clone();
         t.forward = self.forward.clone();
+        t.locked = self.locked;
         t
+    }
+
+    /// Its folder is still there (or it shows This PC).
+    fn there(&self) -> bool {
+        fsutil::is_this_pc(&self.path) || self.path.is_dir()
     }
 }
 
-/// How many closed tabs are kept to open again.
+/// A window closed, as it was, to open again: its panels (by the ids they
+/// had) and their tabs, which one was active, and where the window was.
+#[derive(Clone, Debug)]
+pub struct ClosedWindow {
+    pub root: Node,
+    /// Each panel of `root`: its id, its tabs and the active one.
+    pub panels: Vec<(u64, Vec<ClosedTab>, usize)>,
+    pub active_panel: u64,
+    /// The window's top-left corner (physical pixels) and its size (its
+    /// own points), when known.
+    pub pos_px: Option<[i32; 2]>,
+    pub size: Option<egui::Vec2>,
+}
+
+impl ClosedWindow {
+    /// Its tabs, in the order of its panels.
+    pub fn tabs(&self) -> impl Iterator<Item = &ClosedTab> {
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        ids.into_iter().filter_map(|id| self.panels.iter().find(|p| p.0 == id)).flat_map(|p| p.1.iter())
+    }
+
+    /// Takes out its `k`-th tab (in the order of `tabs`); a panel left
+    /// without tabs leaves the tree. False when the window is left empty.
+    pub fn take_tab(&mut self, k: usize) -> Option<(ClosedTab, bool)> {
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        let mut k = k;
+        for id in ids {
+            let Some(p) = self.panels.iter_mut().find(|p| p.0 == id) else { continue };
+            if k >= p.1.len() {
+                k -= p.1.len();
+                continue;
+            }
+            let t = p.1.remove(k);
+            if p.2 > k || p.2 >= p.1.len() {
+                p.2 = p.2.saturating_sub(1);
+            }
+            if p.1.is_empty() {
+                self.panels.retain(|p| p.0 != id);
+                if !self.root.remove(id) {
+                    return Some((t, false));
+                }
+                if self.active_panel == id {
+                    let mut left = Vec::new();
+                    self.root.leaves(&mut left);
+                    self.active_panel = left[0];
+                }
+            }
+            return Some((t, true));
+        }
+        None
+    }
+}
+
+/// A tab or a window closed, to open again.
+#[derive(Clone, Debug)]
+pub enum Closed {
+    Tab(ClosedTab),
+    Window(ClosedWindow),
+}
+
+/// How many closed tabs (and windows) are kept to open again.
 const CLOSED_TABS: usize = 25;
 
 /// The fields of the bookmark dialog.
@@ -444,8 +524,9 @@ pub struct App {
     /// The inspector of the active panel has the keys (clicked last, or
     /// reached with Tab): they scroll it and copy what is chosen in it.
     pub insp_focus: bool,
-    /// Tabs closed, the last closed last (Ctrl+Shift+T opens it again).
-    pub closed_tabs: Vec<ClosedTab>,
+    /// Tabs and windows closed, the last closed last (Ctrl+Shift+T opens
+    /// it again).
+    pub closed_tabs: Vec<Closed>,
     /// The folder the GoTo palette lists (read again each time it opens).
     pub goto_list: Option<GoList>,
     /// The job whose items are listed above its bar in the status bar.
@@ -889,6 +970,8 @@ impl App {
         self.icons.configure(self.opts.thumbnails, self.opts.cache_mb);
         self.icons.poll(&self.ctx);
         self.stats.poll();
+        let shown: Vec<&Path> = self.panels.iter().flat_map(|p| p.tabs.iter().map(|t| t.path.as_path())).collect();
+        self.stats.keep_below(&shown, Instant::now());
         self.poll_menus();
         self.poll_new_file();
         self.poll_jobs();

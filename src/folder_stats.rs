@@ -5,13 +5,23 @@
 //! not hold up the counts of the others. Each request carries the generation
 //! it was made in: `clear` starts a new one, and work of an older generation
 //! is dropped (a walk under way stops).
+//!
+//! A walk is also dropped once the folder it sizes is below none of the
+//! folders the tabs show (`keep_below`), after a short while: going back at
+//! once does not start it over. What a tab shows is asked for again while
+//! it is drawn, so scrolling never drops a walk.
 
 use crate::background::Generation;
 use crate::fsutil;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+/// How long a walk goes on once no tab shows its folder.
+const LET_GO_AFTER: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stat {
@@ -40,6 +50,15 @@ struct Known {
 struct Job {
     path: PathBuf,
     generation: u64,
+    /// Set when it is no longer wanted (no tab shows the folder).
+    dropped: Arc<AtomicBool>,
+}
+
+/// A size asked for and not yet known.
+struct Sizing {
+    dropped: Arc<AtomicBool>,
+    /// Since when no tab shows the folder.
+    unwanted_since: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -51,6 +70,7 @@ enum Found {
 struct Done {
     path: PathBuf,
     generation: u64,
+    dropped: Arc<AtomicBool>,
     found: Found,
 }
 
@@ -65,11 +85,14 @@ type Task = fn(&Path, &dyn Fn() -> bool) -> Option<Found>;
 
 pub struct FolderStats {
     map: HashMap<PathBuf, Known>,
+    /// The sizes queued or being worked out.
+    sizing: HashMap<PathBuf, Sizing>,
     counts: Arc<Queue>,
     sizes: Arc<Queue>,
     generation: Generation,
     tx: Sender<Done>,
     rx: Receiver<Done>,
+    ctx: egui::Context,
 }
 
 impl FolderStats {
@@ -81,11 +104,13 @@ impl FolderStats {
         let (tx, rx) = channel();
         let stats = Self {
             map: HashMap::new(),
+            sizing: HashMap::new(),
             counts: Arc::new(Queue::default()),
             sizes: Arc::new(Queue::default()),
             generation: Generation::default(),
             tx,
             rx,
+            ctx: ctx.clone(),
         };
         for _ in 0..counters {
             stats.spawn(&stats.counts, ctx, count);
@@ -124,6 +149,9 @@ impl FolderStats {
         while let Ok(d) = self.rx.try_recv() {
             if d.generation != now {
                 continue;
+            }
+            if matches!(d.found, Found::Size(_)) && self.sizing.get(&d.path).is_some_and(|s| Arc::ptr_eq(&s.dropped, &d.dropped)) {
+                self.sizing.remove(&d.path);
             }
             let known = self.map.entry(d.path).or_default();
             match d.found {
@@ -170,11 +198,16 @@ impl FolderStats {
     }
 
     fn push(&mut self, path: &Path, counts: bool) {
+        let dropped = Arc::new(AtomicBool::new(false));
+        if !counts {
+            self.sizing.insert(path.to_path_buf(), Sizing { dropped: dropped.clone(), unwanted_since: None });
+        }
         let queue = if counts { &self.counts } else { &self.sizes };
         let mut q = queue.items.lock().unwrap();
         q.push(Job {
             path: path.to_path_buf(),
             generation: self.generation.now(),
+            dropped,
         });
         // The oldest let go of: no longer taken for asked, so that they are
         // asked for again when shown (they would stay blank otherwise).
@@ -187,9 +220,52 @@ impl FolderStats {
                         known.size = Work::NotAsked;
                     }
                 }
+                if !counts {
+                    self.sizing.remove(&job.path);
+                }
             }
         }
         queue.cv.notify_one();
+    }
+
+    /// Drops the sizes of the folders below none of `shown` (the folders
+    /// the tabs show) for a while: a walk under way stops, and the folder is
+    /// asked for again if it is shown again.
+    pub fn keep_below(&mut self, shown: &[&Path], now: Instant) {
+        if self.sizing.is_empty() {
+            return;
+        }
+        let mut let_go = Vec::new();
+        let mut wait = None::<Duration>;
+        for (path, s) in self.sizing.iter_mut() {
+            if shown.iter().any(|f| path.starts_with(f)) {
+                s.unwanted_since = None;
+                continue;
+            }
+            let since = *s.unwanted_since.get_or_insert(now);
+            let gone = now.saturating_duration_since(since);
+            if gone >= LET_GO_AFTER {
+                let_go.push(path.clone());
+            } else {
+                let left = LET_GO_AFTER - gone;
+                wait = Some(wait.map_or(left, |w| w.min(left)));
+            }
+        }
+        if let Some(w) = wait {
+            self.ctx.request_repaint_after(w);
+        }
+        if let_go.is_empty() {
+            return;
+        }
+        for path in &let_go {
+            if let Some(s) = self.sizing.remove(path) {
+                s.dropped.store(true, Ordering::Relaxed);
+            }
+            if let Some(known) = self.map.get_mut(path) {
+                known.size = Work::NotAsked;
+            }
+        }
+        self.sizes.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
     }
 
     /// Forgets everything, including what is queued or being worked out.
@@ -198,12 +274,13 @@ impl FolderStats {
         self.counts.items.lock().unwrap().clear();
         self.sizes.items.lock().unwrap().clear();
         self.map.clear();
+        self.sizing.clear();
     }
 }
 
 /// Does one job; Ok(false) when it was dropped, Err when nobody listens.
 fn serve(job: Job, generation: &Generation, tx: &Sender<Done>, task: Task) -> Result<bool, ()> {
-    let stale = || generation.passed(job.generation);
+    let stale = || generation.passed(job.generation) || job.dropped.load(Ordering::Relaxed);
     if stale() {
         return Ok(false);
     }
@@ -213,6 +290,7 @@ fn serve(job: Job, generation: &Generation, tx: &Sender<Done>, task: Task) -> Re
     tx.send(Done {
         path: job.path,
         generation: job.generation,
+        dropped: job.dropped,
         found,
     })
     .map(|_| true)
@@ -329,6 +407,91 @@ mod tests {
         let st = stats.get(&dir, false).expect("counted");
         assert!(!st.sizing);
         assert!(stats.sizes.items.lock().unwrap().is_empty());
+    }
+
+    /// A walk that does not end until it is no longer wanted ("big"), or
+    /// one that ends at once.
+    fn endless_if_big(path: &Path, stale: &dyn Fn() -> bool) -> Option<Found> {
+        if path.ends_with("big") {
+            BIG_WALKING.store(true, Ordering::SeqCst);
+            while !stale() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            BIG_WALKING.store(false, Ordering::SeqCst);
+            return None;
+        }
+        Some(Found::Size(Some(7)))
+    }
+
+    static BIG_WALKING: AtomicBool = AtomicBool::new(false);
+
+    fn wait_for(what: &str, mut done: impl FnMut() -> bool) {
+        for _ in 0..1000 {
+            if done() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("{what}");
+    }
+
+    #[test]
+    fn going_to_another_folder_stops_the_walk_of_the_old_one() {
+        let ctx = egui::Context::default();
+        let mut stats = FolderStats::with_workers(&ctx, 0, 0);
+        // One thread for the sizes: a big folder holds it.
+        stats.spawn(&stats.sizes, &ctx, endless_if_big);
+        let (old, new) = (Path::new(r"C:\old"), Path::new(r"C:\new"));
+        let (big, small) = (old.join("big"), new.join("small"));
+        let t0 = Instant::now();
+        stats.get(&big, true);
+        stats.keep_below(&[old], t0);
+        wait_for("the big folder is being walked", || BIG_WALKING.load(Ordering::SeqCst));
+        // The tab goes on to another folder.
+        stats.get(&small, true);
+        stats.keep_below(&[new], t0);
+        stats.keep_below(&[new], t0 + LET_GO_AFTER / 2);
+        assert!(BIG_WALKING.load(Ordering::SeqCst), "not dropped at once");
+        assert_eq!(stats.sizes.items.lock().unwrap().len(), 1, "the new folder waits");
+        stats.keep_below(&[new], t0 + LET_GO_AFTER);
+        wait_for("the new folder is sized", || {
+            stats.poll();
+            stats.map[&small].size == Work::Done(Some(7))
+        });
+        assert!(!BIG_WALKING.load(Ordering::SeqCst), "the walk of the old one stopped");
+        assert_eq!(stats.map[&big].size, Work::NotAsked);
+        assert!(stats.sizing.is_empty());
+        // Shown again, the big folder is asked for again.
+        stats.get(&big, true);
+        assert_eq!(stats.map[&big].size, Work::Pending);
+        wait_for("walked again", || BIG_WALKING.load(Ordering::SeqCst));
+        stats.clear();
+        wait_for("stopped by clear", || !BIG_WALKING.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_walk_is_kept_while_a_tab_shows_its_folder_or_comes_back_soon() {
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
+        let (old, new) = (Path::new(r"C:\old"), Path::new(r"C:\new"));
+        let (big, deep) = (old.join("big"), old.join("sub").join("deep"));
+        let t0 = Instant::now();
+        stats.get(&big, true);
+        stats.get(&deep, true);
+        // Not drawn (scrolled away), still in the tab: kept however long.
+        stats.keep_below(&[old], t0);
+        stats.keep_below(&[new, old], t0 + LET_GO_AFTER * 10);
+        // Away for a moment and back: the time away starts over.
+        stats.keep_below(&[new], t0 + LET_GO_AFTER * 11);
+        stats.keep_below(&[old], t0 + LET_GO_AFTER * 11 + LET_GO_AFTER / 2);
+        stats.keep_below(&[new], t0 + LET_GO_AFTER * 12);
+        stats.keep_below(&[new], t0 + LET_GO_AFTER * 12 + LET_GO_AFTER / 2);
+        assert_eq!(stats.sizes.items.lock().unwrap().len(), 2, "both still wanted");
+        assert_eq!(stats.map[&big].size, Work::Pending);
+        assert_eq!(stats.map[&deep].size, Work::Pending);
+        // Gone long enough: both dropped from the queue.
+        stats.keep_below(&[new], t0 + LET_GO_AFTER * 13);
+        assert!(stats.sizes.items.lock().unwrap().is_empty());
+        assert_eq!(stats.map[&deep].size, Work::NotAsked);
     }
 
     #[test]

@@ -1175,8 +1175,10 @@ impl Tab {
         self.sel.anchor_path().map(Path::to_path_buf)
     }
 
+    /// The cursor's item, busy or not: where the cursor stays when the
+    /// rows are built again. What may be worked on is `cursor_entry`.
     pub fn cursor_path(&self) -> Option<PathBuf> {
-        self.sel.cursor_path().filter(|p| crate::ops::busy_of(p).is_none()).map(Path::to_path_buf)
+        self.sel.cursor_path().map(Path::to_path_buf)
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
@@ -1212,7 +1214,8 @@ impl Tab {
     }
 
     pub fn toggle_cursor_selection(&mut self) {
-        if let Some(p) = self.cursor_path() {
+        // Items a copy or move works on cannot be chosen.
+        if let Some(p) = self.cursor_entry().map(|e| e.path.clone()) {
             if !self.sel.set.remove(&p) {
                 self.sel.set.insert(p);
             }
@@ -1610,6 +1613,50 @@ mod tests {
         settle(&mut t, &|t| t.rows.len() == 1);
         assert_eq!(t.sel.set, HashSet::from([sub.clone()]));
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_cursor_stays_on_an_item_a_copy_works_on() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_busy_cursor_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for n in 0..10 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        t.set_sort(SortKey::Name, true);
+        settle(&mut t, &|t| t.rows.len() == 10);
+        let busy = base.join("f05.txt");
+        t.click(t.index_of(&busy).unwrap(), false, false);
+        crate::ops::set_busy_here(Some(vec![(busy.clone(), 0.5, crate::ops::Role::CopyFrom)]));
+        t.poll(&opts, false);
+        // Read again (F5), and built again in another order.
+        t.refresh();
+        settle(&mut t, &|t| t.after_load.is_none());
+        let on_busy = (t.cursor_path(), t.cursor());
+        t.set_sort(SortKey::Name, false);
+        settle(&mut t, &|_| true);
+        let reversed = (t.cursor_path(), t.cursor());
+        // Still not worked on, nor chosen.
+        let entry = t.cursor_entry().is_some();
+        t.toggle_cursor_selection();
+        let chosen = t.sel.set.clone();
+        crate::ops::set_busy_here(None);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(on_busy, (Some(busy.clone()), Some(5)));
+        assert_eq!(reversed, (Some(busy.clone()), Some(4)));
+        assert!(!entry);
+        assert!(chosen.is_empty(), "{chosen:?}");
     }
 
     #[test]

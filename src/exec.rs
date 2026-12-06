@@ -385,7 +385,7 @@ impl App {
             Cmd::TabMenu => {
                 let rect = self.panel_rect(self.active_panel);
                 let pos = rect.left_top() + egui::vec2(20.0 + 180.0 * self.active().active as f32, TITLE_H);
-                self.open_popup(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0 });
+                self.open_popup(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0, subs: Vec::new() });
             }
             Cmd::DuplicateTab => {
                 let p = self.active_mut();
