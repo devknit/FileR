@@ -3959,6 +3959,53 @@ fn icons_and_the_inspectors_thumbnail_are_made_for_the_scale_of_the_window() {
 }
 
 #[test]
+fn icons_zoomed_through_are_let_go_of_as_thumbnails_are() {
+    let mut h = Harness::new();
+    let dir = inspector_dir("zoom_icons");
+    std::fs::create_dir_all(&dir).unwrap();
+    // Programs, each with an icon of its own, shown without thumbnails (so
+    // the icon views draw their icons).
+    let n = 40;
+    for i in 0..n {
+        std::fs::write(dir.join(format!("p{i:02}.exe")), "x").unwrap();
+    }
+    h.ctx.set_pixels_per_point(1.25);
+    h.app.opts.thumbnails = crate::settings::Thumbnails::Never;
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, n);
+    h.app.panel_mut(id).unwrap().tab_mut().set_zoom(30);
+    // Steps until no more icons are asked for or made.
+    let settle = |h: &mut Harness| {
+        let made = |h: &Harness| (h.app.icons.asked().len(), h.app.icons.icons_kept_for_good().len());
+        let (mut last, mut same) = (made(h), 0);
+        let start = std::time::Instant::now();
+        while same < 8 && start.elapsed() < std::time::Duration::from_secs(10) {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let now = made(h);
+            if now == last {
+                same += 1;
+            } else {
+                (last, same) = (now, 0);
+            }
+        }
+    };
+    settle(&mut h);
+    // Ctrl + wheel up to the largest icons: each step draws them in another
+    // size. Only the 16 pt icons (the tabs', the sidebar's: 32 px at 125 %)
+    // are kept for good.
+    for _ in 0..14 {
+        h.app.panel_mut(id).unwrap().tab_mut().zoom_step(true);
+        settle(&mut h);
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().zoom, 100);
+    let kept = h.app.icons.icons_kept_for_good();
+    assert!(kept.iter().all(|&px| px <= 32), "kept for good: {kept:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_inspector_reads_a_file_again_when_it_is_written_and_only_then() {
     let mut h = Harness::new();
     let dir = file_in_inspector(&mut h, "a.txt", "one");
