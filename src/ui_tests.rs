@@ -5932,6 +5932,29 @@ fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
 }
 
 #[test]
+fn a_rename_chooses_a_folders_whole_name_and_a_files_name_without_its_extension() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_rename_choose_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("x.y")).unwrap();
+    std::fs::write(dir.join("f.txt"), b"x").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let item_text = |h: &Harness| h.app.tab().renaming.as_ref().map(|r| r.text.clone());
+    for (name, typed) in [("x.y", "z"), ("f.txt", "z.txt")] {
+        let i = h.app.tab().index_of(&dir.join(name)).unwrap();
+        h.app.tab_mut().move_cursor(i as isize, false);
+        h.app.tab_mut().start_rename();
+        h.step(Vec::new());
+        h.step(vec![Event::Text("z".into())]);
+        assert_eq!(item_text(&h), Some(typed.to_string()), "{name}");
+        h.key(egui::Key::Escape, Modifiers::NONE);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_ime_is_on_from_the_frame_a_rename_field_is_shown() {
     use crate::app::BmOp;
     use crate::bookmarks::Bm;

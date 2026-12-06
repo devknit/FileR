@@ -103,21 +103,22 @@ fn unframe(bytes: &[u8]) -> Option<Option<Request>> {
 const MAX_REQUEST: usize = 256 * 1024;
 
 /// What the command line asks, and the process to wait for first.
-/// `is_folder` decides whether an argument is a folder to open.
-pub fn parse_args(args: &[OsString], is_folder: impl Fn(&std::path::Path) -> bool) -> (Request, Option<u32>) {
-    let mut req = Request::NewWindow;
+/// `is_folder` decides whether an argument is a folder to open: one it does
+/// not tell in time (a share that does not answer) is opened, its listing
+/// telling (see `persist::checked_within`).
+pub fn parse_args(args: &[OsString], is_folder: impl Fn(&std::path::Path) -> bool + Send + Sync + 'static) -> (Request, Option<u32>) {
+    let mut paths = Vec::new();
     let mut wait = None;
     let mut it = args.iter().skip(1);
     while let Some(a) = it.next() {
         if a == WAIT_PID_ARG {
             wait = it.next().and_then(|p| p.to_str()).and_then(|p| p.parse().ok());
-        } else if req == Request::NewWindow {
-            let p = folder_arg(a);
-            if is_folder(&p) {
-                req = Request::Open(p);
-            }
+        } else {
+            paths.push(folder_arg(a));
         }
     }
+    let found = crate::persist::checked_within(&paths, crate::persist::CHECK_WITHIN, is_folder);
+    let req = paths.into_iter().zip(found).find(|(_, f)| *f != Some(false)).map_or(Request::NewWindow, |(p, _)| Request::Open(p));
     (req, wait)
 }
 
@@ -599,6 +600,25 @@ mod tests {
         assert_eq!(parse_args(&args(&[r"C:\Work"]), folder), (Request::Open(PathBuf::from(r"C:\Work")), None));
         assert_eq!(parse_args(&args(&[r"C:\nothing.txt"]), folder), (Request::NewWindow, None));
         assert_eq!(parse_args(&args(&["--wait-pid", "1234"]), folder), (Request::NewWindow, Some(1234)));
+    }
+
+    #[test]
+    fn a_folder_on_the_command_line_that_does_not_answer_is_opened_without_waiting() {
+        let args = |a: &[&str]| -> Vec<OsString> { std::iter::once("FileR.exe").chain(a.iter().copied()).map(OsString::from).collect() };
+        // Like a share that does not answer: told after 3 s.
+        let slow = |p: &std::path::Path| {
+            if p.as_os_str() == r"\\server\slow" {
+                std::thread::sleep(Duration::from_secs(3));
+                return false;
+            }
+            p.as_os_str() == r"C:\Work"
+        };
+        let started = std::time::Instant::now();
+        let got = parse_args(&args(&[r"\\server\slow", "--wait-pid", "7"]), slow);
+        assert!(started.elapsed() < Duration::from_millis(1500), "waited {:?} on the share", started.elapsed());
+        assert_eq!(got, (Request::Open(PathBuf::from(r"\\server\slow")), Some(7)));
+        // A file told in time is passed over for the folder after it.
+        assert_eq!(parse_args(&args(&[r"C:\nothing.txt", r"C:\Work"]), slow), (Request::Open(PathBuf::from(r"C:\Work")), None));
     }
 
     #[test]
