@@ -1120,12 +1120,12 @@ impl Tab {
             if a.select || a.rename.is_some() {
                 self.reselect = None;
             }
-            if let (Some(k), Some(i)) = (a.keep, b.found[1]) {
+            // Only to choose an item: read again, the cursor and the anchor
+            // are already back on their own items (`found[0]`, `found[3]`).
+            if let (true, Some(k), Some(i)) = (a.select, a.keep, b.found[1]) {
                 self.move_cursor_and_anchor(i);
-                if a.select {
-                    self.sel.set = HashSet::from([k]);
-                    self.scroll_to_cursor = true;
-                }
+                self.sel.set = HashSet::from([k]);
+                self.scroll_to_cursor = true;
             }
             if let (Some(r), Some(i)) = (a.rename, b.found[2]) {
                 self.move_cursor_and_anchor(i);
@@ -1141,8 +1141,9 @@ impl Tab {
         // Walked again: the cursor and anchor go back on their items.
         if self.reselect.as_ref().is_some_and(|r| r.gen.is_some_and(|g| b.gen >= g)) {
             let r = self.reselect.take().unwrap();
+            // The anchor left in the folder stays there (`found[3]`).
             if let Some(i) = r.cursor.and_then(|p| self.index_of(&p)) {
-                self.move_cursor_and_anchor(i);
+                self.set_cursor(i);
                 self.scroll_to_cursor = true;
             }
             if let Some(i) = r.anchor.and_then(|p| self.index_of(&p)) {
@@ -1561,6 +1562,128 @@ mod tests {
         t.move_cursor(1, true);
         assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn shift_goes_on_from_the_same_item_after_the_folder_is_read_again() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_anchor_reload_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for n in 0..10 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        t.set_sort(SortKey::Name, true);
+        settle(&mut t, &|t| t.rows.len() == 10);
+        let names = |t: &Tab| {
+            let mut v: Vec<String> = t.sel.set.iter().map(|p| fsutil::display_name(p)).collect();
+            v.sort();
+            v
+        };
+        // Shift+Down from the item clicked, then read again (F5).
+        t.click(2, false, false);
+        for i in 3..=5 {
+            t.move_cursor(i, true);
+        }
+        t.refresh();
+        settle(&mut t, &|t| t.after_load.is_none());
+        let kept = (t.cursor(), names(&t));
+        // Read again with an item added before them: still from f02.
+        std::fs::write(base.join("e.txt"), "x").unwrap();
+        t.refresh();
+        settle(&mut t, &|t| t.after_load.is_none() && t.rows.len() == 11);
+        let moved = t.cursor();
+        t.move_cursor(7, true);
+        let grown = names(&t);
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(kept, (Some(5), vec!["f02.txt".to_string(), "f03.txt".into(), "f04.txt".into(), "f05.txt".into()]));
+        assert_eq!(moved, Some(6));
+        assert_eq!(grown, ["f02.txt", "f03.txt", "f04.txt", "f05.txt", "f06.txt"]);
+    }
+
+    #[test]
+    fn the_cursor_moved_while_the_rows_are_built_stays_with_the_anchor() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_anchor_late_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        for n in 0..10 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.set_sort(SortKey::Name, true);
+        let start = Instant::now();
+        while !(t.rows.len() == 10 && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Read again with the cursor on f02, then moved to f05 before the
+        // rows came (a large listing is built in a later frame).
+        t.click(2, false, false);
+        t.after_load = Some(AfterLoad { gen: t.gen + 1, keep: t.cursor_path(), select: false, rename: None });
+        t.move_cursor(5, false);
+        t.rebuild(&opts);
+        let start = Instant::now();
+        while t.after_load.is_some() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let spots = (t.cursor_path(), t.anchor_path());
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(spots, (Some(base.join("f05.txt")), Some(base.join("f05.txt"))));
+    }
+
+    #[test]
+    fn shift_goes_on_from_an_item_in_the_folder_after_the_items_below_are_found_again() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_anchor_below_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        for n in 0..10 {
+            std::fs::write(sub.join(format!("d{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.set_sort(SortKey::Name, true);
+        t.toggle_subfolders();
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && !t.is_loading() && t.reselect.is_none() && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let (top, deep) = (base.join("a.txt"), sub.join("d05.txt"));
+        settle(&mut t, &|t| t.index_of(&deep).is_some());
+        // The anchor in the folder, the cursor below it; then F5.
+        t.click(t.index_of(&top).unwrap(), false, false);
+        t.click(t.index_of(&deep).unwrap(), false, true);
+        let chosen = t.sel.set.clone();
+        t.reload();
+        settle(&mut t, &|t| t.index_of(&deep).is_some());
+        let spots = (t.cursor_path(), t.anchor_path(), t.sel.set == chosen);
+        let (a, c) = (t.index_of(&top).unwrap(), t.index_of(&deep).unwrap());
+        let further = if c > a { c + 1 } else { c - 1 };
+        t.move_cursor(further as isize, true);
+        let grown = t.sel.set.len();
+        std::fs::remove_dir_all(&base).unwrap();
+        assert_eq!(spots, (Some(deep.clone()), Some(top.clone()), true));
+        assert_eq!(grown, c.abs_diff(a) + 2);
     }
 
     #[test]
