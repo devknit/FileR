@@ -287,7 +287,7 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
         }
     }
     let scheme = format!("file://{}/", dir.to_string_lossy().replace('\\', "/").trim_end_matches('/'));
-    doc.held.get_or_init(|| images::Held::new(ui.ctx(), doc.images.iter().map(|d| image_uri(&scheme, d)).collect()));
+    doc.held.get_or_init(|| images::Held::new(ui.ctx(), dir, &scheme, &doc.images));
     // Scrolled by the user (wheel, scroll bar, keys): no longer to the
     // heading of `goto`.
     let area = ui.max_rect();
