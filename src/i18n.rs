@@ -265,6 +265,7 @@ mod tests {
 
     #[test]
     fn language_switching_and_fallback() {
+        let _guard = crate::test_lock();
         init(None);
         set_language("ja");
         assert_eq!(current(), "ja");

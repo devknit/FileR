@@ -32,15 +32,18 @@ mod shell_menu;
 mod tab;
 #[cfg(test)]
 mod ui_tests;
-/// Shell extensions are not safe to load from several test threads at once.
+/// One lock for what the tests share across the whole process: shell
+/// extensions (not safe to load from several test threads at once), the
+/// saved folder views, the language and the config files kept in memory.
+/// Separate locks let a test change one of them under another holding its
+/// own (an app's frame remembering a folder's view, an app started setting
+/// the language back).
 #[cfg(test)]
 pub static SHELL_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// The saved folder views are shared by the whole process.
 #[cfg(test)]
-static VIEWS_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-#[cfg(test)]
-pub fn views_test_lock() -> std::sync::MutexGuard<'static, ()> {
-    VIEWS_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+pub fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    crash_reporter();
+    SHELL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 #[cfg(test)]
 pub fn crash_reporter() {

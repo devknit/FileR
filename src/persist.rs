@@ -201,7 +201,7 @@ mod tests {
 
     #[test]
     fn the_active_tab_stays_active_when_tabs_before_it_are_gone() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let base = std::env::temp_dir().join(format!("filer_restore_active_{}", std::process::id()));
         let (a, b, c) = (base.join("a"), base.join("b"), base.join("c"));
@@ -225,7 +225,7 @@ mod tests {
 
     #[test]
     fn a_folder_that_does_not_answer_does_not_hold_back_the_session() {
-        let _guard = crate::views_test_lock();
+        let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let tab = |p: &str| SavedTab { path: std::path::PathBuf::from(p), view: ViewMode::Details, zoom: 0, locked: false };
         // Like a share that does not answer: told after 3 s, gone.

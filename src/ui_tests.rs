@@ -24,6 +24,33 @@ struct Harness {
     /// Input goes through `raw_input_hook` first, as eframe does for the
     /// main window (not for the other windows).
     hook: bool,
+    /// The empty folder of this test the main window starts in (removed
+    /// after the app is gone).
+    dir: TestDir,
+}
+
+/// A folder of a test, removed when dropped.
+struct TestDir(PathBuf);
+
+impl TestDir {
+    /// A new empty folder, of this harness alone: what another test left
+    /// in the user's temp folder is not listed, nor its folders sized or
+    /// its files' thumbnails made.
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("filer_harness_{}_{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 impl Harness {
@@ -61,13 +88,20 @@ impl Harness {
     }
 
     fn new() -> Self {
-        let guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        Self::locked(crate::test_lock())
+    }
+
+    fn locked(guard: std::sync::MutexGuard<'static, ()>) -> Self {
         crate::settings::forget_app_config();
         crate::i18n::init(None);
+        // How a folder was shown in an earlier test (its view remembered by
+        // that app's frames, the default view set) is not this one's.
+        crate::views::clear();
+        crate::views::reset_default();
         let ctx = egui::Context::default();
-        let dir = std::env::temp_dir();
-        let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true };
+        let dir = TestDir::new();
+        let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir.0.clone()));
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true, dir };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -299,7 +333,7 @@ fn guides_of_a_window_with_one_panel_are_those_of_a_panel_alone() {
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
     // Another window has panels of its own.
-    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+    h.app.new_window(crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     h.step(Vec::new());
     let first = h.app.panels[0].id;
     let mut zones: Vec<TabZone> = h.app.tab_guides_of(first).iter().map(|g| g.zone).collect();
@@ -1001,6 +1035,34 @@ fn another_button_cancels_the_rubber_band_and_a_column_moved_by_its_header() {
 }
 
 #[test]
+fn a_harness_starts_with_no_view_an_earlier_test_left() {
+    use crate::settings::ViewMode;
+    // An earlier test leaves its folder in the list view (as the zoom box
+    // scrubbed to 20 % does), remembered by its frames, and a default view
+    // of its own: the columns' headers were gone in the next test.
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().set_zoom(20);
+    h.step(Vec::new());
+    assert_eq!(h.app.panel(id).unwrap().tab().view, ViewMode::List);
+    crate::views::set_default(crate::views::View { mode: ViewMode::MediumIcons, ..Default::default() });
+    let left = h.dir.0.clone();
+    // The next test, without letting go of the lock meanwhile (a tab test
+    // would open its folder with the default view left).
+    let Harness { _guard: guard, app, dir, .. } = h;
+    drop(app);
+    drop(dir);
+    let h = Harness::locked(guard);
+    assert_eq!(crate::views::snapshot().0.len(), 0, "the views remembered before");
+    assert!(!crate::views::has_own_default(), "the default view set before");
+    assert!(crate::views::resolve(&left).0.same(&crate::views::View::default()));
+    let t = h.app.tab();
+    assert_eq!((t.view, t.columns.clone()), (ViewMode::Details, crate::columns::FACTORY.to_vec()));
+    assert!(t.path == h.dir.0 && t.path != left, "a folder of its own: {:?}", t.path);
+    assert_eq!(t.rows.len(), 0, "an empty folder of its own");
+}
+
+#[test]
 fn only_the_left_button_shows_the_window_edge_resizes() {
     let mut h = Harness::new();
     let edge = Pos2::new(2.0, 400.0);
@@ -1214,8 +1276,6 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
 fn rows_sorted_again_by_a_count_do_not_pull_back_what_the_wheel_scrolled() {
     use crate::tab::SortKey;
     let mut h = Harness::new();
-    // Remembers the view of the folder (shared with the tab tests).
-    let _views = crate::views_test_lock();
     let dir = std::env::temp_dir().join(format!("filer_count_wheel_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     for k in 0..80usize {
@@ -1326,7 +1386,6 @@ fn an_operation_done_counts_again_only_the_folders_it_changed() {
     use crate::ops::OpKind;
     use crate::tab::SortKey;
     let mut h = Harness::new();
-    let _views = crate::views_test_lock();
     let dir = std::env::temp_dir().join(format!("filer_job_forgets_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let (list, from, other) = (dir.join("list"), dir.join("from"), dir.join("other"));
@@ -1484,10 +1543,11 @@ fn the_outlined_item_alone_is_not_a_target() {
 
 #[test]
 fn the_saved_session_stays_in_the_state_while_running() {
-    let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+    let _guard = crate::test_lock();
     crate::settings::forget_app_config();
     crate::i18n::init(None);
-    let dir = std::env::temp_dir();
+    let home = TestDir::new();
+    let dir = home.0.clone();
     let tab = crate::settings::SavedTab { path: dir.clone(), view: crate::settings::ViewMode::Details, zoom: 0, locked: true };
     let saved = crate::settings::SavedNode::Panel { tabs: vec![tab], active: 0 };
     let state = State { session: Some(saved), ..Default::default() };
@@ -2768,7 +2828,7 @@ fn a_window_opened_from_a_minimized_one_goes_by_where_that_one_goes_back_to() {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
     let vid = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
     // The window last in the foreground, minimized (off the screen).
     let other = TestWindow::new((300, 200, 940, 600));
@@ -2776,7 +2836,7 @@ fn a_window_opened_from_a_minimized_one_goes_by_where_that_one_goes_back_to() {
     assert!(crate::platform::window_rect(other.0).is_some_and(|(l, ..)| l < -10000));
     h.app.wins.list[1].st.hwnd = other.0;
     h.app.wins.last_focused = vid;
-    h.app.open_window(std::env::temp_dir());
+    h.app.open_window(h.dir.0.clone());
     let place = h.app.wins.list[2].place.expect("a place to go");
     assert_eq!(place.anchor, [300, 200], "below and right of where it goes back to");
     assert_eq!(place.offset, Vec2::splat(32.0));
@@ -2788,7 +2848,8 @@ fn the_main_window_takes_over_where_another_goes_back_to_maximized_and_full_scre
     use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE};
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    let tab = || crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let home = h.dir.0.clone();
+    let tab = || crate::tab::Tab::new(&ctx, home.clone(), crate::settings::ViewMode::Details);
     let main = TestWindow::new((100, 100, 740, 500));
     main.show(SW_SHOWNOACTIVATE);
     let rect = (300, 200, 940, 600);
@@ -2842,7 +2903,7 @@ fn the_main_window_takes_over_where_another_goes_back_to_maximized_and_full_scre
 fn a_window_restored_where_no_monitor_is_goes_where_a_new_one_would() {
     use crate::settings::{SavedNode, SavedTab, SavedWindow, ViewMode};
     let h = Harness::new();
-    let tab = SavedTab { path: std::env::temp_dir(), view: ViewMode::Details, zoom: 0, locked: false };
+    let tab = SavedTab { path: h.dir.0.clone(), view: ViewMode::Details, zoom: 0, locked: false };
     let saved = |pos_px: Option<[i32; 2]>, pos: Option<[f32; 2]>| SavedWindow { session: SavedNode::Panel { tabs: vec![tab.clone()], active: 0 }, pos, size: Some([900.0, 500.0]), pos_px, maximized: false };
     let far = [-100_000, -100_000];
     let state = State { windows: vec![saved(Some([200, 150]), None), saved(Some(far), None), saved(None, Some([-90_000.0, 5.0]))], ..Default::default() };
@@ -2866,7 +2927,7 @@ fn every_window_is_saved_where_it_goes_back_to() {
     use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
     let (a, b) = ((100, 100, 740, 500), (300, 200, 1000, 700));
     let main = TestWindow::new(a);
     let other = TestWindow::new(b);
@@ -3578,8 +3639,7 @@ fn only_the_tab_menu_tells_the_double_click_of_the_lock() {
     assert!(tab.contains(&crate::i18n::tr("cmd.toggle_tab_lock")), "the lock's row: {tab:?}");
     assert!(tab.contains(&double), "the tab menu tells the double click: {tab:?}");
     let strip = lock_row(&mut h, Popup::StripMenu { panel: main, pos, sel: 0, subs: Vec::new() }, "stripmenu", 8);
-    assert!(strip.contains(&crate::i18n::tr("cmd.toggle_tab_lock")), "the strip's lock row: {strip:?}");
-    assert!(!strip.contains(&double), "the strip's menu tells no key for the lock: {strip:?}");
+    assert_eq!(strip, vec![crate::i18n::tr("cmd.toggle_tab_lock")], "the strip's menu tells no key for the lock");
 }
 
 #[test]
@@ -5434,7 +5494,7 @@ fn sidebar_headers_and_bookmark_folders_fold_as_the_sidebar_single_click_option_
     use crate::ui_chrome::SideKey;
     let mut h = Harness::new();
     h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
-    h.app.bm_tree_mut().push(Bm::Folder { name: "f".into(), items: vec![Bm::Path(Link::new(std::env::temp_dir()))], open: false });
+    h.app.bm_tree_mut().push(Bm::Folder { name: "f".into(), items: vec![Bm::Path(Link::new(h.dir.0.clone()))], open: false });
     for _ in 0..3 {
         h.step(Vec::new());
     }
@@ -5605,7 +5665,7 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     for _ in 0..3 {
         h.step(Vec::new());
     }
-    let open = |h: &mut Harness| h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+    let open = |h: &mut Harness| h.app.new_window(crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     let text = |h: &Harness| h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone());
     h.app.side_focus = true;
     h.app.side_cursor = Some(SideKey::Bm(vec![1]));
@@ -5653,7 +5713,7 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
 fn hiding_the_sidebar_takes_the_keys_from_it_in_every_window() {
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+    h.app.new_window(crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
     h.app.side_focus = true;
     h.app.wins.list[1].st.side_focus = true;
     h.app.exec(Cmd::ToggleQuickAccess);
@@ -5669,7 +5729,7 @@ fn the_main_window_taking_over_another_takes_where_its_keys_go() {
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
     for (main, other) in [(false, true), (true, false)] {
-        h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+        h.app.new_window(crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
         h.app.side_focus = main;
         h.app.side_cursor = main.then(|| SideKey::Bm(vec![0]));
         h.app.wins.list[1].st.side_focus = other;
@@ -6022,7 +6082,7 @@ fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     // the drives, which come in meanwhile and would move the rows).
     h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "recents".to_string()];
     for _ in 0..40 {
-        h.app.bm_tree_mut().push(Bm::Path(Link::new(std::env::temp_dir())));
+        h.app.bm_tree_mut().push(Bm::Path(Link::new(h.dir.0.clone())));
     }
     for _ in 0..3 {
         h.step(Vec::new());
@@ -6663,7 +6723,7 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
     let ctx = h.ctx.clone();
     // A window closing, then the main one closing (it takes over the other).
     for main_closes in [false, true] {
-        let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+        let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
         let vid = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
         h.step(Vec::new());
         // A context menu shown there, and another still being built for it
@@ -6700,7 +6760,7 @@ fn a_context_menu_replaced_from_another_window_is_released() {
     use std::time::{Duration, Instant};
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
     let other = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
     h.step(Vec::new());
     let dir = std::env::temp_dir().join(format!("filer_menu_replaced_{}", std::process::id()));
@@ -6766,7 +6826,7 @@ fn a_context_menu_built_for_a_window_left_meanwhile_is_not_shown() {
     use std::time::{Duration, Instant};
     let mut h = Harness::new();
     let ctx = h.ctx.clone();
-    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
     let other = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
     h.step(Vec::new());
     let dir = std::env::temp_dir().join(format!("filer_menu_left_{}", std::process::id()));
@@ -6775,7 +6835,7 @@ fn a_context_menu_built_for_a_window_left_meanwhile_is_not_shown() {
     std::fs::write(&file, "x").unwrap();
     // Right-clicked in the other window; while the menu is built, a
     // bookmark is edited in the main one (in front).
-    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(h.dir.0.clone())));
     h.app.bookmark_op(BmOp::Edit(vec![0]));
     h.step(Vec::new());
     let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
@@ -6836,7 +6896,7 @@ fn a_popup_closes_once_its_window_is_not_in_front() {
     assert!(h.app.overlay.popup.is_none(), "behind: it closes");
     // Another window of FileR in front: the menu of this one closes, and the
     // keys reach the window in front.
-    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
     let other = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
     h.step(Vec::new());
     let _ = h.app.overlay.open_popup(recents(), other);
@@ -6974,7 +7034,7 @@ fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
     use egui::Key;
     use std::sync::{Arc, Mutex};
     let mut h = Harness::new();
-    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(h.dir.0.clone())));
     let ask = |h: &mut Harness| {
         let target = std::env::temp_dir().join("filer_dialog_bm_edit").join("a.txt");
         let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
@@ -7021,7 +7081,7 @@ fn a_bookmark_being_edited_is_kept_while_its_window_is_not_in_front() {
     use crate::bookmarks::{Bm, Link};
     use egui::ViewportId;
     let mut h = Harness::new();
-    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(h.dir.0.clone())));
     h.app.bookmark_op(BmOp::Edit(vec![0]));
     h.step(Vec::new());
     let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
@@ -7056,7 +7116,7 @@ fn no_menu_opens_behind_a_dialog_asking() {
     use std::sync::{Arc, Mutex};
     let mut h = Harness::new();
     h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
-    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(h.dir.0.clone())));
     for _ in 0..3 {
         h.step(Vec::new());
     }
@@ -7139,7 +7199,7 @@ fn a_bookmark_edit_opened_again_takes_the_letters_where_it_left_off() {
     use egui::Key;
     use std::sync::{Arc, Mutex};
     let mut h = Harness::new();
-    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(h.dir.0.clone())));
     let name = |h: &Harness| match &h.app.overlay.popup {
         Some(Popup::BookmarkEdit { edit, .. }) => Some(edit.name.clone()),
         _ => None,
