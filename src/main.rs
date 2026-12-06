@@ -129,6 +129,14 @@ fn load_views(state: &settings::State) {
     views::load(&saved, default);
 }
 
+/// Turns off egui's own keys that would act on the whole app. Ctrl+Plus,
+/// Ctrl+Minus, Ctrl+Equals and Ctrl+0 left over by a popup or a text field
+/// would otherwise zoom every window (FileR changes its font size instead,
+/// and keeps the window size in pixels at a zoom of 1).
+fn configure_egui(ctx: &egui::Context) {
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+}
+
 /// The window icon (the same picture as the executable's).
 pub fn app_icon() -> std::sync::Arc<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../assets/filer.png")).map(|i| i.to_rgba8());
@@ -217,6 +225,36 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "FileR",
         options,
-        Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts, state, start, server, place)))),
+        Box::new(move |cc| {
+            configure_egui(&cc.egui_ctx);
+            Ok(Box::new(app::App::new(cc, opts, state, start, server, place)))
+        }),
     )
+}
+
+#[cfg(test)]
+mod egui_options_tests {
+    use egui::{Event, Key, Modifiers, RawInput};
+
+    fn press(ctx: &egui::Context, key: Key) {
+        let input = RawInput {
+            events: vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND }],
+            modifiers: Modifiers::COMMAND,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |_| {});
+        let _ = ctx.run(RawInput::default(), |_| {});
+    }
+
+    /// Ctrl+Plus and the like that no one took leave egui's zoom alone (#389).
+    #[test]
+    fn zoom_keys_left_over_do_not_zoom_the_ui() {
+        let ctx = egui::Context::default();
+        super::configure_egui(&ctx);
+        for key in [Key::Plus, Key::Equals, Key::Minus, Key::Minus, Key::Num0] {
+            press(&ctx, key);
+            assert_eq!(ctx.zoom_factor(), 1.0, "{key:?}");
+            assert_eq!(ctx.pixels_per_point(), 1.0, "{key:?}");
+        }
+    }
 }
