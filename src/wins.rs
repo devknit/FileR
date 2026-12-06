@@ -75,11 +75,57 @@ pub struct Win {
     pub place: Option<Place>,
     /// Maximized once there, before it shows (see `show_when_drawn`).
     pub maximize: bool,
+    /// Where the window goes back to and whether maximized, last seen out
+    /// of full screen (see `App::track_places`).
+    pub normal: Option<((i32, i32, i32, i32), bool)>,
 }
 
 impl Win {
     pub fn main() -> Self {
-        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false, place: None, maximize: false }
+        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false, place: None, maximize: false, normal: None }
+    }
+}
+
+/// Where a window is: the place it goes back to when neither maximized,
+/// minimized nor full screen (physical pixels: left, top, right, bottom),
+/// and whether it is maximized (or goes back to that) and full screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placement {
+    pub rect: (i32, i32, i32, i32),
+    pub maximized: bool,
+    pub fullscreen: bool,
+}
+
+impl Placement {
+    /// Its top-left corner (pixels).
+    pub fn pos_px(&self) -> [i32; 2] {
+        [self.rect.0, self.rect.1]
+    }
+
+    /// Its size in points at `ppp` pixels per point.
+    pub fn size(&self, ppp: f32) -> Vec2 {
+        Vec2::new((self.rect.2 - self.rect.0) as f32 / ppp, (self.rect.3 - self.rect.1) as f32 / ppp)
+    }
+}
+
+/// Where a window to open goes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Spot {
+    At(Place),
+    /// Saved by an older version, in points: given to egui as those
+    /// versions did.
+    Points(Pos2),
+}
+
+impl Spot {
+    /// Whether a window of `size` (points) there would show on a monitor.
+    fn on_a_monitor(&self, size: Vec2) -> bool {
+        let scale = crate::platform::primary_scale();
+        let px = match self {
+            Spot::At(place) => place.px(scale),
+            Spot::Points(p) => crate::settings::points_to_px([p.x, p.y], scale),
+        };
+        crate::platform::on_a_monitor(px, [size.x, size.y])
     }
 }
 
@@ -131,6 +177,9 @@ pub struct WinManager {
     pub floating_hidden: bool,
     /// The main window lost its last panel to another window.
     pub main_empty: bool,
+    /// Where the main window goes, taking another window over while full
+    /// screen: once out of it (see `App::put_main`).
+    pub adopted: Option<Placement>,
     /// Files dragged from one of our windows over another one.
     pub file_cross: Option<FileCross>,
 }
@@ -150,6 +199,7 @@ impl WinManager {
             tab_target: None,
             floating_hidden: false,
             main_empty: false,
+            adopted: None,
             file_cross: None,
         }
     }
@@ -365,28 +415,125 @@ impl App {
     /// last in the foreground), `size` in its own points, maximized there
     /// if `maximized`.
     pub fn add_window(&mut self, root: Node, active_panel: u64, at: Option<Place>, size: Vec2, maximized: bool) -> ViewportId {
-        let at = at.unwrap_or_else(|| self.next_window_at());
+        self.push_window(root, active_panel, at.map(Spot::At), size, maximized, true)
+    }
+
+    /// Opens a window as `add_window` does, at `at` only if it would show
+    /// on a monitor there (one may have gone since it was there), brought
+    /// to the foreground when it shows if `focus_on_show`.
+    pub fn push_window(&mut self, root: Node, active_panel: u64, at: Option<Spot>, size: Vec2, maximized: bool, focus_on_show: bool) -> ViewportId {
+        let primary = crate::platform::primary_scale();
+        let (create, place) = match at.filter(|a| a.on_a_monitor(size)) {
+            Some(Spot::Points(p)) => (p, None),
+            Some(Spot::At(place)) => (place.create_at(primary), Some(place)),
+            None => {
+                let place = self.next_window_at();
+                (place.create_at(primary), Some(place))
+            }
+        };
         let vid = self.wins.new_vid();
         self.wins.list.push(Win {
             vid,
             st: WinState { root, active_panel, ..Default::default() },
-            builder: window_builder(Some(at.create_at(crate::platform::primary_scale())), size),
+            builder: window_builder(Some(create), size),
             closing: false,
             hidden_frames: Some(0),
-            focus_on_show: true,
-            place: Some(at),
+            focus_on_show,
+            place,
             maximize: maximized,
+            normal: None,
         });
         vid
     }
 
     /// Where a window opened now goes: a little below and right of the
-    /// window last in the foreground, not right over another window.
+    /// window last in the foreground, not right over another window (by
+    /// where each goes back to: one minimized is off the screen, one
+    /// maximized or full screen over all of it).
     fn next_window_at(&self) -> Place {
         let i = self.focused_window();
-        let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| [l, t]);
+        let corner = |k: usize| self.placement_of(k).map(|p| p.pos_px()).or_else(|| self.wins.list[k].place.map(|p| p.px(self.ppp_of(&self.ctx, k))));
         let corners: Vec<[i32; 2]> = (0..self.wins.list.len()).filter_map(corner).collect();
         cascade(corner(i), &corners, self.ppp_of(&self.ctx, i))
+    }
+
+    fn fullscreen_of(&self, i: usize) -> bool {
+        if i == self.wins.cur {
+            self.fullscreen
+        } else {
+            self.wins.list[i].st.fullscreen
+        }
+    }
+
+    fn set_fullscreen_of(&mut self, i: usize, on: bool) {
+        if i == self.wins.cur {
+            self.fullscreen = on;
+        } else {
+            self.wins.list[i].st.fullscreen = on;
+        }
+    }
+
+    /// Where window `i` is (see `Placement`): what is kept of every window
+    /// (closed, at exit) and what the main window takes on from one it
+    /// takes over. Full screen, where it goes back to is where it was last
+    /// seen out of it. None while its handle is unknown.
+    pub fn placement_of(&self, i: usize) -> Option<Placement> {
+        if i == 0 {
+            if let Some(p) = self.wins.adopted {
+                return Some(p);
+            }
+        }
+        let w = &self.wins.list[i];
+        let fullscreen = self.fullscreen_of(i);
+        let (rect, maximized) = if fullscreen { w.normal? } else { crate::platform::normal_place(self.hwnd_of(i))? };
+        Some(Placement { rect, maximized: maximized || w.maximize, fullscreen })
+    }
+
+    /// Once a frame: where each window goes back to, kept while out of full
+    /// screen (full screen, a window covers its monitor, and only winit
+    /// knows where it goes back to).
+    pub fn track_places(&mut self) {
+        for i in 0..self.wins.list.len() {
+            if self.fullscreen_of(i) || (i == 0 && self.wins.adopted.is_some()) {
+                continue;
+            }
+            if let Some(n) = crate::platform::normal_place(self.hwnd_of(i)) {
+                self.wins.list[i].normal = Some(n);
+            }
+        }
+    }
+
+    /// Puts the main window (the current one) where `p` says, as it takes
+    /// another window over. Full screen, it first leaves that, which winit
+    /// does once this frame is over (putting it back where it was): it is
+    /// put there on the next frame (see `put_adopted`), as is one taking
+    /// over another again meanwhile (winit would put it back then).
+    fn put_main(&mut self, ctx: &Context, p: Placement) {
+        if self.fullscreen || self.wins.adopted.is_some() {
+            if self.fullscreen {
+                self.fullscreen = false;
+                ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(false));
+            }
+            self.wins.adopted = Some(p);
+            ctx.request_repaint();
+            return;
+        }
+        self.wins.adopted = None;
+        crate::platform::put_window(self.hwnd, p.rect, p.maximized);
+        self.wins.list[0].normal = Some((p.rect, p.maximized));
+        if p.fullscreen {
+            self.fullscreen = true;
+            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Fullscreen(true));
+        }
+    }
+
+    /// The main window, out of full screen now, goes where the window it
+    /// took over was (see `put_main`).
+    pub fn put_adopted(&mut self, ctx: &Context) {
+        if let Some(p) = self.wins.adopted.take() {
+            self.activate(0);
+            self.put_main(ctx, p);
+        }
     }
 
     /// Opens a window on `path`, a little below and right of the window
@@ -424,11 +571,9 @@ impl App {
         if !panels.iter().any(|p| p.0 == active_panel) {
             active_panel = panels[0].0;
         }
-        let normal = crate::platform::normal_place(self.hwnd_of(i));
-        let outer = normal.map(|(r, _)| r);
-        let pos_px = outer.map(|(l, t, _, _)| [l, t]);
-        let size = outer.map(|(l, t, r, b)| Vec2::new((r - l) as f32 / ppp, (b - t) as f32 / ppp));
-        Some(ClosedWindow { root, panels, active_panel, pos_px, size, maximized: normal.is_some_and(|(_, m)| m) })
+        let place = self.placement_of(i);
+        let (pos_px, size) = (place.map(|p| p.pos_px()), place.map(|p| p.size(ppp)));
+        Some(ClosedWindow { root, panels, active_panel, pos_px, size, maximized: place.is_some_and(|p| p.maximized) })
     }
 
     /// Shows window `i` once it has been drawn (the second frame: egui
@@ -580,11 +725,10 @@ impl App {
     /// rename goes on in the main window.
     pub fn adopt_window(&mut self, ctx: &Context, k: usize) {
         self.activate(0);
-        // The place in the main window's points (egui turns it into pixels
-        // by those), the size in window k's (the main window has those once
-        // it is on k's monitor).
-        let (ppp, theirs) = (self.ppp_of(ctx, 0), self.ppp_of(ctx, k));
-        let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| (Pos2::new(l as f32 / ppp, t as f32 / ppp), Vec2::new((r - l) as f32 / theirs, (b - t) as f32 / theirs)));
+        let ppp = self.ppp_of(ctx, 0);
+        // Where it goes back to, maximized or full screen as it is (one
+        // minimized is off the screen).
+        let place = self.placement_of(k);
         // The main window's own tabs close with it (none when it emptied).
         if let Some(w) = self.closed_window_of(0, ppp) {
             self.remember([Closed::Window(w)]);
@@ -613,9 +757,9 @@ impl App {
         }
         self.window_gone(self.wins.list[k].vid);
         self.wins.list.remove(k);
-        if let Some((at, size)) = outer {
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(at));
-            ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::InnerSize(size));
+        self.forget_closes_of(ViewportId::ROOT);
+        if let Some(p) = place {
+            self.put_main(ctx, p);
         }
     }
 
@@ -633,7 +777,7 @@ impl App {
     pub fn close_window(&mut self, ctx: &Context, vid: ViewportId, carry: bool) {
         self.activate(0);
         let Some(w) = self.wins.list.iter().position(|x| x.vid == vid) else { return };
-        let heir = self.wins.heir(&[]);
+        let heir = self.heir_window(&[]);
         if w == 0 && heir.is_none() {
             // The other windows closed meanwhile: closes as the only one.
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
@@ -745,15 +889,25 @@ impl App {
         let copy = ctx.input(|i| i.modifiers.ctrl || i.modifiers.command);
         if held {
             let Some(at) = pointer else { return };
+            // Leaving full screen this frame: moved from the next.
+            let mut leaving_full = false;
             // A window with a single tab moves with it, as in a browser.
             if td.floating.is_none() && !cfg!(test) {
                 if let Some(w) = self.window_of(td.drag.panel) {
                     let single = matches!(self.root_of(w), Node::Leaf(_)) && self.panel(td.drag.panel).is_some_and(|p| p.tabs.len() == 1);
                     if single && !copy {
-                        // Maximized, it first goes back to its own size, as
-                        // when its title bar is dragged: moving it would
-                        // leave it maximized where it is let go.
-                        if let Some(grab) = crate::platform::restore_to_follow(self.hwnd_of(w), crate::platform::cursor_pos(), ctx.zoom_factor()) {
+                        // Maximized or snapped beside others, it first goes
+                        // back to its own size, as when its title bar is
+                        // dragged: moving it would leave it maximized where
+                        // it is let go. Full screen, it leaves that: winit
+                        // puts it back where it was once this frame is over
+                        // (maximized there, it then goes back to its size as
+                        // it follows).
+                        if self.fullscreen_of(w) {
+                            self.set_fullscreen_of(w, false);
+                            ctx.send_viewport_cmd_to(self.wins.list[w].vid, ViewportCommand::Fullscreen(false));
+                            leaving_full = true;
+                        } else if let Some(grab) = crate::platform::restore_to_follow(self.hwnd_of(w), crate::platform::cursor_pos(), ctx.zoom_factor()) {
                             td.grab = Vec2::new(grab[0], grab[1]);
                         }
                         td.floating = Some(self.wins.list[w].vid);
@@ -785,7 +939,14 @@ impl App {
                 // the move takes it onto a monitor of another scale.
                 let hwnd = self.wins.list.iter().position(|w| w.vid == v).map_or(0, |i| self.hwnd_of(i));
                 if hwnd != 0 && !cfg!(test) {
-                    crate::platform::follow_pointer(hwnd, [td.grab.x, td.grab.y], ctx.zoom_factor());
+                    if !leaving_full {
+                        // Back from full screen maximized: to its own size,
+                        // what is under the pointer kept under it.
+                        if let Some(grab) = crate::platform::restore_to_follow(hwnd, crate::platform::cursor_pos(), ctx.zoom_factor()) {
+                            td.grab = Vec2::new(grab[0], grab[1]);
+                        }
+                        crate::platform::follow_pointer(hwnd, [td.grab.x, td.grab.y], ctx.zoom_factor());
+                    }
                 } else {
                     // In that window's points: egui puts it in pixels by its own
                     // (not known before it is first drawn: as it is).
@@ -1001,7 +1162,7 @@ mod tests {
     fn the_focused_window_falls_back_to_the_main_one() {
         let mut w = WinManager::new();
         let vid = w.new_vid();
-        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false, place: None, maximize: false });
+        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false, place: None, maximize: false, normal: None });
         assert_eq!(w.focused(), 0, "nothing in the foreground yet");
         w.last_focused = vid;
         assert_eq!(w.focused(), 1);

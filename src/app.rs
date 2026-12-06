@@ -532,9 +532,6 @@ pub struct App {
     pub goto_list: Option<GoList>,
     /// The job whose items are listed above its bar in the status bar.
     pub job_list: Option<u64>,
-    /// Where the main window is and how large, last seen not maximized or
-    /// minimized (saved at exit).
-    pub geometry: Option<crate::settings::WindowGeometry>,
     /// The main window, maximized while hidden: kept from showing until it
     /// has been drawn (see `platform::maximize_hidden`).
     pub held_hidden: isize,
@@ -557,6 +554,9 @@ pub struct App {
     /// saving them all, instead of closing them one by one.
     pending_closes: Vec<egui::ViewportId>,
     pending_since: Option<Instant>,
+    /// Windows asked to close while another's question about closing was
+    /// shown: asked about one by one once it is answered.
+    waiting_closes: Vec<egui::ViewportId>,
     /// Saved and closing: the main window's close goes through.
     quitting: bool,
     /// The tab clicked last: a double click toggles its lock only when both
@@ -719,25 +719,11 @@ impl App {
             let active = panels[0].id;
             app.panels.extend(panels);
             let size = w.size.map_or(crate::wins::WINDOW_SIZE, |s| egui::Vec2::new(s[0], s[1]));
-            let (at, place) = match w.restore_at() {
-                Some(crate::settings::RestoreAt::Pixels(px)) => {
-                    let place = crate::wins::Place::at(px);
-                    (Some(place.create_at(platform::primary_scale())), Some(place))
-                }
-                Some(crate::settings::RestoreAt::Points(p)) => (Some(Pos2::new(p[0], p[1])), None),
-                None => (None, None),
-            };
-            let vid = app.wins.new_vid();
-            app.wins.list.push(crate::wins::Win {
-                vid,
-                st: crate::wins::WinState { root, active_panel: active, ..Default::default() },
-                builder: crate::wins::window_builder(at, size),
-                closing: false,
-                hidden_frames: Some(0),
-                focus_on_show: false,
-                place,
-                maximize: w.maximized,
+            let at = w.restore_at().map(|r| match r {
+                crate::settings::RestoreAt::Pixels(px) => crate::wins::Spot::At(crate::wins::Place::at(px)),
+                crate::settings::RestoreAt::Points(p) => crate::wins::Spot::Points(Pos2::new(p[0], p[1])),
             });
+            app.push_window(root, active, at, size, w.maximized, false);
         }
         let order: Vec<usize> = saved_order.iter().filter_map(|k| restored.get(*k).copied().flatten()).collect();
         if order.len() > 1 {
@@ -851,7 +837,6 @@ impl App {
             closed_tabs: Vec::new(),
             goto_list: None,
             job_list: None,
-            geometry: None,
             held_hidden: 0,
             overlay: crate::overlay::Overlay::default(),
             updater: crate::update::Updater::default(),
@@ -860,6 +845,7 @@ impl App {
             close_request: None,
             pending_closes: Vec::new(),
             pending_since: None,
+            waiting_closes: Vec::new(),
             quitting: false,
             tab_last_click: None,
         }
@@ -1272,28 +1258,31 @@ impl App {
 
     pub fn save_all(&mut self) {
         self.store_views();
-        if self.geometry.is_some() {
-            self.state.window = self.geometry;
-        }
         {
             let prev = self.wins.cur;
             self.activate(0);
+            // Each window's place in pixels, its size in its own points (it
+            // is shown at its monitor's scale), where it goes back to when
+            // maximized, minimized or full screen.
+            let ppp = self.ppp_of(&self.ctx, 0);
+            if let Some(p) = self.placement_of(0) {
+                let size = p.size(ppp);
+                let pos_px = p.pos_px();
+                self.state.window = Some(crate::settings::WindowGeometry { pos: [pos_px[0] as f32 / ppp, pos_px[1] as f32 / ppp], size: [size.x, size.y], maximized: p.maximized, pos_px: Some(pos_px) });
+            }
             self.state.session = Some(crate::persist::save_node(&self.root, &self.panels));
             let handles: Vec<isize> = (0..self.wins.list.len()).map(|i| self.hwnd_of(i)).collect();
             self.state.window_order = platform::front_to_back(&handles);
             self.state.windows = (1..self.wins.list.len())
                 .map(|i| {
-                    // The size in the window's own points (it is shown at
-                    // its monitor's scale), the place in pixels.
                     let ppp = self.ppp_of(&self.ctx, i);
-                    let normal = platform::normal_place(self.wins.list[i].st.hwnd);
-                    let outer = normal.map(|(r, _)| r);
+                    let place = self.placement_of(i);
                     crate::settings::SavedWindow {
                         session: crate::persist::save_node(&self.wins.list[i].st.root, &self.panels),
-                        pos: outer.map(|(l, t, _, _)| [l as f32 / ppp, t as f32 / ppp]),
-                        size: outer.map(|(l, t, r, b)| [(r - l) as f32 / ppp, (b - t) as f32 / ppp]),
-                        pos_px: outer.map(|(l, t, _, _)| [l, t]),
-                        maximized: normal.is_some_and(|(_, m)| m),
+                        pos: place.map(|p| [p.rect.0 as f32 / ppp, p.rect.1 as f32 / ppp]),
+                        size: place.map(|p| p.size(ppp)).map(|s| [s.x, s.y]),
+                        pos_px: place.map(|p| p.pos_px()),
+                        maximized: place.is_some_and(|p| p.maximized),
                     }
                 })
                 .collect();
@@ -1632,11 +1621,12 @@ impl App {
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
         self.activate(0);
+        self.put_adopted(ctx);
         // The main window's last tab went to another window: filled first,
         // as all below takes each panel to have a tab.
         if std::mem::take(&mut self.wins.main_empty) {
-            if self.wins.list.len() > 1 {
-                self.adopt_window(ctx, self.wins.list.len() - 1);
+            if let Some(k) = self.heir_window(&[]) {
+                self.adopt_window(ctx, k);
             } else if let Some(p) = self.panels.iter_mut().find(|p| p.tabs.is_empty()) {
                 let home = dirs::home_dir().unwrap_or_default();
                 p.tabs.push(Tab::new(ctx, home, ViewMode::Details));
@@ -1666,34 +1656,10 @@ impl App {
                 p.tab_mut().remember_view();
             }
         }
-        self.track_geometry(ctx);
+        self.track_places();
         self.window_ui(ctx);
     }
 
-    /// Follows the main window's place and size (its normal one while it is
-    /// maximized or minimized).
-    fn track_geometry(&mut self, ctx: &Context) {
-        let (outer, inner, maximized, minimized) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.outer_rect, v.inner_rect, v.maximized.unwrap_or(false), v.minimized.unwrap_or(false))
-        });
-        if minimized {
-            return;
-        }
-        match (outer, inner) {
-            (Some(o), Some(r)) if !maximized && !self.fullscreen => {
-                // The place in pixels too: the same on every monitor.
-                let ppp = ctx.pixels_per_point();
-                let pos_px = platform::window_rect(self.hwnd).map_or_else(|| crate::settings::points_to_px([o.min.x, o.min.y], ppp), |(l, t, _, _)| [l, t]);
-                self.geometry = Some(crate::settings::WindowGeometry { pos: [o.min.x, o.min.y], size: [r.width(), r.height()], maximized: false, pos_px: Some(pos_px) });
-            }
-            _ => {
-                if let Some(g) = &mut self.geometry {
-                    g.maximized = maximized;
-                }
-            }
-        }
-    }
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
         self.wins.drawing = Some(vid);
