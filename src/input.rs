@@ -50,10 +50,14 @@ impl App {
         // Escape while renaming drops the new name. egui takes the focus from
         // the field before it is drawn (the field would see no Escape, as
         // the listing below takes the key, and keep the name).
-        let renaming = self.panels.iter().any(|p| p.tab().renaming.is_some()) || self.bm_renaming.is_some();
+        // Only this window's: a rename in another window goes on there.
+        let ids = self.window_panel_ids();
+        let renaming = ids.iter().filter_map(|id| self.panel(*id)).any(|p| p.tab().renaming.is_some()) || self.bm_renaming.is_some();
         if renaming && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            for p in &mut self.panels {
-                p.tab_mut().renaming = None;
+            for id in ids {
+                if let Some(p) = self.panel_mut(id) {
+                    p.tab_mut().renaming = None;
+                }
             }
             self.bm_renaming = None;
             return;
@@ -194,7 +198,15 @@ impl App {
     /// Whether a rename has started whose field is not yet given the focus
     /// (in this window).
     fn rename_coming(&self) -> bool {
-        self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending())) || self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending())
+        self.window_panel_ids().into_iter().filter_map(|id| self.panel(id)).any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending()))
+            || self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending())
+    }
+
+    /// The panels of this window (`panels` holds every window's).
+    fn window_panel_ids(&self) -> Vec<u64> {
+        let mut ids = Vec::new();
+        self.root.leaves(&mut ids);
+        ids
     }
 
     /// Where Tab goes, in order: the sidebar (when shown), then each panel's

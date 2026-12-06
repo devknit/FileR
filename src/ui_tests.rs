@@ -2987,6 +2987,40 @@ fn escape_while_renaming_keeps_the_old_name() {
 }
 
 #[test]
+fn keys_in_one_window_leave_a_rename_in_another() {
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let dir = std::env::temp_dir().join(format!("filer_rename_other_window_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+    std::fs::write(dir.join("b.txt"), b"x").unwrap();
+    let here = h.app.active_panel;
+    h.app.panel_mut(here).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(here, 2);
+    h.app.new_window(crate::tab::Tab::new(&ctx, dir.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+    let other = h.app.panels.last().unwrap().id;
+    h.wait_listed(other, 2);
+    // A rename in the other window, its field not yet given the focus (the
+    // test draws only this window).
+    let t = h.app.panel_mut(other).unwrap().tab_mut();
+    t.set_cursor(0);
+    t.sel.set.insert(dir.join("a.txt"));
+    t.start_rename();
+    assert!(t.renaming.as_ref().is_some_and(|r| r.focus.pending()));
+    // The keys of this window act on its listing.
+    h.app.tab_mut().set_cursor(0);
+    h.key(egui::Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.app.tab().cursor(), Some(1), "the arrow moves this window's cursor");
+    // Escape clears this window's filter, the other window's rename goes on.
+    h.app.tab_mut().set_filter("a".into());
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(h.app.tab().filter.is_empty(), "Escape clears the filter here");
+    assert!(h.app.panel(other).unwrap().tab().renaming.is_some(), "the rename in the other window goes on");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_new_item_whose_name_is_cancelled_stays() {
     let mut h = Harness::new();
     crate::i18n::init(None);
