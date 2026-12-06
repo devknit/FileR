@@ -913,6 +913,12 @@ impl App {
     }
 
     pub fn open_popup(&mut self, popup: Popup) {
+        let here = self.here();
+        self.open_popup_in(popup, here);
+    }
+
+    /// Opens `popup` in window `here`.
+    pub fn open_popup_in(&mut self, popup: Popup, here: egui::ViewportId) {
         // Not over a dialog asking (as no keys open one then): it would
         // hide the dialog, which takes the keys.
         if self.button_dialog_open() {
@@ -923,10 +929,39 @@ impl App {
         }
         // A popup of another window shows only there: one open there (a
         // context menu, say) is replaced without closing, so it is released
-        // here (#394).
-        let here = self.here();
-        if let Some(Popup::Context { token, .. }) = self.overlay.open_popup(popup, here) {
-            self.menus.close(token);
+        // here (#394); a bookmark being edited there is kept, opened again
+        // once it is in front with no popup (#393).
+        let was = self.overlay.popup_vid;
+        if let Some(old) = self.overlay.open_popup(popup, here) {
+            let vid = was.unwrap_or(here);
+            if vid != here || matches!(old, Popup::Context { .. }) {
+                self.release_popup(old, vid);
+            }
+        }
+    }
+
+    /// Closes the popup open, in whichever window.
+    fn close_popup(&mut self) {
+        let vid = self.overlay.popup_vid.unwrap_or_else(|| self.here());
+        let Some(popup) = self.overlay.popup.take() else { return };
+        self.release_popup(popup, vid);
+        self.save_options();
+    }
+
+    /// A popup closed by other than itself (a dialog over it, its window no
+    /// longer in front, another window's popup): a context menu releases
+    /// the shell's menu, and a bookmark being edited (in window `vid`) is
+    /// kept, opened again as it was (see `reopen_bm_edit`).
+    fn release_popup(&mut self, popup: Popup, vid: egui::ViewportId) {
+        match popup {
+            Popup::Context { token, .. } => self.menus.close(token),
+            Popup::BookmarkEdit { at, mut edit } => {
+                if let Some(bm) = crate::bookmarks::get(self.bm_tree(), &at).cloned() {
+                    edit.refocus = true;
+                    self.held_bm_edit = Some((at, bm, edit, vid));
+                }
+            }
+            _ => {}
         }
     }
 
@@ -1347,32 +1382,30 @@ impl App {
     /// say) closes the popup open, as Escape would: shown over it, the
     /// dialog takes the keys, and the popup would hide it. A bookmark being
     /// edited is kept, and opened again as it was once the dialogs go (in
-    /// the same window, the bookmark still there).
-    fn close_popup_under_dialog(&mut self) {
+    /// the same window, the bookmark still there, once it is in front:
+    /// window `vid` is drawn, `focused` or not).
+    fn close_popup_under_dialog(&mut self, vid: egui::ViewportId, focused: bool) {
         if !self.button_dialog_open() {
-            self.reopen_bm_edit();
+            if focused {
+                self.reopen_bm_edit(vid);
+            }
             return;
         }
-        let vid = self.overlay.popup_vid.unwrap_or_else(|| self.here());
-        let Some(popup) = self.overlay.popup.take() else { return };
-        match popup {
-            Popup::Context { token, .. } => self.menus.close(token),
-            Popup::BookmarkEdit { at, mut edit } => {
-                if let Some(bm) = crate::bookmarks::get(self.bm_tree(), &at).cloned() {
-                    edit.refocus = true;
-                    self.held_bm_edit = Some((at, bm, edit, vid));
-                }
-            }
-            _ => {}
-        }
-        self.save_options();
+        self.close_popup();
     }
 
-    fn reopen_bm_edit(&mut self) {
-        let Some((at, bm, edit, vid)) = self.held_bm_edit.take() else { return };
+    /// The bookmark held being edited opens again in its window once that
+    /// is `here` (drawn and in front) with no popup; its window gone, or the
+    /// bookmark changed meanwhile, it is dropped.
+    fn reopen_bm_edit(&mut self, here: egui::ViewportId) {
+        let Some(vid) = self.held_bm_edit.as_ref().map(|h| h.3) else { return };
         let window = self.wins.list.iter().any(|w| w.vid == vid && !w.closing);
+        if window && (vid != here || self.overlay.popup.is_some()) {
+            return;
+        }
+        let Some((at, bm, edit, vid)) = self.held_bm_edit.take() else { return };
         let same = crate::bookmarks::get(self.bm_tree(), &at) == Some(&bm);
-        if window && same && self.overlay.popup.is_none() {
+        if window && same {
             let _ = self.overlay.open_popup(Popup::BookmarkEdit { at, edit }, vid);
             self.ctx.request_repaint_of(vid);
         }
@@ -1660,19 +1693,27 @@ impl App {
         let vid = ctx.viewport_id();
         self.wins.drawing = Some(vid);
         crate::widgets::note_clicks(ctx);
-        if ctx.input(|i| i.focused) {
+        let focused = ctx.input(|i| i.focused);
+        if focused {
             self.wins.last_focused = vid;
         }
         if self.hwnd != 0 && self.applied_corners != Some(self.opts.round_corners) {
             self.applied_corners = Some(self.opts.round_corners);
             platform::set_window_corners(self.hwnd, self.opts.round_corners);
         }
-        if ctx.input(|i| i.focused) {
+        // A menu or a palette closes once its window is no longer in front
+        // (another window, another app, a window of the shell), as menus do
+        // in Windows: drawn only there, it would keep the keys from every
+        // window (#393).
+        if self.overlay.popup_left_behind(vid, focused) {
+            self.close_popup();
+        }
+        if focused {
             self.drop_widget_focus(ctx);
             self.handle_keys(ctx);
         }
         self.handle_os_drop(ctx);
-        self.close_popup_under_dialog();
+        self.close_popup_under_dialog(vid, focused);
 
         // A bookmark's rename whose field is not drawn (the sidebar hidden,
         // the row not shown) ends: the keys would wait for the field.
