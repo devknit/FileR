@@ -68,6 +68,8 @@ struct BuildGate {
     busy: Mutex<Option<(u64, Instant)>>,
     cv: Condvar,
     next: std::sync::atomic::AtomicU64,
+    /// Set once a build was taken as blocked and another one let through.
+    took_over: AtomicBool,
 }
 
 /// A build let through the gate; the gate opens again when it is dropped.
@@ -77,6 +79,13 @@ struct Pass<'a> {
 }
 
 impl BuildGate {
+    /// Whether a build was ever taken as blocked: one ran for `after`.
+    /// A build let through after it runs in its place at once, so this does
+    /// not rely on seeing the blocked one still running.
+    fn stuck(&self, after: Duration) -> bool {
+        self.took_over.load(Ordering::SeqCst) || self.busy.lock().unwrap().is_some_and(|(_, since)| since.elapsed() >= after)
+    }
+
     /// Waits for the build running to end (or to be taken as blocked).
     /// None when `wanted` turns false meanwhile: the build is not needed.
     fn enter(&self, stuck_after: Duration, wanted: &AtomicBool) -> Option<Pass<'_>> {
@@ -92,6 +101,9 @@ impl BuildGate {
                     busy = self.cv.wait_timeout(busy, wait).unwrap().0;
                 }
                 _ => {
+                    if busy.is_some() {
+                        self.took_over.store(true, Ordering::SeqCst);
+                    }
                     *busy = Some((number, Instant::now()));
                     return Some(Pass { gate: self, number });
                 }
@@ -122,6 +134,9 @@ fn build(target: &Target, hwnd: isize) -> windows::core::Result<ShellMenu> {
     }
 }
 
+/// How menus are built: `build`, or a slower one in tests.
+type Builder = Arc<dyn Fn(&Target, isize) -> windows::core::Result<ShellMenu> + Send + Sync>;
+
 /// Menus are built by one resident STA thread, as Explorer does: the shell
 /// extensions stay loaded between menus. Measured: building every menu on a
 /// fresh thread unloaded and reloaded all extensions each time, and
@@ -130,8 +145,10 @@ fn build(target: &Target, hwnd: isize) -> windows::core::Result<ShellMenu> {
 /// A build that does not answer within a second (some extensions block for
 /// good -- the PS4 SDK's OrbisNeighborhoodx64.dll does on the build right
 /// after a menu is released) is started again on a new resident thread; the
-/// blocked one is abandoned. From then on menus are no longer released,
-/// which avoids that block (see `ShellMenu::keep_extensions`). Builds never
+/// blocked one is abandoned. Once a build has run for `STUCK_AFTER`, menus
+/// are no longer released, which avoids that block (see
+/// `ShellMenu::keep_extensions`); a build that is only slow does not do this
+/// (#402). Builds never
 /// run side by side on purpose: two at the same moment crashed the process
 /// in the PS5 SDK's ProsperoTargetManagerx64.dll. So the new thread waits
 /// at `BuildGate` until the build before it ends, or has run for
@@ -149,6 +166,19 @@ struct Worker {
     /// The thread running it, once it ran.
     #[cfg(test)]
     thread: Arc<Mutex<Option<std::thread::ThreadId>>>,
+}
+
+/// Marks a menu answered when dropped: attempts waiting at the gate for it
+/// then do not build it again (#402). Held outside `catch_unwind`, so a
+/// build that panics is answered (as failed) before this.
+struct Answered(Option<Arc<AtomicBool>>);
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        if let Some(wanted) = &self.0 {
+            wanted.store(false, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Counts a job done when dropped.
@@ -181,7 +211,7 @@ impl Worker {
         self.jobs.load(Ordering::SeqCst) == 0
     }
 
-    fn spawn(replies: Sender<Reply>, ctx: egui::Context, keep: Arc<AtomicBool>, gate: Arc<BuildGate>) -> Self {
+    fn spawn(replies: Sender<Reply>, ctx: egui::Context, keep: Arc<AtomicBool>, gate: Arc<BuildGate>, build: Builder) -> Self {
         let (tx, rx) = channel::<Job>();
         let wake = shell::Wake::default();
         let jobs = Arc::new(AtomicUsize::new(0));
@@ -235,18 +265,19 @@ impl Worker {
                         Job::Probe { .. } => vec![Reply::ProbeDone],
                         Job::Close { .. } => Vec::new(),
                     };
+                    let answered = Answered(match &job {
+                        Job::Build { wanted, .. } => Some(wanted.clone()),
+                        _ => None,
+                    });
                     let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         match job {
                             Job::Build { id, hwnd, target, wanted } => {
-                                let menu = {
-                                    let Some(_pass) = gate.enter(STUCK_AFTER, &wanted) else {
-                                        // Answered by another attempt, or dismissed.
-                                        let _ = replies.send(Reply::Failed { token: id, error: String::new() });
-                                        return;
-                                    };
-                                    build(&target, hwnd)
+                                let Some(_pass) = gate.enter(STUCK_AFTER, &wanted) else {
+                                    // Answered by another attempt, or dismissed.
+                                    let _ = replies.send(Reply::Failed { token: id, error: String::new() });
+                                    return;
                                 };
-                                let reply = match menu {
+                                let reply = match build(&target, hwnd) {
                                     Ok(m) => {
                                         let items = m.items.clone();
                                         menus.insert(id, m);
@@ -255,6 +286,11 @@ impl Worker {
                                     Err(e) => Reply::Failed { token: id, error: e.message().to_string() },
                                 };
                                 let _ = replies.send(reply);
+                                // Answered, and only then the pass is dropped:
+                                // attempts waiting at the gate do not build
+                                // again, and their answers come after this
+                                // one (#402).
+                                wanted.store(false, Ordering::SeqCst);
                                 ctx.request_repaint();
                             }
                             Job::Invoke { id, hwnd, cmd } => {
@@ -321,6 +357,7 @@ impl Worker {
                         }
                         ctx.request_repaint();
                     }
+                    drop(answered);
                     shell::pump_messages();
                     settle(&mut finishing);
                 }
@@ -376,6 +413,7 @@ pub struct MenuService {
     /// Attempt running a command -> menu token (to report a failure).
     invoking: HashMap<u64, u64>,
     gate: Arc<BuildGate>,
+    build: Builder,
     pending: HashMap<u64, Pending>,
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Stops a running probe (set when a menu is requested).
@@ -388,16 +426,21 @@ pub struct MenuService {
 
 impl MenuService {
     pub fn new(ctx: &egui::Context) -> Self {
+        Self::with_builder(ctx, Arc::new(build))
+    }
+
+    fn with_builder(ctx: &egui::Context, build: Builder) -> Self {
         let (replies_tx, replies) = channel();
         let keep = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let gate = Arc::new(BuildGate::default());
         Self {
-            worker: std::rc::Rc::new(Worker::spawn(replies_tx.clone(), ctx.clone(), keep.clone(), gate.clone())),
+            worker: std::rc::Rc::new(Worker::spawn(replies_tx.clone(), ctx.clone(), keep.clone(), gate.clone(), build.clone())),
             replaced: Vec::new(),
             attempts: HashMap::new(),
             shown: HashMap::new(),
             invoking: HashMap::new(),
             gate,
+            build,
             pending: HashMap::new(),
             keep,
             probe_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -514,8 +557,14 @@ impl MenuService {
                 }
             }
         }
-        // A build that does not answer: the resident thread is blocked.
-        // Replace it, keep menus from now on, and build again.
+        // A build taken as blocked for good: keep menus from now on. Not
+        // when a build is only slow (#402).
+        if self.gate.stuck(STUCK_AFTER) {
+            self.keep.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        // A build that does not answer: the resident thread may be blocked.
+        // Replace it and build again; the new attempt waits at the gate and
+        // does not build if the first one answers meanwhile.
         let slow: Vec<u64> = self
             .pending
             .iter()
@@ -523,10 +572,9 @@ impl MenuService {
             .map(|(t, _)| *t)
             .collect();
         if !slow.is_empty() {
-            self.keep.store(true, std::sync::atomic::Ordering::SeqCst);
             let next = match self.replaced.iter().position(|w| w.idle()) {
                 Some(i) => self.replaced.swap_remove(i),
-                None => std::rc::Rc::new(Worker::spawn(self.replies_tx.clone(), self.ctx.clone(), self.keep.clone(), self.gate.clone())),
+                None => std::rc::Rc::new(Worker::spawn(self.replies_tx.clone(), self.ctx.clone(), self.keep.clone(), self.gate.clone(), self.build.clone())),
             };
             self.replaced.push(std::mem::replace(&mut self.worker, next));
             for t in slow {
@@ -676,6 +724,149 @@ mod tests {
         let start = Instant::now();
         while !threads.iter().all(|t| shell::sta_is_free(*t)) {
             assert!(start.elapsed() < Duration::from_secs(60), "a thread did not wait for other work");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asks for a menu whose build takes `delay`, waits until every attempt
+    /// answered, and returns how many builds ran and whether menus are kept.
+    fn build_slowly(delay: Duration) -> (usize, bool) {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let built = Arc::new(AtomicUsize::new(0));
+        let count = built.clone();
+        let mut s = MenuService::with_builder(
+            &ctx,
+            Arc::new(move |target: &Target, hwnd: isize| {
+                // `delay` in all, the shell's own build included: a machine
+                // under load does not push it past `STUCK_AFTER`.
+                count.fetch_add(1, Ordering::SeqCst);
+                let started = Instant::now();
+                let menu = build(target, hwnd);
+                std::thread::sleep(delay.saturating_sub(started.elapsed()));
+                menu
+            }),
+        );
+        let dir = std::env::temp_dir().join(format!("filer_svc_slow_{}_{}", std::process::id(), delay.as_millis()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let start = Instant::now();
+        let token = s.request(0, Target::Items(vec![file]));
+        let mut shown = false;
+        while !shown {
+            assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");
+            for r in s.poll() {
+                match r {
+                    Reply::Ready { token: t, .. } if t == token => shown = true,
+                    Reply::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.close(token);
+        // Every attempt answered (one built again answers after building).
+        while !s.attempts.is_empty() || !s.worker.idle() || s.replaced.iter().any(|w| !w.idle()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "jobs not done within 30 s");
+            s.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        (built.load(Ordering::SeqCst), s.keep.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_slow_build_is_not_built_again_nor_keeps_menus() {
+        // Retried after a second, but the first answers before the retries
+        // pass the gate (#402).
+        for delay in [Duration::from_millis(1500), Duration::from_millis(2500)] {
+            let (built, keep) = build_slowly(delay);
+            assert_eq!(built, 1, "built again ({delay:?})");
+            assert!(!keep, "menus kept ({delay:?})");
+        }
+    }
+
+    #[test]
+    fn a_build_that_panics_is_reported_with_its_message() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let first = Arc::new(AtomicBool::new(true));
+        let once = first.clone();
+        // Slow enough that another attempt waits at the gate meanwhile.
+        let mut s = MenuService::with_builder(
+            &ctx,
+            Arc::new(move |target: &Target, hwnd: isize| {
+                if once.swap(false, Ordering::SeqCst) {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    panic!("boom");
+                }
+                build(target, hwnd)
+            }),
+        );
+        let dir = std::env::temp_dir().join(format!("filer_svc_panic_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        let start = Instant::now();
+        let token = s.request(0, Target::Items(vec![file]));
+        let mut failed = None;
+        while failed.is_none() {
+            assert!(start.elapsed() < Duration::from_secs(30), "no answer within 30 s");
+            for r in s.poll() {
+                match r {
+                    Reply::Failed { token: t, error } if t == token => failed = Some(error),
+                    Reply::Ready { token: t, .. } if t == token => panic!("shown after the panic"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(failed.as_deref(), Some("boom"));
+        while !s.attempts.is_empty() || !s.worker.idle() || s.replaced.iter().any(|w| !w.idle()) {
+            assert!(start.elapsed() < Duration::from_secs(30), "jobs not done within 30 s");
+            s.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_stuck_build_keeps_menus() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let mut s = MenuService::new(&ctx);
+        let dir = std::env::temp_dir().join(format!("filer_svc_stuck_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        // A build holding the gate past `STUCK_AFTER`; the menu asked for
+        // waits at it and is retried meanwhile.
+        let held = AtomicBool::new(true);
+        let gate = s.gate.clone();
+        let pass = gate.enter(Duration::from_secs(60), &held).unwrap();
+        let start = Instant::now();
+        let token = s.request(0, Target::Items(vec![file]));
+        // Polled as the app does while a menu is awaited: the attempt
+        // waiting takes over at once, so the blocked build is seen still
+        // running only for a moment.
+        let every = Duration::from_millis(250);
+        while start.elapsed() < STUCK_AFTER - Duration::from_millis(500) {
+            s.poll();
+            std::thread::sleep(every);
+        }
+        assert!(!s.keep.load(Ordering::SeqCst), "kept before taken as stuck");
+        while !s.keep.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < STUCK_AFTER + Duration::from_secs(2), "not kept once stuck");
+            s.poll();
+            std::thread::sleep(every);
+        }
+        drop(pass);
+        s.close(token);
+        while !s.attempts.is_empty() || !s.worker.idle() || s.replaced.iter().any(|w| !w.idle()) {
+            assert!(start.elapsed() < Duration::from_secs(60), "jobs not done within 60 s");
+            s.poll();
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
