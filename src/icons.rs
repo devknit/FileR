@@ -31,12 +31,13 @@ pub enum IconKey {
 type Key = (IconKey, u32);
 
 enum Job {
-    Image { key: Key, source: String, thumb: bool },
+    /// `let_go`: the image may be let go of once not drawn (see `trim`).
+    Image { key: Key, source: String, thumb: bool, let_go: bool },
     OverlayIndex(PathBuf),
 }
 
 enum Done {
-    Image(Key, Option<shell::Image>),
+    Image(Key, Option<shell::Image>, bool),
     OverlayIndex(PathBuf, u8),
 }
 
@@ -93,8 +94,9 @@ pub struct IconCache {
     thumbs: Arc<Queue>,
     overlays: Arc<Queue>,
     rx: Receiver<Done>,
-    /// Size and the frame each thumbnail was last drawn in; the least
-    /// recently drawn go first once they take more than `limit` bytes.
+    /// Size and the frame each thumbnail (or icon of the icon views) was
+    /// last drawn in; the least recently drawn go first once they take more
+    /// than `limit` bytes.
     thumb_use: HashMap<Key, (usize, u64)>,
     thumb_bytes: usize,
     frame: u64,
@@ -158,13 +160,13 @@ impl IconCache {
         self.frame += 1;
         while let Ok(done) = self.rx.try_recv() {
             match done {
-                Done::Image(key, img) => {
+                Done::Image(key, img, let_go) => {
                     let img = img.map(Arc::new);
                     if let Some(kept) = self.pixels.get_mut(&key) {
                         *kept = img.clone();
                     }
                     let tex = img.map(|img| texture(ctx, &format!("icon-{key:?}"), &img));
-                    if matches!(key.0, IconKey::Thumb(..)) {
+                    if let_go {
                         let bytes = tex.as_ref().map_or(0, |t| t.size()[0] * t.size()[1] * 4);
                         self.thumb_bytes += bytes;
                         if let Some((old, _)) = self.thumb_use.insert(key.clone(), (bytes, self.frame)) {
@@ -181,9 +183,9 @@ impl IconCache {
         self.trim();
     }
 
-    /// Lets go of the thumbnails drawn longest ago until they fit in the
-    /// limit (with some room, so this does not run every frame). Those on
-    /// screen now are kept.
+    /// Lets go of the thumbnails (and icons of the icon views) drawn longest
+    /// ago until they fit in the limit (with some room, so this does not run
+    /// every frame). Those on screen now are kept.
     fn trim(&mut self) {
         if self.thumb_bytes <= self.limit {
             return;
@@ -201,7 +203,9 @@ impl IconCache {
         }
     }
 
-    fn get(&mut self, key: IconKey, px: u32, source: &str) -> Option<TextureId> {
+    /// The image of `key` in `px`, asked to be made if it is not; one
+    /// asked for with `let_go` (always so for thumbnails) may be let go of once not drawn.
+    fn get(&mut self, key: IconKey, px: u32, source: &str, let_go: bool) -> Option<TextureId> {
         let k = (key, px);
         if let Some(t) = self.textures.get(&k) {
             if let Some(u) = self.thumb_use.get_mut(&k) {
@@ -214,7 +218,7 @@ impl IconCache {
         self.textures.insert(k.clone(), None);
         #[cfg(test)]
         self.asked.push(k.clone());
-        let job = Job::Image { key: k, source: source.to_string(), thumb };
+        let job = Job::Image { key: k, source: source.to_string(), thumb, let_go: let_go || thumb };
         let dropped = if thumb {
             self.thumbs.push(job)
         } else if overlay {
@@ -256,6 +260,17 @@ impl IconCache {
 
     /// Small icon for a list entry.
     pub fn entry_icon(&mut self, e: &Entry, px: u32) -> Option<TextureId> {
+        self.entry_icon_in(e, px, false)
+    }
+
+    /// Icon of an entry in the icon views, which zooming asks for in many
+    /// sizes: let go of as thumbnails are once not drawn (one stood in for
+    /// a thumbnail being made, or was of another zoom).
+    pub fn entry_large_icon(&mut self, e: &Entry, px: u32) -> Option<TextureId> {
+        self.entry_icon_in(e, px, true)
+    }
+
+    fn entry_icon_in(&mut self, e: &Entry, px: u32, let_go: bool) -> Option<TextureId> {
         let source = e.path.to_string_lossy();
         let key = if e.drive.is_some() || e.custom_icon {
             IconKey::Item(source.to_string(), stamp(e))
@@ -266,7 +281,7 @@ impl IconCache {
         } else {
             IconKey::Ext(e.ext.clone())
         };
-        self.get(key, px, &source)
+        self.get(key, px, &source, let_go)
     }
 
     /// Thumbnail for icon views (images, videos, documents, folders).
@@ -284,12 +299,12 @@ impl IconCache {
             return None;
         }
         let source = e.path.to_string_lossy();
-        self.get(IconKey::Thumb(source.to_string(), stamp(e)), thumb_bucket(px), &source)
+        self.get(IconKey::Thumb(source.to_string(), stamp(e)), thumb_bucket(px), &source, true)
     }
 
     /// Icon of any shell item (path or `::{CLSID}` parsing name).
     pub fn item_icon(&mut self, parsing_name: &str, px: u32) -> Option<TextureId> {
-        self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name)
+        self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name, false)
     }
 
     /// Pixels of the icon `item_icon` gives, for handing to Windows (the
@@ -306,10 +321,10 @@ impl IconCache {
         self.pixels.insert(k.clone(), None);
         if self.textures.contains_key(&k) {
             // The texture was made without keeping its pixels: made again.
-            let dropped = self.icons.push(Job::Image { key: k, source: parsing_name.to_string(), thumb: false });
+            let dropped = self.icons.push(Job::Image { key: k, source: parsing_name.to_string(), thumb: false, let_go: false });
             self.forget(dropped);
         } else {
-            self.get(k.0, px, parsing_name);
+            self.get(k.0, px, parsing_name, false);
         }
         None
     }
@@ -340,7 +355,7 @@ impl IconCache {
             return None;
         }
         let bucket = px.next_power_of_two().clamp(16, 256);
-        self.get(IconKey::Overlay(index), bucket, "")
+        self.get(IconKey::Overlay(index), bucket, "", false)
     }
 
     /// The images asked to be made since `clear` (not those made before,
@@ -348,6 +363,14 @@ impl IconCache {
     #[cfg(test)]
     pub(crate) fn asked(&self) -> Vec<(IconKey, u32)> {
         self.asked.clone()
+    }
+
+    /// The sizes of the icons made that are never let go of (until `clear`).
+    #[cfg(test)]
+    pub(crate) fn icons_kept_for_good(&self) -> Vec<u32> {
+        let mut v: Vec<u32> = self.textures.iter().filter(|(k, t)| t.is_some() && !matches!(k.0, IconKey::Overlay(_)) && !self.thumb_use.contains_key(*k)).map(|(k, _)| k.1).collect();
+        v.sort();
+        v
     }
 
     pub fn clear(&mut self) {
@@ -410,16 +433,16 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                 // A job that panics (a thumbnail handler falling over a
                 // broken file) gives nothing, and the worker goes on.
                 let failed = match &job {
-                    Job::Image { key, .. } => Done::Image(key.clone(), None),
+                    Job::Image { key, let_go, .. } => Done::Image(key.clone(), None, *let_go),
                     Job::OverlayIndex(path) => Done::OverlayIndex(path.clone(), 0),
                 };
                 let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
-                    Job::Image { key, source, thumb } => {
+                    Job::Image { key, source, thumb, let_go } => {
                         let img = match key.0 {
                             IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
                             _ => shell::item_image(&source, key.1, thumb),
                         };
-                        Done::Image(key, img)
+                        Done::Image(key, img, let_go)
                     }
                     Job::OverlayIndex(path) => {
                         let i = overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy());
@@ -503,6 +526,56 @@ mod tests {
         let img = cache.item_pixels(&exe, 48).unwrap();
         assert!(img.width > 0 && img.rgba.len() == img.width * img.height * 4);
         assert!(cache.item_icon(&exe, 48).is_some(), "the icon stays drawn");
+    }
+
+    #[test]
+    fn icons_of_the_icon_views_are_let_go_of_once_not_drawn_beyond_the_limit() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        cache.limit = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("filer_icons_zoom_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Programs: each has an icon of its own.
+        let entries: Vec<Entry> = (0..12)
+            .map(|i| {
+                let p = dir.join(format!("p{i:02}.exe"));
+                std::fs::write(&p, "x").unwrap();
+                let md = std::fs::metadata(&p).unwrap();
+                Entry::from_metadata(p, &md)
+            })
+            .collect();
+        // One frame drawing them in `px`, in the icon views (`large`) or as
+        // the listing's 16 pt icons; whether all of them are there.
+        let frame = |cache: &mut IconCache, px: u32, large: bool| {
+            cache.poll(&ctx);
+            entries.iter().filter(|e| if large { cache.entry_large_icon(e, px) } else { cache.entry_icon(e, px) }.is_some()).count() == entries.len()
+        };
+        let settle = |cache: &mut IconCache, px: u32, large: bool| {
+            let start = Instant::now();
+            while !frame(cache, px, large) {
+                assert!(start.elapsed() < Duration::from_secs(20), "never made in {px}");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        };
+        settle(&mut cache, 32, false);
+        // Zoomed in and out through the sizes Ctrl + wheel draws them in at
+        // 125 % (12 of them in 256 px take 3 MB, more than the limit).
+        let sizes = [48, 56, 68, 81, 95, 111, 128, 146, 168, 189, 213, 236, 256];
+        for &px in sizes.iter().chain(sizes.iter().rev()) {
+            settle(&mut cache, px, true);
+            for _ in 0..3 {
+                assert!(frame(&mut cache, px, true), "let go of in {px} while drawn");
+            }
+            let held: usize = cache.textures.iter().filter(|(k, _)| k.1 != px && k.1 != 32).filter_map(|(_, t)| t.as_ref()).map(|t| t.size()[0] * t.size()[1] * 4).sum();
+            assert!(held <= cache.limit, "in {px}: {held} bytes of icons not drawn are kept");
+        }
+        // The 16 pt icons are kept: not made again.
+        let asked = cache.asked().len();
+        assert!(frame(&mut cache, 32, false), "the 16 pt icons are kept");
+        assert_eq!(cache.asked().len(), asked);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

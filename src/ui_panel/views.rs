@@ -446,7 +446,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                 let ir = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 8.0 + icon / 2.0), Vec2::splat(icon));
                 let busy = crate::ops::busy_info(&e.path);
                 let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
-                let tex = if icon > 40.0 { cx.icons.entry_thumb(&e, px) } else { None }.or_else(|| cx.icons.entry_icon(&e, px.min(256)));
+                let tex = if icon > 40.0 { cx.icons.entry_thumb(&e, px) } else { None }.or_else(|| cx.icons.entry_large_icon(&e, px.min(256)));
                 if let Some(t) = tex {
                     if let Some(meta) = ui.ctx().tex_manager().read().meta(t) {
                         let [w, h] = meta.size;
