@@ -921,8 +921,13 @@ impl App {
             }
             return;
         }
+        // A popup of another window shows only there: one open there (a
+        // context menu, say) is replaced without closing, so it is released
+        // here (#394).
         let here = self.here();
-        self.overlay.open_popup(popup, here);
+        if let Some(Popup::Context { token, .. }) = self.overlay.open_popup(popup, here) {
+            self.menus.close(token);
+        }
     }
 
     pub(crate) fn open_confirm(&mut self, confirm: Confirm) {
@@ -1368,7 +1373,7 @@ impl App {
         let window = self.wins.list.iter().any(|w| w.vid == vid && !w.closing);
         let same = crate::bookmarks::get(self.bm_tree(), &at) == Some(&bm);
         if window && same && self.overlay.popup.is_none() {
-            self.overlay.open_popup(Popup::BookmarkEdit { at, edit }, vid);
+            let _ = self.overlay.open_popup(Popup::BookmarkEdit { at, edit }, vid);
             self.ctx.request_repaint_of(vid);
         }
     }

@@ -3611,7 +3611,7 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
         // A context menu shown there, and another still being built for it
         // (tokens the shell never gave out: closing them does nothing).
         let menu = Popup::Context { st: Default::default(), token: 1_000_001, items: Vec::new(), stack: Vec::new(), paths: Vec::new(), anchor: Pos2::ZERO, icons: Default::default() };
-        h.app.overlay.open_popup(menu, vid);
+        let _ = h.app.overlay.open_popup(menu, vid);
         h.app.pending_menu = Some((1_000_002, Pos2::ZERO, Vec::new(), std::time::Instant::now(), vid));
         h.app.wins.last_focused = vid;
         h.app.overlay.open_confirm(Confirm { paths: vec![PathBuf::from("x")], permanent: false, bookmark: None, not_trashed: None }, vid);
@@ -3632,6 +3632,71 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
         assert!(h.app.overlay.gdrive_prompt.is_none(), "the Google Drive question answered");
         assert!(!h.app.dialog_open(), "the keys reach the listing again");
     }
+}
+
+#[test]
+fn a_context_menu_replaced_from_another_window_is_released() {
+    use crate::app::Popup;
+    use crate::shell_menu::{Reply, Target};
+    use egui::ViewportId;
+    use std::time::{Duration, Instant};
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let other = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    h.step(Vec::new());
+    let dir = std::env::temp_dir().join(format!("filer_menu_replaced_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "x").unwrap();
+    // Two menus of the shell, built (not stepped meanwhile: a frame would
+    // take the replies).
+    let first = h.app.menus.request(0, Target::Items(vec![file.clone()]));
+    let second = h.app.menus.request(0, Target::Items(vec![file.clone()]));
+    let start = Instant::now();
+    let mut ready = Vec::new();
+    while ready.len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no menus within 30 s");
+        for r in h.app.menus.poll() {
+            match r {
+                Reply::Ready { token, .. } => ready.push(token),
+                Reply::Failed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let menu = |token| Popup::Context { st: Default::default(), token, items: Vec::new(), stack: Vec::new(), paths: Vec::new(), anchor: Pos2::ZERO, icons: Default::default() };
+    // The first shown in the main window, the second (right-clicked in the
+    // other window) replaces it.
+    h.app.wins.last_focused = ViewportId::ROOT;
+    h.app.open_popup(menu(first));
+    h.app.wins.last_focused = other;
+    h.app.open_popup(menu(second));
+    assert_eq!(h.app.overlay.popup_vid, Some(other));
+    // A command of each (no item has this id) fails while the menu is held;
+    // the one replaced is released, so nothing runs.
+    h.app.menus.invoke(first, 0, 0x7FF0);
+    h.app.menus.invoke(second, 0, 0x7FF0);
+    let start = Instant::now();
+    let mut failed = Vec::new();
+    let mut settled = None;
+    while settled.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(500)) {
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer within 30 s");
+        for r in h.app.menus.poll() {
+            if let Reply::Failed { token, .. } = r {
+                failed.push(token);
+                if token == second {
+                    settled = Some(Instant::now());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.app.overlay.popup = None;
+    h.app.menus.close(second);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(failed, vec![second], "the menu replaced is released");
 }
 
 #[test]
