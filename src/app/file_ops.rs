@@ -117,18 +117,16 @@ impl App {
             self.toast(tr(k), true);
             return;
         }
+        // Not replacing: whether a name is taken (by another item, or by
+        // this one in another case) is the file system's to say.
         let target = old.with_file_name(&name);
-        let case_only = target.to_string_lossy().to_lowercase() == old.to_string_lossy().to_lowercase();
-        if target.exists() && !case_only {
-            self.toast(trf("error.exists", &[("name", &name)]), true);
-            return;
-        }
-        match std::fs::rename(&old, &target) {
+        match fsutil::rename_no_replace(&old, &target) {
             Ok(()) => {
                 if let Some(p) = self.panel_mut(panel) {
                     p.tab_mut().reload_and_select(target, false);
                 }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.toast(trf("error.exists", &[("name", &name)]), true),
             Err(e) => self.toast(trf("error.rename", &[("error", &e)]), true),
         }
     }
