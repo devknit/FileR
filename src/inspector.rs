@@ -116,8 +116,9 @@ pub enum Event {
     ChannelMenu(Pos2),
     /// Open the menu of the Markdown themes above the button at this point.
     ThemeMenu(Pos2),
-    /// A link of a Markdown file to a file or folder: show it in the listing.
-    Reveal(PathBuf),
+    /// A link of a Markdown file to a file or folder (`dir`): show it in the
+    /// listing.
+    Reveal { target: PathBuf, dir: bool },
 }
 
 /// How the inspector draws a Markdown file: its theme, the theme's id and
@@ -204,6 +205,7 @@ impl Drop for Inspector {
         self.forget_compose();
         self.forget_content();
         self.forget_stamp();
+        markdown::forget_followed(self.id);
     }
 }
 
@@ -635,6 +637,7 @@ impl Inspector {
     }
 
     fn unload(&mut self) {
+        markdown::forget_followed(self.id);
         self.forget_image();
         self.forget_content();
         self.let_go_of_image();
@@ -1100,6 +1103,9 @@ impl Inspector {
         // until put back, `self.content` is `Empty`, so `shows_table`,
         // `shows_markdown`, `select_all`, `selected_text` and the like must
         // not be called from the kinds' functions.
+        if !preview {
+            markdown::forget_followed(self.id);
+        }
         let content = std::mem::replace(&mut self.content, Content::Empty);
         match &content {
             Content::Empty => {
