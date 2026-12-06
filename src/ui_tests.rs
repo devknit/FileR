@@ -4220,6 +4220,55 @@ fn icons_zoomed_through_are_let_go_of_as_thumbnails_are() {
 }
 
 #[test]
+fn icons_of_the_items_dragged_are_let_go_of_as_thumbnails_are() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    let mut h = Harness::new();
+    let dir = inspector_dir("drag_icons");
+    std::fs::create_dir_all(&dir).unwrap();
+    let n = 12;
+    for i in 0..n {
+        std::fs::write(dir.join(format!("p{i:02}.exe")), "x").unwrap();
+    }
+    h.ctx.set_pixels_per_point(1.25);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, n);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+    let name_x = r.left() + 120.0;
+    // Each item dragged in turn and let go of on itself, held until its
+    // icon is on the card (in 120 px at 125 %).
+    for i in 0..n {
+        let at = Pos2::new(name_x, top + i as f32 * pitch + row_h / 2.0);
+        h.move_to(at);
+        h.button(true);
+        for k in 1..=6 {
+            h.move_to(at + Vec2::new(10.0 * k as f32, 0.0));
+        }
+        let carded = |h: &Harness| h.app.icons.asked().iter().filter(|(_, px)| *px == 120).count() > i && h.app.icons.being_made() == 0;
+        let start = std::time::Instant::now();
+        while !carded(&h) {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the card of item {i} is never made");
+            h.move_to(at + Vec2::new(60.0, 0.0));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(egui::DragAndDrop::has_any_payload(&h.ctx), "item {i} is dragged");
+        h.move_to(at);
+        h.button(false);
+        h.step(Vec::new());
+    }
+    let drags = h.app.icons.asked().iter().filter(|(_, px)| *px == 120).count();
+    assert_eq!(drags, n, "one card for each item");
+    // Only the 16 pt icons (32 px at 125 %) are kept for good.
+    let kept = h.app.icons.icons_kept_for_good();
+    assert!(kept.iter().all(|&px| px <= 32), "kept for good: {kept:?}");
+    assert!(std::fs::read_dir(&dir).unwrap().count() == n, "nothing moved");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_inspector_reads_a_file_again_when_it_is_written_and_only_then() {
     let mut h = Harness::new();
     let dir = file_in_inspector(&mut h, "a.txt", "one");
