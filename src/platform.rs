@@ -537,7 +537,6 @@ pub fn on_a_monitor(pos: [i32; 2], size: [f32; 2]) -> bool {
 /// rectangle on the screen, physical pixels: left, top, right, bottom), and
 /// whether it is maximized (or goes back to that from minimized).
 pub fn normal_place(hwnd: isize) -> Option<((i32, i32, i32, i32), bool)> {
-    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, IsZoomed, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED};
     if hwnd == 0 {
         return None;
@@ -551,17 +550,83 @@ pub fn normal_place(hwnd: isize) -> Option<((i32, i32, i32, i32), bool)> {
     if unsafe { GetWindowPlacement(hwnd as _, &mut wp) } == 0 {
         return None;
     }
-    // In workspace coordinates: those of the screen less the part of the
-    // window's monitor taken by the taskbar on its left or top.
+    let (dx, dy) = workspace_offset(hwnd);
+    let r = wp.rcNormalPosition;
+    Some(((r.left + dx, r.top + dy, r.right + dx, r.bottom + dy), zoomed || wp.flags & WPF_RESTORETOMAXIMIZED != 0))
+}
+
+/// What turns a window's workspace coordinates (those of its placement)
+/// into screen ones: the part of its monitor taken by the taskbar on the
+/// left or top.
+fn workspace_offset(hwnd: isize) -> (i32, i32) {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
     let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
     mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-    let (dx, dy) = if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 {
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 {
         (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top)
     } else {
         (0, 0)
+    }
+}
+
+/// Where a maximized window goes back to its own size to follow the
+/// pointer `at`, with what was under the pointer still under it: the
+/// pointer `from` (pixels, from the left of the maximized window's client
+/// area, out of `width`) as far from its left as before (tabs are put from
+/// the left, not by the width), and `down` from its top as before (within
+/// it). Past its own width, as Windows puts one whose title bar is
+/// dragged: as far across it, in proportion. The top-left corner (pixels)
+/// for a window of `size` (pixels).
+fn restored_under(at: (i32, i32), from: i32, width: i32, down: i32, size: (i32, i32)) -> (i32, i32) {
+    let x = if (0..size.0).contains(&from) {
+        from
+    } else {
+        ((from as f32 / width.max(1) as f32).clamp(0.0, 1.0) * size.0 as f32).round() as i32
     };
+    (at.0 - x, at.1 - down.clamp(0, (size.1 - 1).max(0)))
+}
+
+/// Takes a maximized window back to its own size to follow the pointer
+/// `at` (pixels), with what was under the pointer still under it where it
+/// fits (see `restored_under`); the pointer is then `grab` (points, as for
+/// `follow_pointer`) from its top-left corner. None: not maximized (left
+/// as it is).
+pub fn restore_to_follow(hwnd: isize, at: (i32, i32), zoom: f32) -> Option<[f32; 2]> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowPlacement, IsZoomed, SetWindowPlacement, SW_SHOWNOACTIVATE, WINDOWPLACEMENT};
+    if hwnd == 0 || unsafe { IsZoomed(hwnd as _) } == 0 {
+        return None;
+    }
+    // Where the pointer is in the maximized window's client area (what is
+    // drawn: the window itself may reach past the monitor).
+    let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+    let mut o = POINT { x: 0, y: 0 };
+    if unsafe { GetClientRect(hwnd as _, &mut c) == 0 || ClientToScreen(hwnd as _, &mut o) == 0 } {
+        return None;
+    }
+    let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if unsafe { GetWindowPlacement(hwnd as _, &mut wp) } == 0 {
+        return None;
+    }
+    // Put where it goes back to at once, so it is not seen there first.
     let r = wp.rcNormalPosition;
-    Some(((r.left + dx, r.top + dy, r.right + dx, r.bottom + dy), zoomed || wp.flags & WPF_RESTORETOMAXIMIZED != 0))
+    let size = (r.right - r.left, r.bottom - r.top);
+    let (left, top) = restored_under(at, at.0 - o.x, c.right - c.left, at.1 - o.y, size);
+    let (dx, dy) = workspace_offset(hwnd);
+    wp.rcNormalPosition = RECT { left: left - dx, top: top - dy, right: left - dx + size.0, bottom: top - dy + size.1 };
+    // Not activated by it: it stays as it is (active, as pressed).
+    wp.showCmd = SW_SHOWNOACTIVATE as u32;
+    wp.flags = 0;
+    unsafe {
+        SetWindowPlacement(hwnd as _, &wp);
+    }
+    let (l, t, _, _) = window_rect(hwnd)?;
+    let dpi = unsafe { GetDpiForWindow(hwnd as _) };
+    let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 } * zoom;
+    Some([(at.0 - l) as f32 / scale, (at.1 - t) as f32 / scale])
 }
 
 /// Maximizes a hidden window on the monitor it is on, and keeps it hidden
@@ -881,6 +946,78 @@ mod tests {
         }
         assert_ne!(window_rect(hwnd), Some(normal));
         assert_eq!(normal_place(hwnd), Some((normal, true)));
+        let_show(hwnd);
+        unsafe {
+            DestroyWindow(hwnd as _);
+        }
+    }
+
+    #[test]
+    fn a_restored_window_keeps_what_was_under_the_pointer_under_it() {
+        // Within its own width: as far from its left as before (the tab
+        // pressed stays under the pointer).
+        assert_eq!(restored_under((312, 42), 312, 1920, 42, (1200, 700)), (0, 0));
+        assert_eq!(restored_under((1312, 42), 312, 1920, 42, (1200, 700)), (1000, 0));
+        assert_eq!(restored_under((1199, 20), 1199, 1920, 20, (1200, 700)), (0, 0));
+        // Past it: as far across in proportion, as Windows does.
+        assert_eq!(restored_under((960, 20), 960, 1920, 20, (800, 600)), (560, 0));
+        assert_eq!(restored_under((1900, 20), 1900, 1920, 20, (800, 600)), (1900 - 792, 0));
+        // Off the window (or below its height): kept on it.
+        assert_eq!(restored_under((100, 900), -960, 1920, 900, (800, 600)), (100, 301));
+        assert_eq!(restored_under((100, 5), 2880, 1920, -3, (800, 600)), (-700, 5));
+    }
+
+    #[test]
+    fn a_maximized_window_dragged_goes_back_to_its_size_under_the_pointer() {
+        use windows_sys::Win32::Foundation::RECT;
+        use windows_sys::Win32::Graphics::Gdi::ClientToScreen;
+        use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetClientRect, IsWindowVisible, IsZoomed, ShowWindow, SW_MAXIMIZE, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW, 120, 80, 640, 400, null_mut(), null_mut(), null_mut(), null()) } as isize;
+        assert_ne!(hwnd, 0);
+        let normal = window_rect(hwnd).expect("a rectangle");
+        assert_eq!(restore_to_follow(hwnd, (300, 300), 1.0), None, "not maximized: left as it is");
+        assert_eq!(window_rect(hwnd), Some(normal));
+        maximize_hidden(hwnd);
+        let mut c = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        let mut o = POINT { x: 0, y: 0 };
+        unsafe {
+            assert_eq!(IsZoomed(hwnd as _), 1);
+            GetClientRect(hwnd as _, &mut c);
+            ClientToScreen(hwnd as _, &mut o);
+        }
+        // Three quarters across the maximized window (past the width it
+        // goes back to), 12 down from its top.
+        let at = (o.x + (c.right - c.left) * 3 / 4, o.y + 12);
+        assert!(at.0 - o.x >= normal.2 - normal.0, "past its own width: {at:?}");
+        let grab = restore_to_follow(hwnd, at, 1.0).expect("maximized");
+        unsafe {
+            assert_eq!(IsZoomed(hwnd as _), 0, "no longer maximized");
+            assert_eq!(IsWindowVisible(hwnd as _), 0, "still kept hidden");
+        }
+        let (l, t, r, b) = window_rect(hwnd).expect("a rectangle");
+        assert_eq!((r - l, b - t), (normal.2 - normal.0, normal.3 - normal.1), "its own size");
+        assert_eq!(((at.0 - l) as f32 / (r - l) as f32 * 4.0).round(), 3.0, "as far across in proportion: {l}");
+        assert_eq!(at.1 - t, 12, "as far down");
+        let scale = unsafe { GetDpiForWindow(hwnd as _) } as f32 / 96.0;
+        assert!((grab[0] * scale - (at.0 - l) as f32).abs() < 0.5 && (grab[1] * scale - 12.0).abs() < 0.5, "{grab:?}");
+        assert_eq!(normal_place(hwnd), Some(((l, t, r, b), false)));
+        // Within the width it goes back to: as far from its left as before.
+        unsafe {
+            ShowWindow(hwnd as _, SW_MAXIMIZE);
+            assert_eq!(IsZoomed(hwnd as _), 1);
+            GetClientRect(hwnd as _, &mut c);
+            o = POINT { x: 0, y: 0 };
+            ClientToScreen(hwnd as _, &mut o);
+        }
+        let at = (o.x + 100, o.y + 12);
+        restore_to_follow(hwnd, at, 1.0).expect("maximized");
+        let (l, t, r, _) = window_rect(hwnd).expect("a rectangle");
+        assert_eq!((at.0 - l, at.1 - t, r - l), (100, 12, normal.2 - normal.0));
+        unsafe {
+            assert_eq!(IsWindowVisible(hwnd as _), 0, "still kept hidden");
+        }
         let_show(hwnd);
         unsafe {
             DestroyWindow(hwnd as _);
