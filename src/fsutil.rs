@@ -165,39 +165,54 @@ pub enum FileDrop {
     Folder(PathBuf),
     /// To the file's own drop handler (a program, a script...).
     Handler,
+    /// Not known yet: where the shortcut leads is being read off the UI
+    /// thread (a share that does not answer can take long).
+    Reading,
 }
 
 /// What a drop on the file `e` does: a file whose kind has a drop handler
 /// (programs, scripts, shortcuts to them) takes it, a shortcut to a folder
 /// passes it into the folder; `None` for the others (the drop goes to the
-/// listing's folder).
-pub fn file_drop(e: &Entry) -> Option<FileDrop> {
+/// listing's folder). A shortcut is read on a thread of its own, `ctx`
+/// repainted once it is: `Reading` until then.
+pub fn file_drop(e: &Entry, ctx: &egui::Context) -> Option<FileDrop> {
     if e.is_dir || e.drive.is_some() || e.kind.is_some() {
         return None;
     }
     if e.ext == "lnk" {
         // By where the shortcut leads (its own handler passes the drop on);
-        // read once per shortcut while dragging over it.
+        // read once per shortcut while dragging over it, off the UI thread:
+        // a shortcut to a share that does not answer would freeze the
+        // window (#384).
         use std::collections::HashMap;
         use std::sync::{Mutex, OnceLock};
         static LINKS: OnceLock<Mutex<HashMap<PathBuf, Option<FileDrop>>>> = OnceLock::new();
         let links = LINKS.get_or_init(|| Mutex::new(HashMap::new()));
-        if let Some(v) = links.lock().ok().and_then(|m| m.get(&e.path).cloned()) {
-            return v;
+        let Ok(mut m) = links.lock() else { return None };
+        if let Some(v) = m.get(&e.path) {
+            return v.clone();
         }
-        let v = link_drop(&e.path);
-        if let Ok(mut m) = links.lock() {
-            if m.len() > 256 {
-                m.clear();
+        if m.len() > 256 {
+            m.clear();
+        }
+        m.insert(e.path.clone(), Some(FileDrop::Reading));
+        drop(m);
+        let (path, ctx) = (e.path.clone(), ctx.clone());
+        crate::shell::spawn_sta(std::time::Duration::ZERO, move || {
+            let v = link_drop(&path);
+            if let Ok(mut m) = links.lock() {
+                m.insert(path, v);
             }
-            m.insert(e.path.clone(), v.clone());
-        }
-        return v;
+            ctx.request_repaint();
+        });
+        return Some(FileDrop::Reading);
     }
     crate::shell::has_drop_handler(&e.ext).then_some(FileDrop::Handler)
 }
 
 fn link_drop(lnk: &Path) -> Option<FileDrop> {
+    #[cfg(test)]
+    wait_while_held(lnk);
     {
         let l = crate::shell::read_shortcut(lnk)?;
         if l.target.is_dir() {
@@ -209,9 +224,33 @@ fn link_drop(lnk: &Path) -> Option<FileDrop> {
 }
 
 /// The folder a shortcut (.lnk) leads to, for `path` being one to a folder.
+/// Where the shortcut leads is asked of the file system, which can take
+/// long (a share that does not answer): not for the UI thread.
 pub fn folder_shortcut(path: &Path) -> Option<PathBuf> {
-    let lnk = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-    lnk.then(|| crate::shell::read_shortcut(path)).flatten().map(|l| l.target).filter(|t| t.is_dir())
+    if !is_shortcut(path) {
+        return None;
+    }
+    #[cfg(test)]
+    wait_while_held(path);
+    crate::shell::read_shortcut(path).map(|l| l.target).filter(|t| t.is_dir())
+}
+
+/// Whether `path` is named as a shortcut (.lnk), asking nothing of the file
+/// system.
+pub fn is_shortcut(path: &Path) -> bool {
+    path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
+}
+
+/// Shortcuts whose reading waits while they are listed here, in tests: as
+/// those to a share that does not answer.
+#[cfg(test)]
+pub static HELD_LINKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn wait_while_held(lnk: &Path) {
+    while HELD_LINKS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == lnk) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// Explorer's Network folder.
@@ -935,6 +974,40 @@ mod tests {
         assert_eq!(found, Some(std::fs::canonicalize(&target).unwrap()));
         assert_eq!(folder_shortcut(&dir.join("to file.lnk")), None, "a shortcut to a file is opened");
         assert_eq!(folder_shortcut(&dir.join("file.txt")), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_shortcut_dragged_over_is_read_off_the_ui_thread() {
+        crate::shell::com_init();
+        let dir = std::env::temp_dir().join(format!("filer_lnk_drop_{}", std::process::id()));
+        let target = dir.join("target folder");
+        std::fs::create_dir_all(&target).unwrap();
+        let lnk = dir.join("to folder.lnk");
+        crate::shell::create_shortcut(&target, &lnk).unwrap();
+        let e = Entry::from_metadata(lnk.clone(), &std::fs::metadata(&lnk).unwrap());
+        let ctx = egui::Context::default();
+        // As a share that does not answer: the drag goes on meanwhile.
+        HELD_LINKS.lock().unwrap().push(lnk.clone());
+        let held = lnk.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            HELD_LINKS.lock().unwrap().retain(|p| *p != held);
+        });
+        let start = std::time::Instant::now();
+        assert!(matches!(file_drop(&e, &ctx), Some(FileDrop::Reading)));
+        assert!(matches!(file_drop(&e, &ctx), Some(FileDrop::Reading)), "read once");
+        assert!(start.elapsed() < std::time::Duration::from_millis(500), "waited {:?}", start.elapsed());
+        release.join().unwrap();
+        let start = std::time::Instant::now();
+        let found = loop {
+            match file_drop(&e, &ctx) {
+                Some(FileDrop::Reading) if start.elapsed() < std::time::Duration::from_secs(5) => std::thread::sleep(std::time::Duration::from_millis(10)),
+                Some(FileDrop::Folder(f)) => break Some(std::fs::canonicalize(f).unwrap()),
+                _ => break None,
+            }
+        };
+        assert_eq!(found, Some(std::fs::canonicalize(&target).unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

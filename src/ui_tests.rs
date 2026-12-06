@@ -1271,6 +1271,193 @@ fn a_double_click_in_the_gap_below_a_folder_opens_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A folder with the folders `dest` and `other`, and `to dest.lnk` leading
+/// to `dest`, listed in the first panel (removed when dropped).
+struct LinkDirs {
+    dir: PathBuf,
+    lnk: PathBuf,
+    panel: u64,
+}
+
+impl LinkDirs {
+    fn new(h: &mut Harness, name: &str) -> Self {
+        crate::shell::com_init();
+        let dir = std::env::temp_dir().join(format!("filer_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["dest", "other"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        let lnk = dir.join("to dest.lnk");
+        crate::shell::create_shortcut(&dir.join("dest"), &lnk).unwrap();
+        let panel = h.app.panels[0].id;
+        h.app.panel_mut(panel).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(panel, 3);
+        Self { dir, lnk, panel }
+    }
+
+    /// Holds the reading of the shortcut (as a share that does not answer)
+    /// until `release`.
+    fn hold(&self) {
+        crate::fsutil::HELD_LINKS.lock().unwrap().push(self.lnk.clone());
+    }
+
+    fn release(&self) {
+        crate::fsutil::HELD_LINKS.lock().unwrap().retain(|p| *p != self.lnk);
+    }
+
+    fn shows(&self, h: &Harness, sub: &str) -> bool {
+        let path = &h.app.panel(self.panel).unwrap().tab().path;
+        std::fs::canonicalize(path).ok() == std::fs::canonicalize(self.dir.join(sub)).ok()
+    }
+
+    /// Steps the frames for `secs` seconds, as the app repaints (about 60 a
+    /// second), the shortcut's reading done meanwhile.
+    fn wait(h: &mut Harness, secs: f64) {
+        let start = std::time::Instant::now();
+        while start.elapsed().as_secs_f64() < secs {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+}
+
+impl Drop for LinkDirs {
+    fn drop(&mut self) {
+        self.release();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_shortcut_to_a_folder_is_read_off_the_ui_thread_and_then_opened() {
+    let mut h = Harness::new();
+    let d = LinkDirs::new(&mut h, "lnk_open");
+    d.hold();
+    // Let go of from another thread: read on this one, the open would
+    // wait for it.
+    let lnk = d.lnk.clone();
+    let release = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        crate::fsutil::HELD_LINKS.lock().unwrap().retain(|p| *p != lnk);
+    });
+    let start = std::time::Instant::now();
+    h.app.open_file(&d.lnk);
+    h.step(Vec::new());
+    assert!(start.elapsed() < std::time::Duration::from_millis(500), "the window waited {:?}", start.elapsed());
+    assert!(d.shows(&h, ""), "not opened before it is read");
+    release.join().unwrap();
+    let start = std::time::Instant::now();
+    while !d.shows(&h, "dest") && start.elapsed() < std::time::Duration::from_secs(5) {
+        LinkDirs::wait(&mut h, 0.02);
+    }
+    assert!(d.shows(&h, "dest"), "into the folder it leads to");
+    assert_eq!(h.app.panel(d.panel).unwrap().tabs.len(), 1, "in the same tab");
+}
+
+#[test]
+fn a_shortcut_read_after_another_open_does_not_open() {
+    let mut h = Harness::new();
+    let d = LinkDirs::new(&mut h, "lnk_stale_open");
+    d.hold();
+    h.app.open_file(&d.lnk);
+    h.step(Vec::new());
+    // Another item opened meanwhile: a file (the tab stays), then the
+    // shortcut's answer comes.
+    h.app.open_file(&d.dir.join("other"));
+    h.step(Vec::new());
+    d.release();
+    LinkDirs::wait(&mut h, 0.5);
+    assert!(d.shows(&h, ""), "the earlier shortcut does not open");
+    // A folder opened meanwhile.
+    d.hold();
+    h.app.open_file(&d.lnk);
+    h.step(Vec::new());
+    h.app.panel_mut(d.panel).unwrap().tab_mut().navigate(d.dir.join("other"));
+    h.step(Vec::new());
+    d.release();
+    LinkDirs::wait(&mut h, 0.5);
+    assert!(d.shows(&h, "other"), "the tab stays where it went");
+}
+
+#[test]
+fn a_shortcut_read_after_its_tab_closed_does_not_open() {
+    let mut h = Harness::new();
+    let d = LinkDirs::new(&mut h, "lnk_stale_tab");
+    d.hold();
+    h.app.open_file(&d.lnk);
+    h.step(Vec::new());
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    h.app.close_tab(d.panel, 0);
+    h.step(Vec::new());
+    let left: Vec<PathBuf> = h.app.panel(d.panel).unwrap().tabs.iter().map(|t| t.path.clone()).collect();
+    d.release();
+    LinkDirs::wait(&mut h, 0.5);
+    let now: Vec<PathBuf> = h.app.panel(d.panel).unwrap().tabs.iter().map(|t| t.path.clone()).collect();
+    assert_eq!(now, left, "the tab left is not moved, nor one opened");
+}
+
+#[test]
+fn a_shortcut_opened_in_another_window_opens_there() {
+    let mut h = Harness::new();
+    let d = LinkDirs::new(&mut h, "lnk_window");
+    let tab = crate::tab::Tab::new(&h.ctx, d.dir.clone(), crate::settings::ViewMode::Details);
+    let vid = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let k = h.app.wins.list.iter().position(|w| w.vid == vid).unwrap();
+    let panel = h.app.wins.list[k].st.active_panel;
+    let shows = |h: &Harness, sub: &str| {
+        let path = &h.app.panel(panel).unwrap().tab().path;
+        std::fs::canonicalize(path).ok() == std::fs::canonicalize(d.dir.join(sub)).ok()
+    };
+    // Opened while that window is drawn, read while the main one is.
+    h.app.activate(k);
+    h.app.open_file(&d.lnk);
+    h.app.activate(0);
+    let start = std::time::Instant::now();
+    while !shows(&h, "dest") && start.elapsed() < std::time::Duration::from_secs(5) {
+        LinkDirs::wait(&mut h, 0.02);
+    }
+    assert!(shows(&h, "dest"), "into the folder, in that window");
+    assert!(d.shows(&h, ""), "the main window stays");
+}
+
+#[test]
+fn a_shortcut_read_after_its_window_closed_does_not_open() {
+    let mut h = Harness::new();
+    let d = LinkDirs::new(&mut h, "lnk_window_closed");
+    let tab = crate::tab::Tab::new(&h.ctx, d.dir.clone(), crate::settings::ViewMode::Details);
+    let vid = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let k = h.app.wins.list.iter().position(|w| w.vid == vid).unwrap();
+    d.hold();
+    h.app.activate(k);
+    h.app.open_file(&d.lnk);
+    h.app.activate(0);
+    h.step(Vec::new());
+    // Closing (removed at its next frame), the shortcut read meanwhile.
+    h.app.wins.list[k].closing = true;
+    let panel = h.app.wins.list[k].st.active_panel;
+    let tabs = |h: &Harness| h.app.panels.iter().map(|p| (p.id, p.tabs.iter().map(|t| t.path.clone()).collect::<Vec<_>>())).collect::<Vec<_>>();
+    let left = tabs(&h);
+    d.release();
+    LinkDirs::wait(&mut h, 0.5);
+    assert_eq!(tabs(&h), left, "nothing moved, nor opened in another window");
+    // Then gone.
+    h.time += 1.0 / 60.0;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+    let app = &mut h.app;
+    let _ = h.ctx.run(raw, |ctx| {
+        app.frame(ctx);
+        app.show_windows(ctx);
+    });
+    assert!(h.app.wins.list.iter().all(|w| w.vid != vid) && h.app.panel(panel).is_none(), "the window is gone");
+}
+
 /// A drop on a file through its drop handler (#429): one the file refused
 /// (not dropped on) is told, and the file goes into the recents once dropped
 /// on, whatever effect it told.

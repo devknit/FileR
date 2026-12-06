@@ -448,6 +448,8 @@ pub struct App {
     menu_wait_noted: u64,
     /// A file the shell's New menu is making: named once it turns up.
     pub new_file: Option<NewFile>,
+    /// Shortcuts being read before the items asked for open.
+    link_opens: file_ops::LinkOpens,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     /// What places drawn every frame are (folder, file, gone).
     pub probe: crate::probe::Probe,
@@ -786,6 +788,7 @@ impl App {
             ext_sample: None,
             pending_menu: None,
             new_file: None,
+            link_opens: Default::default(),
             menu_wait_noted: 0,
             ctx,
             hwnd,
@@ -1017,6 +1020,7 @@ impl App {
         self.stats.keep_below(&shown, Instant::now());
         self.poll_menus();
         self.poll_new_file();
+        self.poll_link_opens();
         self.poll_jobs();
         self.poll_update();
         self.overlay.expire_toast();
@@ -1427,27 +1431,8 @@ impl App {
 
     pub(crate) fn activate_targets(&mut self) {
         // Shortcuts to folders go to their folders, as the folders do.
-        let targets: Vec<(PathBuf, bool)> = self
-            .tab()
-            .target_entries()
-            .iter()
-            .map(|e| match (e.is_dir, fsutil::folder_shortcut(&e.path)) {
-                (false, Some(dir)) => (dir, true),
-                _ => (e.path.clone(), e.is_dir),
-            })
-            .collect();
-        if let [(p, true)] = targets.as_slice() {
-            let p = p.clone();
-            self.tab_mut().navigate(p);
-            return;
-        }
-        for (p, dir) in targets {
-            if dir {
-                self.open_tab_in(self.active_panel, p);
-            } else {
-                self.open_file(&p);
-            }
-        }
+        let targets = self.tab().target_entries().iter().map(|e| (e.path.clone(), e.is_dir)).collect();
+        self.open_targets(targets);
     }
 
     /// Puts the saved folder views into the state (the earlier per-folder
