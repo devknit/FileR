@@ -820,15 +820,18 @@ impl App {
         let drives = Arc::new(Mutex::new(Vec::new()));
         let gdrive_status = Arc::new(Mutex::new(crate::gdrive_desktop::Status::default()));
         {
-            let drives = drives.clone();
+            let drives = Arc::downgrade(&drives);
             let gdrive_status = gdrive_status.clone();
             let ctx = ctx.clone();
-            std::thread::spawn(move || loop {
-                let list = platform::list_drives();
-                *gdrive_status.lock().unwrap() = crate::gdrive_desktop::status(&list);
-                *drives.lock().unwrap() = list;
-                ctx.request_repaint();
-                std::thread::sleep(Duration::from_secs(5));
+            std::thread::spawn(move || {
+                while let Some(drives) = drives.upgrade() {
+                    let list = platform::list_drives();
+                    *gdrive_status.lock().unwrap() = crate::gdrive_desktop::status(&list);
+                    *drives.lock().unwrap() = list;
+                    drop(drives);
+                    ctx.request_repaint();
+                    std::thread::sleep(Duration::from_secs(5));
+                }
             });
         }
         let active_panel = panels[0].id;
@@ -1267,7 +1270,11 @@ impl App {
         if let Some(exe) = self.updater.restart_due(self.jobs.is_empty()) {
             self.save_all();
             match std::process::Command::new(&exe).arg(crate::instance::WAIT_PID_ARG).arg(std::process::id().to_string()).spawn() {
-                Ok(_) => std::process::exit(0),
+                Ok(_) => {
+                    platform::hide_thread_windows();
+                    platform::end_drive_asks();
+                    std::process::exit(0)
+                }
                 Err(e) => self.toast(trf("update.restart_failed", &[("error", &e)]), true),
             }
         }

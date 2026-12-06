@@ -296,7 +296,9 @@ pub fn volume_of(path: &Path) -> String {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let w = wide(path);
     let mut buf = [0u16; 1024];
-    let ok = unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } != 0;
+    let ask = drive_ask();
+    let ok = ask.is_some() && unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } != 0;
+    drop(ask);
     let s = if ok {
         String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
     } else {
@@ -368,7 +370,87 @@ pub fn drive_roots() -> Vec<PathBuf> {
     (0..26u32).filter(|i| mask & (1 << i) != 0).map(|i| PathBuf::from(format!("{}:\\", (b'A' + i as u8) as char))).collect()
 }
 
+/// The drives being asked (their type, label, space or a name on them),
+/// and whether the process is ending. Asking a drive opens it, and a
+/// process cannot end while a drive's driver keeps such an open: Google
+/// Drive's does not let go of one when the process ends, which leaves the
+/// process behind for good, its exe locked, not even `Stop-Process -Force`
+/// ending it (#494). So the process waits for the asks before it ends.
+pub struct DriveAsks {
+    state: std::sync::Mutex<(usize, bool)>,
+    done: std::sync::Condvar,
+}
+
+/// One ask of the drives under way (see `drive_ask`).
+pub struct DriveAsk<'a>(&'a DriveAsks);
+
+impl Drop for DriveAsk<'_> {
+    fn drop(&mut self) {
+        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.0 -= 1;
+        if s.0 == 0 {
+            self.0.done.notify_all();
+        }
+    }
+}
+
+impl DriveAsks {
+    pub const fn new() -> Self {
+        Self { state: std::sync::Mutex::new((0, false)), done: std::sync::Condvar::new() }
+    }
+
+    /// An ask about to start, held until it ends; `None` once ending.
+    pub fn start(&self) -> Option<DriveAsk<'_>> {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if s.1 {
+            return None;
+        }
+        s.0 += 1;
+        Some(DriveAsk(self))
+    }
+
+    /// No ask starts any more; waits up to `timeout` for those under way.
+    /// Whether they all ended.
+    pub fn end(&self, timeout: std::time::Duration) -> bool {
+        let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.1 = true;
+        let (s, _) = self.done.wait_timeout_while(s, timeout, |s| s.0 > 0).unwrap_or_else(|e| e.into_inner());
+        s.0 == 0
+    }
+}
+
+static DRIVE_ASKS: DriveAsks = DriveAsks::new();
+
+/// How long the process, ending, waits for the drives being asked.
+const DRIVE_ASKS_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Holds off the end of the process while a drive is asked (see
+/// `DriveAsks`); `None` once the process is ending: the drive is not asked.
+/// The first ask has the process wait for the asks when it ends: after
+/// `main` returns, while the other threads still run (`ExitProcess` would
+/// stop them in the middle of their asks).
+pub fn drive_ask() -> Option<DriveAsk<'static>> {
+    unsafe extern "C" {
+        fn atexit(f: extern "C" fn()) -> i32;
+    }
+    extern "C" fn at_exit() {
+        end_drive_asks();
+    }
+    static AT_EXIT: std::sync::Once = std::sync::Once::new();
+    AT_EXIT.call_once(|| unsafe {
+        atexit(at_exit);
+    });
+    DRIVE_ASKS.start()
+}
+
+/// Waits for the drives being asked before the process ends without
+/// returning from `main` (`std::process::exit` does not wait).
+pub fn end_drive_asks() {
+    DRIVE_ASKS.end(DRIVE_ASKS_AT_EXIT);
+}
+
 pub fn list_drives() -> Vec<DriveInfo> {
+    let Some(_ask) = drive_ask() else { return Vec::new() };
     let mask = unsafe { GetLogicalDrives() };
     let mut out = Vec::new();
     for i in 0..26u32 {
@@ -435,6 +517,17 @@ pub fn thread_windows(hidden: bool) -> Vec<isize> {
         EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut out as *mut _ as isize);
     }
     out.into_iter().filter(|(_, visible)| hidden || *visible).map(|(h, _)| h).collect()
+}
+
+/// Hides the app's own windows (`thread_windows`), as when it ends while
+/// it still has to wait.
+pub fn hide_thread_windows() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    for h in thread_windows(false) {
+        unsafe {
+            ShowWindow(h as _, SW_HIDE);
+        }
+    }
 }
 
 /// The top-most visible window at a screen point (physical pixels),
@@ -1283,6 +1376,30 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Ending waits for the drives being asked, and no ask starts after
+    /// (#494).
+    #[test]
+    fn ending_waits_for_the_drives_being_asked() {
+        use std::time::{Duration, Instant};
+        static ASKS: DriveAsks = DriveAsks::new();
+        let ask = ASKS.start().unwrap();
+        let start = Instant::now();
+        let ending = std::thread::spawn(move || (ASKS.end(Duration::from_secs(20)), start.elapsed()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ending.is_finished(), "ended with an ask under way");
+        drop(ask);
+        let (all, took) = ending.join().unwrap();
+        assert!(all);
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(10), "took {took:?}");
+        assert!(ASKS.start().is_none(), "asked while ending");
+        // One that never ends holds the end up no longer than asked.
+        static STUCK: DriveAsks = DriveAsks::new();
+        let _stuck = STUCK.start().unwrap();
+        let start = Instant::now();
+        assert!(!STUCK.end(Duration::from_millis(200)));
+        assert!(start.elapsed() < Duration::from_secs(5));
+    }
 
     #[test]
     fn clipboard_memory_is_read_no_further_than_it_goes() {
