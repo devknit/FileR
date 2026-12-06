@@ -1692,6 +1692,178 @@ fn file_in_inspector(h: &mut Harness, name: &str, text: &str) -> PathBuf {
     dir
 }
 
+/// What the active panel's inspector shows, in short.
+fn inspector_shows(h: &Harness) -> String {
+    h.app.active().inspector.as_ref().map(|i| i.shown()).unwrap_or_default()
+}
+
+/// How many times the active panel's inspector read what it shows.
+fn inspector_reads(h: &Harness) -> usize {
+    h.app.active().inspector.as_ref().map(|i| i.reads()).unwrap_or_default()
+}
+
+/// Steps for `secs` seconds (the inspector asks what it shows whether it
+/// changed once a second), or until `done` holds; whether it did.
+fn step_for(h: &mut Harness, secs: f32, done: impl Fn(&Harness) -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs_f32(secs) {
+        h.step(Vec::new());
+        if done(h) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+#[test]
+fn the_inspector_reads_a_file_again_when_it_is_written_and_only_then() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.txt", "one");
+    assert_eq!(inspector_shows(&h), "one");
+    assert_eq!(inspector_reads(&h), 1);
+    // Not changed, it is not read again (though asked whether it changed).
+    step_for(&mut h, 2.5, |_| false);
+    assert_eq!(inspector_reads(&h), 1, "an unchanged file is not read again");
+    // Written in place (its folder does not change, so neither does the
+    // listing), it is read again with the cursor left on it.
+    std::fs::write(dir.join("a.txt"), "two\nlines").unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "two\nlines"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 2.5, |_| false);
+    assert_eq!(inspector_reads(&h), 2, "read again once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f5_reads_the_file_in_the_inspector_again() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "f5.txt", "alpha");
+    let file = dir.join("f5.txt");
+    let modified = std::fs::metadata(&file).unwrap().modified().unwrap();
+    // Changed with the same size and time of change: only F5 shows it.
+    std::fs::write(&file, "bravo").unwrap();
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(modified).unwrap();
+    step_for(&mut h, 1.5, |_| false);
+    assert_eq!(inspector_shows(&h), "alpha");
+    h.app.exec(Cmd::Refresh);
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "bravo"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 1.5, |_| false);
+    assert_eq!(inspector_reads(&h), 2, "F5 reads it once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_csv_shown_as_a_table_gains_rows_and_columns() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "t.csv", "a,b\n1,2");
+    assert!(h.app.active().inspector.as_ref().unwrap().shows_table());
+    std::fs::write(dir.join("t.csv"), "a,b,c,d\n1,2,3,4\n5,6,7,8\n9,10,11,12\n13,14,15,16").unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h).ends_with("13,14,15,16")), "shows {:?}", inspector_shows(&h));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.active().inspector.as_ref().unwrap().shows_table());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_read_slowly_and_changed_each_second_is_still_shown_as_it_changes() {
+    let mut h = Harness::new();
+    let name = "slow_read.txt";
+    let dir = std::env::temp_dir().join(format!("filer_insp_{}_{}", name.replace('.', "_"), std::process::id()));
+    let file = dir.join(name);
+    // Reading it takes longer than the time between its changes.
+    crate::inspector::read_slowly(&file, std::time::Duration::from_millis(1500));
+    let dir = file_in_inspector(&mut h, name, "v0");
+    assert_eq!(inspector_shows(&h), "v0");
+    let start = std::time::Instant::now();
+    let (mut n, mut seen) = (0, Vec::new());
+    while start.elapsed() < std::time::Duration::from_secs(7) {
+        let due = (start.elapsed().as_millis() / 700) as usize + 1;
+        if due > n && n < 9 {
+            n = due.min(9);
+            std::fs::write(&file, format!("v{n}{}", "-".repeat(n))).unwrap();
+        }
+        h.step(Vec::new());
+        let s = inspector_shows(&h);
+        if seen.last() != Some(&s) {
+            seen.push(s);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert!(seen.len() >= 3, "shown while it changed: {seen:?}");
+    let last = format!("v{n}{}", "-".repeat(n));
+    assert!(step_for(&mut h, 6.0, |h| inspector_shows(h) == last), "shows {:?}, not {last:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_text_chosen_stays_chosen_when_the_file_grows() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "log.txt", "first\nsecond");
+    h.app.active_mut().inspector.as_mut().unwrap().select_all();
+    let chosen = |h: &Harness| h.app.active().inspector.as_ref().unwrap().selected_text();
+    assert_eq!(chosen(&h).as_deref(), Some("first\r\nsecond"));
+    std::fs::write(dir.join("log.txt"), "first\nsecond\nthird").unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "first\nsecond\nthird"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(chosen(&h).as_deref(), Some("first\r\nsecond"), "the lines chosen are still there");
+    // Shorter than the choice, the file lets go of it.
+    std::fs::write(dir.join("log.txt"), "x").unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "x"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(chosen(&h), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_again_for_a_moment_keeps_what_was_shown() {
+    use std::io::Write;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "held.txt", "before");
+    let file = dir.join("held.txt");
+    {
+        // Written by another that lets no one else read it meanwhile.
+        let mut held = std::fs::OpenOptions::new().write(true).truncate(true).share_mode(0).open(&file).unwrap();
+        held.write_all(b"after, longer").unwrap();
+        held.flush().unwrap();
+        step_for(&mut h, 3.5, |_| false);
+        assert_eq!(inspector_shows(&h), "before", "not an error in place of the text");
+    }
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "after, longer"), "read again at the next check: {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_inspector_shows_an_image_once_it_is_written_whole() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "w.png", "not yet an image");
+    assert_eq!(inspector_shows(&h), "(binary)", "cannot be decoded yet");
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 40])).save(dir.join("w.png")).unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    // Broken again, it is no longer shown as the image it was.
+    std::fs::write(dir.join("w.png"), "broken again, longer").unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(binary)"), "shows {:?}", inspector_shows(&h));
+    assert!(h.app.active().inspector.as_ref().unwrap().channels().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_inspector_shows_what_is_added_to_the_folder_it_shows() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_insp_grows_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("x.txt"), "x").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    h.app.tab_mut().move_cursor(0, false);
+    h.app.exec(Cmd::ToggleInspector);
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "x.txt"), "shows {:?}", inspector_shows(&h));
+    std::fs::write(dir.join("sub").join("y.txt"), "y").unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "x.txt\ny.txt"), "shows {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_inspector_text_is_chosen_with_the_pointer_and_the_keys() {
     use crate::app::{inspector_extent, INSPECTOR_MIN_W, TITLE_H};

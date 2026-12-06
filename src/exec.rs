@@ -203,6 +203,9 @@ impl App {
                     for t in &mut p.tabs {
                         t.refresh();
                     }
+                    if let Some(i) = &mut p.inspector {
+                        i.refresh();
+                    }
                 }
             }
             Cmd::ScrollSelectUp | Cmd::ScrollSelectDown => {
