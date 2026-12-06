@@ -205,11 +205,14 @@ impl IconCache {
     }
 
     /// The image of `key` in `px`, asked to be made if it is not; one
-    /// asked for with `let_go` (always so for thumbnails) may be let go of
-    /// once not drawn, unless also asked for without it (then kept for good).
+    /// asked for with `let_go` may be let go of once not drawn, unless also
+    /// asked for without it (then kept for good). Thumbnails and the icons
+    /// of one item (one for each item ever shown) are always let go of so,
+    /// whatever `let_go` says; only the icons shared by a kind are kept.
     fn get(&mut self, key: IconKey, px: u32, source: &str, let_go: bool) -> Option<TextureId> {
         let k = (key, px);
         let thumb = matches!(k.0, IconKey::Thumb(..));
+        let let_go = let_go || matches!(k.0, IconKey::Item(..));
         if let Some(t) = self.textures.get(&k) {
             if let_go || thumb {
                 if let Some(u) = self.thumb_use.get_mut(&k) {
@@ -309,7 +312,8 @@ impl IconCache {
         self.get(IconKey::Thumb(source.to_string(), stamp(e)), thumb_bucket(px), &source, true)
     }
 
-    /// Icon of any shell item (path or `::{CLSID}` parsing name).
+    /// Icon of any shell item (path or `::{CLSID}` parsing name): one for
+    /// each item ever shown, so let go of as thumbnails are once not drawn.
     pub fn item_icon(&mut self, parsing_name: &str, px: u32) -> Option<TextureId> {
         self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name, false)
     }
@@ -590,10 +594,9 @@ mod tests {
             let held: usize = cache.textures.iter().filter(|(k, _)| k.1 != px && k.1 != 32).filter_map(|(_, t)| t.as_ref()).map(|t| t.size()[0] * t.size()[1] * 4).sum();
             assert!(held <= cache.limit, "in {px}: {held} bytes of icons not drawn are kept");
         }
-        // The 16 pt icons are kept: not made again.
-        let asked = cache.asked().len();
-        assert!(frame(&mut cache, 32, false), "the 16 pt icons are kept");
-        assert_eq!(cache.asked().len(), asked);
+        // The 16 pt icons (each program's own) not drawn meanwhile are let
+        // go of too, and made again once drawn.
+        settle(&mut cache, 32, false);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -613,7 +616,7 @@ mod tests {
                 p.to_string_lossy().into_owned()
             })
             .collect();
-        // The sidebar's icon of the first, kept for good, in the size the
+        // The sidebar's icon of the first, drawn all along, in the size the
         // cards are drawn in (as at a scale below 100 %).
         let px = 256;
         let start = Instant::now();
@@ -646,7 +649,94 @@ mod tests {
             let held: usize = cache.textures.iter().filter(|(k, _)| k.0 != IconKey::Item(name.clone(), 0) && k.0 != IconKey::Item(names[0].clone(), 0)).filter_map(|(_, t)| t.as_ref()).map(|t| t.size()[0] * t.size()[1] * 4).sum();
             assert!(held <= cache.limit, "after {name}: {held} bytes of cards not drawn are kept");
         }
-        assert_eq!(cache.icons_kept_for_good(), vec![px], "only the sidebar's icon is kept for good");
+        assert_eq!(cache.icons_kept_for_good(), Vec::<u32>::new(), "none is kept for good");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icons_of_each_item_are_let_go_of_once_not_drawn_beyond_the_limit() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        // Room for 16 icons of 32 px (16 pt at 125 %).
+        let px = 32;
+        cache.limit = 16 * px as usize * px as usize * 4;
+        let dir = std::env::temp_dir().join(format!("filer_icons_items_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = |name: &str| {
+            let p = dir.join(name);
+            if name.ends_with('d') {
+                std::fs::create_dir_all(&p).unwrap();
+            } else {
+                std::fs::write(&p, "x").unwrap();
+            }
+            let md = std::fs::metadata(&p).unwrap();
+            Entry::from_metadata(p, &md)
+        };
+        // Programs, each with an icon of its own: the paths a palette, a
+        // menu or a listing shows one after another.
+        let items: Vec<Entry> = (0..48).map(|i| entry(&format!("p{i:02}.exe"))).collect();
+        // Icons shared by many items: a file type's and a folder's.
+        let shared = [entry("a.txt"), entry("sub.d")];
+        let sidebar = items[0].path.to_string_lossy().into_owned();
+        let start = Instant::now();
+        while {
+            cache.poll(&ctx);
+            let s = shared.iter().filter(|e| cache.entry_icon(e, px).is_some()).count();
+            cache.item_icon(&sidebar, px).is_none() || s < shared.len()
+        } {
+            assert!(start.elapsed() < Duration::from_secs(20), "the first icons are never made");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let shared_asked = cache.asked().iter().filter(|(k, _)| matches!(k, IconKey::Ext(_) | IconKey::Dir)).count();
+        // Each shown in turn for a while (as the listing's 16 pt icon, or
+        // in a menu), the sidebar's drawn all along.
+        for (i, e) in items.iter().enumerate().skip(1) {
+            let name = e.path.to_string_lossy().into_owned();
+            let start = Instant::now();
+            let mut shown = 0;
+            while shown < 5 {
+                cache.poll(&ctx);
+                assert!(cache.item_icon(&sidebar, px).is_some(), "the sidebar's icon is let go of while drawn");
+                let tex = if i % 2 == 0 { cache.item_icon(&name, px) } else { cache.entry_icon(e, px) };
+                assert!(shown == 0 || tex.is_some(), "the icon of {name} flickers");
+                if tex.is_some() {
+                    shown += 1;
+                } else {
+                    assert!(start.elapsed() < Duration::from_secs(20), "the icon of {name} is never made");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let held: usize = cache
+                .textures
+                .iter()
+                .filter(|(k, _)| matches!(&k.0, IconKey::Item(s, _) if *s != name && *s != sidebar))
+                .filter_map(|(_, t)| t.as_ref())
+                .map(|t| t.size()[0] * t.size()[1] * 4)
+                .sum();
+            assert!(held <= cache.limit, "after {name}: {held} bytes of icons not drawn are kept");
+        }
+        // The shared icons are kept: not made again.
+        cache.poll(&ctx);
+        assert!(shared.iter().all(|e| cache.entry_icon(e, px).is_some()), "a shared icon is let go of");
+        assert_eq!(cache.asked().iter().filter(|(k, _)| matches!(k, IconKey::Ext(_) | IconKey::Dir)).count(), shared_asked);
+        // One let go of comes back once drawn again, and stays.
+        let first = items[2].path.to_string_lossy().into_owned();
+        assert!(!cache.textures.contains_key(&(IconKey::Item(first.clone(), 0), px)), "the first shown is kept");
+        let start = Instant::now();
+        let mut shown = 0;
+        while shown < 30 {
+            cache.poll(&ctx);
+            let tex = cache.item_icon(&first, px);
+            assert!(shown == 0 || tex.is_some(), "the icon of {first} flickers once made again");
+            if tex.is_some() {
+                shown += 1;
+            } else {
+                assert!(start.elapsed() < Duration::from_secs(20), "the icon of {first} is never made again");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
