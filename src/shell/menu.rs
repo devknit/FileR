@@ -25,6 +25,21 @@ use crate::win::{wide, Owned};
 
 const CMIC_MASK_UNICODE: u32 = 0x4000;
 
+/// The command ids given to `QueryContextMenu`; a command is named by its
+/// offset from the first.
+const FIRST_ID: u32 = 1;
+const LAST_ID: u32 = 0x7FFF;
+/// Submenus deeper than this are not read; an item opening one is dropped.
+const MAX_DEPTH: u32 = 4;
+
+/// The offset of a command id, or `None` when the id is not one the menu
+/// was given (0 for an item added without `MIIM_ID`, the submenu's handle
+/// for one added with `MF_POPUP`): the shell would take a larger "offset"
+/// for a pointer to a verb string.
+fn command_offset(id: u32) -> Option<usize> {
+    (FIRST_ID..=LAST_ID).contains(&id).then(|| (id - FIRST_ID) as usize)
+}
+
 // ---------------------------------------------------------------- context menu
 
 #[derive(Clone, Debug)]
@@ -74,11 +89,11 @@ unsafe fn menu_bitmap(h: HBITMAP) -> Option<std::sync::Arc<Image>> {
     bitmap_to_image(h).map(std::sync::Arc::new)
 }
 
-unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {
+unsafe fn verb_of(cm: &IContextMenu, offset: usize) -> String {
     let mut buf = [0u16; 128];
     let ok = cm
         .GetCommandString(
-            (id - 1) as usize,
+            offset,
             GCS_VERBW,
             None,
             windows::core::PSTR(buf.as_mut_ptr() as *mut u8),
@@ -92,7 +107,13 @@ unsafe fn verb_of(cm: &IContextMenu, id: u32) -> String {
     String::from_utf16_lossy(&buf[..len])
 }
 
-unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU, depth: u32) -> Vec<MenuItem> {
+/// Reads the items of `hmenu`; `verb` gives the verb of a command offset.
+unsafe fn read_menu(
+    cm2: Option<&IContextMenu2>,
+    hmenu: HMENU,
+    depth: u32,
+    verb: &mut dyn FnMut(usize) -> String,
+) -> Vec<MenuItem> {
     let count = GetMenuItemCount(hmenu);
     let mut items = Vec::new();
     for i in 0..count.max(0) as u32 {
@@ -136,7 +157,10 @@ unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU
         };
         let _ = GetMenuItemInfoW(hmenu, i, true, &mut full);
         let mut submenu = Vec::new();
-        if !full.hSubMenu.is_invalid() && depth < 4 {
+        if !full.hSubMenu.is_invalid() {
+            if depth >= MAX_DEPTH {
+                continue;
+            }
             if let Some(cm2) = cm2 {
                 let _ = cm2.HandleMenuMsg(
                     WM_INITMENUPOPUP,
@@ -144,7 +168,7 @@ unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU
                     LPARAM(i as isize),
                 );
             }
-            submenu = read_menu(cm, cm2, full.hSubMenu, depth + 1);
+            submenu = read_menu(cm2, full.hSubMenu, depth + 1, verb);
             if submenu.iter().all(|m| m.separator) {
                 continue;
             }
@@ -153,7 +177,12 @@ unsafe fn read_menu(cm: &IContextMenu, cm2: Option<&IContextMenu2>, hmenu: HMENU
             continue;
         }
         let id = full.wID;
-        let verb = if submenu.is_empty() && id >= 1 { verb_of(cm, id) } else { String::new() };
+        let verb = if submenu.is_empty() {
+            let Some(offset) = command_offset(id) else { continue };
+            verb(offset)
+        } else {
+            String::new()
+        };
         items.push(MenuItem {
             id,
             text,
@@ -194,9 +223,9 @@ impl ShellMenu {
     fn build(cm: IContextMenu, dir: PathBuf) -> windows::core::Result<Self> {
         unsafe {
             let hmenu = Owned::new(CreatePopupMenu()?);
-            cm.QueryContextMenu(*hmenu, 0, 1, 0x7FFF, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)?;
+            cm.QueryContextMenu(*hmenu, 0, FIRST_ID, LAST_ID, CMF_NORMAL | CMF_EXPLORE | CMF_CANRENAME)?;
             let cm2: Option<IContextMenu2> = cm.cast().ok();
-            let items = read_menu(&cm, cm2.as_ref(), *hmenu, 0);
+            let items = read_menu(cm2.as_ref(), *hmenu, 0, &mut |offset| verb_of(&cm, offset));
             Ok(Self { cm, hmenu, items, dir })
         }
     }
@@ -232,13 +261,16 @@ impl ShellMenu {
     }
 
     pub fn invoke(&self, hwnd: isize, id: u32) -> windows::core::Result<()> {
+        let Some(offset) = command_offset(id) else {
+            return Err(windows::Win32::Foundation::E_INVALIDARG.into());
+        };
         let dir_w = wide(&self.dir);
         let ici = CMINVOKECOMMANDINFOEX {
             cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
             fMask: CMIC_MASK_UNICODE,
             hwnd: HWND(hwnd as *mut _),
-            lpVerb: PCSTR((id - 1) as usize as *const u8),
-            lpVerbW: PCWSTR((id - 1) as usize as *const u16),
+            lpVerb: PCSTR(offset as *const u8),
+            lpVerbW: PCWSTR(offset as *const u16),
             lpDirectoryW: PCWSTR(dir_w.as_ptr()),
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
@@ -260,6 +292,7 @@ pub fn invoke_error(e: &windows::core::Error) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{AppendMenuW, InsertMenuItemW, MF_POPUP};
 
     #[test]
     fn items_of_different_folders_have_no_menu_together() {
@@ -269,6 +302,96 @@ mod tests {
         assert_eq!(common_parent(&[]), None);
         let e = ShellMenu::for_items(0, &[p(r"C:\A\x.txt"), p(r"C:\A\sub\y.txt")]).err().unwrap();
         assert_eq!(e.code(), windows::Win32::Foundation::E_INVALIDARG);
+    }
+
+    unsafe fn add(menu: HMENU, text: &str, id: Option<u32>, sub: Option<HMENU>) {
+        let w = wide(text);
+        let mut mii = MENUITEMINFOW {
+            cbSize: std::mem::size_of::<MENUITEMINFOW>() as u32,
+            fMask: MIIM_STRING,
+            dwTypeData: PWSTR(w.as_ptr() as *mut u16),
+            ..Default::default()
+        };
+        if let Some(id) = id {
+            mii.fMask |= MIIM_ID;
+            mii.wID = id;
+        }
+        if let Some(sub) = sub {
+            mii.fMask |= MIIM_SUBMENU;
+            mii.hSubMenu = sub;
+        }
+        let at = GetMenuItemCount(menu) as u32;
+        InsertMenuItemW(menu, at, true, &mii).unwrap();
+    }
+
+    fn names(items: &[MenuItem]) -> Vec<String> {
+        items.iter().map(|m| m.text.clone()).collect()
+    }
+
+    #[test]
+    fn items_without_a_command_id_of_the_menu_are_dropped() {
+        unsafe {
+            let root = Owned::new(CreatePopupMenu().unwrap());
+            add(*root, "Open", Some(1), None);
+            add(*root, "Last", Some(LAST_ID), None);
+            add(*root, "No id", None, None);
+            add(*root, "Past last", Some(LAST_ID + 1), None);
+            let popup = CreatePopupMenu().unwrap();
+            add(popup, "Inside", Some(2), None);
+            AppendMenuW(*root, MF_POPUP, popup.0 as usize, PCWSTR(wide("Popup").as_ptr())).unwrap();
+            let empty = CreatePopupMenu().unwrap();
+            AppendMenuW(*root, MF_POPUP, empty.0 as usize, PCWSTR(wide("Empty popup").as_ptr())).unwrap();
+            // Nested deeper than the menus that are read.
+            let mut deepest = CreatePopupMenu().unwrap();
+            add(deepest, "Too deep", Some(3), None);
+            for level in (0..=MAX_DEPTH).rev() {
+                let parent = CreatePopupMenu().unwrap();
+                add(parent, &format!("Level {level}"), Some(4), None);
+                AppendMenuW(parent, MF_POPUP, deepest.0 as usize, PCWSTR(wide(format!("Sub {level}")).as_ptr())).unwrap();
+                deepest = parent;
+            }
+            AppendMenuW(*root, MF_POPUP, deepest.0 as usize, PCWSTR(wide("Deep").as_ptr())).unwrap();
+
+            let mut asked = Vec::new();
+            let items = read_menu(None, *root, 0, &mut |offset| {
+                asked.push(offset);
+                format!("verb{offset}")
+            });
+            assert_eq!(names(&items), ["Open", "Last", "Popup", "Deep"]);
+            assert_eq!((items[0].id, items[0].verb.as_str()), (1, "verb0"));
+            assert_eq!((items[1].id, items[1].verb.as_str()), (LAST_ID, "verb32766"));
+            assert_eq!(names(&items[2].submenu), ["Inside"]);
+            assert!(items[2].verb.is_empty());
+            let mut level = &items[3];
+            for n in 0..MAX_DEPTH - 1 {
+                assert_eq!(names(&level.submenu), [format!("Level {n}"), format!("Sub {n}")]);
+                level = &level.submenu[1];
+            }
+            // The submenu below the deepest one read is dropped with its item.
+            assert_eq!(names(&level.submenu), [format!("Level {}", MAX_DEPTH - 1)]);
+            assert!(asked.iter().all(|&o| o < LAST_ID as usize), "{asked:?}");
+            let mut all = items.clone();
+            while let Some(it) = all.pop() {
+                assert!(it.separator || !it.submenu.is_empty() || command_offset(it.id).is_some(), "{} {}", it.text, it.id);
+                all.extend(it.submenu);
+            }
+        }
+    }
+
+    #[test]
+    fn only_the_menu_command_ids_are_invoked() {
+        assert_eq!(command_offset(1), Some(0));
+        assert_eq!(command_offset(LAST_ID), Some(LAST_ID as usize - 1));
+        assert_eq!(command_offset(0), None);
+        assert_eq!(command_offset(LAST_ID + 1), None);
+        assert_eq!(command_offset(u32::MAX), None);
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        crate::shell::com_init();
+        let menu = ShellMenu::for_background(0, &std::env::temp_dir()).unwrap();
+        for id in [0, LAST_ID + 1, 0x1234_5678] {
+            assert_eq!(menu.invoke(0, id).unwrap_err().code(), windows::Win32::Foundation::E_INVALIDARG);
+        }
+        menu.keep_extensions();
     }
 
     #[test]
