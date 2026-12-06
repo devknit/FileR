@@ -1540,7 +1540,9 @@ mod tests {
         let first = answer(&job, Choice::Overwrite, false);
         assert!(first.src_dir && first.target_dir && first.more && !first.alone);
         let mut asked = Vec::new();
+        let started = Instant::now();
         while job.progress.lock().unwrap().finished == false {
+            assert!(started.elapsed() < std::time::Duration::from_secs(10), "job did not finish: asked about {asked:?}");
             if let Some(c) = job.clash() {
                 job.answer(if c.target.ends_with("skip.txt") { Choice::Skip } else { Choice::Overwrite }, false);
                 asked.push(c.target.file_name().unwrap().to_string_lossy().into_owned());
