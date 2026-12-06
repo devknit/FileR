@@ -674,8 +674,9 @@ impl App {
         crate::shell::com_init();
         let lang = i18n::current();
         theme::install_fonts(&ctx, &lang, false);
-        // Images in Markdown previews (file:// URIs), decoded with `image`.
-        egui_extras::install_image_loaders(&ctx);
+        // Images in Markdown previews (file:// URIs), decoded with `image`
+        // off the UI thread, scaled down to fit a texture.
+        crate::markdown::install_image_loaders(&ctx);
         let (scheme, pal, dark) = resolve_scheme(&opts, &ctx);
         theme::apply_style(&ctx, &pal, dark, opts.font_size);
 

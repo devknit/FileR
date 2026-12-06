@@ -2,9 +2,13 @@
 //! (egui_commonmark), in themes that take the colors and typefaces of
 //! well-known stylesheets (not their layout).
 
+mod images;
+
 use crate::i18n::tr;
 use egui::{Color32, FontId, Stroke, Ui};
 use std::path::Path;
+
+pub use images::install as install_image_loaders;
 
 /// The themes in menu order: "auto", the light ones, then the dark ones.
 pub const THEMES: [&str; 9] = ["auto", "github_light", "solarized_light", "medium", "newsprint", "github_dark", "solarized_dark", "dracula", "nord"];
@@ -92,12 +96,19 @@ pub struct Doc {
     /// Link destinations that lead inside the file system (not to the web):
     /// FileR follows them itself.
     pub local_links: Vec<String>,
+    /// The images' destinations, as written.
+    pub images: Vec<String>,
+    /// The images, held from when the document is first shown until it is
+    /// dropped (another file shown).
+    held: std::sync::OnceLock<images::Held>,
 }
 
 pub struct Chunk {
     /// The anchor of the heading the chunk starts with (as GitHub makes it).
     pub anchor: Option<String>,
     pub text: String,
+    /// The destinations of the images in it.
+    pub images: Vec<String>,
 }
 
 /// The parser options of egui_commonmark (the same events as it sees).
@@ -156,6 +167,8 @@ pub fn prepare(text: &str) -> Doc {
     let mut heads: Vec<(usize, Option<String>)> = Vec::new();
     let mut heading: Option<(usize, String)> = None;
     let mut local_links = Vec::new();
+    let mut images: Vec<String> = Vec::new();
+    let mut image_at: Vec<(usize, String)> = Vec::new();
     for (ev, range) in parser.by_ref() {
         match &ev {
             Event::Start(Tag::Heading { .. }) if depth == 0 => heading = Some((range.start, String::new())),
@@ -167,6 +180,12 @@ pub fn prepare(text: &str) -> Doc {
                 if is_local_link(dest_url) && !local_links.iter().any(|l: &String| l.as_str() == dest_url.as_ref()) {
                     local_links.push(dest_url.to_string());
                 }
+            }
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                if !images.iter().any(|i| i.as_str() == dest_url.as_ref()) {
+                    images.push(dest_url.to_string());
+                }
+                image_at.push((range.start, dest_url.to_string()));
             }
             Event::Text(t) | Event::Code(t) => {
                 if let Some((_, title)) = heading.as_mut() {
@@ -190,7 +209,8 @@ pub fn prepare(text: &str) -> Doc {
         let mut t = body[from..to].to_string();
         if !t.trim().is_empty() {
             t.push_str(&defs);
-            chunks.push(Chunk { anchor, text: t });
+            let images = image_at.iter().filter(|(at, _)| (from..to).contains(at)).map(|(_, d)| d.clone()).collect();
+            chunks.push(Chunk { anchor, text: t, images });
         }
     };
     for (start, title) in heads {
@@ -208,7 +228,17 @@ pub fn prepare(text: &str) -> Doc {
         anchor = Some(a);
     }
     cut(at, body.len(), anchor, &mut chunks);
-    Doc { chunks, local_links }
+    Doc { chunks, local_links, images, held: Default::default() }
+}
+
+/// The URI egui_commonmark loads image `dest` by, in a document whose
+/// relative paths start at `scheme` (as `default_implicit_uri_scheme`).
+fn image_uri(scheme: &str, dest: &str) -> String {
+    if dest.contains("://") || dest.starts_with("data:") {
+        dest.to_string()
+    } else {
+        format!("{scheme}{dest}")
+    }
 }
 
 /// Draws `doc` (the Markdown file in `dir`) filling `ui`, scrolling, in
@@ -257,6 +287,13 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
         }
     }
     let scheme = format!("file://{}/", dir.to_string_lossy().replace('\\', "/").trim_end_matches('/'));
+    doc.held.get_or_init(|| images::Held::new(ui.ctx(), doc.images.iter().map(|d| image_uri(&scheme, d)).collect()));
+    // Scrolled by the user (wheel, scroll bar, keys): no longer to the
+    // heading of `goto`.
+    let area = ui.max_rect();
+    if delta != egui::Vec2::ZERO || ui.input(|i| i.pointer.hover_pos().is_some_and(|p| area.contains(p)) && (i.raw_scroll_delta != egui::Vec2::ZERO || i.pointer.any_pressed())) {
+        *goto = None;
+    }
     let mut clicked = None;
     let view_w = ui.available_width();
     egui::ScrollArea::both().id_salt("insp_markdown").auto_shrink([false, false]).show(ui, |ui| {
@@ -283,7 +320,13 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
                 if c.anchor.is_some() && *goto == c.anchor {
                     let r = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top - 8.0), egui::vec2(1.0, 1.0));
                     ui.scroll_to_rect(r, Some(egui::Align::TOP));
-                    *goto = None;
+                    // Images above it, still loading, would move it down
+                    // once loaded: scrolled to again until they are (those
+                    // below it do not move it).
+                    let above: Vec<String> = doc.chunks[..n].iter().flat_map(|c| &c.images).map(|d| image_uri(&scheme, d)).collect();
+                    if !images::loading(above.iter().map(String::as_str)) {
+                        *goto = None;
+                    }
                 }
             }
         });
@@ -385,6 +428,154 @@ mod tests {
         assert_eq!(resolve_link(dir, "../01/a%20b.md#x"), (Some(PathBuf::from("D:\\docs\\01\\a b.md")), Some("x".to_string())));
         assert_eq!(resolve_link(dir, "%E7%94%BB.md"), (Some(PathBuf::from("D:\\docs\\02\\画.md")), None));
         assert_eq!(slug(" A b_c-d "), "a-b_c-d");
+    }
+
+    fn draw_with(ctx: &egui::Context, cache: &mut egui_commonmark::CommonMarkCache, doc: Option<&super::Doc>, dir: &Path, goto: &mut Option<String>, events: Vec<egui::Event>) -> egui::Id {
+        let input = egui::RawInput {
+            max_texture_side: Some(1024),
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))),
+            events,
+            ..Default::default()
+        };
+        let mut panel = egui::Id::NULL;
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                panel = ui.id();
+                if let Some(doc) = doc {
+                    super::show(ui, cache, doc, dir, &theme("auto", false), 14.0, false, goto, egui::Vec2::ZERO);
+                }
+            });
+        });
+        // The scroll area of the document.
+        panel.with(egui::Id::new("insp_markdown"))
+    }
+
+    /// Draws `doc` until it has gone to the heading of `goto` (in at most
+    /// 120 frames); returns how far it is scrolled in the end.
+    fn draw_until_gone_to(ctx: &egui::Context, cache: &mut egui_commonmark::CommonMarkCache, doc: &super::Doc, dir: &Path, goto: &mut Option<String>) -> f32 {
+        let mut frames = 0;
+        while goto.is_some() {
+            frames += 1;
+            assert!(frames <= 120, "never goes to {goto:?}");
+            draw(ctx, cache, Some(doc), dir, goto);
+        }
+        // Then as long as the scrolling there takes (animated).
+        let mut id = egui::Id::NULL;
+        for _ in 0..60 {
+            id = draw_with(ctx, cache, Some(doc), dir, goto, Vec::new());
+        }
+        egui::scroll_area::State::load(ctx, id).map_or(0.0, |s| s.offset.y)
+    }
+
+    fn draw(ctx: &egui::Context, cache: &mut egui_commonmark::CommonMarkCache, doc: Option<&super::Doc>, dir: &Path, goto: &mut Option<String>) {
+        let _ = draw_with(ctx, cache, doc, dir, goto, Vec::new());
+    }
+
+    /// A folder of its own for `test`, with a tall PNG and a small one.
+    fn image_dir(test: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("filer_md_{test}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        image::RgbaImage::from_pixel(64, 3000, image::Rgba([200, 100, 50, 255])).save(dir.join("tall.png")).unwrap();
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([0, 100, 50, 255])).save(dir.join("below.png")).unwrap();
+        dir
+    }
+
+    fn textures(ctx: &egui::Context, name: &str) -> Vec<[usize; 2]> {
+        ctx.tex_manager().read().allocated().filter(|(_, m)| m.name.ends_with(name)).map(|(_, m)| m.size).collect()
+    }
+
+    /// Draws `doc` (a frame each 16 ms, as the app repaints) until the
+    /// texture of `name` is made.
+    fn draw_until_shown(ctx: &egui::Context, cache: &mut egui_commonmark::CommonMarkCache, doc: &super::Doc, dir: &Path, goto: &mut Option<String>, name: &str) {
+        let start = std::time::Instant::now();
+        while textures(ctx, name).is_empty() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "{name} is never shown");
+            draw(ctx, cache, Some(doc), dir, goto);
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+
+    #[test]
+    fn images_fit_a_texture_and_are_let_go_of_with_the_document() {
+        let dir = image_dir("fit");
+        let ctx = egui::Context::default();
+        super::install_image_loaders(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let mut doc = Some(prepare("![tall](tall.png)\n\n# After\n\n![again](tall.png)\n"));
+        assert_eq!(doc.as_ref().unwrap().images, ["tall.png"]);
+        let mut goto = Some("after".to_string());
+        let start = std::time::Instant::now();
+        while textures(&ctx, "/tall.png").is_empty() {
+            assert!(start.elapsed() < std::time::Duration::from_secs(10), "the image is never shown");
+            draw(&ctx, &mut cache, doc.as_ref(), &dir, &mut goto);
+            if textures(&ctx, "/tall.png").is_empty() {
+                assert!(goto.is_some(), "scrolled to the heading before the image above it is in place");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        let offset = draw_until_gone_to(&ctx, &mut cache, doc.as_ref().unwrap(), &dir, &mut goto);
+        // The heading is below the image (1024 high): the view is scrolled
+        // as far as it goes (the document ends a little after it).
+        assert!(offset > 1024.0 - 600.0, "scrolled to the heading below the image: {offset}");
+        let first_tried = ctx.loaders().image.lock().last().map(|l| l.id().to_string());
+        assert_eq!(first_tried.as_deref(), Some(super::images::Loader::ID), "tried first, after egui_commonmark has added its loaders");
+        let (w, h) = super::images::fit(64, 3000, 1024);
+        assert_eq!(textures(&ctx, "/tall.png"), [[w as usize, h as usize]], "no side longer than the GPU takes");
+        doc = None;
+        draw(&ctx, &mut cache, doc.as_ref(), &dir, &mut goto);
+        assert!(textures(&ctx, "/tall.png").is_empty(), "let go of with the document");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_heading_waits_only_for_the_images_above_it() {
+        let dir = image_dir("above");
+        let ctx = egui::Context::default();
+        super::install_image_loaders(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        // The image above shown already (by another document, still shown).
+        let first = prepare("![tall](tall.png)\n");
+        draw_until_shown(&ctx, &mut cache, &first, &dir, &mut None, "/tall.png");
+        let doc = prepare("![tall](tall.png)\n\n# After\n\n![below](below.png)\n");
+        let in_chunks: Vec<Vec<String>> = doc.chunks.iter().map(|c| c.images.clone()).collect();
+        assert_eq!(in_chunks, [vec!["tall.png".to_string()], vec!["below.png".to_string()]]);
+        let mut goto = Some("after".to_string());
+        {
+            // The image below it still waiting to be read.
+            let _gate = super::images::GATE.lock().unwrap_or_else(|e| e.into_inner());
+            let offset = draw_until_gone_to(&ctx, &mut cache, &doc, &dir, &mut goto);
+            assert!(textures(&ctx, "/below.png").is_empty(), "gone to while the image below it is read");
+            assert!(offset > 1024.0 - 600.0, "scrolled to the heading below the image above: {offset}");
+        }
+        draw_until_shown(&ctx, &mut cache, &doc, &dir, &mut None, "/below.png");
+        drop(first);
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scrolling_by_hand_stops_going_to_the_heading() {
+        let dir = image_dir("wheel");
+        let ctx = egui::Context::default();
+        super::install_image_loaders(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let doc = prepare("![tall](tall.png)\n\n# After\n");
+        let mut goto = Some("after".to_string());
+        {
+            let _gate = super::images::GATE.lock().unwrap_or_else(|e| e.into_inner());
+            draw(&ctx, &mut cache, Some(&doc), &dir, &mut goto);
+            assert!(goto.is_some(), "waits for the image above");
+            let wheel = vec![
+                egui::Event::PointerMoved(egui::pos2(300.0, 300.0)),
+                egui::Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, -40.0), modifiers: egui::Modifiers::NONE },
+            ];
+            let _ = draw_with(&ctx, &mut cache, Some(&doc), &dir, &mut goto, wheel);
+            assert_eq!(goto, None, "the wheel takes over");
+        }
+        draw_until_shown(&ctx, &mut cache, &doc, &dir, &mut goto, "/tall.png");
+        assert_eq!(goto, None);
+        drop(doc);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
