@@ -41,6 +41,27 @@ enum Content {
 /// How long reading may take before "Loading..." is shown.
 const LOADING_SHOWN_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 
+/// How often the file or folder shown is asked whether it changed (a file
+/// written in place does not change its folder, so the listing does not
+/// see it).
+const CHECK_EVERY: std::time::Duration = std::time::Duration::from_millis(1000);
+
+/// The size and the time of change of a file or folder: when either is not
+/// what it was, it is read again.
+type Stamp = (u64, std::time::SystemTime);
+
+/// The stamp of an item the listing has; none for those that are not files
+/// or folders (drives, computers, shares), which are not asked again.
+fn stamp_of(e: &Entry) -> Option<Stamp> {
+    e.modified.map(|m| (if e.is_dir { 0 } else { e.size }, m))
+}
+
+/// The stamp of `path` as it is now; none if it cannot be had.
+fn stamp_now(path: &std::path::Path) -> Option<Stamp> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((if m.is_dir() { 0 } else { m.len() }, m.modified().ok()?))
+}
+
 /// What `read_content` sent, once it has; not shown if the reading stopped
 /// (it panicked) without sending.
 fn read_result(rx: &Receiver<Content>) -> Option<Content> {
@@ -173,6 +194,7 @@ impl Drop for Inspector {
     fn drop(&mut self) {
         self.forget_image();
         self.forget_content();
+        self.forget_stamp();
     }
 }
 
@@ -199,6 +221,29 @@ pub struct Inspector {
     image_size: [usize; 2],
     image_rx: Option<Receiver<Option<Decoded>>>,
     content_rx: Option<Receiver<Content>>,
+    /// The size and time of change of what is shown, as last known: from
+    /// the listing, or asked off the UI thread now and then.
+    stamp: Option<Stamp>,
+    /// The size and time of change the listing last gave for it.
+    listed: Option<Stamp>,
+    /// The size and time of change being asked for, off the UI thread.
+    stamp_rx: Option<Receiver<(PathBuf, Option<Stamp>)>>,
+    /// When they were last asked for.
+    last_check: std::time::Instant,
+    /// Read again when drawn next (F5).
+    read_again: bool,
+    /// Changed while being read: read again once that reading is done (not
+    /// in its place, or a file read more slowly than it changes would never
+    /// be shown again).
+    pending: bool,
+    /// The reading under way is of what is shown: it stays shown until then.
+    reloading: bool,
+    /// Read again, it could not be read (another had it, letting no one
+    /// read it): what was shown stays, and it is read at the next check.
+    retry: bool,
+    /// How many times what is shown was read (or decoded).
+    #[cfg(test)]
+    reads: usize,
     source: Option<Decoded>,
     /// R, G, B and A as chosen (see `shown_channels` for those drawn).
     channels: [bool; 4],
@@ -264,6 +309,16 @@ impl Inspector {
             image_size: [0, 0],
             image_rx: None,
             content_rx: None,
+            stamp: None,
+            listed: None,
+            stamp_rx: None,
+            last_check: std::time::Instant::now(),
+            read_again: false,
+            pending: false,
+            reloading: false,
+            retry: false,
+            #[cfg(test)]
+            reads: 0,
             source: None,
             channels: [true; 4],
             nearest: false,
@@ -329,6 +384,27 @@ impl Inspector {
     #[cfg(test)]
     pub fn is_loading(&self) -> bool {
         self.content_rx.is_some() || self.image_rx.is_some()
+    }
+
+    /// How many times what is shown was read (or decoded).
+    #[cfg(test)]
+    pub fn reads(&self) -> usize {
+        self.reads
+    }
+
+    /// What is shown, in short: the text's lines, the folder's items, or
+    /// the kind.
+    #[cfg(test)]
+    pub fn shown(&self) -> String {
+        match &self.content {
+            Content::Text { lines, .. } => lines.join("\n"),
+            Content::Folder(list) => list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join("\n"),
+            Content::Image if self.source.is_some() => "(image)".into(),
+            Content::Image | Content::Loading(_) => "(loading)".into(),
+            Content::Binary => "(binary)".into(),
+            Content::Error(_) => "(error)".into(),
+            Content::Empty => "(none)".into(),
+        }
     }
 
     pub fn active_cell(&self) -> Option<(usize, usize)> {
@@ -452,8 +528,14 @@ impl Inspector {
     /// outline...) for the next time the inspector opens.
     pub fn clear(&mut self) {
         self.unload();
+        self.forget_stamp();
         self.path = None;
         self.content = Content::Empty;
+    }
+
+    /// Reads what is shown again when drawn next (F5), changed or not.
+    pub fn refresh(&mut self) {
+        self.read_again = self.path.is_some();
     }
 
     fn unload(&mut self) {
@@ -463,15 +545,28 @@ impl Inspector {
         self.source = None;
         self.uploaded = None;
         self.filter.clear();
-        self.table_layout = None;
         self.fit = true;
         self.navs.clear();
+        self.let_go_of_places();
+    }
+
+    /// Lets go of the places in what is shown (the choice, the caret, the
+    /// table's sizes): read again, it may no longer have them.
+    fn let_go_of_places(&mut self) {
+        self.table_layout = None;
         self.text_sel = None;
         self.cell_sel = None;
         self.cell_text = None;
         self.drag = None;
         self.want_x = None;
         self.first_drawn = 0;
+    }
+
+    /// No longer waits for the stamp asked for.
+    fn forget_stamp(&mut self) {
+        if self.stamp_rx.take().is_some() {
+            stampers().forget(self.id);
+        }
     }
 
     /// No longer waits for the image asked for: still waiting to be decoded,
@@ -492,22 +587,140 @@ impl Inspector {
 
     fn load(&mut self, ctx: &egui::Context, e: Option<&Entry>) {
         self.unload();
+        self.reloading = false;
+        #[cfg(test)]
+        {
+            self.reads += e.is_some() as usize;
+        }
         self.content = match e {
             None => Content::Empty,
-            Some(e) if e.is_dir => self.read_later(ctx, e),
-            Some(e) if fsutil::is_image(e) && e.size <= IMAGE_LIMIT => {
-                let (tx, rx) = channel();
-                let path = e.path.clone();
-                let ctx = ctx.clone();
-                // Larger than a texture can be, an image would stop the app
-                // when uploaded: it is shown scaled down.
-                let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
-                decoder().ask(self.id, DecodeJob { path, max_side, tx, ctx });
-                self.image_rx = Some(rx);
+            Some(e) if self.shown_as_image(e) => {
+                self.decode_later(ctx, e);
                 Content::Image
             }
             Some(e) => self.read_later(ctx, e),
         };
+    }
+
+    /// Shown as an image (decoded), not read as a file: by its size as last
+    /// known (the listing's may be older, the file written in place).
+    fn shown_as_image(&self, e: &Entry) -> bool {
+        let size = self.stamp.map_or(e.size, |(size, _)| size);
+        !e.is_dir && fsutil::is_image(e) && size <= IMAGE_LIMIT
+    }
+
+    /// Reads `e` again, changed since it was shown: what was shown stays
+    /// until then, and so do the zoom, the filter and the scrolling.
+    fn reload(&mut self, ctx: &egui::Context, e: &Entry) {
+        let was_image = self.image_rx.is_some() || self.source.is_some();
+        if self.shown_as_image(e) != was_image {
+            self.load(ctx, Some(e));
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.reads += 1;
+        }
+        self.reloading = true;
+        if was_image {
+            self.forget_image();
+            self.decode_later(ctx, e);
+        } else {
+            self.forget_content();
+            let loading = self.read_later(ctx, e);
+            if matches!(self.content, Content::Empty) {
+                self.content = loading;
+            }
+        }
+    }
+
+    /// Decodes an image off the UI thread.
+    fn decode_later(&mut self, ctx: &egui::Context, e: &Entry) {
+        let (tx, rx) = channel();
+        let path = e.path.clone();
+        let ctx = ctx.clone();
+        // Larger than a texture can be, an image would stop the app when
+        // uploaded: it is shown scaled down.
+        let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
+        decoder().ask(self.id, DecodeJob { path, max_side, tx, ctx });
+        self.image_rx = Some(rx);
+    }
+
+    /// Reads what is shown again when it changed: the listing gave it
+    /// another stamp, it was asked for and found changed (off the UI thread,
+    /// as a drive may not answer), or F5 was pressed. While it is being
+    /// read, once that is done.
+    fn reload_if_changed(&mut self, ctx: &egui::Context, e: &Entry) {
+        let mut again = std::mem::take(&mut self.read_again);
+        let listed = stamp_of(e);
+        if listed != self.listed {
+            self.listed = listed;
+            if listed.is_some() && listed != self.stamp {
+                self.stamp = listed;
+                again = true;
+            }
+        }
+        if let Some(rx) = &self.stamp_rx {
+            match rx.try_recv() {
+                Ok((path, now)) => {
+                    self.stamp_rx = None;
+                    if Some(&path) == self.path.as_ref() {
+                        again |= std::mem::take(&mut self.retry);
+                        if let Some(now) = now.filter(|&n| Some(n) != self.stamp) {
+                            again |= self.stamp.is_some();
+                            self.stamp = Some(now);
+                        }
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => self.stamp_rx = None,
+            }
+        }
+        if self.stamp_rx.is_none() && listed.is_some() && self.last_check.elapsed() >= CHECK_EVERY {
+            self.last_check = std::time::Instant::now();
+            let (tx, rx) = channel();
+            stampers().ask(&e.path, self.id, StampJob { path: e.path.clone(), tx, ctx: ctx.clone() });
+            self.stamp_rx = Some(rx);
+        }
+        self.pending |= again;
+        if self.pending && self.content_rx.is_none() && self.image_rx.is_none() {
+            self.pending = false;
+            self.reload(ctx, e);
+        }
+    }
+
+    /// Takes what was read again in place of what was shown, keeping the
+    /// text or the cells chosen where it still has them.
+    fn take_reloaded(&mut self, content: Content) {
+        let keep = match &content {
+            Content::Text { lines, table, .. } => {
+                let chars = |line: usize| lines.get(line).map(|l| l.chars().count());
+                let in_text = |t: TextPos| chars(t.line).is_some_and(|n| t.ch <= n);
+                if !self.text_sel.is_some_and(|(a, b)| in_text(a) && in_text(b)) {
+                    self.text_sel = None;
+                }
+                let in_table = |(r, c): (usize, usize)| table.as_ref().is_some_and(|t| r < t.rows.len() && c < t.cols);
+                if !self.cell_sel.is_some_and(|(a, b)| in_table(a) && in_table(b)) {
+                    self.cell_sel = None;
+                }
+                let cell_chars = |r: usize, c: usize| table.as_ref().and_then(|t| t.rows.get(r)?.get(c)).map(|f| crate::csv::cell_text(f).chars().count());
+                if !self.cell_text.is_some_and(|(r, c, a, b)| cell_chars(r, c).is_some_and(|n| a.max(b) <= n)) {
+                    self.cell_text = None;
+                }
+                let count = table.as_ref().filter(|_| !self.table_source).map_or(lines.len(), |t| t.rows.len());
+                if self.first_drawn >= count {
+                    self.first_drawn = 0;
+                }
+                true
+            }
+            _ => false,
+        };
+        if !keep {
+            self.let_go_of_places();
+        }
+        self.table_layout = None;
+        self.want_x = None;
+        self.content = content;
     }
 
     /// Reads a folder or a file off the UI thread; `Loading` until then.
@@ -533,8 +746,16 @@ impl Inspector {
         focused: bool,
     ) -> Event {
         let path = entry.map(|e| e.path.clone());
-        if path != self.path {
+        let moved = path != self.path;
+        if moved {
             self.path = path;
+            self.forget_stamp();
+            self.stamp = entry.and_then(stamp_of);
+            self.listed = self.stamp;
+            self.last_check = std::time::Instant::now();
+            self.read_again = false;
+            self.pending = false;
+            self.retry = false;
             self.load(ui.ctx(), entry);
         }
         if let Some(rx) = &self.image_rx {
@@ -546,20 +767,39 @@ impl Inspector {
             };
             if let Some(img) = got {
                 self.image_rx = None;
+                self.reloading = false;
+                // Read again, an image is made anew (and may no longer be one).
+                self.uploaded = None;
                 match img {
                     Some(img) => {
                         self.image_size = img.full;
                         self.source = Some(img);
+                        self.content = Content::Image;
                     }
-                    None => self.content = Content::Binary,
+                    None => {
+                        self.image = None;
+                        self.source = None;
+                        self.content = Content::Binary;
+                    }
                 }
             }
         }
-        if let Some(rx) = &self.content_rx {
+        // What was read again waits for a drag choosing text or cells to end
+        // (it would be cut short).
+        if let Some(rx) = self.content_rx.as_ref().filter(|_| !(self.reloading && self.drag.is_some())) {
             if let Some(content) = read_result(rx) {
                 self.content_rx = None;
-                self.content = content;
+                if !std::mem::take(&mut self.reloading) {
+                    self.content = content;
+                } else if matches!(content, Content::Error(_)) {
+                    self.retry = true;
+                } else {
+                    self.take_reloaded(content);
+                }
             }
+        }
+        if let Some(e) = entry.filter(|_| !moved) {
+            self.reload_if_changed(ui.ctx(), e);
         }
         if let Some(src) = &self.source {
             let shown = shown_channels(self.channels, src.color, src.alpha);
@@ -1110,6 +1350,10 @@ fn readers() -> &'static Lanes<ReadJob> {
     static READERS: OnceLock<Lanes<ReadJob>> = OnceLock::new();
     READERS.get_or_init(|| {
         Lanes::new(|job: ReadJob| {
+            #[cfg(test)]
+            if let Some(d) = slow_reads().lock().unwrap().iter().find(|(p, _)| *p == job.path).map(|(_, d)| *d) {
+                std::thread::sleep(d);
+            }
             let _ = job.tx.send(read_content(&job.path, job.is_dir, &job.ext));
             job.ctx.request_repaint();
         })
@@ -1121,6 +1365,39 @@ struct DecodeJob {
     max_side: u32,
     tx: Sender<Option<Decoded>>,
     ctx: egui::Context,
+}
+
+/// The files that take this long to read (as on a slow drive).
+#[cfg(test)]
+fn slow_reads() -> &'static std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> {
+    static SLOW: OnceLock<std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>>> = OnceLock::new();
+    SLOW.get_or_init(Default::default)
+}
+
+/// Makes reading `path` take `d` longer.
+#[cfg(test)]
+pub fn read_slowly(path: &std::path::Path, d: std::time::Duration) {
+    slow_reads().lock().unwrap().push((path.to_path_buf(), d));
+}
+
+struct StampJob {
+    path: PathBuf,
+    tx: Sender<(PathBuf, Option<Stamp>)>,
+    ctx: egui::Context,
+}
+
+/// Asks the files and folders shown for their stamps, one at a time on each
+/// drive: a drive that does not answer holds up only its own.
+fn stampers() -> &'static Lanes<StampJob> {
+    static STAMPERS: OnceLock<Lanes<StampJob>> = OnceLock::new();
+    STAMPERS.get_or_init(|| {
+        Lanes::new(|job: StampJob| {
+            let now = stamp_now(&job.path);
+            if job.tx.send((job.path, now)).is_ok() {
+                job.ctx.request_repaint();
+            }
+        })
+    })
 }
 
 /// Decodes the images shown, one at a time. A decoding cannot be stopped:
