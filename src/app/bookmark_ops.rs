@@ -91,17 +91,21 @@ impl App {
                 }
             }
             BmOp::Open(link, new_tab) => {
-                // Asked only now (a share that is gone would stall the
-                // window): a folder is shown, anything else opened.
-                if fsutil::is_this_pc(&link.path) || link.path.is_dir() {
-                    if new_tab {
-                        self.open_tab_in(self.active_panel, link.path);
-                    } else {
-                        self.tab_mut().navigate(link.path);
-                    }
-                } else {
-                    self.open_file_with(&link.path, &link.args);
-                }
+                // Asked only now, off the UI thread when on the network (a
+                // share that is gone would stall the window, #474): a
+                // folder is shown, anything else opened.
+                let args = link.args;
+                self.when_folder(
+                    link.path,
+                    move |s, p| {
+                        if new_tab {
+                            s.open_tab_in(s.active_panel, p);
+                        } else {
+                            s.tab_mut().navigate(p);
+                        }
+                    },
+                    move |s, p| s.open_file_with(&p, &args),
+                );
                 return;
             }
             BmOp::Toggle(at) => {
@@ -124,7 +128,11 @@ impl App {
             BmOp::AddPaths(paths, to, place) => {
                 let mut new: Vec<PathBuf> = Vec::new();
                 for p in paths {
-                    if p.exists() && !bookmarks::contains(self.bm_tree(), &p) && !new.contains(&p) {
+                    // One on the network is left out only once known gone
+                    // (asked in the background): asking here could stall
+                    // the window (#474).
+                    let there = if fsutil::on_network(&p) { self.probe.may_exist(&p) } else { p.exists() };
+                    if there && !bookmarks::contains(self.bm_tree(), &p) && !new.contains(&p) {
                         new.push(p);
                     }
                 }

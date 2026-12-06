@@ -706,11 +706,7 @@ impl App {
                     DResult::Close => None,
                     DResult::Chose(i) => {
                         if let Some(p) = recents.get(i).cloned() {
-                            if p.is_dir() {
-                                self.tab_mut().navigate(p);
-                            } else {
-                                self.open_file(&p);
-                            }
+                            self.when_folder(p, |s, p| s.tab_mut().navigate(p), |s, p| s.open_file(&p));
                         }
                         None
                     }

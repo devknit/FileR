@@ -241,16 +241,50 @@ pub fn is_shortcut(path: &Path) -> bool {
     path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
-/// Shortcuts whose reading waits while they are listed here, in tests: as
-/// those to a share that does not answer.
+/// Paths whose asking (a shortcut read, whether a folder is there, its
+/// volume) waits while they are listed here, in tests: as those on a share
+/// that does not answer. They count as on the network (`on_network`).
 #[cfg(test)]
-pub static HELD_LINKS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+pub static HELD_PATHS: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn wait_while_held(lnk: &Path) {
-    while HELD_LINKS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == lnk) {
+fn held(path: &Path) -> bool {
+    HELD_PATHS.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|p| p == path)
+}
+
+#[cfg(test)]
+pub fn wait_while_held(path: &Path) {
+    while held(path) {
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+}
+
+/// Whether asking the file system about `path` may wait on the network (a
+/// share, a network drive): about 20 seconds for a share that does not
+/// answer, not for the UI thread. Only the kind of its drive is asked,
+/// which does not wait (a network drive whose server does not answer too).
+pub fn on_network(path: &Path) -> bool {
+    #[cfg(test)]
+    if held(path) {
+        return true;
+    }
+    if is_this_pc(path) || is_network(path) {
+        return false;
+    }
+    is_unc(path) || !crate::platform::on_local_disk(path)
+}
+
+/// Whether some of `paths` are on the network (see `on_network`): each
+/// drive or server asked once.
+pub fn any_on_network<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
+    let mut roots = std::collections::HashSet::new();
+    paths.into_iter().any(|p| {
+        #[cfg(test)]
+        if held(p) {
+            return true;
+        }
+        roots.insert(crate::background::root_of(p)) && on_network(p)
+    })
 }
 
 /// Explorer's Network folder.
@@ -390,8 +424,11 @@ fn same_components(a: &Path, b: &Path, or_inside: bool, ask: bool) -> bool {
     }
 }
 
-/// Something to open as a folder (a folder, This PC or a server).
+/// Something to open as a folder (a folder, This PC or a server). Asks the
+/// file system, which may wait (see `on_network`).
 pub fn is_folder(path: &Path) -> bool {
+    #[cfg(test)]
+    wait_while_held(path);
     is_this_pc(path) || is_network(path) || unc_server(path).is_some() || path.is_dir()
 }
 
@@ -988,11 +1025,11 @@ mod tests {
         let e = Entry::from_metadata(lnk.clone(), &std::fs::metadata(&lnk).unwrap());
         let ctx = egui::Context::default();
         // As a share that does not answer: the drag goes on meanwhile.
-        HELD_LINKS.lock().unwrap().push(lnk.clone());
+        HELD_PATHS.lock().unwrap().push(lnk.clone());
         let held = lnk.clone();
         let release = std::thread::spawn(move || {
             std::thread::sleep(std::time::Duration::from_secs(1));
-            HELD_LINKS.lock().unwrap().retain(|p| *p != held);
+            HELD_PATHS.lock().unwrap().retain(|p| *p != held);
         });
         let start = std::time::Instant::now();
         assert!(matches!(file_drop(&e, &ctx), Some(FileDrop::Reading)));

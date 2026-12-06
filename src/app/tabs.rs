@@ -84,23 +84,32 @@ impl App {
     /// Opens again what was closed last whose folders are still there: a
     /// window in a new window; a tab at its place in its panel when that
     /// panel is in this window, or else after the active tab of the active
-    /// panel.
+    /// panel. Whether they are there is asked as `when_there` does.
     pub fn reopen_closed_tab(&mut self) {
-        while let Some(c) = self.closed_tabs.pop() {
-            match c {
-                Closed::Tab(c) => {
-                    if c.there() {
-                        self.reopen_tab(c, true);
-                        return;
-                    }
+        let Some(c) = self.closed_tabs.pop() else { return };
+        self.when_there(c, |s, c, there| {
+            let opened = match c {
+                Closed::Tab(c) if there.contains(&c.path) => {
+                    s.reopen_tab(c, true);
+                    true
                 }
-                Closed::Window(w) => {
-                    if self.reopen_window(w) {
-                        return;
-                    }
-                }
+                Closed::Tab(_) => false,
+                Closed::Window(w) => s.reopen_window(w, &there),
+            };
+            if !opened {
+                s.reopen_closed_tab();
             }
-        }
+        });
+    }
+
+    /// Asks which folders of `c`'s tabs are still there (see
+    /// `ClosedTab::there`), then does `then` with them in this window: on a
+    /// thread of its own when some are on the network (a share that does
+    /// not answer would freeze the window, #474), as `ask_then` does.
+    fn when_there(&mut self, c: Closed, then: impl FnOnce(&mut App, Closed, HashSet<PathBuf>) + Send + 'static) {
+        let paths = c.paths();
+        let slow = fsutil::any_on_network(paths.iter().map(PathBuf::as_path));
+        self.ask_then(slow, move || paths.into_iter().filter(|p| ClosedTab::there(p)).collect(), move |s, there| then(s, c, there));
     }
 
     /// Opens closed tab `c` in this window: at its place in its panel when
@@ -120,9 +129,9 @@ impl App {
     }
 
     /// Opens closed window `w` again in a new window, as it was: its panels
-    /// and their tabs (those whose folders are still there), the active
-    /// ones, its place and size. False when none of its folders is left.
-    pub fn reopen_window(&mut self, w: ClosedWindow) -> bool {
+    /// and their tabs (those whose folders are `there`), the active ones,
+    /// its place and size. False when none of its folders is left.
+    pub fn reopen_window(&mut self, w: ClosedWindow, there: &HashSet<PathBuf>) -> bool {
         let ctx = self.ctx.clone();
         let mut root = w.root.clone();
         let mut ids = Vec::new();
@@ -131,7 +140,7 @@ impl App {
         let mut active = None;
         for id in ids {
             let Some((_, tabs, act)) = w.panels.iter().find(|p| p.0 == id) else { continue };
-            let kept: Vec<(usize, &ClosedTab)> = tabs.iter().enumerate().filter(|(_, t)| t.there()).collect();
+            let kept: Vec<(usize, &ClosedTab)> = tabs.iter().enumerate().filter(|(_, t)| there.contains(&t.path)).collect();
             if kept.is_empty() {
                 if !root.remove(id) && panels.is_empty() {
                     // The last panel: the window has nothing left.
@@ -163,23 +172,25 @@ impl App {
 
     /// Opens again the `k`-th item of the closed tabs and windows (newest
     /// first), in this window: a tab after the active tab of the active
-    /// panel, a window in a new window.
+    /// panel, a window in a new window. Whether its folders are there is
+    /// asked as `when_there` does.
     pub fn reopen_closed_at(&mut self, k: usize) {
         let Some(i) = self.closed_tabs.len().checked_sub(k + 1) else { return };
-        match self.closed_tabs.remove(i) {
+        let c = self.closed_tabs.remove(i);
+        self.when_there(c, |s, c, there| match c {
             Closed::Tab(c) => {
-                if c.there() {
-                    self.reopen_tab(c, false);
+                if there.contains(&c.path) {
+                    s.reopen_tab(c, false);
                 } else {
-                    self.toast(trf("closed.gone", &[("name", &fsutil::display_name(&c.path))]), true);
+                    s.toast(trf("closed.gone", &[("name", &fsutil::display_name(&c.path))]), true);
                 }
             }
             Closed::Window(w) => {
-                if !self.reopen_window(w) {
-                    self.toast(tr("closed.window_gone"), true);
+                if !s.reopen_window(w, &there) {
+                    s.toast(tr("closed.window_gone"), true);
                 }
             }
-        }
+        });
     }
 
     /// Opens again, in this window, tab `t` of the `k`-th closed item
@@ -191,11 +202,14 @@ impl App {
         if !left {
             self.closed_tabs.remove(i);
         }
-        if c.there() {
-            self.reopen_tab(c, false);
-        } else {
-            self.toast(trf("closed.gone", &[("name", &fsutil::display_name(&c.path))]), true);
-        }
+        self.when_there(Closed::Tab(c), |s, c, there| {
+            let Closed::Tab(c) = c else { return };
+            if there.contains(&c.path) {
+                s.reopen_tab(c, false);
+            } else {
+                s.toast(trf("closed.gone", &[("name", &fsutil::display_name(&c.path))]), true);
+            }
+        });
     }
 
     /// Closes the tabs of a panel that `pick` chooses (by place), leaving the

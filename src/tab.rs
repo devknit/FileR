@@ -131,22 +131,10 @@ pub enum DropOp {
 /// tree selects them) move but for those already there. Only a folder
 /// spelled the same is known to be the one they are in without asking the
 /// file system (this runs every frame of a drag): `a` and `A` may be two
-/// folders; whether they are is `drop_sources`' to say.
+/// folders; whether they are is `drop_sources`' to say. The volumes are
+/// found out in the background (see `volume_known`).
 pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
-    let ctrl = mods.ctrl || mods.command;
-    if mods.alt || (ctrl && mods.shift) {
-        DropOp::Link
-    } else if ctrl {
-        DropOp::Copy
-    } else if !paths.is_empty() && paths.iter().all(|p| p.parent().is_some_and(|d| spelled_alike(d, dest))) {
-        DropOp::Nothing
-    } else if mods.shift {
-        DropOp::Move
-    } else if on_another_volume(paths, dest) {
-        DropOp::Copy
-    } else {
-        DropOp::Move
-    }
+    op_by(paths, dest, mods, volume_known)
 }
 
 /// Whether the folders `a` and `b` are spelled alike: their names in the
@@ -158,12 +146,76 @@ fn spelled_alike(a: &Path, b: &Path) -> bool {
     crate::fsutil::same_spelling(a, b) && names(a).eq(names(b))
 }
 
+/// As `drop_op`, asking the file system for the volumes (which may wait on
+/// a share that does not answer): for the drop itself, off the UI thread
+/// when on the network (see `fsutil::on_network`).
+pub fn drop_op_asked(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
+    op_by(paths, dest, mods, volume_asked)
+}
+
+fn op_by(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers, volume: fn(&Path) -> String) -> DropOp {
+    let ctrl = mods.ctrl || mods.command;
+    if mods.alt || (ctrl && mods.shift) {
+        DropOp::Link
+    } else if ctrl {
+        DropOp::Copy
+    } else if !paths.is_empty() && paths.iter().all(|p| p.parent().is_some_and(|d| spelled_alike(d, dest))) {
+        DropOp::Nothing
+    } else if mods.shift {
+        DropOp::Move
+    } else if on_another_volume(paths, dest, volume) {
+        DropOp::Copy
+    } else {
+        DropOp::Move
+    }
+}
+
 /// Some of `paths` are on another volume than `dest`. The volume is asked
-/// for one item of each folder only: this runs every frame of a drag.
-fn on_another_volume(paths: &[PathBuf], dest: &Path) -> bool {
-    let dest_volume = crate::platform::volume_of(dest);
+/// for one item of each folder only.
+fn on_another_volume(paths: &[PathBuf], dest: &Path, volume: fn(&Path) -> String) -> bool {
+    let dest_volume = volume(dest);
     let mut folders = HashSet::new();
-    paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && crate::platform::volume_of(p) != dest_volume)
+    paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && volume(p) != dest_volume)
+}
+
+fn volume_asked(path: &Path) -> String {
+    #[cfg(test)]
+    crate::fsutil::wait_while_held(path);
+    crate::platform::volume_of(path)
+}
+
+/// The volumes found out for `drop_op` (`None` while being asked).
+static VOLUMES: Mutex<Option<HashMap<PathBuf, Option<String>>>> = Mutex::new(None);
+
+/// The volume of `path` as found out (`None` until then).
+#[cfg(test)]
+fn known_volume(path: &Path) -> Option<String> {
+    VOLUMES.lock().ok()?.as_ref()?.get(path).cloned().flatten()
+}
+
+/// The volume `path` is on, for what runs every frame: asked once, on a
+/// thread of its own (a share that does not answer takes about 20 seconds,
+/// #474); its root (drive or share) until it answers, which is its volume
+/// but for a drive mounted in a folder.
+fn volume_known(path: &Path) -> String {
+    let root = || path.components().take(2).collect::<PathBuf>().to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    let Ok(mut m) = VOLUMES.lock() else { return root() };
+    let m = m.get_or_insert_with(HashMap::new);
+    if let Some(v) = m.get(path) {
+        return v.clone().unwrap_or_else(root);
+    }
+    if m.len() > 256 {
+        m.clear();
+    }
+    m.insert(path.to_path_buf(), None);
+    let p = path.to_path_buf();
+    std::thread::spawn(move || {
+        let v = volume_asked(&p);
+        if let Ok(mut m) = VOLUMES.lock() {
+            m.get_or_insert_with(HashMap::new).insert(p, Some(v));
+        }
+    });
+    root()
 }
 
 /// The items a drop into `dest` (not of shortcuts) copies or moves: those
@@ -1550,6 +1602,16 @@ impl Tab {
         self.sel.cursor_path().map(Path::to_path_buf)
     }
 
+    /// The names of the items read in its folder (shown or not), asking
+    /// nothing of the file system: `None` until its folder is read (being
+    /// read, or it could not be), when they are not all known.
+    pub fn listed_names(&self) -> Option<HashSet<std::ffi::OsString>> {
+        if self.is_loading() || self.error.is_some() {
+            return None;
+        }
+        Some(self.entries.iter().filter(|e| e.path.parent() == Some(self.path.as_path())).filter_map(|e| e.path.file_name().map(|n| n.to_os_string())).collect())
+    }
+
     pub fn cursor_entry(&self) -> Option<&Entry> {
         self.cursor().and_then(|c| self.rows.get(c)).map(|r| &*r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
     }
@@ -1819,6 +1881,38 @@ mod tests {
         assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), none), [PathBuf::from(r"E:\y\b.txt")], "aaa is not duplicated");
         assert_eq!(drop_sources(mixed.to_vec(), Path::new(r"C:\x"), none), [PathBuf::from(r"C:\x\sub\b.txt")]);
         assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), egui::Modifiers::CTRL), into_one, "Ctrl duplicates");
+    }
+
+    /// What a drag shows every frame does not wait for a share that does
+    /// not answer (#474): its volume is found out on a thread of its own,
+    /// from its root until then.
+    #[test]
+    fn what_a_drop_does_is_told_without_waiting_for_the_volume() {
+        let none = egui::Modifiers::NONE;
+        let dir = std::env::temp_dir().join(format!("filer_drop_volume_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("dest")).unwrap();
+        let (dest, file) = (dir.join("dest"), [dir.join("a.txt")]);
+        crate::fsutil::HELD_PATHS.lock().unwrap().push(dest.clone());
+        let held = dest.clone();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_secs(1));
+            crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| *p != held);
+        });
+        let start = Instant::now();
+        for _ in 0..3 {
+            assert_eq!(drop_op(&file, &dest, none), DropOp::Move, "the same drive");
+        }
+        assert!(start.elapsed() < Duration::from_millis(500), "waited {:?}", start.elapsed());
+        assert_eq!(drop_op(&file, Path::new(r"\\server\share\x"), none), DropOp::Copy, "another volume, by its root");
+        assert!(start.elapsed() < Duration::from_millis(500), "waited {:?}", start.elapsed());
+        release.join().unwrap();
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(5) && known_volume(&dest).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(known_volume(&dest), Some(crate::platform::volume_of(&dest)), "found out meanwhile");
+        assert_eq!(drop_op(&file, &dest, none), DropOp::Move);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Run only where a folder can be made to tell case apart.

@@ -1747,11 +1747,11 @@ impl LinkDirs {
     /// Holds the reading of the shortcut (as a share that does not answer)
     /// until `release`.
     fn hold(&self) {
-        crate::fsutil::HELD_LINKS.lock().unwrap().push(self.lnk.clone());
+        crate::fsutil::HELD_PATHS.lock().unwrap().push(self.lnk.clone());
     }
 
     fn release(&self) {
-        crate::fsutil::HELD_LINKS.lock().unwrap().retain(|p| *p != self.lnk);
+        crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| *p != self.lnk);
     }
 
     fn shows(&self, h: &Harness, sub: &str) -> bool {
@@ -1787,7 +1787,7 @@ fn a_shortcut_to_a_folder_is_read_off_the_ui_thread_and_then_opened() {
     let lnk = d.lnk.clone();
     let release = std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        crate::fsutil::HELD_LINKS.lock().unwrap().retain(|p| *p != lnk);
+        crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| *p != lnk);
     });
     let start = std::time::Instant::now();
     h.app.open_file(&d.lnk);
@@ -1905,6 +1905,246 @@ fn a_shortcut_read_after_its_window_closed_does_not_open() {
         app.show_windows(ctx);
     });
     assert!(h.app.wins.list.iter().all(|w| w.vid != vid) && h.app.panel(panel).is_none(), "the window is gone");
+}
+
+/// Paths asked about as on a share that does not answer (see
+/// `fsutil::HELD_PATHS`) until let go of, from another thread after
+/// `HELD_FOR` (asked on the UI thread, the window would wait that long), or
+/// once dropped.
+struct Held(Vec<PathBuf>);
+
+const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+
+impl Held {
+    fn new(paths: &[&std::path::Path]) -> Self {
+        let paths: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+        crate::fsutil::HELD_PATHS.lock().unwrap().extend(paths.iter().cloned());
+        let gone = paths.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(HELD_FOR);
+            crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| !gone.contains(p));
+        });
+        Self(paths)
+    }
+
+    fn released(&self) -> bool {
+        !crate::fsutil::HELD_PATHS.lock().unwrap().iter().any(|p| self.0.contains(p))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| !self.0.contains(p));
+    }
+}
+
+/// Runs `f` (a frame stepped after it), failing the test if the window
+/// waited for what it asked.
+fn without_waiting(h: &mut Harness, what: &str, f: impl FnOnce(&mut Harness)) {
+    let start = std::time::Instant::now();
+    f(h);
+    h.step(Vec::new());
+    assert!(start.elapsed() < std::time::Duration::from_millis(500), "{what}: the window waited {:?}", start.elapsed());
+}
+
+/// A folder with the folders `dest` and `other` and the file `a.txt`,
+/// listed in the first panel (removed when dropped).
+struct HeldDirs {
+    dir: PathBuf,
+    panel: u64,
+}
+
+impl HeldDirs {
+    fn new(h: &mut Harness, name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("filer_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for sub in ["dest", "other"] {
+            std::fs::create_dir_all(dir.join(sub)).unwrap();
+        }
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let panel = h.app.panels[0].id;
+        h.app.panel_mut(panel).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(panel, 3);
+        Self { dir, panel }
+    }
+
+    fn shows(&self, h: &Harness) -> PathBuf {
+        h.app.panel(self.panel).unwrap().tab().path.clone()
+    }
+}
+
+impl Drop for HeldDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[test]
+fn a_drop_into_a_folder_on_a_share_that_does_not_answer_is_done_once_it_does() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "held_drop");
+    let dest = d.dir.join("dest");
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "moved", |h| h.app.drop_paths(vec![d.dir.join("a.txt")], dest.clone(), Modifiers::NONE));
+    assert!(d.dir.join("a.txt").exists(), "not moved before the folder answers");
+    assert!(step_for(&mut h, 5.0, |_| held.released() && dest.join("a.txt").exists()), "moved once it answers");
+    // A shortcut made there (Alt): made off the UI thread too.
+    std::fs::write(d.dir.join("b.txt"), "b").unwrap();
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "linked", |h| h.app.drop_paths(vec![d.dir.join("b.txt")], dest.clone(), Modifiers::ALT));
+    let links = |dest: &std::path::Path| std::fs::read_dir(dest).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "lnk")).count();
+    assert!(step_for(&mut h, 5.0, |_| held.released() && links(&dest) == 1), "the shortcut is made once it answers");
+    assert!(d.dir.join("b.txt").exists());
+}
+
+#[test]
+fn a_rename_on_a_share_that_does_not_answer_is_done_once_it_does() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "held_rename");
+    let (a, b) = (d.dir.join("a.txt"), d.dir.join("b.txt"));
+    let held = Held::new(&[&a]);
+    without_waiting(&mut h, "renamed", |h| h.app.acts.push(crate::app::Act::Rename(d.panel, a.clone(), "b.txt".into())));
+    assert!(a.exists(), "not renamed before it answers");
+    assert!(step_for(&mut h, 5.0, |_| held.released() && b.exists() && !a.exists()), "renamed once it answers");
+    let cursor = |h: &Harness| h.app.panel(d.panel).unwrap().tab().cursor_path();
+    assert!(step_for(&mut h, 5.0, |h| cursor(h).as_ref() == Some(&b)), "the item renamed is chosen: {:?}", cursor(&h));
+    // A name taken: told, once it answers.
+    std::fs::write(&a, "a").unwrap();
+    let held = Held::new(&[&a]);
+    without_waiting(&mut h, "a name taken", |h| h.app.acts.push(crate::app::Act::Rename(d.panel, a.clone(), "b.txt".into())));
+    let told = |h: &Harness| h.app.overlay.toast.as_ref().is_some_and(|t| t.1);
+    assert!(step_for(&mut h, 5.0, |h| held.released() && told(h)), "told once it answers");
+    assert!(a.exists() && b.exists());
+}
+
+#[test]
+fn a_closed_tab_on_a_share_that_does_not_answer_opens_again_once_it_does() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "held_reopen");
+    let ctx = h.ctx.clone();
+    let (dest, other) = (d.dir.join("dest"), d.dir.join("other"));
+    let open = |p: &std::path::Path| crate::tab::Tab::new(&ctx, p.to_path_buf(), crate::settings::ViewMode::Details);
+    h.app.panel_mut(d.panel).unwrap().tabs = vec![open(&d.dir), open(&dest), open(&other)];
+    h.app.panel_mut(d.panel).unwrap().active = 1;
+    h.step(Vec::new());
+    h.app.closed_tabs.clear();
+    h.app.exec(Cmd::CloseTab);
+    h.app.panel_mut(d.panel).unwrap().active = 1;
+    h.app.exec(Cmd::CloseTab);
+    assert_eq!(tab_paths(&h, d.panel), std::slice::from_ref(&d.dir));
+    // Ctrl+Shift+T: the tab closed last ("other") is asked about first;
+    // gone once it answers, the one before it opens.
+    let held = Held::new(&[&other]);
+    std::fs::remove_dir(&other).unwrap();
+    without_waiting(&mut h, "Ctrl+Shift+T", |h| h.app.exec(Cmd::ReopenClosedTab));
+    assert_eq!(tab_paths(&h, d.panel), std::slice::from_ref(&d.dir), "not opened before it answers");
+    assert!(step_for(&mut h, 5.0, |h| held.released() && tab_paths(h, d.panel).len() == 2));
+    assert_eq!(tab_paths(&h, d.panel), [d.dir.clone(), dest.clone()], "the folder gone is passed");
+    assert!(h.app.closed_tabs.is_empty());
+    // From the menu of the closed tabs.
+    h.app.exec(Cmd::CloseTab);
+    assert_eq!(h.app.closed_tabs.len(), 1);
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "the menu", |h| h.app.reopen_closed_at(0));
+    assert!(step_for(&mut h, 5.0, |h| held.released() && tab_paths(h, d.panel).len() == 2), "opened once it answers");
+    assert!(h.app.closed_tabs.is_empty());
+}
+
+#[test]
+fn a_closed_window_on_a_share_that_does_not_answer_opens_again_once_it_does() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "held_reopen_win");
+    let ctx = h.ctx.clone();
+    let (dest, other) = (d.dir.join("dest"), d.dir.join("other"));
+    let open = |p: &std::path::Path| crate::tab::Tab::new(&ctx, p.to_path_buf(), crate::settings::ViewMode::Details);
+    let vid = h.app.new_window(open(&dest), crate::wins::Place::at([40, 40]));
+    let panel = h.app.wins.list[1].st.active_panel;
+    h.app.panel_mut(panel).unwrap().tabs.push(open(&other));
+    h.app.closed_tabs.clear();
+    h.app.close_window(&ctx, vid, false);
+    assert_eq!((h.app.wins.list.len(), h.app.closed_tabs.len()), (1, 1));
+    let held = Held::new(&[&dest, &other]);
+    std::fs::remove_dir(&other).unwrap();
+    without_waiting(&mut h, "Ctrl+Shift+T", |h| h.app.exec(Cmd::ReopenClosedTab));
+    assert_eq!(h.app.wins.list.len(), 1, "not opened before it answers");
+    assert!(step_for(&mut h, 5.0, |h| held.released() && h.app.wins.list.len() == 2), "opened once it answers");
+    let panel = h.app.wins.list[1].st.active_panel;
+    assert_eq!(tab_paths(&h, panel), std::slice::from_ref(&dest), "with the tabs whose folders are there");
+}
+
+#[test]
+fn a_bookmark_on_a_share_that_does_not_answer_opens_once_it_does_if_nothing_else_did() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Link;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "held_bookmark");
+    let dest = d.dir.join("dest");
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "opened", |h| h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false)));
+    assert_eq!(d.shows(&h), d.dir, "not opened before it answers");
+    assert!(step_for(&mut h, 5.0, |h| held.released() && d.shows(h) == dest), "opened once it answers");
+    // In a new tab.
+    h.app.panel_mut(d.panel).unwrap().tab_mut().navigate(d.dir.clone());
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "in a new tab", |h| h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), true)));
+    assert!(step_for(&mut h, 5.0, |h| held.released() && tab_paths(h, d.panel).len() == 2));
+    assert_eq!(tab_paths(&h, d.panel), [d.dir.clone(), dest.clone()]);
+    // Gone to another folder meanwhile: it stays there.
+    h.app.panel_mut(d.panel).unwrap().tabs.truncate(1);
+    h.app.panel_mut(d.panel).unwrap().active = 0;
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "left", |h| h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false)));
+    h.app.panel_mut(d.panel).unwrap().tab_mut().navigate(d.dir.join("other"));
+    assert!(step_for(&mut h, 5.0, |_| held.released()));
+    LinkDirs::wait(&mut h, 0.3);
+    assert_eq!(d.shows(&h), d.dir.join("other"), "the tab stays where it went");
+    // Bookmarked: whether it is there is the background's to say (see
+    // `probe`), not asked by the window.
+    h.app.bm_tree_mut().clear();
+    let _held = Held::new(&[&dest]);
+    without_waiting(&mut h, "bookmarked", |h| h.app.bookmark_op(BmOp::AddPaths(vec![dest.clone()], None, crate::bookmarks::Place::After)));
+    assert_eq!(crate::bookmarks::flatten(h.app.bm_tree()), std::slice::from_ref(&dest));
+    h.app.bm_tree_mut().clear();
+}
+
+#[test]
+fn a_recent_folder_or_one_gone_to_on_a_share_that_does_not_answer_opens_once_it_does() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "held_recent");
+    let dest = d.dir.join("dest");
+    // A recent item.
+    h.app.state.recents = vec![dest.clone()];
+    h.app.open_popup(Popup::Recents { pos: Pos2::new(100.0, 100.0), sel: 0 });
+    h.step(Vec::new());
+    let held = Held::new(&[&dest]);
+    without_waiting(&mut h, "a recent item", |h| h.key(egui::Key::Enter, Modifiers::NONE));
+    assert!(h.app.overlay.popup.is_none(), "the menu closes");
+    assert_eq!(d.shows(&h), d.dir, "not opened before it answers");
+    assert!(step_for(&mut h, 5.0, |h| held.released() && d.shows(h) == dest), "opened once it answers");
+    // Gone to: Enter, and Ctrl+Enter (in a panel of its own).
+    for ctrl in [false, true] {
+        h.app.panel_mut(d.panel).unwrap().tab_mut().navigate(d.dir.clone());
+        h.wait_listed(d.panel, 3);
+        let mut st = crate::palette::PaletteState::default();
+        st.query = format!("{}\\", d.dir.display());
+        h.app.overlay.popup = Some(Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+        let listed = |h: &Harness| h.app.goto_list.as_ref().is_some_and(|g| g.slot.lock().unwrap().is_some());
+        assert!(step_for(&mut h, 5.0, listed), "the palette lists the folder");
+        h.step(Vec::new());
+        let panels = h.app.panels.len();
+        let held = Held::new(&[&dest]);
+        let mods = if ctrl { Modifiers::CTRL | Modifiers::COMMAND } else { Modifiers::NONE };
+        without_waiting(&mut h, "gone to", |h| h.key(egui::Key::Enter, mods));
+        assert_eq!((d.shows(&h), h.app.panels.len()), (d.dir.clone(), panels), "ctrl {ctrl}: not opened before it answers");
+        let opened = |h: &Harness| if ctrl { h.app.panels.len() == panels + 1 } else { d.shows(h) == dest };
+        assert!(step_for(&mut h, 5.0, |h| held.released() && opened(h)), "ctrl {ctrl}: opened once it answers");
+        if ctrl {
+            assert_eq!(h.app.tab().path, dest, "in the panel opened");
+            h.app.exec(Cmd::ClosePanel);
+            h.step(Vec::new());
+        }
+    }
 }
 
 /// A drop on a file through its drop handler (#429): one the file refused
@@ -6150,6 +6390,33 @@ fn a_new_item_whose_name_is_cancelled_stays() {
     h.key(egui::Key::Escape, Modifiers::NONE);
     settle(&mut h);
     assert!(made.is_file(), "the new file stays");
+    // In a folder on a share that does not answer: looked for off the UI
+    // thread (#474), the names there before taken from the listing.
+    h.wait_listed(id, 3);
+    let held = Held::new(&[&dir]);
+    without_waiting(&mut h, "a new file looked for", |h| h.app.watch_new_file(id, dir.clone(), ".txt"));
+    std::fs::write(dir.join("New Text Document (2).txt"), b"").unwrap();
+    let made = until_renaming(&mut h);
+    assert!(held.released());
+    assert_eq!(made, dir.join("New Text Document (2).txt"));
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    settle(&mut h);
+    // There, before its listing is read: the names there before are read
+    // off the UI thread first, so a file already there is not taken as new.
+    let fresh = dir.join("fresh");
+    std::fs::create_dir_all(&fresh).unwrap();
+    std::fs::write(fresh.join("old.txt"), b"").unwrap();
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(fresh.clone());
+    assert!(h.app.panel(id).unwrap().tab().is_loading(), "not read yet");
+    let held = Held::new(&[&fresh]);
+    without_waiting(&mut h, "a new file looked for before the listing", |h| h.app.watch_new_file(id, fresh.clone(), ".txt"));
+    assert!(step_for(&mut h, 5.0, |_| held.released()));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    std::fs::write(fresh.join("New Text Document.txt"), b"").unwrap();
+    let made = until_renaming(&mut h);
+    assert_eq!(made, fresh.join("New Text Document.txt"), "not the file already there");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    settle(&mut h);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
