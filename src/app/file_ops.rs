@@ -3,30 +3,73 @@
 
 use super::*;
 
-/// Shortcuts being read before the items asked for open (see
-/// `App::open_targets`).
-pub struct LinkOpens {
-    tx: std::sync::mpsc::Sender<(LinkOpen, Vec<(PathBuf, bool)>)>,
-    rx: std::sync::mpsc::Receiver<(LinkOpen, Vec<(PathBuf, bool)>)>,
-    /// The last open asked for: an earlier one is not done.
+/// What was asked of the file system on a thread of its own (a share that
+/// does not answer would freeze the window for about 20 seconds, #384,
+/// #474), finished on the UI thread once it answers (see `App::ask_then`).
+pub struct Asked {
+    tx: std::sync::mpsc::Sender<(Asking, Finish)>,
+    rx: std::sync::mpsc::Receiver<(Asking, Finish)>,
+    /// The last place asked for (see `App::ask_then_go`): an earlier one is
+    /// not gone to.
     last: u64,
 }
 
-impl Default for LinkOpens {
+impl Default for Asked {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
         Self { tx, rx, last: 0 }
     }
 }
 
-/// An open asked for: which one, the window it was asked in, and its
-/// active panel and tab (by id, and the folder it showed).
-struct LinkOpen {
-    seq: u64,
+/// What is done with the answer, on the UI thread.
+type Finish = Box<dyn FnOnce(&mut App) + Send>;
+
+/// Where an answer was asked for: the window, and for a place to go to,
+/// which one and the window's active panel and tab (by id, and the folder
+/// it showed).
+struct Asking {
     window: egui::ViewportId,
-    panel: u64,
-    tab: u64,
-    path: PathBuf,
+    place: Option<(u64, u64, u64, PathBuf)>,
+}
+
+/// What a drop does, found out (see `drop_asked`).
+enum Dropped {
+    Nothing,
+    /// Shortcuts made, with the errors of those that could not be.
+    Linked(Vec<String>),
+    IntoItself,
+    Job(OpKind, Vec<PathBuf>, PathBuf),
+}
+
+/// What dropping `paths` into `dest` does, asking the file system (whether
+/// `dest` is a folder, the volumes, whether it is inside one of the items)
+/// and making the shortcuts asked for: may wait on the network.
+fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) -> Dropped {
+    #[cfg(test)]
+    fsutil::wait_while_held(&dest);
+    if paths.is_empty() || !dest.is_dir() {
+        return Dropped::Nothing;
+    }
+    let op = crate::tab::drop_op_asked(&paths, &dest, mods);
+    if op == crate::tab::DropOp::Nothing {
+        return Dropped::Nothing;
+    }
+    if op == crate::tab::DropOp::Link {
+        let failed = paths
+            .iter()
+            .filter_map(|p| {
+                let name = trf("drag.link_name", &[("name", &fsutil::display_name(p))]);
+                let lnk = fsutil::unique_target(&dest, &format!("{name}.lnk"), false);
+                crate::shell::create_shortcut(p, &lnk).err().map(|e| e.message().to_string())
+            })
+            .collect();
+        return Dropped::Linked(failed);
+    }
+    if paths.iter().any(|p| fsutil::is_within(&dest, p)) {
+        return Dropped::IntoItself;
+    }
+    let kind = if op == crate::tab::DropOp::Copy { OpKind::Copy } else { OpKind::Move };
+    Dropped::Job(kind, crate::tab::drop_sources(paths, &dest, mods), dest)
 }
 
 impl App {
@@ -43,29 +86,22 @@ impl App {
     /// more in new tabs, files as `open_file` does. Shortcuts to folders go
     /// to their folders, as the folders do. Where shortcuts lead is read on
     /// a thread of its own (a share that does not answer would freeze the
-    /// window, #384), the items opened once it is: unless another open was
-    /// asked for meanwhile, or the active tab was left or moved.
+    /// window, #384), the items opened once it is, as `ask_then_go` says.
     pub(crate) fn open_targets(&mut self, targets: Vec<(PathBuf, bool)>) {
-        self.link_opens.last += 1;
-        if !targets.iter().any(|(p, dir)| !dir && fsutil::is_shortcut(p)) {
-            self.open_resolved(targets);
-            return;
-        }
-        let t = self.tab();
-        let window = self.wins.list[self.wins.cur].vid;
-        let asked = LinkOpen { seq: self.link_opens.last, window, panel: self.active_panel, tab: t.id, path: t.path.clone() };
-        let (tx, ctx) = (self.link_opens.tx.clone(), self.ctx.clone());
-        crate::shell::spawn_sta(Duration::ZERO, move || {
-            let targets = targets
-                .into_iter()
-                .map(|(p, dir)| match (!dir).then(|| fsutil::folder_shortcut(&p)).flatten() {
-                    Some(folder) => (folder, true),
-                    None => (p, dir),
-                })
-                .collect();
-            let _ = tx.send((asked, targets));
-            ctx.request_repaint();
-        });
+        let links = targets.iter().any(|(p, dir)| !dir && fsutil::is_shortcut(p));
+        self.ask_then_go(
+            links,
+            move || {
+                targets
+                    .into_iter()
+                    .map(|(p, dir)| match (!dir).then(|| fsutil::folder_shortcut(&p)).flatten() {
+                        Some(folder) => (folder, true),
+                        None => (p, dir),
+                    })
+                    .collect()
+            },
+            |s, targets| s.open_resolved(targets),
+        );
     }
 
     fn open_resolved(&mut self, targets: Vec<(PathBuf, bool)>) {
@@ -83,20 +119,71 @@ impl App {
         }
     }
 
-    /// Opens the items whose shortcuts were read (see `open_targets`), in
-    /// the window they were asked in: not once it closed, or the main
-    /// window took it over.
-    pub(super) fn poll_link_opens(&mut self) {
-        while let Ok((asked, targets)) = self.link_opens.rx.try_recv() {
-            if asked.seq != self.link_opens.last {
-                continue;
-            }
-            let Some(i) = self.wins.list.iter().position(|w| w.vid == asked.window && !w.closing) else { continue };
+    /// Goes to `path` (`folder`) when it is a folder (see
+    /// `fsutil::is_folder`), else does `other`: asked as `ask_then_go` does,
+    /// on a thread of its own when on the network.
+    pub(crate) fn when_folder(&mut self, path: PathBuf, folder: impl FnOnce(&mut App, PathBuf) + Send + 'static, other: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
+        let p = path.clone();
+        self.ask_then_go(fsutil::on_network(&path), move || fsutil::is_folder(&p), move |s, dir| if dir { folder(s, path) } else { other(s, path) });
+    }
+
+    /// Asks `ask` (of the file system), then does `finish` with the answer
+    /// in this window: at once unless `slow`; else `ask` on a thread of its
+    /// own, `finish` once it answers, in this window if still open (else in
+    /// the current one: what was asked for, a drop or a tab opened again,
+    /// is still done).
+    pub(crate) fn ask_then<T: Send + 'static>(&mut self, slow: bool, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
+        self.ask_in(slow, None, ask, finish);
+    }
+
+    /// As `ask_then`, for going to a place (a folder, a file opened): once
+    /// it answers, not done when another place was asked for meanwhile, or
+    /// the window closed (or the main window took it over), or its active
+    /// panel, tab or the tab's folder changed.
+    pub(crate) fn ask_then_go<T: Send + 'static>(&mut self, slow: bool, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
+        self.asked.last += 1;
+        let t = self.tab();
+        let place = (self.asked.last, self.active_panel, t.id, t.path.clone());
+        self.ask_in(slow, Some(place), ask, finish);
+    }
+
+    fn ask_in<T: Send + 'static>(&mut self, slow: bool, place: Option<(u64, u64, u64, PathBuf)>, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
+        if !slow {
+            let v = ask();
+            finish(self, v);
+            return;
+        }
+        let asking = Asking { window: self.wins.list[self.wins.cur].vid, place };
+        let (tx, ctx) = (self.asked.tx.clone(), self.ctx.clone());
+        crate::shell::spawn_sta(Duration::ZERO, move || {
+            let v = ask();
+            let finish: Finish = Box::new(move |s: &mut App| finish(s, v));
+            let _ = tx.send((asking, finish));
+            ctx.request_repaint();
+        });
+    }
+
+    /// Finishes what was asked (see `ask_then`) once answered, in the
+    /// window it was asked in.
+    pub(super) fn poll_asked(&mut self) {
+        while let Ok((asking, finish)) = self.asked.rx.try_recv() {
+            let window = self.wins.list.iter().position(|w| w.vid == asking.window && !w.closing);
             let cur = self.wins.cur;
-            self.activate(i);
-            let t = self.tab();
-            if asked.panel == self.active_panel && asked.tab == t.id && asked.path == t.path {
-                self.open_resolved(targets);
+            match asking.place {
+                Some((seq, panel, tab, path)) => {
+                    let Some(i) = window.filter(|_| seq == self.asked.last) else { continue };
+                    self.activate(i);
+                    let t = self.tab();
+                    if panel == self.active_panel && tab == t.id && path == t.path {
+                        finish(self);
+                    }
+                }
+                None => {
+                    if let Some(i) = window {
+                        self.activate(i);
+                    }
+                    finish(self);
+                }
             }
             self.activate(cur);
         }
@@ -163,34 +250,30 @@ impl App {
         }
     }
 
+    /// Drops `paths` into `dest` (see `tab::drop_op`): asked of the file
+    /// system as `ask_then` does, on a thread of its own when on the network.
     pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) {
-        if paths.is_empty() || !dest.is_dir() {
+        if paths.is_empty() {
             return;
         }
-        let op = crate::tab::drop_op(&paths, &dest, mods);
-        if op == crate::tab::DropOp::Nothing {
-            return;
-        }
-        if op == crate::tab::DropOp::Link {
-            for p in &paths {
-                let name = trf("drag.link_name", &[("name", &fsutil::display_name(p))]);
-                let lnk = fsutil::unique_target(&dest, &format!("{name}.lnk"), false);
-                if let Err(e) = crate::shell::create_shortcut(p, &lnk) {
-                    self.toast(e.message().to_string(), true);
+        let slow = fsutil::any_on_network(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path)));
+        self.ask_then(slow, move || drop_asked(paths, dest, mods), |s, dropped| s.dropped(dropped));
+    }
+
+    fn dropped(&mut self, dropped: Dropped) {
+        match dropped {
+            Dropped::Nothing => {}
+            Dropped::Linked(failed) => {
+                for e in failed {
+                    self.toast(e, true);
+                }
+                for pn in &mut self.panels {
+                    pn.tab_mut().reload();
                 }
             }
-            for pn in &mut self.panels {
-                pn.tab_mut().reload();
-            }
-            return;
+            Dropped::IntoItself => self.toast(tr("error.into_itself"), true),
+            Dropped::Job(kind, paths, dest) => self.start_job(kind, paths, Some(dest)),
         }
-        let copy = op == crate::tab::DropOp::Copy;
-        if paths.iter().any(|p| fsutil::is_within(&dest, p)) {
-            self.toast(tr("error.into_itself"), true);
-            return;
-        }
-        let paths = crate::tab::drop_sources(paths, &dest, mods);
-        self.start_job(if copy { OpKind::Copy } else { OpKind::Move }, paths, Some(dest));
     }
 
     pub(super) fn rename(&mut self, panel: u64, old: PathBuf, name: String) {
@@ -203,48 +286,69 @@ impl App {
             return;
         }
         // Not replacing: whether a name is taken (by another item, or by
-        // this one in another case) is the file system's to say.
+        // this one in another case) is the file system's to say. Asked as
+        // `ask_then` does: on the network, off the UI thread (#474).
         let target = old.with_file_name(&name);
-        match fsutil::rename_no_replace(&old, &target) {
+        let (slow, to) = (fsutil::on_network(&old), target.clone());
+        let shown = self.panel(panel).map(|p| (p.tab().id, p.tab().path.clone()));
+        let rename = move || {
+            #[cfg(test)]
+            fsutil::wait_while_held(&old);
+            fsutil::rename_no_replace(&old, &to)
+        };
+        self.ask_then(slow, rename, move |s, renamed| match renamed {
             Ok(()) => {
-                if let Some(p) = self.panel_mut(panel) {
-                    p.tab_mut().reload_and_select(target, false);
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.toast(trf("error.exists", &[("name", &name)]), true),
-            Err(e) => self.toast(trf("error.rename", &[("error", &e)]), true),
-        }
-    }
-
-    /// The shell's New > (a kind of file) was run in `dir`: the file it makes
-    /// is named next, as in Explorer.
-    pub fn watch_new_file(&mut self, panel: u64, dir: PathBuf, ext: &str) {
-        let before = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.file_name()).collect()).unwrap_or_default();
-        self.new_file = Some(NewFile { panel, dir, ext: ext.to_lowercase(), before, until: Instant::now() + NEW_FILE_WAIT });
-    }
-
-    pub(super) fn poll_new_file(&mut self) {
-        let Some(w) = &self.new_file else { return };
-        if Instant::now() > w.until {
-            self.new_file = None;
-            return;
-        }
-        let found = std::fs::read_dir(&w.dir).ok().and_then(|r| {
-            r.flatten()
-                .map(|e| e.file_name())
-                .find(|n| !w.before.contains(n) && n.to_string_lossy().to_lowercase().ends_with(&w.ext))
-        });
-        match found {
-            Some(name) => {
-                let w = self.new_file.take().unwrap();
-                if let Some(p) = self.panel_mut(w.panel) {
-                    if p.tab().path == w.dir {
-                        p.tab_mut().reload_and_select(w.dir.join(name), true);
+                if let Some(p) = s.panel_mut(panel) {
+                    if shown == Some((p.tab().id, p.tab().path.clone())) {
+                        p.tab_mut().reload_and_select(target, false);
                     }
                 }
             }
-            None => self.ctx.request_repaint_after(Duration::from_millis(100)),
-        }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => s.toast(trf("error.exists", &[("name", &name)]), true),
+            Err(e) => s.toast(trf("error.rename", &[("error", &e)]), true),
+        });
+    }
+
+    /// The shell's New > (a kind of file) was run in `dir`: the file it makes
+    /// is named next, as in Explorer. Looked for on a thread of its own
+    /// (the folder read every 100 ms, which on the network could stall the
+    /// window, #474), for `NEW_FILE_WAIT` at most. The names there before
+    /// are read now, before the shell makes the file; on the network, those
+    /// the panel lists are taken instead, or, while it has not read them
+    /// all, they are read first on that thread (a file made before then is
+    /// not named, rather than one already there; nor is any, if they cannot
+    /// be read).
+    pub fn watch_new_file(&mut self, panel: u64, dir: PathBuf, ext: &str) {
+        let names = |d: &Path| -> Option<HashSet<std::ffi::OsString>> {
+            #[cfg(test)]
+            fsutil::wait_while_held(d);
+            std::fs::read_dir(d).ok().map(|r| r.flatten().map(|e| e.file_name()).collect())
+        };
+        let before = if fsutil::on_network(&dir) {
+            self.panel(panel).map(|p| p.tab()).filter(|t| t.path == dir).and_then(|t| t.listed_names())
+        } else {
+            names(&dir)
+        };
+        let (d, ext) = (dir.clone(), ext.to_lowercase());
+        let look = move || {
+            let before = before.or_else(|| names(&d))?;
+            let until = Instant::now() + NEW_FILE_WAIT;
+            while Instant::now() < until {
+                if let Some(n) = names(&d).into_iter().flatten().find(|n| !before.contains(n) && n.to_string_lossy().to_lowercase().ends_with(&ext)) {
+                    return Some(n);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            None
+        };
+        self.ask_then(true, look, move |s, found| {
+            let Some(name) = found else { return };
+            if let Some(p) = s.panel_mut(panel) {
+                if p.tab().path == dir {
+                    p.tab_mut().reload_and_select(dir.join(name), true);
+                }
+            }
+        });
     }
 
     pub(super) fn handle_os_drop(&mut self, ctx: &Context) {

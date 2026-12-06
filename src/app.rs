@@ -263,9 +263,21 @@ impl ClosedTab {
         t
     }
 
-    /// Its folder is still there (or it shows This PC).
-    fn there(&self) -> bool {
-        fsutil::is_this_pc(&self.path) || self.path.is_dir()
+    /// Whether the folder `path` of a closed tab is still there (or it shows
+    /// This PC, the network or a server). Asks the file system, which may
+    /// wait on the network.
+    fn there(path: &Path) -> bool {
+        fsutil::is_folder(path)
+    }
+}
+
+impl Closed {
+    /// The folders its tabs showed.
+    fn paths(&self) -> Vec<PathBuf> {
+        match self {
+            Closed::Tab(t) => vec![t.path.clone()],
+            Closed::Window(w) => w.panels.iter().flat_map(|p| p.1.iter().map(|t| t.path.clone())).collect(),
+        }
     }
 }
 
@@ -403,16 +415,6 @@ pub enum BmOp {
 /// How long a file asked of the shell's New menu is waited for.
 const NEW_FILE_WAIT: Duration = Duration::from_secs(5);
 
-pub struct NewFile {
-    panel: u64,
-    dir: PathBuf,
-    /// The kind of file asked for (".txt").
-    ext: String,
-    /// The names in the folder before.
-    before: HashSet<std::ffi::OsString>,
-    until: Instant,
-}
-
 pub enum Act {
     Cmd(Cmd),
     /// Call off one item of a copy, move or delete.
@@ -494,10 +496,9 @@ pub struct App {
     pub pending_menu: Option<(u64, Pos2, Vec<PathBuf>, Instant, egui::ViewportId)>,
     /// The "still waiting for the shell" notice was shown for this token.
     menu_wait_noted: u64,
-    /// A file the shell's New menu is making: named once it turns up.
-    pub new_file: Option<NewFile>,
-    /// Shortcuts being read before the items asked for open.
-    link_opens: file_ops::LinkOpens,
+    /// What was asked of the file system off the UI thread (a shortcut's
+    /// target, a folder's being there, a drop), to finish once it answers.
+    asked: file_ops::Asked,
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     /// What places drawn every frame are (folder, file, gone).
     pub probe: crate::probe::Probe,
@@ -847,8 +848,7 @@ impl App {
             ext_probing: false,
             ext_sample: None,
             pending_menu: None,
-            new_file: None,
-            link_opens: Default::default(),
+            asked: Default::default(),
             menu_wait_noted: 0,
             ctx,
             hwnd,
@@ -1083,8 +1083,7 @@ impl App {
         let shown: Vec<&Path> = self.panels.iter().flat_map(|p| p.tabs.iter().map(|t| t.path.as_path())).collect();
         self.stats.keep_below(&shown, Instant::now());
         self.poll_menus();
-        self.poll_new_file();
-        self.poll_link_opens();
+        self.poll_asked();
         self.poll_jobs();
         self.poll_update();
         self.overlay.expire_toast();

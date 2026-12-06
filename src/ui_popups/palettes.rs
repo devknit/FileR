@@ -152,7 +152,11 @@ impl App {
             let slash = q.ends_with('\\') || q.ends_with('/');
             // A server alone ("\\NAS") is browsed like a folder: its shares.
             let server_only = fsutil::unc_server(&expanded).is_some();
-            let (dir, partial) = if slash || server_only || expanded.is_dir() && q.ends_with(':') {
+            // A drive alone ("C:", made "C:\"): its root, asking nothing of
+            // the file system (this runs every frame; a network drive that
+            // does not answer would stall the window, #474).
+            let drive = q.ends_with(':') && expanded.as_os_str().len() == 3;
+            let (dir, partial) = if slash || server_only || drive {
                 (expanded.clone(), String::new())
             } else {
                 (
@@ -230,12 +234,8 @@ impl App {
                     }
                 }
                 Some(GoTarget::Path(p)) => {
-                    let p = p.clone();
-                    if fsutil::is_folder(&p) {
-                        self.tab_mut().navigate(p);
-                    } else {
-                        self.open_file(&p);
-                    }
+                    // Asked off the UI thread when on the network (#474).
+                    self.when_folder(p.clone(), |s, p| s.tab_mut().navigate(p), |s, p| s.open_file(&p));
                     return None;
                 }
                 Some(GoTarget::Nothing) | None => {}
@@ -243,7 +243,7 @@ impl App {
             // Tab browses into a folder and Ctrl+Enter opens it in a panel:
             // a file has neither.
             PEvent::Tab(i) => match rows.get(i) {
-                Some(GoTarget::Path(p)) if fsutil::is_folder(p) => {
+                Some(GoTarget::Path(p)) if self.may_browse(p) => {
                     nav.go(&mut st.query, format!("{}\\", p.display().to_string().trim_end_matches('\\')));
                 }
                 _ => {}
@@ -265,9 +265,8 @@ impl App {
                 }
             }
             PEvent::CtrlEnter(i) => match rows.get(i) {
-                Some(GoTarget::Path(p)) if fsutil::is_folder(p) => {
-                    let p = p.clone();
-                    self.split(p, false);
+                Some(GoTarget::Path(p)) if fsutil::on_network(p) || fsutil::is_folder(p) => {
+                    self.when_folder(p.clone(), |s, p| s.split(p, false), |_, _| {});
                     return None;
                 }
                 _ => {}
@@ -275,6 +274,18 @@ impl App {
             _ => {}
         }
         Some(Popup::GoTo { st, collapsed, nav })
+    }
+
+    /// Whether the GoTo palette browses into `p` (Tab): a folder. One on the
+    /// network is taken for one until known otherwise (see `probe`): asked
+    /// here, it could stall the window (#474); its listing is read in the
+    /// background.
+    fn may_browse(&self, p: &Path) -> bool {
+        if fsutil::on_network(p) {
+            self.probe.may_be_folder(p)
+        } else {
+            fsutil::is_folder(p)
+        }
     }
 
     /// What the GoTo palette lists for `dir` (folders first), read on a
