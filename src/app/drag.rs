@@ -108,7 +108,7 @@ impl App {
         // before the card's icon, so that one job makes both).
         let ppp = ctx.pixels_per_point();
         let _ = self.drag_image(&paths[0], ppp);
-        let tex = self.icons.item_icon(&crate::ui_chrome::icon_source(&paths[0]), drag_image_px(ppp));
+        let tex = self.icons.drag_icon(&crate::ui_chrome::icon_source(&paths[0]), drag_image_px(ppp));
         // Painted on a layer of its own without widgets, so the rows and
         // tabs under the pointer keep seeing it (an Area here would take
         // the hit test and hide every drop target).
@@ -230,7 +230,7 @@ mod tests {
             };
             assert_eq!((img.width, img.height), (px as usize, px as usize), "at {ppp} pixels per point");
             // The card draws the texture the same job made.
-            assert!(app.icons.item_icon(&source, drag_image_px(ppp)).is_some(), "the card at {ppp} waits for another job");
+            assert!(app.icons.drag_icon(&source, drag_image_px(ppp)).is_some(), "the card at {ppp} waits for another job");
         }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);

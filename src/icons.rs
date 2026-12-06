@@ -166,7 +166,8 @@ impl IconCache {
                         *kept = img.clone();
                     }
                     let tex = img.map(|img| texture(ctx, &format!("icon-{key:?}"), &img));
-                    if let_go {
+                    let for_good = self.textures.get(&key).is_some_and(|t| t.is_some()) && !self.thumb_use.contains_key(&key);
+                    if let_go && !for_good {
                         let bytes = tex.as_ref().map_or(0, |t| t.size()[0] * t.size()[1] * 4);
                         self.thumb_bytes += bytes;
                         if let Some((old, _)) = self.thumb_use.insert(key.clone(), (bytes, self.frame)) {
@@ -204,16 +205,22 @@ impl IconCache {
     }
 
     /// The image of `key` in `px`, asked to be made if it is not; one
-    /// asked for with `let_go` (always so for thumbnails) may be let go of once not drawn.
+    /// asked for with `let_go` (always so for thumbnails) may be let go of
+    /// once not drawn, unless also asked for without it (then kept for good).
     fn get(&mut self, key: IconKey, px: u32, source: &str, let_go: bool) -> Option<TextureId> {
         let k = (key, px);
+        let thumb = matches!(k.0, IconKey::Thumb(..));
         if let Some(t) = self.textures.get(&k) {
-            if let Some(u) = self.thumb_use.get_mut(&k) {
-                u.1 = self.frame;
+            if let_go || thumb {
+                if let Some(u) = self.thumb_use.get_mut(&k) {
+                    u.1 = self.frame;
+                }
+            } else if let Some((bytes, _)) = self.thumb_use.remove(&k) {
+                // Also asked for to be kept: kept for good.
+                self.thumb_bytes -= bytes;
             }
             return t.as_ref().map(|t| t.id());
         }
-        let thumb = matches!(k.0, IconKey::Thumb(..));
         let overlay = matches!(k.0, IconKey::Overlay(_));
         self.textures.insert(k.clone(), None);
         #[cfg(test)]
@@ -307,7 +314,13 @@ impl IconCache {
         self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name, false)
     }
 
-    /// Pixels of the icon `item_icon` gives, for handing to Windows (the
+    /// Icon of a dragged item, on the card under the pointer: one for each
+    /// item ever dragged, so let go of as thumbnails are once not drawn.
+    pub fn drag_icon(&mut self, parsing_name: &str, px: u32) -> Option<TextureId> {
+        self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name, true)
+    }
+
+    /// Pixels of the icon `drag_icon` gives, for handing to Windows (the
     /// image of files dragged out of the window). Made by the workers as
     /// the texture is, never on this thread: `None` until then.
     pub fn item_pixels(&mut self, parsing_name: &str, px: u32) -> Option<Arc<shell::Image>> {
@@ -321,10 +334,10 @@ impl IconCache {
         self.pixels.insert(k.clone(), None);
         if self.textures.contains_key(&k) {
             // The texture was made without keeping its pixels: made again.
-            let dropped = self.icons.push(Job::Image { key: k, source: parsing_name.to_string(), thumb: false, let_go: false });
+            let dropped = self.icons.push(Job::Image { key: k, source: parsing_name.to_string(), thumb: false, let_go: true });
             self.forget(dropped);
         } else {
-            self.get(k.0, px, parsing_name, false);
+            self.get(k.0, px, parsing_name, true);
         }
         None
     }
@@ -371,6 +384,12 @@ impl IconCache {
         let mut v: Vec<u32> = self.textures.iter().filter(|(k, t)| t.is_some() && !matches!(k.0, IconKey::Overlay(_)) && !self.thumb_use.contains_key(*k)).map(|(k, _)| k.1).collect();
         v.sort();
         v
+    }
+
+    /// How many images are asked for and not made yet.
+    #[cfg(test)]
+    pub(crate) fn being_made(&self) -> usize {
+        self.textures.values().filter(|t| t.is_none()).count()
     }
 
     pub fn clear(&mut self) {
@@ -575,6 +594,59 @@ mod tests {
         let asked = cache.asked().len();
         assert!(frame(&mut cache, 32, false), "the 16 pt icons are kept");
         assert_eq!(cache.asked().len(), asked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn icons_of_the_items_dragged_are_let_go_of_once_not_drawn_beyond_the_limit() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        cache.limit = 1 << 20;
+        let dir = std::env::temp_dir().join(format!("filer_icons_drag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let names: Vec<String> = (0..12)
+            .map(|i| {
+                let p = dir.join(format!("p{i:02}.exe"));
+                std::fs::write(&p, "x").unwrap();
+                p.to_string_lossy().into_owned()
+            })
+            .collect();
+        // The sidebar's icon of the first, kept for good, in the size the
+        // cards are drawn in (as at a scale below 100 %).
+        let px = 256;
+        let start = Instant::now();
+        while {
+            cache.poll(&ctx);
+            cache.item_icon(&names[0], px).is_none()
+        } {
+            assert!(start.elapsed() < Duration::from_secs(20), "the sidebar's icon is never made");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        // Each dragged in turn (12 cards of 256 px take 3 MB, more than the
+        // limit), as `draw_drag` asks for the card and the image handed to
+        // Windows every frame; the sidebar's icon is drawn too.
+        for name in &names {
+            let start = Instant::now();
+            let mut shown = 0;
+            while shown < 30 {
+                cache.poll(&ctx);
+                let _ = cache.item_pixels(name, px);
+                let card = cache.drag_icon(name, px);
+                assert!(shown == 0 || card.is_some(), "the card of {name} flickers");
+                assert!(cache.item_icon(&names[0], px).is_some(), "the sidebar's icon is let go of");
+                if card.is_some() {
+                    shown += 1;
+                } else {
+                    assert!(start.elapsed() < Duration::from_secs(20), "the card of {name} is never made");
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            let held: usize = cache.textures.iter().filter(|(k, _)| k.0 != IconKey::Item(name.clone(), 0) && k.0 != IconKey::Item(names[0].clone(), 0)).filter_map(|(_, t)| t.as_ref()).map(|t| t.size()[0] * t.size()[1] * 4).sum();
+            assert!(held <= cache.limit, "after {name}: {held} bytes of cards not drawn are kept");
+        }
+        assert_eq!(cache.icons_kept_for_good(), vec![px], "only the sidebar's icon is kept for good");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
