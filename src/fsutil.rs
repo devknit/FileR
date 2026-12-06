@@ -253,7 +253,7 @@ pub fn parent_dir(path: &Path) -> PathBuf {
 pub fn same_place(a: &Path, b: &Path) -> bool {
     a == b || {
         let (a, b) = real_pair(a, b, false);
-        same_components(&a, &b, false)
+        same_components(&a, &b, false, true)
     }
 }
 
@@ -263,14 +263,51 @@ pub fn same_place(a: &Path, b: &Path) -> bool {
 pub fn is_within(path: &Path, item: &Path) -> bool {
     path.starts_with(item) || {
         let (path, item) = real_pair(path, item, true);
-        same_components(&path, &item, true)
+        same_components(&path, &item, true, true)
     }
 }
 
 /// Whether `a` and `b` are spelled the same but for the case (as Windows
 /// names are): for checks too frequent to ask the file system.
 pub fn same_spelling(a: &Path, b: &Path) -> bool {
-    same_components(a, b, false)
+    same_components(a, b, false, false)
+}
+
+/// Whether the names in the folder `dir` are told apart by case (WSL's
+/// folders, those given `fsutil file setCaseSensitiveInfo`). A folder not
+/// there yet is as the nearest one above it (made in it, it would be so).
+pub fn case_sensitive(dir: &Path) -> bool {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS};
+    const FILE_READ_ATTRIBUTES: u32 = 0x80;
+    const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
+    let open = |d: &Path| std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(d);
+    let Some(f) = dir.ancestors().find_map(|d| open(d).ok()) else {
+        return in_wsl(dir);
+    };
+    let mut flags: u32 = 0;
+    let asked = unsafe {
+        GetFileInformationByHandleEx(f.as_raw_handle() as _, FileCaseSensitiveInfo, (&mut flags as *mut u32).cast(), std::mem::size_of::<u32>() as u32)
+    } != 0;
+    if asked {
+        flags & FILE_CS_FLAG_CASE_SENSITIVE_DIR != 0
+    } else {
+        in_wsl(dir)
+    }
+}
+
+/// Whether `path` is in a WSL (Linux) file system, `\\wsl.localhost\Ubuntu\...`:
+/// one that tells case apart, when it cannot be asked. Not under `\mnt\`:
+/// there are Windows' drives, which do not.
+fn in_wsl(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    let s = s.strip_prefix(r"\\?\UNC\").or_else(|| s.strip_prefix(r"\\")).unwrap_or("");
+    let mut parts = s.split(['\\', '/']);
+    let server = parts.next().unwrap_or("");
+    let wsl = server.eq_ignore_ascii_case("wsl.localhost") || server.eq_ignore_ascii_case("wsl$");
+    let distro = parts.next().is_some_and(|d| !d.is_empty());
+    wsl && distro && parts.next() != Some("mnt")
 }
 
 /// `a` and `b` as the file system has them (the item `b` within its real
@@ -289,17 +326,28 @@ fn real_pair(a: &Path, b: &Path, item_b: bool) -> (PathBuf, PathBuf) {
 }
 
 /// Whether `a` is `b` (or, with `or_inside`, inside it), each part
-/// compared regardless of case.
-fn same_components(a: &Path, b: &Path, or_inside: bool) -> bool {
+/// compared regardless of case; with `ask`, but for a name in a folder
+/// that tells case apart (`case_sensitive`).
+fn same_components(a: &Path, b: &Path, or_inside: bool, ask: bool) -> bool {
     let mut a = a.components();
     let mut b = b.components();
+    let mut dir = PathBuf::new();
     loop {
-        match (a.next(), b.next()) {
-            (Some(x), Some(y)) if x.as_os_str().to_string_lossy().to_lowercase() == y.as_os_str().to_string_lossy().to_lowercase() => {}
+        let (x, y) = match (a.next(), b.next()) {
+            (Some(x), Some(y)) => (x, y),
             (None, None) => return true,
             (Some(_), None) => return or_inside,
-            _ => return false,
+            (None, Some(_)) => return false,
+        };
+        let (sx, sy) = (x.as_os_str(), y.as_os_str());
+        if sx != sy {
+            let folded = sx.to_string_lossy().to_lowercase() == sy.to_string_lossy().to_lowercase();
+            let told_apart = ask && matches!(x, std::path::Component::Normal(_)) && case_sensitive(&dir);
+            if !folded || told_apart {
+                return false;
+            }
         }
+        dir.push(sx);
     }
 }
 
@@ -706,6 +754,22 @@ pub fn make_junction(link: &Path, target: &Path) {
     assert!(made.status.success(), "mklink /J {}: {made:?}", link.display());
 }
 
+/// Makes the empty folder `dir` tell upper and lower case apart, for tests
+/// (`fsutil file setCaseSensitiveInfo`, without a window as `make_junction`
+/// runs). `false` where Windows cannot (no WSL feature, a FAT drive...).
+#[cfg(test)]
+pub fn make_case_sensitive(dir: &Path) -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    std::process::Command::new("fsutil")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(dir)
+        .arg("enable")
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -752,6 +816,46 @@ mod tests {
         assert!(is_within(&link.join("sub"), &target));
         std::fs::remove_dir(&link).unwrap();
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Run only where a folder can be made to tell case apart.
+    #[test]
+    fn places_differ_by_case_where_the_folder_tells_it_apart() {
+        let dir = std::env::temp_dir().join(format!("filer_place_case_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !make_case_sensitive(&dir) {
+            eprintln!("skipped: a folder cannot be made to tell case apart here");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        std::fs::create_dir_all(dir.join("a").join("sub")).unwrap();
+        std::fs::create_dir(dir.join("A")).unwrap();
+        assert!(!same_place(&dir.join("a"), &dir.join("A")));
+        assert!(!is_within(&dir.join("A"), &dir.join("a")));
+        assert!(!is_within(&dir.join("A").join("sub"), &dir.join("a")), "not there yet");
+        assert!(is_within(&dir.join("a").join("sub"), &dir.join("a")));
+        assert!(!same_place(&dir.join("new"), &dir.join("NEW")), "neither there");
+        // The folders above do not: spelled otherwise, they are the same.
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
+        assert!(same_place(&upper.join("a"), &dir.join("a")));
+        assert!(same_place(&upper.join("new"), &dir.join("new")));
+        assert!(is_within(&upper.join("a").join("sub"), &dir.join("a")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn wsl_folders_tell_case_apart_but_for_windows_drives() {
+        assert!(in_wsl(Path::new(r"\\wsl.localhost\Ubuntu\home\me")));
+        assert!(in_wsl(Path::new(r"\\wsl$\Ubuntu")));
+        assert!(in_wsl(Path::new(r"\\?\UNC\wsl.localhost\Ubuntu\home")));
+        assert!(in_wsl(Path::new(r"\\WSL.LOCALHOST\Ubuntu\mntx")));
+        assert!(!in_wsl(Path::new(r"\\wsl.localhost\Ubuntu\mnt\c\Work")));
+        assert!(!in_wsl(Path::new(r"\\wsl$\Ubuntu\mnt\d")));
+        assert!(!in_wsl(Path::new(r"\\wsl$\Ubuntu\mnt")));
+        assert!(!in_wsl(Path::new(r"\\wsl.localhost")));
+        assert!(!in_wsl(Path::new(r"\\nas\share\a")));
+        assert!(!in_wsl(Path::new(r"C:\Work")));
     }
 
     #[test]

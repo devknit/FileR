@@ -5,7 +5,7 @@
 
 use crate::fsutil;
 use crate::i18n::tr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
@@ -578,9 +578,14 @@ impl Worker {
         let mut pending: Vec<(PathBuf, PathBuf, bool, bool)> = Vec::new();
         // An item of another folder may have the name of one before it, not
         // copied yet: its name is taken as if it were there. By the name in
-        // lower case, as `fsutil::same_spelling` compares (all go to `dest`).
+        // lower case, as `fsutil::same_spelling` compares (all go to `dest`),
+        // but in a folder that tells case apart.
         let mut taken: HashMap<String, PathBuf> = HashMap::new();
-        let key = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+        let told_apart = fsutil::case_sensitive(dest);
+        let key = |p: &Path| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            if told_apart { name.into_owned() } else { name.to_lowercase() }
+        };
         for (n, src) in sources.iter().enumerate() {
             if self.cancelled() {
                 return;
@@ -755,11 +760,23 @@ impl Worker {
                 }
             };
             let mut ok = true;
+            // The names written here, in lower case: from a folder that
+            // tells case apart, `T.txt` comes to the `t.txt` just copied
+            // where `dst` does not. Not written over, as a copy into a
+            // folder made here would not be.
+            let mut written: HashSet<String> = HashSet::new();
+            let lower = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
+            let told_apart = merge && fsutil::case_sensitive(dst);
             for e in rd.flatten() {
                 let child = e.path();
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
                 if merge && fs::symlink_metadata(&target).is_ok() {
+                    if !told_apart && written.contains(&lower(&target)) {
+                        self.error(&child, std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32));
+                        ok = false;
+                        continue;
+                    }
                     // Merged into the item itself (`x\f\f` merged into
                     // `x\f`, its `f` into `x\f\f`): it would be written into
                     // as it is read. Not asked: only what was answered for
@@ -791,6 +808,9 @@ impl Worker {
                             child_replace = over;
                         }
                     }
+                }
+                if merge {
+                    written.insert(lower(&target));
                 }
                 if !self.copy_tree(item, &child, &target, child_replace, each) {
                     ok = false;
@@ -987,6 +1007,7 @@ impl Placed {
 }
 
 const ERROR_NOT_SAME_DEVICE: u32 = 17;
+const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const PROGRESS_CONTINUE: u32 = 0;
 const PROGRESS_CANCEL: u32 = 1;
@@ -1521,6 +1542,81 @@ mod tests {
         wait(&job);
         assert_eq!(job.progress.lock().unwrap().errors.len(), 1);
         assert_eq!(fs::read_dir(src.join("f").join("sub")).unwrap().count(), 0);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Run only where a folder can be made to tell case apart.
+    #[test]
+    fn names_differing_by_case_are_other_places_where_the_folder_tells_them_apart() {
+        let base = base("case_sensitive");
+        let cs = base.join("cs");
+        fs::create_dir(&cs).unwrap();
+        if !fsutil::make_case_sensitive(&cs) {
+            eprintln!("skipped: a folder cannot be made to tell case apart here");
+            fs::remove_dir_all(&base).unwrap();
+            return;
+        }
+        // Folders made in it tell case apart too.
+        fs::create_dir_all(cs.join("a").join("f")).unwrap();
+        fs::create_dir(cs.join("A")).unwrap();
+        fs::write(cs.join("a").join("f").join("x.txt"), "x").unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+
+        // Moved from "a" to "A": moved, not taken for where it is.
+        let job = start(OpKind::Move, vec![cs.join("a").join("f")], Some(cs.join("A")), ctx.clone());
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(fs::read_to_string(cs.join("A").join("f").join("x.txt")).unwrap(), "x");
+        assert!(!cs.join("a").join("f").exists());
+
+        // Copied from "A" into "a": not into itself.
+        let job = start(OpKind::Copy, vec![cs.join("A").join("f")], Some(cs.join("a")), ctx.clone());
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(fs::read_to_string(cs.join("a").join("f").join("x.txt")).unwrap(), "x");
+
+        // "t.txt" and "T.txt" from two folders: two names there, nothing asked.
+        fs::write(cs.join("a").join("t.txt"), "lower").unwrap();
+        fs::write(cs.join("A").join("T.txt"), "upper").unwrap();
+        let into = cs.join("into");
+        fs::create_dir(&into).unwrap();
+        let job = start(OpKind::Copy, vec![cs.join("a").join("t.txt"), cs.join("A").join("T.txt")], Some(into.clone()), ctx.clone());
+        let asked = answer_each(&job, Choice::Overwrite);
+        assert!(asked.is_empty(), "{asked:?}");
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(fs::read_to_string(into.join("t.txt")).unwrap(), "lower");
+        assert_eq!(fs::read_to_string(into.join("T.txt")).unwrap(), "upper");
+
+        // Merged into a folder that does not tell them apart: the second
+        // is not written over the first (not asked about, not replaced).
+        // Moved, nothing of the source goes.
+        let m = cs.join("m");
+        fs::create_dir(&m).unwrap();
+        fs::write(m.join("t.txt"), "lower").unwrap();
+        fs::write(m.join("T.txt"), "upper").unwrap();
+        let dst = base.join("dst");
+        for kind in [OpKind::Copy, OpKind::Move] {
+            fs::create_dir_all(dst.join("m")).unwrap();
+            fs::write(dst.join("m").join("old.txt"), "old").unwrap();
+            let job = start(kind, vec![m.clone()], Some(dst.clone()), ctx.clone());
+            let c = answer(&job, Choice::Overwrite, false);
+            assert!(c.src_dir && c.target_dir);
+            let asked = answer_each(&job, Choice::Overwrite);
+            assert!(asked.is_empty(), "{kind:?}: {asked:?}");
+            assert_eq!(errors(&job).len(), 1, "{kind:?}: {:?}", errors(&job));
+            let mut there: Vec<String> = fs::read_dir(dst.join("m")).unwrap().flatten().map(|e| fs::read_to_string(e.path()).unwrap()).collect();
+            there.sort();
+            let first = fs::read_dir(&m).unwrap().flatten().next().map(|e| fs::read_to_string(e.path()).unwrap()).unwrap();
+            assert_eq!(there, {
+                let mut v = vec!["old".to_string(), first];
+                v.sort();
+                v
+            }, "{kind:?}");
+            assert_eq!(fs::read_to_string(m.join("t.txt")).unwrap(), "lower", "{kind:?}");
+            assert_eq!(fs::read_to_string(m.join("T.txt")).unwrap(), "upper", "{kind:?}");
+            fs::remove_dir_all(dst.join("m")).unwrap();
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 
