@@ -1686,8 +1686,9 @@ impl App {
     /// opening the folder there in a new tab). A button held from before
     /// the drag cancels it as it is let go, and Escape cancels a tab or
     /// files over another window, as egui cancels its own drags. The other
-    /// windows get no `raw_input_hook` from eframe: see
-    /// `other_buttons_cancel_drags_late`.
+    /// windows get no `raw_input_hook` from eframe: they drop the buttons
+    /// themselves (`platform::cancel_drags_by_buttons`), and ask here to
+    /// cancel.
     fn other_buttons_cancel_drags(&mut self, ctx: &Context, events: &mut Vec<egui::Event>) {
         use egui::{Event, Key, PointerButton};
         let mut left = ctx.input(|i| i.pointer.primary_down());
@@ -1696,7 +1697,8 @@ impl App {
         }
         let mut active = self.drag_cancelled || self.left_drags(ctx, left);
         let ours = self.wins.tab_drag.is_some() || self.wins.file_cross.is_some();
-        let mut cancel = false;
+        // Asked by another window (`platform::cancel_drags_by_buttons`).
+        let mut cancel = platform::take_drag_cancel();
         let swallowed = &mut self.swallowed_buttons;
         events.retain(|e| match *e {
             Event::PointerButton { button: PointerButton::Primary, pressed, .. } => {
@@ -1738,7 +1740,8 @@ impl App {
     /// In a window other than the main one, once egui has taken the input:
     /// another button (or Escape, for a tab or files over another window)
     /// cancels the drag as in `other_buttons_cancel_drags`. The click it
-    /// makes cannot be dropped there.
+    /// makes cannot be dropped there: only one the window let through, as
+    /// it did not know of the drag yet (see `tell_left_drag`).
     fn other_buttons_cancel_drags_late(&mut self, ctx: &Context) {
         use egui::{Event, Key, PointerButton};
         let left = ctx.input(|i| i.pointer.primary_down());
@@ -1774,6 +1777,16 @@ impl App {
             }
         }
         ctx.request_repaint();
+    }
+
+    /// Tells the windows what the left button drags, for them to drop the
+    /// other buttons (`platform::cancel_drags_by_buttons`): after each
+    /// window is drawn, the main one first, as egui's drag is the window's.
+    fn tell_left_drag(&self, ctx: &Context) {
+        let left = ctx.input(|i| i.pointer.primary_down());
+        let elsewhere = ctx.viewport_id() != egui::ViewportId::ROOT && platform::left_drag().0;
+        let ours = self.wins.tab_drag.is_some() || self.wins.file_cross.is_some();
+        platform::set_left_drag(elsewhere || self.left_drags(ctx, left), ours);
     }
 
     /// One UI frame.
@@ -1821,6 +1834,12 @@ impl App {
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
         self.wins.drawing = Some(vid);
+        // Cancelled from this window (`platform::cancel_drags_by_buttons`):
+        // its egui drag (a column's edge, a scroll bar, text) is stopped
+        // here, by its own context, not by the main window's.
+        if platform::take_drag_cancel_in(self.hwnd) {
+            self.cancel_drags(ctx);
+        }
         if vid != egui::ViewportId::ROOT {
             self.other_buttons_cancel_drags_late(ctx);
         }
@@ -1904,6 +1923,7 @@ impl App {
             self.pending_since.get_or_insert_with(Instant::now);
             ctx.request_repaint_after_for(CLOSE_GATHER, egui::ViewportId::ROOT);
         }
+        self.tell_left_drag(ctx);
         self.wins.drawing = None;
     }
 
