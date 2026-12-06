@@ -78,7 +78,8 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
 
 /// As in Explorer: a folder takes a drop into it, a program (or a shortcut
 /// to one) opens the items, any other file passes the drop on to the
-/// listing's folder. An item being dragged takes nothing. The tint is drawn
+/// listing's folder. An item being dragged takes nothing, nor a shortcut
+/// whose target is still being read (see `fsutil::file_drop`). The tint is drawn
 /// over `shown`, the item as drawn.
 fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Response, shown: Rect) {
     let hovering = resp.dnd_hover_payload::<DragPaths>();
@@ -86,7 +87,8 @@ fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Respo
     let payload = hovering.clone().or_else(|| dropped.clone());
     let own = payload.as_ref().is_some_and(|pl| pl.0.contains(&e.path));
     // Asked of the shell (the kind's drop handler; where a shortcut leads).
-    let on_file = if payload.is_some() && !own && !e.is_dir { fsutil::file_drop(e) } else { None };
+    let on_file = if payload.is_some() && !own && !e.is_dir { fsutil::file_drop(e, ui.ctx()) } else { None };
+    let reading = matches!(on_file, Some(fsutil::FileDrop::Reading));
     let into = match &on_file {
         Some(fsutil::FileDrop::Folder(f)) => Some(f.clone()),
         _ if e.is_dir => Some(e.path.clone()),
@@ -99,6 +101,10 @@ fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Respo
             cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), None);
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
+        } else if reading {
+            cx.pointer.drag_over_item = true;
+            crate::tab::set_drop_hint(ui.ctx(), None);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Progress);
         } else if let Some(f) = &into {
             cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), Some(f.clone()));
@@ -114,7 +120,7 @@ fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Respo
     if let Some(payload) = dropped {
         // The panel dropped on becomes active (its status bar shows the
         // progress).
-        if own {
+        if own || reading {
         } else if let Some(f) = into {
             cx.acts.push(Act::ActivatePanel(cx.panel));
             cx.acts.push(Act::Drop(payload.0.clone(), f, cx.mods));

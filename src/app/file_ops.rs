@@ -3,6 +3,32 @@
 
 use super::*;
 
+/// Shortcuts being read before the items asked for open (see
+/// `App::open_targets`).
+pub struct LinkOpens {
+    tx: std::sync::mpsc::Sender<(LinkOpen, Vec<(PathBuf, bool)>)>,
+    rx: std::sync::mpsc::Receiver<(LinkOpen, Vec<(PathBuf, bool)>)>,
+    /// The last open asked for: an earlier one is not done.
+    last: u64,
+}
+
+impl Default for LinkOpens {
+    fn default() -> Self {
+        let (tx, rx) = std::sync::mpsc::channel();
+        Self { tx, rx, last: 0 }
+    }
+}
+
+/// An open asked for: which one, the window it was asked in, and its
+/// active panel and tab (by id, and the folder it showed).
+struct LinkOpen {
+    seq: u64,
+    window: egui::ViewportId,
+    panel: u64,
+    tab: u64,
+    path: PathBuf,
+}
+
 impl App {
     /// Opens a file with its associated application, from a thread of its
     /// own: ShellExecute can wait for a long time (or for good) and would
@@ -10,11 +36,70 @@ impl App {
     /// A shortcut to a folder goes to the folder in the active tab instead
     /// (Google Drive's shortcuts would open in the browser).
     pub fn open_file(&mut self, path: &Path) {
-        if let Some(dir) = fsutil::folder_shortcut(path) {
-            self.tab_mut().navigate(dir);
+        self.open_targets(vec![(path.to_path_buf(), false)]);
+    }
+
+    /// Opens items (path, whether a folder): one folder in the active tab,
+    /// more in new tabs, files as `open_file` does. Shortcuts to folders go
+    /// to their folders, as the folders do. Where shortcuts lead is read on
+    /// a thread of its own (a share that does not answer would freeze the
+    /// window, #384), the items opened once it is: unless another open was
+    /// asked for meanwhile, or the active tab was left or moved.
+    pub(crate) fn open_targets(&mut self, targets: Vec<(PathBuf, bool)>) {
+        self.link_opens.last += 1;
+        if !targets.iter().any(|(p, dir)| !dir && fsutil::is_shortcut(p)) {
+            self.open_resolved(targets);
             return;
         }
-        self.open_file_with(path, "");
+        let t = self.tab();
+        let window = self.wins.list[self.wins.cur].vid;
+        let asked = LinkOpen { seq: self.link_opens.last, window, panel: self.active_panel, tab: t.id, path: t.path.clone() };
+        let (tx, ctx) = (self.link_opens.tx.clone(), self.ctx.clone());
+        crate::shell::spawn_sta(Duration::ZERO, move || {
+            let targets = targets
+                .into_iter()
+                .map(|(p, dir)| match (!dir).then(|| fsutil::folder_shortcut(&p)).flatten() {
+                    Some(folder) => (folder, true),
+                    None => (p, dir),
+                })
+                .collect();
+            let _ = tx.send((asked, targets));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_resolved(&mut self, targets: Vec<(PathBuf, bool)>) {
+        if let [(p, true)] = targets.as_slice() {
+            let p = p.clone();
+            self.tab_mut().navigate(p);
+            return;
+        }
+        for (p, dir) in targets {
+            if dir {
+                self.open_tab_in(self.active_panel, p);
+            } else {
+                self.open_file_with(&p, "");
+            }
+        }
+    }
+
+    /// Opens the items whose shortcuts were read (see `open_targets`), in
+    /// the window they were asked in: not once it closed, or the main
+    /// window took it over.
+    pub(super) fn poll_link_opens(&mut self) {
+        while let Ok((asked, targets)) = self.link_opens.rx.try_recv() {
+            if asked.seq != self.link_opens.last {
+                continue;
+            }
+            let Some(i) = self.wins.list.iter().position(|w| w.vid == asked.window && !w.closing) else { continue };
+            let cur = self.wins.cur;
+            self.activate(i);
+            let t = self.tab();
+            if asked.panel == self.active_panel && asked.tab == t.id && asked.path == t.path {
+                self.open_resolved(targets);
+            }
+            self.activate(cur);
+        }
     }
 
     /// Opens a file as `open_file` does, with command-line arguments.
