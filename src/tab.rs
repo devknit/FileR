@@ -1442,13 +1442,6 @@ impl Tab {
         if self.cursor().is_none() && !query && !self.rows.is_empty() {
             self.sel.set_cursor(&self.rows, Some(0));
         }
-        if query && !self.rows.is_empty() && self.cursor().is_none() {
-            self.move_cursor_and_anchor(0);
-            self.sel.set = HashSet::from([self.rows[0].e.path.clone()]);
-            self.scroll_to_cursor = true;
-            // The first match chosen instead.
-            self.reselect = None;
-        }
         if self.after_load.as_ref().is_some_and(|a| b.gen >= a.gen) {
             let a = self.after_load.take().unwrap();
             if a.select || a.rename.is_some() {
@@ -1495,6 +1488,15 @@ impl Tab {
             if let Some(i) = r.anchor.and_then(|p| self.index_of(&p)) {
                 self.sel.set_anchor(&self.rows, Some(i));
             }
+        }
+        // Filtered with the cursor on no match: the first match is chosen
+        // instead; not while the walk started over is to find the items
+        // chosen below (the folder read before or after it is done, or the
+        // walk having found some of the matches only, comes to the same).
+        if query && !self.rows.is_empty() && self.cursor().is_none() && self.reselect.is_none() {
+            self.move_cursor_and_anchor(0);
+            self.sel.set = HashSet::from([self.rows[0].e.path.clone()]);
+            self.scroll_to_cursor = true;
         }
         // Out of sight, out of the choice; not while the rows wait for
         // more (found by the walk, or changed since they were asked for).
@@ -2503,42 +2505,57 @@ mod tests {
             assert_eq!(t.renaming.is_some(), rename);
             t.renaming = None;
         }
-        // Filtered, then F5. Read before walked: no match is in sight for a
-        // while, so the first match is chosen, and nothing else after.
-        // Walked before read: the choice stays as it was.
+        // Filtered, then F5: the choice stays as it was, whether the folder
+        // is read before the walk is done (no match in sight for a while),
+        // after it, or after the walk found some of the matches only.
         t.set_filter("d1".into());
         settle(&mut t, &|t| t.index_of(&far).is_some());
         let d13 = sub.join("d13.txt");
-        for walk_first in [false, true] {
+        let mut seen = Vec::new();
+        for order in ["read first", "walked first", "walked in part first"] {
             t.click(t.index_of(&far).unwrap(), false, false);
             t.click(t.index_of(&d13).unwrap(), true, false);
             t.reload();
-            let start = Instant::now();
-            if walk_first {
-                let read = t.loading.take();
-                while !(t.walk.as_ref().is_some_and(|w| w.done.load(Ordering::Acquire)) && t.reselect.is_none() && !t.building) && start.elapsed() < Duration::from_secs(5) {
+            // The walk made here: what it finds, and when, is set below.
+            t.walk.as_ref().unwrap().cancel.store(true, Ordering::Relaxed);
+            let w = Walk { results: Arc::new(Mutex::new(Vec::new())), done: Arc::new(AtomicBool::new(false)), cancel: Arc::new(AtomicBool::new(false)), found: Vec::new() };
+            let (results, done) = (w.results.clone(), w.done.clone());
+            t.walk = Some(w);
+            let below: Vec<Arc<Entry>> = walkdir::WalkDir::new(&base).min_depth(2).into_iter().flatten().map(|e| Arc::new(Entry::from_metadata(e.path().to_path_buf(), &e.metadata().unwrap()))).collect();
+            let (later, early): (Vec<_>, Vec<_>) = below.into_iter().partition(|e| e.path == far || e.path == d13);
+            let poll_while = |t: &mut Tab, busy: &dyn Fn(&Tab) -> bool| {
+                let start = Instant::now();
+                while busy(t) && start.elapsed() < Duration::from_secs(5) {
                     t.poll(&opts, false, None);
                     std::thread::sleep(Duration::from_millis(10));
                 }
-                t.loading = read;
+            };
+            let read = t.loading.take();
+            if order == "walked in part first" {
+                results.lock().unwrap().extend(early.iter().cloned());
+                t.poll(&opts, false, None);
+                poll_while(&mut t, &|t| t.grown || t.building);
+                assert!(t.index_of(&sub.join("d10.txt")).is_some() && t.index_of(&d13).is_none(), "some matches in sight");
+                results.lock().unwrap().extend(later.iter().cloned());
             } else {
+                results.lock().unwrap().extend(early.iter().chain(&later).cloned());
+            }
+            if order == "read first" {
                 let walk = t.walk.take();
-                while (t.loading.is_some() || t.building) && start.elapsed() < Duration::from_secs(5) {
-                    t.poll(&opts, false, None);
-                    std::thread::sleep(Duration::from_millis(10));
-                }
+                t.loading = read;
+                poll_while(&mut t, &|t| t.loading.is_some() || t.building);
                 t.walk = walk;
+                done.store(true, Ordering::Release);
+            } else {
+                done.store(true, Ordering::Release);
+                poll_while(&mut t, &|t| t.reselect.is_some() || t.building || t.grown || t.dirty);
+                t.loading = read;
             }
             settle(&mut t, &|_| true);
-            if walk_first {
-                assert_eq!(t.sel.set, HashSet::from([far.clone(), d13.clone()]));
-                assert_eq!(t.cursor_path(), Some(d13.clone()));
-            } else {
-                let first = t.rows[0].e.path.clone();
-                assert_eq!(t.sel.set, HashSet::from([first.clone()]));
-                assert_eq!(t.cursor_path(), Some(first));
-            }
+            seen.push((order, t.sel.set.clone(), t.cursor_path()));
         }
+        let want = (HashSet::from([far.clone(), d13.clone()]), Some(d13.clone()));
+        assert_eq!(seen, ["read first", "walked first", "walked in part first"].map(|o| (o, want.0.clone(), want.1.clone())));
         t.set_filter(String::new());
         settle(&mut t, &|_| true);
         // Left after F5: what was chosen below is not chosen again.
