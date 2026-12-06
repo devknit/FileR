@@ -1079,6 +1079,252 @@ fn closing_and_opening_again_tabs_stay_in_their_window() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Folders for the tests of closed windows, removed when dropped.
+struct ClosedDirs(PathBuf);
+
+impl ClosedDirs {
+    fn new(name: &str, subs: &[&str]) -> (Self, Vec<PathBuf>) {
+        let dir = std::env::temp_dir().join(format!("filer_{name}_{}", std::process::id()));
+        let list: Vec<PathBuf> = subs.iter().map(|s| dir.join(s)).collect();
+        for d in &list {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        (Self(dir), list)
+    }
+}
+
+impl Drop for ClosedDirs {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The tabs of the `k`-th closed item (newest first), a window.
+fn closed_window_tabs(h: &Harness, k: usize) -> Vec<PathBuf> {
+    let i = h.app.closed_tabs.len() - 1 - k;
+    match &h.app.closed_tabs[i] {
+        crate::app::Closed::Window(w) => w.tabs().map(|t| t.path.clone()).collect(),
+        crate::app::Closed::Tab(_) => panic!("item {k} is a tab"),
+    }
+}
+
+#[test]
+fn a_closed_window_opens_again_as_it_was() {
+    use crate::layout::Node;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("closed_window", &["a", "b", "c", "gone"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let main = h.app.panels[0].id;
+    let main_tabs = tab_paths(&h, main);
+    h.app.new_window(tab(&d[0]), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    // Two panels side by side: [a, b] (b active) and [c, gone], the
+    // right one active.
+    h.app.in_window(1, |s| {
+        let left = s.active_panel;
+        let p = s.panel_mut(left).unwrap();
+        p.tabs.push(tab(&d[1]));
+        p.active = 1;
+        p.tabs[1].back = vec![d[0].clone()];
+        s.split(d[2].clone(), false);
+        let right = s.active_panel;
+        s.panel_mut(right).unwrap().tabs.push(tab(&d[3]));
+        if let Node::Split { ratio, .. } = &mut s.root {
+            *ratio = 0.3;
+        }
+    });
+    h.app.closed_tabs.clear();
+    let vid = h.app.wins.list[1].vid;
+    h.app.close_window(&ctx, vid, false);
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert_eq!(h.app.closed_tabs.len(), 1, "one item for the window");
+    assert_eq!(closed_window_tabs(&h, 0), d.clone());
+    // Opened again: a new window, as it was (a folder gone is left out).
+    std::fs::remove_dir(&d[3]).unwrap();
+    h.key(egui::Key::T, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(h.app.closed_tabs.is_empty());
+    assert_eq!(h.app.wins.list.len(), 2, "a new window");
+    assert_eq!(tab_paths(&h, main), main_tabs, "this window is left as it was");
+    let st = &h.app.wins.list[1].st;
+    let Node::Split { vertical, ratio, a, b } = &st.root else { panic!("two panels") };
+    assert!(!vertical);
+    assert!((ratio - 0.3).abs() < 1e-6);
+    let (&Node::Leaf(l), &Node::Leaf(r)) = (a.as_ref(), b.as_ref()) else { panic!("two panels") };
+    assert_eq!(tab_paths(&h, l), vec![d[0].clone(), d[1].clone()]);
+    assert_eq!(h.app.panel(l).unwrap().active, 1, "its active tab");
+    assert_eq!(h.app.panel(l).unwrap().tabs[1].back, vec![d[0].clone()], "with its history");
+    assert_eq!(tab_paths(&h, r), vec![d[2].clone()]);
+    assert_eq!(st.active_panel, r, "its active panel");
+}
+
+#[test]
+fn the_main_window_closing_is_kept_but_a_window_left_empty_is_not() {
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("closed_main", &["a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![tab(&d[0])];
+    h.app.new_window(tab(&d[1]), Pos2::new(40.0, 40.0));
+    h.app.closed_tabs.clear();
+    // The main window closes: the other one goes on in it, and the main
+    // window's tabs are kept as a window.
+    h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert_eq!(h.app.closed_tabs.len(), 1);
+    assert_eq!(closed_window_tabs(&h, 0), vec![d[0].clone()]);
+    // A window whose tabs were all dragged away leaves nothing.
+    let vid = h.app.new_window(tab(&d[1]), Pos2::new(40.0, 40.0));
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.panel_mut(other).unwrap().tabs.clear();
+    h.app.close_window(&ctx, vid, false);
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert_eq!(h.app.closed_tabs.len(), 1, "nothing more kept");
+}
+
+#[test]
+fn the_closed_tabs_menu_works_with_the_keys() {
+    use crate::app::Popup;
+    use egui::Key;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("closed_menu_keys", &["x", "a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let main = h.app.panels[0].id;
+    let home = h.app.panel(main).unwrap().tab().path.clone();
+    h.app.panel_mut(main).unwrap().tabs.push(tab(&d[0]));
+    h.app.closed_tabs.clear();
+    // A tab closed (x), then a window ([a, b]): the window is the newest.
+    h.app.panel_mut(main).unwrap().active = 1;
+    h.app.exec(Cmd::CloseTab);
+    let vid = h.app.new_window(tab(&d[1]), Pos2::new(40.0, 40.0));
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.panel_mut(other).unwrap().tabs.push(tab(&d[2]));
+    h.app.close_window(&ctx, vid, false);
+    assert_eq!(h.app.closed_tabs.len(), 2);
+    let open = |h: &mut Harness| {
+        h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(200.0, 80.0), sel: 0, subs: Vec::new() });
+        h.step(Vec::new());
+        h.step(Vec::new());
+        // Past "New tab" and "Reopen closed tab" to the closed tabs.
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::ArrowDown, Modifiers::NONE);
+        h.key(Key::ArrowRight, Modifiers::NONE);
+    };
+    let subs = |h: &Harness| match &h.app.overlay.popup {
+        Some(Popup::StripMenu { subs, .. }) => Some(subs.iter().map(|s| (s.sel, s.from)).collect::<Vec<_>>()),
+        _ => None,
+    };
+    open(&mut h);
+    assert_eq!(subs(&h), Some(vec![(0, 2)]), "the list opens beside the menu");
+    // Right on the window opens its tabs; Left closes them, then the list.
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(subs(&h), Some(vec![(0, 2), (0, 0)]), "the window's menu");
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(subs(&h), Some(vec![(0, 2)]));
+    h.key(Key::ArrowLeft, Modifiers::NONE);
+    assert_eq!(subs(&h), Some(vec![]));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.popup.is_none());
+    // One tab of the window (after "Restore window" and a separator): it
+    // opens in this window and leaves the window's item.
+    open(&mut h);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(subs(&h), Some(vec![(0, 2), (3, 0)]));
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.overlay.popup.is_none(), "the menus close");
+    assert_eq!(tab_paths(&h, main), vec![home.clone(), d[2].clone()], "b opens after the active tab");
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert_eq!(closed_window_tabs(&h, 0), vec![d[1].clone()]);
+    // A tab closed alone: opens in this window.
+    open(&mut h);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tab_paths(&h, main), vec![home.clone(), d[2].clone(), d[0].clone()]);
+    assert_eq!(h.app.closed_tabs.len(), 1);
+    // "Restore window": what is left of the window opens in a new one.
+    open(&mut h);
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.closed_tabs.is_empty());
+    assert_eq!(h.app.wins.list.len(), 2);
+    let restored = h.app.wins.list[1].st.active_panel;
+    assert_eq!(tab_paths(&h, restored), vec![d[1].clone()]);
+    assert_eq!(tab_paths(&h, main).len(), 3, "this window is left as it was");
+}
+
+#[test]
+fn the_closed_tabs_menu_takes_clicks() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("closed_menu_clicks", &["a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let main = h.app.panels[0].id;
+    h.app.closed_tabs.clear();
+    let vid = h.app.new_window(tab(&d[0]), Pos2::new(40.0, 40.0));
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.panel_mut(other).unwrap().tabs.push(tab(&d[1]));
+    h.app.close_window(&ctx, vid, false);
+    let rows = |h: &Harness, key: &str| -> Vec<Rect> { h.ctx.data(|m| m.get_temp(egui::Id::new(("dropdown_rows", key)))).unwrap() };
+    let menu = |h: &mut Harness| {
+        h.app.overlay.popup = Some(Popup::TabMenu { panel: main, tab: 0, pos: Pos2::new(100.0, 60.0), sel: 0, subs: Vec::new() });
+        h.step(Vec::new());
+        h.step(Vec::new());
+        // The last item of the tab menu, then the window.
+        let last = *rows(h, "tabmenu").last().unwrap();
+        h.click(last.center());
+        let window = rows(h, "closed_list")[0];
+        h.click(window.center());
+    };
+    menu(&mut h);
+    assert!(matches!(&h.app.overlay.popup, Some(Popup::TabMenu { subs, .. }) if subs.len() == 2), "the window's menu is open");
+    // Its tab a.
+    let before = tab_paths(&h, main).len();
+    let a = rows(&h, "closed_window")[2];
+    h.click(a.center());
+    assert!(h.app.overlay.popup.is_none());
+    assert_eq!(tab_paths(&h, main).len(), before + 1);
+    assert_eq!(h.app.panel(main).unwrap().tab().path, d[0]);
+    assert_eq!(closed_window_tabs(&h, 0), vec![d[1].clone()]);
+    // A click outside closes every menu.
+    menu(&mut h);
+    h.click(Pos2::new(1000.0, 600.0));
+    assert!(h.app.overlay.popup.is_none());
+    assert_eq!(h.app.closed_tabs.len(), 1);
+}
+
+#[test]
+fn a_closed_tabs_menu_without_room_at_the_right_opens_at_the_left() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("closed_menu_left", &["a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let main = h.app.panels[0].id;
+    h.app.closed_tabs.clear();
+    let vid = h.app.new_window(tab(&d[0]), Pos2::new(40.0, 40.0));
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.panel_mut(other).unwrap().tabs.push(tab(&d[1]));
+    h.app.close_window(&ctx, vid, false);
+    let area = |h: &Harness, key: &str| h.ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key)))).unwrap();
+    // Near the right edge of the 1100-wide window.
+    h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(1000.0, 80.0), sel: 2, subs: Vec::new() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    h.key(egui::Key::ArrowRight, Modifiers::NONE);
+    h.key(egui::Key::ArrowRight, Modifiers::NONE);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let (menu, list, window) = (area(&h, "stripmenu"), area(&h, "closed_list"), area(&h, "closed_window"));
+    assert!(list.right() <= menu.left() + 4.5, "the list at the menu's left: {list:?} {menu:?}");
+    assert!(window.right() <= list.left() + 4.5, "the window's tabs at the list's left: {window:?} {list:?}");
+}
+
 #[test]
 fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
     let mut h = Harness::new();
