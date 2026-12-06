@@ -11,6 +11,23 @@ impl App {
     }
 
     pub(super) fn dropdown_ex(&mut self, ctx: &Context, key: &str, pos: Pos2, sel: &mut usize, items: &[DItem], min_w: f32) -> DResult {
+        self.dropdown_at(ctx, key, pos, None, sel, items, min_w)
+    }
+
+    /// A dropdown that ends 4 points above `anchor` (opened from a button
+    /// below it), by the height of its items.
+    fn dropdown_above(&mut self, ctx: &Context, key: &str, anchor: Pos2, sel: &mut usize, items: &[DItem], min_w: f32) -> DResult {
+        self.dropdown_at(ctx, key, anchor, Some(4.0), sel, items, min_w)
+    }
+
+    /// The height of an item of a dropdown (a separator takes 9 points).
+    fn dropdown_row_h(&self) -> f32 {
+        (self.font_px() + 14.0).round()
+    }
+
+    /// A dropdown at `pos`, or ending `above` points over it.
+    #[allow(clippy::too_many_arguments)]
+    fn dropdown_at(&mut self, ctx: &Context, key: &str, pos: Pos2, above: Option<f32>, sel: &mut usize, items: &[DItem], min_w: f32) -> DResult {
         let p = self.pal;
         let round = self.opts.round_corners;
         let font = FontId::proportional(self.font_px());
@@ -62,7 +79,7 @@ impl App {
         let right_col = items.iter().any(|d| d.radio.is_some() || d.checkbox.is_some());
         let extra = if icon_col { 24.0 } else { 0.0 } + if right_col { 30.0 } else { 0.0 };
         let width = (label_w + key_w + 80.0 + extra).clamp(min_w, 560.0);
-        let row_h = (self.font_px() + 14.0).round();
+        let row_h = self.dropdown_row_h();
         let screen = ctx.screen_rect();
         // The frame around the list: margins and stroke.
         let frame_h = 14.0;
@@ -78,6 +95,10 @@ impl App {
         let full_h_id = egui::Id::new(("dropdown_full_h", key));
         let full_h = ctx.data(|m| m.get_temp::<f32>(full_h_id)).unwrap_or(total_h);
         let h = full_h.min(max_h);
+        let pos = match above {
+            Some(gap) => Pos2::new(pos.x, pos.y - total_h - gap),
+            None => pos,
+        };
         let scrolls = full_h > max_h + 0.5;
         // A list that scrolls keeps its items clear of the scroll bar.
         let row_w = if scrolls { width - 18.0 } else { width };
@@ -331,7 +352,7 @@ impl App {
                 let main_id = egui::Id::new(("dropdown", "hamburger"));
                 let sub_id = egui::Id::new(("dropdown", "hamburger_gdrive"));
                 if let (Some(mut ssel), Some(main_r)) = (sub, ctx.memory(|m| m.area_rect(main_id))) {
-                    let row_h = (self.font_px() + 14.0).round();
+                    let row_h = self.dropdown_row_h();
                     let at = Pos2::new(main_r.right() - 4.0, main_r.top() + 6.0 + 5.0 * row_h + 2.0 * 9.0);
                     let (sub_items, acts) = self.gdrive_menu();
                     let left = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
@@ -748,9 +769,7 @@ impl App {
             Popup::InspectorFilter { panel, anchor, mut sel } => {
                 let nearest = self.panel(panel).and_then(|p| p.inspector.as_ref()).map(|i| i.nearest).unwrap_or(false);
                 let items = [DItem::new(tr("inspector.nearest")).check(nearest), DItem::new(tr("inspector.bilinear")).check(!nearest)];
-                let h = 2.0 * (self.font_px() + 14.0).round() + 14.0;
-                let pos = Pos2::new(anchor.x, anchor.y - h - 4.0);
-                match self.dropdown_ex(ctx, "inspector_filter", pos, &mut sel, &items, 120.0) {
+                match self.dropdown_above(ctx, "inspector_filter", anchor, &mut sel, &items, 120.0) {
                     DResult::Close => None,
                     DResult::Chose(i) => {
                         if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
@@ -771,9 +790,7 @@ impl App {
                 let every = shown.iter().zip(available).all(|(&s, a)| s || !a) && shown[..3].iter().any(|&on| on);
                 let mut items = vec![DItem::new(all).checkbox(every).check_apart(), DItem::sep()];
                 items.extend(names.iter().enumerate().map(|(c, n)| DItem::new(tr(n)).checkbox(shown[c]).on(available[c]).check_apart()));
-                let h = 4.0 * (self.font_px() + 14.0).round() + 9.0 + (self.font_px() + 14.0).round() + 14.0;
-                let pos = Pos2::new(anchor.x, anchor.y - h - 4.0);
-                match self.dropdown_ex(ctx, "inspector_channels", pos, &mut sel, &items, 140.0) {
+                match self.dropdown_above(ctx, "inspector_channels", anchor, &mut sel, &items, 140.0) {
                     DResult::Close => None,
                     DResult::Chose(0) => {
                         if let Some(i) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
@@ -812,10 +829,7 @@ impl App {
                     items.push(DItem::new(label(id)).check(*id == self.opts.markdown_theme));
                     ids.push(*id);
                 }
-                let row = (self.font_px() + 14.0).round();
-                let h = THEMES.len() as f32 * row + 2.0 * 9.0 + 14.0;
-                let pos = Pos2::new(anchor.x, anchor.y - h - 4.0);
-                match self.dropdown_ex(ctx, "markdown_theme", pos, &mut sel, &items, 160.0) {
+                match self.dropdown_above(ctx, "markdown_theme", anchor, &mut sel, &items, 160.0) {
                     DResult::Close => None,
                     DResult::Chose(i) => {
                         if let Some(id) = ids.get(i).filter(|id| !id.is_empty()) {
