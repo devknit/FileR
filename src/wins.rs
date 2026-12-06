@@ -653,6 +653,7 @@ impl App {
                 self.activate(i);
                 if self.hwnd == 0 {
                     self.hwnd = self.unclaimed_window(ctx, self.wins.list[i].maximize);
+                    crate::platform::cancel_drags_by_buttons(self.hwnd);
                 }
                 self.window_ui(ctx);
                 self.activate(0);

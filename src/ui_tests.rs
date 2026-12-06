@@ -738,6 +738,132 @@ fn another_button_pressed_while_the_left_drags_cancels_it_and_clicks_nothing() {
 }
 
 #[test]
+fn another_button_pressed_in_another_window_while_the_left_drags_clicks_nothing() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP};
+    let dir = std::env::temp_dir().join(format!("filer_other_window_press_{}", std::process::id()));
+    for (other, down, up) in [(PointerButton::Secondary, WM_RBUTTONDOWN, WM_RBUTTONUP), (PointerButton::Middle, WM_MBUTTONDOWN, WM_MBUTTONUP)] {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        // The harness's window stands for a window other than the main one:
+        // its input goes past no `raw_input_hook` (eframe calls it for the
+        // main window, here with nothing), only past its native window's.
+        let win = crate::platform::ButtonTestWindow::new();
+        let mut h = Harness::new();
+        h.hook = false;
+        let id = h.app.panels[0].id;
+        h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(id, 2);
+        let r = h.app.panel_rect(id);
+        let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+        let row_h = h.app.row_h(16.0);
+        let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+        let (file, folder) = (Pos2::new(r.left() + 120.0, top + pitch + row_h / 2.0), Pos2::new(r.left() + 140.0, top + row_h / 2.0));
+        let step = |h: &mut Harness, events: Vec<Event>| {
+            eframe::App::raw_input_hook(&mut h.app, &h.ctx, &mut RawInput::default());
+            h.step(events);
+        };
+        let press = |h: &mut Harness, msg: u32, pressed: bool| {
+            let through = win.send(msg, true);
+            let events = if through { vec![Event::PointerButton { pos: h.pointer, button: other, pressed, modifiers: Modifiers::NONE }] } else { Vec::new() };
+            step(h, events);
+            through
+        };
+        h.move_to(file);
+        h.button(true);
+        for k in 1..=12 {
+            let p = file + (folder - file) * (k as f32 / 12.0);
+            h.pointer = p;
+            step(&mut h, vec![Event::PointerMoved(p)]);
+        }
+        assert!(egui::DragAndDrop::has_any_payload(&h.ctx), "{other:?}: the item is picked up");
+        assert!(crate::platform::left_drag().0, "{other:?}: the windows not told of the drag");
+        let through = press(&mut h, down, true);
+        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx) && h.ctx.dragged_id().is_none(), "{other:?}: still dragged");
+        step(&mut h, Vec::new());
+        let through = press(&mut h, up, false) || through;
+        // Pressed again with the left button still held: dropped too.
+        let through = press(&mut h, down, true) || press(&mut h, up, false) || through;
+        assert!(!through, "{other:?}: got past the window");
+        win.send(WM_LBUTTONUP, false);
+        h.button(false);
+        for _ in 0..3 {
+            step(&mut h, Vec::new());
+        }
+        let clicked = h.app.overlay.popup.is_some() || h.app.panel(id).unwrap().tabs.len() > 1 || h.app.panel(id).unwrap().tab().targets().contains(&dir.join("sub"));
+        assert!(!clicked, "{other:?}: clicked while the left button dragged");
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(500) {
+            step(&mut h, Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(dir.join("a.txt").exists() && !dir.join("sub").join("a.txt").exists(), "{other:?}: the item moved into the folder");
+        drop(h);
+        drop(win);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_button_pressed_in_another_window_stops_the_drag_of_that_window() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP};
+    // The harness's pass is a window other than the main one (egui keeps a
+    // drag for each window); eframe calls `raw_input_hook` before the main
+    // window's pass, outside this one.
+    let other = egui::ViewportId::from_hash_of("another window");
+    let run = |h: &mut Harness, events: Vec<Event>| {
+        eframe::App::raw_input_hook(&mut h.app, &h.ctx, &mut RawInput::default());
+        h.time += 1.0 / 60.0;
+        let raw = RawInput {
+            viewport_id: other,
+            viewports: std::iter::once((other, egui::ViewportInfo::default())).collect(),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))),
+            time: Some(h.time),
+            modifiers: h.mods,
+            events,
+            ..Default::default()
+        };
+        let app = &mut h.app;
+        let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+    };
+    let win = crate::platform::ButtonTestWindow::new();
+    let mut h = Harness::new();
+    h.app.hwnd = win.0;
+    for _ in 0..3 {
+        run(&mut h, Vec::new());
+    }
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    let header_y = r.top() + TITLE_H + TOOLBAR_H + HEADER_H / 2.0;
+    let last = *h.app.panel(id).unwrap().tab().columns.last().unwrap();
+    let last_w = h.app.panel(id).unwrap().tab().col_widths[last];
+    let edge = Pos2::new(r.right() - 12.0 - last_w, header_y);
+    let width = |h: &Harness| h.app.panel(id).unwrap().tab().col_widths[last];
+    let left = |pressed: bool| Event::PointerButton { pos: Pos2::ZERO, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    run(&mut h, vec![Event::PointerMoved(edge)]);
+    run(&mut h, vec![Event::PointerMoved(edge), Event::PointerButton { pos: edge, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }]);
+    for k in 1..=4 {
+        run(&mut h, vec![Event::PointerMoved(edge - Vec2::new(10.0 * k as f32, 0.0))]);
+    }
+    let resized = width(&h);
+    assert_ne!(resized, last_w, "the column's edge not dragged");
+    assert!(!win.send(WM_MBUTTONDOWN, true), "pressed: got past the window");
+    run(&mut h, Vec::new());
+    for k in 5..=8 {
+        run(&mut h, vec![Event::PointerMoved(edge - Vec2::new(10.0 * k as f32, 0.0))]);
+    }
+    assert_eq!(width(&h), resized, "the column's edge still follows the pointer");
+    assert!(!win.send(WM_MBUTTONUP, true));
+    win.send(WM_LBUTTONUP, false);
+    run(&mut h, vec![left(false)]);
+    h.app.hwnd = 0;
+    drop(h);
+    drop(win);
+}
+
+#[test]
 fn another_button_cancels_the_rubber_band_and_a_column_moved_by_its_header() {
     use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
     // Drag with the left button through `path`; at its middle point, click

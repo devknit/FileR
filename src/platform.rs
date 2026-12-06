@@ -798,6 +798,145 @@ unsafe extern "system" fn keep_hidden(hwnd: windows_sys::Win32::Foundation::HWND
     windows_sys::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam)
 }
 
+/// Has a window other than the main one cancel a drag of the left button by
+/// another button, as the main one does in `raw_input_hook` (eframe calls it
+/// for the main window only): while `set_left_drag` says something is
+/// dragged, another button pressed asks to cancel it (`take_drag_cancel`,
+/// and in the window, `take_drag_cancel_in`) and is dropped, and so is its
+/// release, or the window's egui would take them for a click on what is
+/// under the pointer. Until the left button is let go, the other buttons
+/// stay dropped. Escape cancels a drag FileR keeps itself (`ours`: a tab,
+/// files over another window) and is dropped too. The window keeps the
+/// mouse until the buttons dropped are let go: winit, not told of their
+/// press, lets it go with the left button, and their release would go to
+/// the window under the pointer, maybe another app's.
+pub fn cancel_drags_by_buttons(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            windows_sys::Win32::UI::Shell::SetWindowSubclass(hwnd as _, Some(drop_other_buttons), DROP_OTHER_BUTTONS, 0);
+        }
+    }
+}
+
+/// What the left button drags, told each frame for `drop_other_buttons`:
+/// anything (`live`), and a drag FileR keeps itself (`ours`).
+pub fn set_left_drag(live: bool, ours: bool) {
+    LEFT_DRAG.with(|d| d.set((live, ours)));
+}
+
+/// As last told by `set_left_drag`.
+pub fn left_drag() -> (bool, bool) {
+    LEFT_DRAG.with(|d| d.get())
+}
+
+/// Whether a window asked to cancel the drag since last asked.
+pub fn take_drag_cancel() -> bool {
+    DRAG_CANCEL.with(|c| c.replace(false))
+}
+
+/// Whether window `hwnd` asked to cancel the drag since last asked for it:
+/// egui's drag is the window's, stopped only by the window's own context.
+pub fn take_drag_cancel_in(hwnd: isize) -> bool {
+    hwnd != 0 && DRAG_CANCEL_IN.with(|c| c.get() == hwnd && c.replace(0) == hwnd)
+}
+
+/// The id of `drop_other_buttons` among a window's subclasses.
+const DROP_OTHER_BUTTONS: usize = 0x4652_4442;
+
+thread_local! {
+    static LEFT_DRAG: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((false, false)) };
+    static DRAG_CANCEL: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The window that asked to cancel the drag.
+    static DRAG_CANCEL_IN: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
+    /// Cancelled with the left button still held.
+    static DRAG_CANCELLED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The buttons whose press was dropped, so is their release.
+    static DROPPED_BUTTONS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// Asks to cancel the drag from window `hwnd` (`left`: the left button
+/// still held), and has it drawn for that.
+unsafe fn ask_drag_cancel(hwnd: windows_sys::Win32::Foundation::HWND, left: bool) {
+    DRAG_CANCEL.with(|c| c.set(true));
+    DRAG_CANCEL_IN.with(|c| c.set(hwnd as isize));
+    DRAG_CANCELLED.with(|c| c.set(left));
+    windows_sys::Win32::Graphics::Gdi::InvalidateRect(hwnd, std::ptr::null(), 0);
+}
+
+unsafe extern "system" fn drop_other_buttons(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, wparam: usize, lparam: isize, _: usize, _: usize) -> isize {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, GetKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON};
+    use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CAPTURECHANGED, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDBLCLK, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_NCDESTROY, WM_RBUTTONDBLCLK, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDBLCLK, WM_XBUTTONDOWN, WM_XBUTTONUP, XBUTTON2};
+    // In a mouse message's wparam: the left button held, and any button.
+    const MK_LBUTTON: usize = 0x01;
+    const MK_BUTTONS: usize = 0x01 | 0x02 | 0x10 | 0x20 | 0x40;
+    let button = match msg {
+        WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP => Some(1u8),
+        WM_MBUTTONDOWN | WM_MBUTTONDBLCLK | WM_MBUTTONUP => Some(2),
+        WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP => Some(if (wparam >> 16) & 0xffff == XBUTTON2 as usize { 8 } else { 4 }),
+        _ => None,
+    };
+    // Dropped: XBUTTON messages are answered TRUE, the others 0.
+    let dropped = if matches!(msg, WM_XBUTTONDOWN | WM_XBUTTONDBLCLK | WM_XBUTTONUP) { 1 } else { 0 };
+    let (live, ours) = left_drag();
+    match msg {
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(drop_other_buttons), DROP_OTHER_BUTTONS);
+        }
+        WM_LBUTTONDOWN => DRAG_CANCELLED.with(|c| c.set(false)),
+        WM_LBUTTONUP => {
+            DRAG_CANCELLED.with(|c| c.set(false));
+            // winit lets the mouse go here, the buttons dropped still held.
+            let r = DefSubclassProc(hwnd, msg, wparam, lparam);
+            if DROPPED_BUTTONS.with(|d| d.get()) != 0 {
+                SetCapture(hwnd);
+            }
+            return r;
+        }
+        // Taken by another window: the release goes there.
+        WM_CAPTURECHANGED if lparam != 0 && lparam != hwnd as isize => DROPPED_BUTTONS.with(|d| d.set(0)),
+        WM_KEYDOWN if wparam == VK_ESCAPE as usize && ours => {
+            ask_drag_cancel(hwnd, GetKeyState(VK_LBUTTON as i32) < 0);
+            return 0;
+        }
+        _ => {}
+    }
+    if let Some(bit) = button {
+        let left = wparam & MK_LBUTTON != 0;
+        let cancelled = DRAG_CANCELLED.with(|c| {
+            if !left {
+                c.set(false);
+            }
+            c.get()
+        });
+        let active = left && (live || cancelled);
+        let pressed = !matches!(msg, WM_RBUTTONUP | WM_MBUTTONUP | WM_XBUTTONUP);
+        if pressed && active {
+            DROPPED_BUTTONS.with(|d| d.set(d.get() | bit));
+            ask_drag_cancel(hwnd, left);
+            return dropped;
+        }
+        if pressed {
+            DROPPED_BUTTONS.with(|d| d.set(d.get() & !bit));
+        } else if DROPPED_BUTTONS.with(|d| d.get() & bit != 0) {
+            let rest = DROPPED_BUTTONS.with(|d| {
+                d.set(d.get() & !bit);
+                d.get()
+            });
+            // The last one let go, no button held: the mouse kept for it
+            // is let go.
+            if rest == 0 && wparam & MK_BUTTONS == 0 && GetCapture() == hwnd {
+                ReleaseCapture();
+            }
+            return dropped;
+        } else if active {
+            // Held from before the drag: let go, it cancels the drag.
+            ask_drag_cancel(hwnd, left);
+        }
+    }
+    DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
 /// Moves a hidden window's top-left corner to `at` (pixels), keeping it
 /// hidden. Moved onto a monitor of another scale, the window is resized
 /// for it (winit keeps its size in points), and may be moved again: then it
@@ -1038,6 +1177,81 @@ pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
     }
 }
 
+/// A hidden window dropping the other buttons as FileR's windows other than
+/// the main one do (`cancel_drags_by_buttons`), for tests: `send` tells
+/// whether a message got past it, to the window behind.
+#[cfg(test)]
+pub struct ButtonTestWindow(pub isize);
+
+#[cfg(test)]
+impl ButtonTestWindow {
+    pub fn new() -> Self {
+        use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW, 120, 80, 640, 400, null_mut(), null_mut(), null_mut(), null()) } as isize;
+        assert_ne!(hwnd, 0);
+        unsafe {
+            SetWindowSubclass(hwnd as _, Some(Self::behind), 1, 0);
+        }
+        cancel_drags_by_buttons(hwnd);
+        Self(hwnd)
+    }
+
+    /// Sends `msg` (`left`: with the left button held), true if it got
+    /// past.
+    pub fn send(&self, msg: u32, left: bool) -> bool {
+        self.send_raw(msg, left as usize, 0)
+    }
+
+    /// Sends `msg` as it is, true if it got past (not counting the
+    /// messages it brings about).
+    pub fn send_raw(&self, msg: u32, wparam: usize, lparam: isize) -> bool {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SendMessageW;
+        BEHIND.with(|b| b.set(None));
+        unsafe {
+            SendMessageW(self.0 as _, msg, wparam, lparam);
+        }
+        BEHIND.with(|b| b.get()) == Some(msg)
+    }
+
+    /// Sends an X button's message (`second`: the second X button).
+    pub fn send_x(&self, msg: u32, second: bool, left: bool) -> bool {
+        let x = if second { 2usize } else { 1 };
+        self.send_raw(msg, (x << 16) | left as usize, 0)
+    }
+
+    unsafe extern "system" fn behind(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, wparam: usize, lparam: isize, _: usize, _: usize) -> isize {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_NCDESTROY;
+        if msg == WM_NCDESTROY {
+            windows_sys::Win32::UI::Shell::RemoveWindowSubclass(hwnd, Some(Self::behind), 1);
+        }
+        // The first to get there: the one sent.
+        BEHIND.with(|b| {
+            if b.get().is_none() {
+                b.set(Some(msg));
+            }
+        });
+        windows_sys::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
+#[cfg(test)]
+impl Drop for ButtonTestWindow {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0 as _);
+        }
+        set_left_drag(false, false);
+        take_drag_cancel();
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static BEHIND: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1077,6 +1291,78 @@ mod tests {
         unsafe {
             DestroyWindow(hwnd as _);
         }
+    }
+
+    #[test]
+    fn another_button_is_dropped_by_a_window_while_the_left_one_drags() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CAPTURECHANGED, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_XBUTTONDOWN, WM_XBUTTONUP};
+        let w = ButtonTestWindow::new();
+        let captured = || unsafe { GetCapture() } as isize == w.0;
+        let escape = |msg: u32| w.send_raw(msg, 0x1b, 0);
+        // Nothing dragged: all gets through, nothing is cancelled.
+        for (down, up) in [(WM_RBUTTONDOWN, WM_RBUTTONUP), (WM_MBUTTONDOWN, WM_MBUTTONUP)] {
+            assert!(w.send(down, true) && w.send(up, true));
+        }
+        assert!(escape(WM_KEYDOWN) && escape(WM_KEYUP));
+        assert!(!take_drag_cancel());
+        // Dragged: pressed, it cancels and is dropped with its release, even
+        // one let go after the left button.
+        set_left_drag(true, false);
+        assert!(w.send(WM_MOUSEMOVE, true), "a move dropped");
+        assert!(!w.send(WM_MBUTTONDOWN, true), "pressed: got through");
+        assert!(take_drag_cancel(), "not cancelled");
+        assert!(take_drag_cancel_in(w.0) && !take_drag_cancel_in(w.0), "not asked in the window");
+        assert!(!take_drag_cancel_in(0));
+        set_left_drag(false, false);
+        // Cancelled, the left button still held: the others stay dropped.
+        assert!(!w.send(WM_RBUTTONDOWN, true) && !w.send(WM_RBUTTONUP, true), "pressed again: got through");
+        assert!(take_drag_cancel());
+        // The left button let go: the mouse kept until the middle one is.
+        assert!(w.send(WM_LBUTTONUP, false));
+        assert!(captured(), "the mouse let go with a button dropped held");
+        assert!(!w.send(WM_MBUTTONUP, false), "let go after the left button: got through");
+        assert!(!captured(), "the mouse kept");
+        assert!(!take_drag_cancel());
+        // Kept, then taken by another window: its release is not waited for.
+        set_left_drag(true, false);
+        assert!(!w.send(WM_MBUTTONDOWN, true));
+        set_left_drag(false, false);
+        assert!(w.send(WM_LBUTTONUP, false) && captured());
+        w.send_raw(WM_CAPTURECHANGED, 0, 1);
+        unsafe {
+            ReleaseCapture();
+        }
+        assert!(w.send(WM_MBUTTONUP, false), "let go elsewhere: still dropped");
+        assert!(take_drag_cancel());
+        // Then all gets through again.
+        assert!(w.send(WM_MBUTTONDOWN, false) && w.send(WM_MBUTTONUP, false));
+        // Without the left button held, nothing is dropped.
+        set_left_drag(true, false);
+        assert!(w.send(WM_MBUTTONDOWN, false) && w.send(WM_MBUTTONUP, false));
+        assert!(!take_drag_cancel());
+        // The X buttons, each on its own.
+        assert!(!w.send_x(WM_XBUTTONDOWN, true, true));
+        assert!(w.send_x(WM_XBUTTONDOWN, false, false) && w.send_x(WM_XBUTTONUP, false, false), "the first X button taken for the second");
+        assert!(!w.send_x(WM_XBUTTONUP, true, false), "the second X button let go: got through");
+        assert!(take_drag_cancel());
+        assert!(w.send(WM_LBUTTONUP, false));
+        // Held from before the drag: let go, it cancels it and gets through.
+        assert!(w.send(WM_MBUTTONDOWN, false));
+        assert!(w.send(WM_MBUTTONUP, true));
+        assert!(take_drag_cancel(), "let go: not cancelled");
+        // Cancelled so, the left button still held: the others stay dropped.
+        set_left_drag(false, false);
+        assert!(!w.send(WM_RBUTTONDOWN, true) && !w.send(WM_RBUTTONUP, true), "pressed after the cancel: got through");
+        assert!(take_drag_cancel());
+        assert!(w.send(WM_LBUTTONUP, false));
+        // Escape cancels only a drag FileR keeps itself, and is dropped.
+        assert!(escape(WM_KEYDOWN) && escape(WM_KEYUP));
+        assert!(!take_drag_cancel());
+        set_left_drag(true, true);
+        assert!(!escape(WM_KEYDOWN), "Escape got through");
+        assert!(escape(WM_KEYUP));
+        assert!(take_drag_cancel());
     }
 
     #[test]
