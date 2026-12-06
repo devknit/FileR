@@ -133,9 +133,11 @@ pub struct MarkdownLook<'a> {
 }
 
 /// The widths of a table's columns and the heights of its rows (the header
-/// first), for the font size `font_px`.
+/// first), for the font size, the pixels per point (glyphs are sized to the
+/// pixel) and the language (whose fonts take the CJK text:
+/// `theme::install_fonts`).
 struct TableLayout {
-    font_px: f32,
+    key: (f32, f32, String),
     widths: Vec<f32>,
     heights: Vec<f32>,
 }
@@ -434,6 +436,12 @@ impl Inspector {
     #[cfg(test)]
     pub fn first_drawn(&self) -> usize {
         self.first_drawn
+    }
+
+    /// The widths of the table's columns, as last measured.
+    #[cfg(test)]
+    pub fn table_widths(&self) -> Option<Vec<f32>> {
+        self.table_layout.as_ref().map(|l| l.widths.clone())
     }
 
     /// The active cell: its row (the header being 0) and its column.
