@@ -15,11 +15,17 @@ pub fn wide(s: impl AsRef<OsStr>) -> Vec<u16> {
     s.as_ref().encode_wide().chain(Some(0)).collect()
 }
 
-/// The registry key `path` under `root`, opened for reading.
+/// The registry key `path` under `root`, opened for reading. None when it
+/// would be `root` itself: an empty `path` under a predefined key
+/// (HKEY_CLASSES_ROOT...) gives back that key, not a new handle, and closing
+/// it would close the handle the whole process shares. Use the root as is.
 pub fn open_key(root: HKEY, path: &str) -> Option<Owned<HKEY>> {
     let mut k = HKEY::default();
     let w = wide(path);
-    (unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), 0, KEY_READ, &mut k) } == ERROR_SUCCESS).then(|| unsafe { Owned::new(k) })
+    if unsafe { RegOpenKeyExW(root, PCWSTR(w.as_ptr()), 0, KEY_READ, &mut k) } != ERROR_SUCCESS || k.is_invalid() {
+        return None;
+    }
+    (k != root).then(|| unsafe { Owned::new(k) })
 }
 
 /// Movable global memory holding a copy of `bytes`.
@@ -78,6 +84,24 @@ mod tests {
     fn wide_ends_with_a_nul() {
         assert_eq!(wide("ab"), vec![b'a' as u16, b'b' as u16, 0]);
         assert_eq!(wide(std::path::Path::new("C:\\")), vec![b'C' as u16, b':' as u16, b'\\' as u16, 0]);
+    }
+
+    #[test]
+    fn an_empty_subkey_does_not_own_a_predefined_key() {
+        // RegOpenKeyExW(HKCR, "") gives back HKCR itself; owning it would
+        // close the process's shared handle when dropped (#385).
+        use windows::Win32::System::Registry::{HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS};
+        for root in [HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS] {
+            assert!(open_key(root, "").is_none_or(|k| *k != root), "{root:?}");
+        }
+    }
+
+    #[test]
+    fn an_empty_subkey_under_an_opened_key_is_a_new_handle() {
+        use windows::Win32::System::Registry::HKEY_CURRENT_USER;
+        let software = open_key(HKEY_CURRENT_USER, "Software").unwrap();
+        let again = open_key(*software, "").unwrap();
+        assert_ne!(*again, *software);
     }
 
     #[test]

@@ -201,13 +201,13 @@ pub struct ExtDll {
     pub classes: Vec<ExtClass>,
 }
 
-fn subkeys(k: &Owned<HKEY>) -> Vec<String> {
+fn subkeys(k: HKEY) -> Vec<String> {
     let mut out = Vec::new();
     let mut index = 0u32;
     loop {
         let mut name = [0u16; 512];
         let mut len = name.len() as u32;
-        let r = unsafe { RegEnumKeyExW(**k, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None) };
+        let r = unsafe { RegEnumKeyExW(k, index, windows::core::PWSTR(name.as_mut_ptr()), &mut len, None, windows::core::PWSTR::null(), None, None) };
         if r != ERROR_SUCCESS {
             break;
         }
@@ -266,7 +266,7 @@ pub fn scan_extensions() -> Vec<ExtDll> {
     let mut scan_shellex = |shellex: &Owned<HKEY>| {
         for (list, role) in handler_lists {
             if let Some(l) = open_key(**shellex, list) {
-                for entry in subkeys(&l) {
+                for entry in subkeys(*l) {
                     let id = if entry.starts_with('{') { entry.clone() } else { default_value(&l, &entry).unwrap_or_default() };
                     add(&id, role);
                 }
@@ -279,12 +279,10 @@ pub fn scan_extensions() -> Vec<ExtDll> {
         }
     };
     let mut bases: Vec<String> = Vec::new();
-    if let Some(hkcr) = open_key(HKEY_CLASSES_ROOT, "") {
-        bases.extend(subkeys(&hkcr).into_iter().filter(|k| !k.eq_ignore_ascii_case("CLSID")));
-    }
+    bases.extend(subkeys(HKEY_CLASSES_ROOT).into_iter().filter(|k| !k.eq_ignore_ascii_case("CLSID")));
     bases.push("Directory\\Background".into());
     if let Some(sfa) = open_key(HKEY_CLASSES_ROOT, "SystemFileAssociations") {
-        bases.extend(subkeys(&sfa).into_iter().map(|k| format!("SystemFileAssociations\\{k}")));
+        bases.extend(subkeys(*sfa).into_iter().map(|k| format!("SystemFileAssociations\\{k}")));
     }
     for base in &bases {
         if let Some(shellex) = open_key(HKEY_CLASSES_ROOT, &format!("{base}\\shellex")) {
@@ -295,7 +293,7 @@ pub fn scan_extensions() -> Vec<ExtDll> {
         windows::Win32::System::Registry::HKEY_LOCAL_MACHINE,
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\ShellIconOverlayIdentifiers",
     ) {
-        for entry in subkeys(&ov) {
+        for entry in subkeys(*ov) {
             if let Some(id) = default_value(&ov, &entry) {
                 add(&id, Role::Overlay);
             }
@@ -343,6 +341,13 @@ mod tests {
         // zipfldr.dll ("Compressed (zipped) Folder") ships with Windows.
         let all = super::scan_extensions();
         assert!(all.iter().any(|d| d.windows && !d.classes.is_empty()));
+    }
+
+    #[test]
+    fn lists_the_keys_of_hkcr_without_opening_it() {
+        let keys = super::subkeys(super::HKEY_CLASSES_ROOT);
+        assert!(keys.iter().any(|k| k.eq_ignore_ascii_case("CLSID")));
+        assert!(keys.iter().any(|k| k.eq_ignore_ascii_case("Directory")));
     }
 
     #[test]
