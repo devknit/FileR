@@ -73,11 +73,13 @@ pub struct Win {
     pub focus_on_show: bool,
     /// Where the window goes, until it is there (see `settle_place`).
     pub place: Option<Place>,
+    /// Maximized once there, before it shows (see `show_when_drawn`).
+    pub maximize: bool,
 }
 
 impl Win {
     pub fn main() -> Self {
-        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false, place: None }
+        Self { vid: ViewportId::ROOT, st: WinState::default(), builder: ViewportBuilder::default(), closing: false, hidden_frames: None, focus_on_show: false, place: None, maximize: false }
     }
 }
 
@@ -347,13 +349,14 @@ impl App {
         let panel = Panel::new(tab);
         let id = panel.id;
         self.panels.push(panel);
-        self.add_window(Node::Leaf(id), id, Some(at), WINDOW_SIZE)
+        self.add_window(Node::Leaf(id), id, Some(at), WINDOW_SIZE, false)
     }
 
     /// Opens a window on the panels of `root` (already in `panels`), its
     /// top-left corner at `at` (else a little below and right of the window
-    /// last in the foreground), `size` in its own points.
-    pub fn add_window(&mut self, root: Node, active_panel: u64, at: Option<Place>, size: Vec2) -> ViewportId {
+    /// last in the foreground), `size` in its own points, maximized there
+    /// if `maximized`.
+    pub fn add_window(&mut self, root: Node, active_panel: u64, at: Option<Place>, size: Vec2, maximized: bool) -> ViewportId {
         let at = at.unwrap_or_else(|| self.next_window_at());
         let vid = self.wins.new_vid();
         self.wins.list.push(Win {
@@ -364,6 +367,7 @@ impl App {
             hidden_frames: Some(0),
             focus_on_show: true,
             place: Some(at),
+            maximize: maximized,
         });
         vid
     }
@@ -412,25 +416,43 @@ impl App {
         if !panels.iter().any(|p| p.0 == active_panel) {
             active_panel = panels[0].0;
         }
-        let outer = crate::platform::window_rect(self.hwnd_of(i));
+        let normal = crate::platform::normal_place(self.hwnd_of(i));
+        let outer = normal.map(|(r, _)| r);
         let pos_px = outer.map(|(l, t, _, _)| [l, t]);
         let size = outer.map(|(l, t, r, b)| Vec2::new((r - l) as f32 / ppp, (b - t) as f32 / ppp));
-        Some(ClosedWindow { root, panels, active_panel, pos_px, size })
+        Some(ClosedWindow { root, panels, active_panel, pos_px, size, maximized: normal.is_some_and(|(_, m)| m) })
     }
 
     /// Shows window `i` once it has been drawn (the second frame: egui
-    /// lays out on the first).
+    /// lays out on the first). One to maximize is maximized once in its
+    /// place, still hidden, and shows once drawn so (see
+    /// `platform::maximize_hidden`).
     fn show_when_drawn(&mut self, ctx: &Context, i: usize) {
+        let hwnd = self.hwnd_of(i);
         let w = &mut self.wins.list[i];
         let Some(n) = w.hidden_frames else { return };
-        if n < 2 || (w.place.is_some() && n < PLACE_FRAMES) {
+        let placed = w.place.is_none() || n >= PLACE_FRAMES;
+        if w.maximize && placed && hwnd != 0 {
+            w.maximize = false;
+            w.place = None;
+            w.hidden_frames = Some(0);
+            crate::platform::maximize_hidden(hwnd);
+            ctx.request_repaint();
+            return;
+        }
+        if n < 2 || !placed {
             w.hidden_frames = Some(n + 1);
             ctx.request_repaint();
             return;
         }
         w.hidden_frames = None;
         w.place = None;
+        crate::platform::let_show(hwnd);
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        if std::mem::take(&mut w.maximize) {
+            // Its handle unknown: maximized once shown.
+            ctx.send_viewport_cmd(ViewportCommand::Maximized(true));
+        }
         if w.focus_on_show {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
@@ -478,7 +500,7 @@ impl App {
                 self.settle_place(ctx, i);
                 self.activate(i);
                 if self.hwnd == 0 {
-                    self.hwnd = self.unclaimed_window(ctx);
+                    self.hwnd = self.unclaimed_window(ctx, self.wins.list[i].maximize);
                 }
                 self.window_ui(ctx);
                 self.activate(0);
@@ -495,9 +517,10 @@ impl App {
     /// The handle of the viewport `ctx` draws: of the top-level windows of
     /// this thread no window claims yet, the one where the viewport is
     /// (several windows restored at once appear together, in any order).
-    fn unclaimed_window(&self, ctx: &Context) -> isize {
+    /// Found while still hidden by one to maximize before it shows.
+    fn unclaimed_window(&self, ctx: &Context, hidden: bool) -> isize {
         let known: Vec<isize> = (0..self.wins.list.len()).map(|i| self.hwnd_of(i)).collect();
-        let free = crate::platform::thread_windows().into_iter().filter(|h| !known.contains(h));
+        let free = crate::platform::thread_windows(hidden).into_iter().filter(|h| !known.contains(h));
         let Some(rect) = ctx.input(|i| i.viewport().outer_rect) else { return 0 };
         let ppp = ctx.input(|i| i.viewport().native_pixels_per_point).unwrap_or_else(|| ctx.pixels_per_point());
         let at = rect.min.to_vec2() * ppp;
@@ -955,7 +978,7 @@ mod tests {
     fn the_focused_window_falls_back_to_the_main_one() {
         let mut w = WinManager::new();
         let vid = w.new_vid();
-        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false, place: None });
+        w.list.push(Win { vid, st: WinState::default(), builder: window_builder(None, WINDOW_SIZE), closing: false, hidden_frames: None, focus_on_show: false, place: None, maximize: false });
         assert_eq!(w.focused(), 0, "nothing in the foreground yet");
         w.last_focused = vid;
         assert_eq!(w.focused(), 1);

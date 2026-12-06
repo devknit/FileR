@@ -230,9 +230,10 @@ pub struct ClosedWindow {
     pub panels: Vec<(u64, Vec<ClosedTab>, usize)>,
     pub active_panel: u64,
     /// The window's top-left corner (physical pixels) and its size (its
-    /// own points), when known.
+    /// own points), when known: where it goes back to when not maximized.
     pub pos_px: Option<[i32; 2]>,
     pub size: Option<egui::Vec2>,
+    pub maximized: bool,
 }
 
 impl ClosedWindow {
@@ -534,6 +535,9 @@ pub struct App {
     /// Where the main window is and how large, last seen not maximized or
     /// minimized (saved at exit).
     pub geometry: Option<crate::settings::WindowGeometry>,
+    /// The main window, maximized while hidden: kept from showing until it
+    /// has been drawn (see `platform::maximize_hidden`).
+    pub held_hidden: isize,
     /// The popup, the confirmation, the question about a name already
     /// there and the message shown, and the window each belongs to.
     pub overlay: crate::overlay::Overlay,
@@ -639,13 +643,20 @@ pub enum GdrivePrompt {
 impl App {
     /// `place`: where the main window goes (pixels) and whether maximized,
     /// when back where it was (see `main`).
-    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>, server: Option<crate::instance::Server>, place: Option<([i32; 2], bool)>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options, state: State, start: Option<PathBuf>, server: Option<crate::instance::Server>, place: (Option<[i32; 2]>, bool)) -> Self {
         let hwnd = window_handle(cc);
-        // Still hidden (shown once drawn): moved in pixels before it shows.
-        if let Some((at, maximized)) = place {
-            platform::place_hidden(hwnd, at, maximized);
+        // Still hidden (shown once drawn): moved in pixels and maximized
+        // before it shows.
+        if let Some(at) = place.0 {
+            platform::place_hidden(hwnd, at);
+        }
+        if place.1 {
+            platform::maximize_hidden(hwnd);
         }
         let mut app = Self::with_context(cc.egui_ctx.clone(), hwnd, opts, state, start);
+        if place.1 {
+            app.held_hidden = hwnd;
+        }
         if let Some(server) = server {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
@@ -724,6 +735,7 @@ impl App {
                 hidden_frames: Some(0),
                 focus_on_show: false,
                 place,
+                maximize: w.maximized,
             });
         }
         let order: Vec<usize> = saved_order.iter().filter_map(|k| restored.get(*k).copied().flatten()).collect();
@@ -839,6 +851,7 @@ impl App {
             goto_list: None,
             job_list: None,
             geometry: None,
+            held_hidden: 0,
             overlay: crate::overlay::Overlay::default(),
             updater: crate::update::Updater::default(),
             gdrive_status,
@@ -1227,12 +1240,14 @@ impl App {
                     // The size in the window's own points (it is shown at
                     // its monitor's scale), the place in pixels.
                     let ppp = self.ppp_of(&self.ctx, i);
-                    let outer = platform::window_rect(self.wins.list[i].st.hwnd);
+                    let normal = platform::normal_place(self.wins.list[i].st.hwnd);
+                    let outer = normal.map(|(r, _)| r);
                     crate::settings::SavedWindow {
                         session: crate::persist::save_node(&self.wins.list[i].st.root, &self.panels),
                         pos: outer.map(|(l, t, _, _)| [l as f32 / ppp, t as f32 / ppp]),
                         size: outer.map(|(l, t, r, b)| [(r - l) as f32 / ppp, (b - t) as f32 / ppp]),
                         pos_px: outer.map(|(l, t, _, _)| [l, t]),
+                        maximized: normal.is_some_and(|(_, m)| m),
                     }
                 })
                 .collect();
@@ -1562,6 +1577,8 @@ impl eframe::App for App {
         if self.hwnd == 0 {
             self.hwnd = frame_hwnd(frame);
         }
+        // Shown by eframe once this first frame is drawn.
+        platform::let_show(std::mem::take(&mut self.held_hidden));
         self.frame(ctx);
         self.show_windows(ctx);
     }

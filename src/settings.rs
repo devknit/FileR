@@ -348,6 +348,9 @@ pub struct SavedWindow {
     pub size: Option<[f32; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pos_px: Option<[i32; 2]>,
+    /// Maximized (then the place and size are those it goes back to).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
 }
 
 impl SavedWindow {
@@ -873,10 +876,15 @@ mod tests {
             pos: [f32; 2],
         }
         assert_eq!(serde_json::from_str::<Older>(&text).unwrap().pos, [64.0, -691.2]);
-        let w = SavedWindow { session: SavedNode::Panel { tabs: Vec::new(), active: 0 }, pos: Some([10.0, 20.0]), size: None, pos_px: Some([-5, 7]) };
+        let w = SavedWindow { session: SavedNode::Panel { tabs: Vec::new(), active: 0 }, pos: Some([10.0, 20.0]), size: None, pos_px: Some([-5, 7]), maximized: false };
         let w: SavedWindow = serde_json::from_str(&serde_json::to_string(&w).unwrap()).unwrap();
         assert_eq!(w.restore_at(), Some(RestoreAt::Pixels([-5, 7])));
-        assert_eq!(SavedWindow { pos: None, pos_px: None, ..w }.restore_at(), None);
+        assert_eq!(SavedWindow { pos: None, pos_px: None, ..w.clone() }.restore_at(), None);
+        // Maximized: written only then, and read as not from older files.
+        assert!(!serde_json::to_string(&w).unwrap().contains("maximized"));
+        let max: SavedWindow = serde_json::from_str(&serde_json::to_string(&SavedWindow { maximized: true, ..w }).unwrap()).unwrap();
+        assert!(max.maximized);
+        assert!(!old.windows[0].maximized);
         assert_eq!(points_to_px([10.0, -20.0], 1.25), [13, -25]);
     }
 }

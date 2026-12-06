@@ -196,16 +196,18 @@ fn main() -> eframe::Result {
     let mut options = options;
     // Saved by an older version (in points): placed by egui as it did.
     let scale = platform::primary_scale();
-    let mut place = None;
+    // Maximized by the app while still hidden (see `platform::maximize_hidden`).
+    let mut place = (None, false);
     if let Some(g) = state.window.filter(|g| g.size[0] >= 200.0 && g.size[1] >= 150.0) {
         match g.restore_at() {
             settings::RestoreAt::Pixels(px) if platform::on_a_monitor(px, g.size) => {
                 let at = wins::Place::at(px);
                 options.viewport = options.viewport.with_position(at.create_at(scale)).with_inner_size(g.size);
-                place = Some((px, g.maximized));
+                place = (Some(px), g.maximized);
             }
             settings::RestoreAt::Points(p) if platform::on_a_monitor(settings::points_to_px(p, scale), g.size) => {
-                options.viewport = options.viewport.with_position(p).with_inner_size(g.size).with_maximized(g.maximized);
+                options.viewport = options.viewport.with_position(p).with_inner_size(g.size);
+                place = (None, g.maximized);
             }
             _ => {}
         }
