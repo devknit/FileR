@@ -11,9 +11,9 @@ impl App {
         let id = self.panels[pi].id;
         let mut tui = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(6.0, 1.0))).layout(egui::Layout::left_to_right(egui::Align::Center)).id_salt(("toolbar", id)));
         tui.spacing_mut().item_spacing.x = 2.0;
-        let (can_back, can_fwd, can_up, subfolders, path, tab_id) = {
+        let (can_back, can_fwd, can_up, path) = {
             let t = self.panels[pi].tab();
-            (!t.back.is_empty(), !t.forward.is_empty(), !fsutil::is_this_pc(&t.path), t.subfolders, t.path.clone(), t.id)
+            (!t.back.is_empty(), !t.forward.is_empty(), !fsutil::is_this_pc(&t.path), t.path.clone())
         };
         let s = 28.0;
         if widgets::icon_button(&mut tui, &p, glyph::BACK, s, can_back, false, round).on_hover_text(tr("cmd.back")).clicked() {
@@ -34,7 +34,6 @@ impl App {
         }
         separator(&tui, &p);
         // "Include subfolders" is in the panel menu (⋮), as in File Pilot's.
-        let _ = subfolders;
         let marked = self.is_bookmarked(&path);
         if widgets::icon_button(&mut tui, &p, if marked { glyph::STAR_FILLED } else { glyph::STAR }, s, can_up, false, round)
             .on_hover_text(tr("cmd.toggle_bookmark"))
@@ -48,7 +47,6 @@ impl App {
         let more_rect = Rect::from_center_size(Pos2::new(r.right() - 20.0, r.center().y), Vec2::new(26.0, 26.0));
         let crumbs = Rect::from_min_max(Pos2::new(crumbs_left + 4.0, r.top() + 2.0), Pos2::new(more_rect.left() - 6.0, r.bottom() - 2.0));
 
-        let _ = tab_id;
         self.draw_crumbs(ui, pi, crumbs);
 
         let mr = ui.interact(more_rect, ui.id().with(("more", id)), Sense::click());
@@ -141,8 +139,6 @@ fn separator(ui: &Ui, p: &Palette) {
     let x = ui.cursor().left() + 4.0;
     let r = ui.max_rect();
     ui.painter().vline(x, (r.center().y - 9.0)..=(r.center().y + 9.0), Stroke::new(1.0_f32, p.border));
-    // reserve the space
-    let _ = ui;
 }
 
 struct Crumb {

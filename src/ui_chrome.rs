@@ -356,8 +356,7 @@ impl App {
                 self.acts.push(Act::ActivateTab(id, i));
                 self.acts.push(Act::Popup(Popup::TabMenu { panel: id, tab: i, pos, sel: 0 }));
             }
-            if let Some(payload) = resp.dnd_hover_payload::<DragPaths>() {
-                let _ = payload;
+            if resp.dnd_hover_payload::<DragPaths>().is_some() {
                 crate::tab::set_drop_hint(ui.ctx(), Some(path.clone()));
                 ui.painter().rect_filled(tr_rect, widgets::radius(round, 6), p.accent.gamma_multiply(0.35));
                 if !active {
@@ -609,7 +608,6 @@ impl App {
         });
         crate::ui_panel::remember_wheel_max(&bui, &out, 1);
         self.side_scroll = false;
-        let _ = round;
     }
 
     /// The wheel over the sidebar by whole rows, as in the listing, with its

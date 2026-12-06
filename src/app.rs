@@ -843,14 +843,11 @@ impl App {
         // What the running jobs work on (shown and kept from other operations).
         crate::ops::set_busy(self.jobs.iter().flat_map(|j| j.busy()).collect());
         let lo = self.list_opts();
-        let active = self.active_panel;
         for p in &mut self.panels {
-            let pid = p.id;
             let act = p.active;
             for (i, t) in p.tabs.iter_mut().enumerate() {
                 t.poll(&lo, i == act);
             }
-            let _ = (pid, active);
         }
         // Record visited folders as recents.
         let mut visited = Vec::new();
