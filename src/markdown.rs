@@ -6,6 +6,7 @@ mod images;
 
 use crate::i18n::tr;
 use egui::{Color32, FontId, Stroke, Ui};
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 pub use images::install as install_image_loaders;
@@ -109,6 +110,8 @@ pub struct Chunk {
     pub text: String,
     /// The destinations of the images in it.
     pub images: Vec<String>,
+    /// The local links in it (of `Doc::local_links`).
+    pub links: Vec<String>,
 }
 
 /// The parser options of egui_commonmark (the same events as it sees).
@@ -151,13 +154,107 @@ pub fn slug(heading: &str) -> String {
         .collect()
 }
 
+/// Whether FileR follows link `dest` itself: not one to the web, nor a
+/// `file:` URI of another computer's share (left to the system, as a web
+/// link: FileR would ask that computer before opening it).
 pub fn is_local_link(dest: &str) -> bool {
+    if let Some(rest) = dest.strip_prefix("file:") {
+        return file_uri_path(&percent_decode(rest.split('#').next().unwrap_or(rest))).is_some();
+    }
     !(dest.contains("://") || dest.starts_with("mailto:") || dest.starts_with("data:"))
 }
 
+/// The path of a `file:` URI (what follows `file:`, without %-escapes) on
+/// this computer: a drive's (`///C:/a`, `//localhost/C:/a`, `/C:/a`, `C:/a`)
+/// or one from the folder shown (`a/b`). None for a share's
+/// (`//server/share/a`, `////server/share/a`).
+fn file_uri_path(rest: &str) -> Option<std::path::PathBuf> {
+    let path = match rest.strip_prefix("//") {
+        Some(after) if after.starts_with("localhost/") => &after["localhost".len()..],
+        Some(after) if after.starts_with('/') => after,
+        Some(_) => return None,
+        None => rest,
+    };
+    let trimmed = path.trim_start_matches('/');
+    let b = trimmed.as_bytes();
+    let path = if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        trimmed
+    } else if path.starts_with("//") {
+        return None;
+    } else {
+        path
+    };
+    let path = std::path::PathBuf::from(path.replace('/', "\\"));
+    // Written with `\` (`file:/\server/share`, `file:%5C%5Cserver`): a
+    // share (or a device) still.
+    use std::path::{Component, Prefix};
+    match path.components().next() {
+        Some(Component::Prefix(p)) if !matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)) => None,
+        _ => Some(path),
+    }
+}
+
+/// What a chunk refers to, parsed on its own (as egui_commonmark parses
+/// it).
+struct ChunkRefs {
+    /// The spans of the definitions (of the whole file) its references use
+    /// that are not in it.
+    defs: Vec<std::ops::Range<usize>>,
+    /// The destinations of its images, in turn.
+    images: Vec<String>,
+    /// Its local links, in turn.
+    links: Vec<String>,
+    /// How long what its references expand to is (as pulldown-cmark counts
+    /// it, up to its limit).
+    expanded: usize,
+}
+
+/// The references of `text` (a chunk) to `defs` (those of the whole file).
+/// Each chunk is parsed on its own: a parse of the whole file stops
+/// expanding references at its limit, and would miss those after it.
+fn chunk_refs(text: &str, defs: &pulldown_cmark::RefDefs) -> ChunkRefs {
+    use pulldown_cmark::{BrokenLink, CowStr, Event, LinkType, Parser, Tag};
+    let mut spans = Vec::new();
+    let mut put = HashSet::new();
+    // A reference to a definition not in the chunk: a link as it is with
+    // the definition put in, but to nothing (which uses up none of the
+    // limit).
+    let callback = |link: BrokenLink| {
+        let d = defs.get(&link.reference)?;
+        if put.insert(d.span.start) {
+            spans.push(d.span.clone());
+        }
+        Some((CowStr::Borrowed(""), CowStr::Borrowed("")))
+    };
+    let (mut images, mut links, mut expanded) = (Vec::new(), Vec::new(), 0usize);
+    for ev in Parser::new_with_broken_link_callback(text, parser_options(), Some(callback)) {
+        let (link_type, dest, title, id, image) = match ev {
+            Event::Start(Tag::Link { link_type, dest_url, title, id }) => (link_type, dest_url, title, id, false),
+            Event::Start(Tag::Image { link_type, dest_url, title, id }) => (link_type, dest_url, title, id, true),
+            _ => continue,
+        };
+        let (dest, title) = match link_type {
+            LinkType::ReferenceUnknown | LinkType::CollapsedUnknown | LinkType::ShortcutUnknown => match defs.get(&id) {
+                Some(d) => (d.dest.to_string(), d.title.as_deref().unwrap_or("").to_string()),
+                None => continue,
+            },
+            _ => (dest.to_string(), title.to_string()),
+        };
+        if !id.is_empty() {
+            expanded += dest.len() + title.len();
+        }
+        if image {
+            images.push(dest);
+        } else if is_local_link(&dest) {
+            links.push(dest);
+        }
+    }
+    ChunkRefs { defs: spans, images, links, expanded }
+}
+
 /// Parses `text` (the file as it is) into the chunks to draw: cut before
-/// each top-level heading and after each top-level table, with the link
-/// reference definitions in every chunk.
+/// each top-level heading and after each top-level table, each with the
+/// link reference definitions it uses.
 pub fn prepare(text: &str) -> Doc {
     use pulldown_cmark::{Event, Parser, Tag, TagEnd};
     let body = strip_front_matter(text);
@@ -166,9 +263,6 @@ pub fn prepare(text: &str) -> Doc {
     // Where to cut, with the heading starting there.
     let mut heads: Vec<(usize, Option<String>)> = Vec::new();
     let mut heading: Option<(usize, String)> = None;
-    let mut local_links = Vec::new();
-    let mut images: Vec<String> = Vec::new();
-    let mut image_at: Vec<(usize, String)> = Vec::new();
     for (ev, range) in parser.by_ref() {
         match &ev {
             Event::Start(Tag::Heading { .. }) if depth == 0 => heading = Some((range.start, String::new())),
@@ -176,17 +270,6 @@ pub fn prepare(text: &str) -> Doc {
             // A wide table widens the Ui it is in: what follows it is drawn
             // in a chunk of its own, at the width shown.
             Event::End(TagEnd::Table) if depth == 1 => heads.push((range.end, None)),
-            Event::Start(Tag::Link { dest_url, .. }) => {
-                if is_local_link(dest_url) && !local_links.iter().any(|l: &String| l.as_str() == dest_url.as_ref()) {
-                    local_links.push(dest_url.to_string());
-                }
-            }
-            Event::Start(Tag::Image { dest_url, .. }) => {
-                if !images.iter().any(|i| i.as_str() == dest_url.as_ref()) {
-                    images.push(dest_url.to_string());
-                }
-                image_at.push((range.start, dest_url.to_string()));
-            }
             Event::Text(t) | Event::Code(t) => {
                 if let Some((_, title)) = heading.as_mut() {
                     title.push_str(t);
@@ -201,33 +284,69 @@ pub fn prepare(text: &str) -> Doc {
             _ => {}
         }
     }
-    let defs: String = parser.reference_definitions().iter().map(|(_, d)| format!("\n{}\n", body[d.span.clone()].trim_end())).collect();
+    let defs = parser.reference_definitions();
+    // What each chunk took before (all the definitions): no chunk is given
+    // more room than that to expand its references in.
+    let all_defs: usize = defs.iter().map(|(_, d)| body[d.span.clone()].trim_end().len() + 2).sum();
+    let (mut local_links, mut images) = (Vec::new(), Vec::new());
+    let (mut seen, mut seen_images) = (HashSet::new(), HashSet::new());
     let mut chunks = Vec::new();
-    let mut used: Vec<String> = Vec::new();
+    // The anchors given, and the number each name was last given with.
+    let mut used: HashSet<String> = HashSet::new();
+    let mut last: HashMap<String, usize> = HashMap::new();
     let (mut at, mut anchor) = (0, None);
-    let cut = |from: usize, to: usize, anchor: Option<String>, chunks: &mut Vec<Chunk>| {
-        let mut t = body[from..to].to_string();
-        if !t.trim().is_empty() {
-            t.push_str(&defs);
-            let images = image_at.iter().filter(|(at, _)| (from..to).contains(at)).map(|(_, d)| d.clone()).collect();
-            chunks.push(Chunk { anchor, text: t, images });
+    let mut cut = |from: usize, to: usize, anchor: Option<String>| {
+        let raw = &body[from..to];
+        if raw.trim().is_empty() {
+            return;
         }
+        let refs = chunk_refs(raw, defs);
+        let mut t = raw.to_string();
+        for span in &refs.defs {
+            t.push('\n');
+            t.push_str(body[span.clone()].trim_end());
+            t.push('\n');
+        }
+        // pulldown-cmark expands references in a text only up to its length
+        // (at least 100 KB): blank lines make room for those it has.
+        if refs.expanded >= t.len().max(100_000) {
+            let room = (refs.expanded + 1).min(raw.len() + all_defs);
+            t.extend(std::iter::repeat_n('\n', room.saturating_sub(t.len())));
+        }
+        for l in &refs.links {
+            if seen.insert(l.clone()) {
+                local_links.push(l.clone());
+            }
+        }
+        for i in &refs.images {
+            if seen_images.insert(i.clone()) {
+                images.push(i.clone());
+            }
+        }
+        let mut links = refs.links;
+        links.sort();
+        links.dedup();
+        chunks.push(Chunk { anchor, text: t, images: refs.images, links });
     };
     for (start, title) in heads {
-        cut(at, start, anchor.take(), &mut chunks);
+        cut(at, start, anchor.take());
         at = start;
         let Some(title) = title else { continue };
+        // The first of `base`, `base-1`, `base-2`, ... not given yet: none
+        // below the number given last for `base` is free (none is let go
+        // of).
         let base = slug(&title);
-        let mut a = base.clone();
-        let mut n = 0;
+        let mut n = last.get(&base).copied().unwrap_or(0);
+        let mut a = if n == 0 { base.clone() } else { format!("{base}-{n}") };
         while used.contains(&a) {
             n += 1;
             a = format!("{base}-{n}");
         }
-        used.push(a.clone());
+        last.insert(base, n);
+        used.insert(a.clone());
         anchor = Some(a);
     }
-    cut(at, body.len(), anchor, &mut chunks);
+    cut(at, body.len(), anchor);
     Doc { chunks, local_links, images, held: Default::default() }
 }
 
@@ -315,7 +434,7 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
                 });
                 // Each `show` first sets every hook back to not clicked.
                 if clicked.is_none() {
-                    clicked = doc.local_links.iter().find(|l| cache.get_link_hook(l) == Some(true)).cloned();
+                    clicked = c.links.iter().find(|l| cache.get_link_hook(l) == Some(true)).cloned();
                 }
                 if c.anchor.is_some() && *goto == c.anchor {
                     let r = egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top - 8.0), egui::vec2(1.0, 1.0));
@@ -340,7 +459,8 @@ pub fn show(ui: &mut Ui, cache: &mut egui_commonmark::CommonMarkCache, doc: &Doc
 }
 
 /// Splits a local link into the path it leads to (from `dir`, without
-/// %-escapes) and its anchor. No path for a link inside the file.
+/// %-escapes) and its anchor. No path for a link inside the file, and none
+/// (nor anchor) for a `file:` URI of another computer's share.
 pub fn resolve_link(dir: &Path, link: &str) -> (Option<std::path::PathBuf>, Option<String>) {
     let (path, anchor) = match link.split_once('#') {
         Some((p, a)) => (p, Some(percent_decode(a))),
@@ -349,9 +469,14 @@ pub fn resolve_link(dir: &Path, link: &str) -> (Option<std::path::PathBuf>, Opti
     if path.is_empty() {
         return (None, anchor);
     }
-    let path = percent_decode(path.strip_prefix("file:").unwrap_or(path)).replace('/', "\\");
-    let p = Path::new(&path);
-    let full = if p.is_absolute() { p.to_path_buf() } else { dir.join(p) };
+    let p = match path.strip_prefix("file:") {
+        Some(rest) => match file_uri_path(&percent_decode(rest)) {
+            Some(p) => p,
+            None => return (None, None),
+        },
+        None => std::path::PathBuf::from(percent_decode(path).replace('/', "\\")),
+    };
+    let full = if p.is_absolute() { p } else { dir.join(p) };
     (Some(normalize(&full)), anchor)
 }
 
@@ -410,8 +535,108 @@ mod tests {
         assert_eq!(anchors, [None, Some("画面仕様の前提"), Some("hello-world"), Some("four"), Some("hello-world-1")]);
         assert!(doc.chunks[1].text.starts_with("# 画面仕様の前提\n"), "{:?}", doc.chunks[1].text);
         assert!(doc.chunks[2].text.contains("# not a heading"), "a # in code stays in its chunk");
-        assert!(doc.chunks.iter().all(|c| c.text.contains("[r]: other.md#x")), "the definitions go with every chunk");
+        assert!(doc.chunks[1].text.contains("[r]: other.md#x"), "the definition goes with the chunk that uses it");
+        assert!(!doc.chunks[2].text.contains("[r]:") && !doc.chunks[3].text.contains("[r]:"), "not with those that do not");
         assert!(!doc.chunks[0].text.contains("title"), "no front matter");
+    }
+
+    /// The links and images in `text` (as egui_commonmark sees them).
+    fn links_in(text: &str) -> Vec<String> {
+        use pulldown_cmark::{Event, Parser, Tag};
+        Parser::new_ext(text, super::parser_options())
+            .filter_map(|ev| match ev {
+                Event::Start(Tag::Link { dest_url, title, .. }) => Some(format!("link {dest_url} {title}")),
+                Event::Start(Tag::Image { dest_url, title, .. }) => Some(format!("image {dest_url} {title}")),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn each_chunk_takes_the_definitions_it_uses() {
+        let text = "intro [Foo] and [bar][]\n\n# One\n\n[a][foo] ![i][img] [inline](x.md) [not defined]\n\n## Two\n\n| t |\n|---|\n| [Bar] |\n\nafter [FOO]\n\n## Three\n\nnone [here](y.md)\n\n[foo]: a.md \"T\"\n[bar]: <b c.md>\n[img]: p.png\n[unused]: u.md\n";
+        let doc = prepare(text);
+        let chunks: Vec<String> = doc.chunks.iter().flat_map(|c| links_in(&c.text)).collect();
+        assert_eq!(chunks, links_in(text), "each chunk links where the whole document does");
+        assert_eq!(doc.chunks.iter().filter(|c| c.text.contains("[unused]:")).count(), 1, "an unused definition stays only where it is written");
+        assert!(!doc.chunks[2].text.contains("[foo]:") && !doc.chunks[2].text.contains("[img]:"), "{:?}", doc.chunks[2].text);
+        assert_eq!(doc.chunks[1].text.matches("[foo]:").count(), 1, "once, used twice");
+        let links: Vec<Vec<&str>> = doc.chunks.iter().map(|c| c.links.iter().map(String::as_str).collect()).collect();
+        assert_eq!(links, [vec!["a.md", "b c.md"], vec!["a.md", "x.md"], vec!["b c.md"], vec!["a.md"], vec!["y.md"]]);
+        assert_eq!(doc.local_links, ["a.md", "b c.md", "x.md", "y.md"]);
+    }
+
+    #[test]
+    fn references_past_the_limit_of_the_whole_file_are_links() {
+        // The whole file expands its references only up to 100 KB: of these
+        // 1200 (300 bytes each), only the first 334.
+        let mut text: String = (0..400).map(|i| format!("# h{i}\n\n[a] [a] [a]\n\n")).collect();
+        text += &format!("[a]: https://example.com/{}\n", "x".repeat(280));
+        assert!(links_in(&text).len() < 1200, "the limit is still there");
+        let doc = prepare(&text);
+        for c in &doc.chunks {
+            assert_eq!(links_in(&c.text).len(), 3, "{:?}", c.anchor);
+        }
+        assert!(doc.chunks[1].text.matches("[a]:").count() == 1);
+        // A chunk of its own that expands more than 100 KB: room for what
+        // all the definitions gave it before, no more.
+        let defs: String = (0..400).map(|i| format!("[d{i}]: https://example.com/{}\n", "y".repeat(280))).chain([format!("[a]: https://example.com/{}\n", "x".repeat(280))]).collect();
+        let many = format!("# many\n\n{}\n\n", "[a] ".repeat(1000));
+        let doc = prepare(&format!("{many}# defs\n\n{defs}"));
+        let before: String = many.clone() + &defs.lines().map(|d| format!("\n{d}\n")).collect::<String>();
+        let (now, was) = (links_in(&doc.chunks[0].text).len(), links_in(&before).len());
+        assert!(was > 300 && was < 1000, "{was}");
+        assert_eq!(now, was, "as many links as with all the definitions");
+        assert!(doc.chunks[0].text.len() <= before.len(), "{} {}", doc.chunks[0].text.len(), before.len());
+        let small = prepare(&format!("{many}# defs\n\n[a]: https://example.com/{}\n", "x".repeat(280)));
+        assert_eq!(links_in(&small.chunks[0].text).len(), links_in(&format!("{many}\n[a]: https://example.com/{}\n", "x".repeat(280))).len(), "no more room than before");
+    }
+
+    #[test]
+    fn labels_match_as_pulldown_cmark_matches_them() {
+        let doc = prepare("# One\n\n[foo\n  bar] and [x][FOO   BAR]\n\n# Two\n\n[Foo Bar]: a.md\n");
+        assert_eq!(doc.chunks[0].text.matches("[Foo Bar]: a.md").count(), 1, "{:?}", doc.chunks[0].text);
+        assert_eq!(links_in(&doc.chunks[0].text).len(), 2);
+        assert_eq!(doc.chunks[0].links, ["a.md"]);
+    }
+
+    #[test]
+    fn a_changelog_is_not_blown_up() {
+        let text = changelog(1000);
+        let doc = prepare(&text);
+        assert_eq!(doc.chunks.len(), 3001);
+        let bytes: usize = doc.chunks.iter().map(|c| c.text.len()).sum();
+        assert!(bytes < text.len() * 2, "{bytes} bytes in the chunks of {} bytes", text.len());
+        let chunks: Vec<String> = doc.chunks.iter().flat_map(|c| links_in(&c.text)).collect();
+        assert_eq!(chunks, links_in(&text));
+    }
+
+    #[test]
+    fn headings_of_the_same_name_are_numbered_on() {
+        let doc = prepare("# a\n\n# a-1\n\n# a\n\n# A\n\n# b\n\n# a-3\n\n# a\n");
+        let anchors: Vec<&str> = doc.chunks.iter().filter_map(|c| c.anchor.as_deref()).collect();
+        assert_eq!(anchors, ["a", "a-1", "a-2", "a-3", "b", "a-3-1", "a-4"]);
+        let text = "### Fixed\n\n- x\n\n".repeat(5000);
+        let start = std::time::Instant::now();
+        let doc = prepare(&text);
+        let took = start.elapsed();
+        assert_eq!(doc.chunks.last().and_then(|c| c.anchor.as_deref()), Some("fixed-4999"));
+        // Some milliseconds; minutes when each looked through all before.
+        assert!(took < std::time::Duration::from_secs(2), "{took:?}");
+    }
+
+    /// A CHANGELOG in the form of Keep a Changelog: `versions` versions,
+    /// each with "Added" and "Fixed", and a link reference definition for
+    /// each at the end.
+    fn changelog(versions: usize) -> String {
+        let mut s = String::from("# Changelog\n\nAll notable changes to this project.\n\n");
+        for v in (1..=versions).rev() {
+            s += &format!("## [1.{v}.0] - 2024-01-01\n\n### Added\n\n- A feature of [1.{v}.0], see [the notes][1.{v}.0].\n\n### Fixed\n\n- A bug in [1.{v}.0].\n- Another one.\n\n");
+        }
+        for v in (1..=versions).rev() {
+            s += &format!("[1.{v}.0]: https://example.com/compare/v1.{}.0...v1.{v}.0\n", v - 1);
+        }
+        s
     }
 
     #[test]
@@ -421,6 +646,30 @@ mod tests {
         assert!(doc.chunks[1].text.contains("after the table") && doc.chunks[1].anchor.is_none());
     }
 
+    /// How long it takes to make a CHANGELOG ready and to draw it (run with
+    /// `--ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn measure_a_changelog() {
+        let path = std::env::var("FILER_MD_MEASURE").ok();
+        let text = path.as_ref().map_or_else(|| changelog(1000), |p| std::fs::read_to_string(p).unwrap());
+        let start = std::time::Instant::now();
+        let doc = prepare(&text);
+        let prepared = start.elapsed();
+        let bytes: usize = doc.chunks.iter().map(|c| c.text.len()).sum();
+        let ctx = egui::Context::default();
+        super::install_image_loaders(&ctx);
+        let mut cache = egui_commonmark::CommonMarkCache::default();
+        let dir = std::env::temp_dir();
+        let mut frames = Vec::new();
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            draw(&ctx, &mut cache, Some(&doc), &dir, &mut None);
+            frames.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        println!("text {} bytes, {} chunks of {bytes} bytes, prepared in {prepared:?}, frames (ms) {frames:.1?}", text.len(), doc.chunks.len());
+    }
+
     #[test]
     fn local_links_resolve_from_the_folder() {
         let dir = Path::new("D:\\docs\\02");
@@ -428,6 +677,28 @@ mod tests {
         assert_eq!(resolve_link(dir, "../01/a%20b.md#x"), (Some(PathBuf::from("D:\\docs\\01\\a b.md")), Some("x".to_string())));
         assert_eq!(resolve_link(dir, "%E7%94%BB.md"), (Some(PathBuf::from("D:\\docs\\02\\画.md")), None));
         assert_eq!(slug(" A b_c-d "), "a-b_c-d");
+    }
+
+    #[test]
+    fn file_uris_lead_to_their_drive_and_not_to_shares() {
+        let dir = Path::new("D:\\docs\\02");
+        let x = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(resolve_link(dir, "file:///C:/a%20b/x.md#h"), (x("C:\\a b\\x.md"), Some("h".to_string())));
+        assert_eq!(resolve_link(dir, "file://localhost/C:/x.md"), (x("C:\\x.md"), None));
+        assert_eq!(resolve_link(dir, "file:/C:/x.md"), (x("C:\\x.md"), None));
+        assert_eq!(resolve_link(dir, "file:C:/x.md"), (x("C:\\x.md"), None));
+        assert_eq!(resolve_link(dir, "file:../01/x.md"), (x("D:\\docs\\01\\x.md"), None));
+        assert_eq!(resolve_link(dir, "file:////server/share/x.md#h"), (None, None), "another computer's share: not asked");
+        assert_eq!(resolve_link(dir, "file://server/share/x.md"), (None, None));
+        for share in ["file:/\\server/share/x.md", "file:\\\\server\\share\\x.md", "file:%5C%5Cserver%5Cshare\\x.md", "file:\\\\?\\UNC\\server\\share\\x.md", "file:\\\\.\\pipe\\x"] {
+            assert_eq!(resolve_link(dir, share), (None, None), "{share}");
+            assert!(!super::is_local_link(share), "{share}");
+        }
+        assert_eq!(resolve_link(dir, "file:\\\\?\\C:\\x.md"), (x("\\\\?\\C:\\x.md"), None));
+        assert!(super::is_local_link("file:///C:/x.md") && super::is_local_link("file://localhost/C:/x.md#h"));
+        assert!(!super::is_local_link("file:////server/share/x.md") && !super::is_local_link("file://server/share/x.md"), "left to the system");
+        let doc = prepare("[a](file:///C:/x.md) [b](file://server/share/y.md) [c](https://example.com/)\n");
+        assert_eq!(doc.local_links, ["file:///C:/x.md"]);
     }
 
     fn draw_with(ctx: &egui::Context, cache: &mut egui_commonmark::CommonMarkCache, doc: Option<&super::Doc>, dir: &Path, goto: &mut Option<String>, events: Vec<egui::Event>) -> egui::Id {
