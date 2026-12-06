@@ -1529,6 +1529,430 @@ fn the_main_window_closing_with_another_does_not_take_that_one_over() {
     }
 }
 
+/// A real window standing for one of FileR's (a STATIC one: winit's need
+/// an event loop) in the tests of where windows go: see-through, never
+/// activated, with a taskbar button as FileR's (minimized, it goes off
+/// the screen). Destroyed when dropped.
+struct TestWindow(isize);
+
+impl TestWindow {
+    fn new(rect: (i32, i32, i32, i32)) -> Self {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let ex = WS_EX_APPWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE;
+        let hwnd = unsafe { CreateWindowExW(ex, class.as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW, rect.0, rect.1, rect.2 - rect.0, rect.3 - rect.1, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) } as isize;
+        assert_ne!(hwnd, 0);
+        crate::platform::set_window_alpha(hwnd, 0);
+        Self(hwnd)
+    }
+
+    fn show(&self, cmd: windows_sys::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::ShowWindow(self.0 as _, cmd);
+        }
+    }
+
+    fn zoomed(&self) -> bool {
+        unsafe { windows_sys::Win32::UI::WindowsAndMessaging::IsZoomed(self.0 as _) != 0 }
+    }
+}
+
+impl Drop for TestWindow {
+    fn drop(&mut self) {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0 as _);
+        }
+    }
+}
+
+#[test]
+fn a_window_opened_from_a_minimized_one_goes_by_where_that_one_goes_back_to() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let vid = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    // The window last in the foreground, minimized (off the screen).
+    let other = TestWindow::new((300, 200, 940, 600));
+    other.show(SW_SHOWMINNOACTIVE);
+    assert!(crate::platform::window_rect(other.0).is_some_and(|(l, ..)| l < -10000));
+    h.app.wins.list[1].st.hwnd = other.0;
+    h.app.wins.last_focused = vid;
+    h.app.open_window(std::env::temp_dir());
+    let place = h.app.wins.list[2].place.expect("a place to go");
+    assert_eq!(place.anchor, [300, 200], "below and right of where it goes back to");
+    assert_eq!(place.offset, Vec2::splat(32.0));
+    h.app.wins.list[1].st.hwnd = 0;
+}
+
+#[test]
+fn the_main_window_takes_over_where_another_goes_back_to_maximized_and_full_screen_as_it_is() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE};
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let tab = || crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let main = TestWindow::new((100, 100, 740, 500));
+    main.show(SW_SHOWNOACTIVATE);
+    let rect = (300, 200, 940, 600);
+    // How the other window is, what the main one is before, and how the
+    // other one is set up.
+    type SetUp = fn(&TestWindow);
+    let cases: [(&str, bool, SetUp); 4] = [
+        ("minimized", false, |w| w.show(SW_SHOWMINNOACTIVE)),
+        ("maximized", false, |w| crate::platform::maximize_hidden(w.0)),
+        ("full screen", false, |w| w.show(SW_SHOWNOACTIVATE)),
+        ("normal, the main one full screen", true, |w| w.show(SW_SHOWNOACTIVATE)),
+    ];
+    for (case, main_full, set_up) in cases {
+        let vid = h.app.new_window(tab(), crate::wins::Place::at([40, 40]));
+        let other = TestWindow::new(rect);
+        set_up(&other);
+        h.app.hwnd = main.0;
+        h.app.fullscreen = main_full;
+        h.app.wins.list[1].st.hwnd = other.0;
+        h.step(Vec::new());
+        let full = case == "full screen";
+        if full {
+            // Full screen over its monitor: where it goes back to is known
+            // from before.
+            h.app.wins.list[1].st.fullscreen = true;
+            unsafe {
+                windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(other.0 as _, std::ptr::null_mut(), 0, 0, 1280, 800, 0x0010 | 0x0004);
+            }
+        }
+        h.commands.clear();
+        h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+        assert_eq!(h.app.wins.list.len(), 1, "{case}");
+        assert!(!h.app.wins.list.iter().any(|w| w.vid == vid));
+        // Out of full screen first (winit does it once the frame is over),
+        // then put there.
+        h.step(Vec::new());
+        let maximized = case == "maximized";
+        assert_eq!(crate::platform::normal_place(main.0), Some((rect, maximized)), "{case}");
+        assert_eq!(main.zoomed(), maximized, "{case}");
+        assert_eq!(unsafe { IsIconic(main.0 as _) }, 0, "{case}");
+        assert_eq!(h.app.fullscreen, full, "{case}");
+        let sent: Vec<bool> = h.commands.iter().filter_map(|c| if let egui::ViewportCommand::Fullscreen(f) = c { Some(*f) } else { None }).collect();
+        assert_eq!(sent, if full { vec![true] } else if main_full { vec![false] } else { vec![] }, "{case}");
+        h.app.hwnd = 0;
+        h.app.fullscreen = false;
+        crate::platform::let_show(other.0);
+    }
+}
+
+#[test]
+fn a_window_restored_where_no_monitor_is_goes_where_a_new_one_would() {
+    use crate::settings::{SavedNode, SavedTab, SavedWindow, ViewMode};
+    let h = Harness::new();
+    let tab = SavedTab { path: std::env::temp_dir(), view: ViewMode::Details, zoom: 0, locked: false };
+    let saved = |pos_px: Option<[i32; 2]>, pos: Option<[f32; 2]>| SavedWindow { session: SavedNode::Panel { tabs: vec![tab.clone()], active: 0 }, pos, size: Some([900.0, 500.0]), pos_px, maximized: false };
+    let far = [-100_000, -100_000];
+    let state = State { windows: vec![saved(Some([200, 150]), None), saved(Some(far), None), saved(None, Some([-90_000.0, 5.0]))], ..Default::default() };
+    let mut app = App::with_context(h.ctx.clone(), 0, Options::default(), state, None);
+    assert_eq!(app.wins.list.len(), 4);
+    assert_eq!(app.wins.list[1].place, Some(crate::wins::Place::at([200, 150])), "on a monitor: where it was");
+    for i in [2, 3] {
+        let place = app.wins.list[i].place.expect("a place");
+        assert!(crate::platform::on_a_monitor(place.px(1.0), [900.0, 500.0]), "window {i} on a monitor: {place:?}");
+    }
+    assert!(!app.wins.list[1].focus_on_show, "restored behind the main window");
+    // A closed window opened again, its monitor gone.
+    let id = app.panels[0].id;
+    app.add_window(crate::layout::Node::Leaf(id), id, Some(crate::wins::Place::at(far)), crate::wins::WINDOW_SIZE, false);
+    let place = app.wins.list[4].place.expect("a place");
+    assert!(crate::platform::on_a_monitor(place.px(1.0), [1100.0, 680.0]), "{place:?}");
+}
+
+#[test]
+fn every_window_is_saved_where_it_goes_back_to() {
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWMINNOACTIVE;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let (a, b) = ((100, 100, 740, 500), (300, 200, 1000, 700));
+    let main = TestWindow::new(a);
+    let other = TestWindow::new(b);
+    h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    h.app.hwnd = main.0;
+    h.app.wins.list[1].st.hwnd = other.0;
+    let ppp = h.ctx.pixels_per_point();
+    let size = |r: (i32, i32, i32, i32)| [(r.2 - r.0) as f32 / ppp, (r.3 - r.1) as f32 / ppp];
+    // The main window maximized, the other minimized.
+    crate::platform::maximize_hidden(main.0);
+    other.show(SW_SHOWMINNOACTIVE);
+    h.app.save_all();
+    let g = h.app.state.window.expect("the main window saved");
+    assert_eq!((g.pos_px, g.size, g.maximized), (Some([a.0, a.1]), size(a), true));
+    let w = &h.app.state.windows[0];
+    assert_eq!((w.pos_px, w.size, w.maximized), (Some([b.0, b.1]), Some(size(b)), false));
+    // Full screen, both: where each was before.
+    crate::platform::let_show(main.0);
+    crate::platform::put_window(main.0, a, false);
+    crate::platform::put_window(other.0, b, false);
+    h.step(Vec::new());
+    h.app.fullscreen = true;
+    h.app.wins.list[1].st.fullscreen = true;
+    for w in [&main, &other] {
+        unsafe {
+            windows_sys::Win32::UI::WindowsAndMessaging::SetWindowPos(w.0 as _, std::ptr::null_mut(), 0, 0, 1280, 800, 0x0010 | 0x0004);
+        }
+    }
+    h.step(Vec::new());
+    h.app.save_all();
+    let g = h.app.state.window.expect("the main window saved");
+    assert_eq!((g.pos_px, g.size, g.maximized), (Some([a.0, a.1]), size(a), false));
+    let w = &h.app.state.windows[0];
+    assert_eq!((w.pos_px, w.size, w.maximized), (Some([b.0, b.1]), Some(size(b)), false));
+    // Closed, the other one is kept so too.
+    let vid = h.app.wins.list[1].vid;
+    h.app.close_window(&ctx, vid, false);
+    match h.app.closed_tabs.last() {
+        Some(crate::app::Closed::Window(w)) => assert_eq!((w.pos_px, w.size, w.maximized), (Some([b.0, b.1]), Some(Vec2::from(size(b))), false)),
+        _ => panic!("the window kept"),
+    }
+    h.app.hwnd = 0;
+    h.app.fullscreen = false;
+}
+
+#[test]
+fn the_main_window_emptied_does_not_take_over_a_window_asked_to_close() {
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("emptied_heir", &["a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    h.app.new_window(tab(&d[0]), crate::wins::Place::at([40, 40]));
+    let b = h.app.new_window(tab(&d[1]), crate::wins::Place::at([80, 80]));
+    // B asked to close, and before that is decided, the main window's last
+    // tab goes.
+    h.app.ask_close(b);
+    h.app.panels[0].tabs.clear();
+    h.app.wins.main_empty = true;
+    h.step(Vec::new());
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    h.step(Vec::new());
+    assert_eq!(h.app.wins.list.iter().filter(|w| !w.closing).count(), 1, "B closing");
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let open: Vec<PathBuf> = ids.iter().flat_map(|id| tab_paths(&h, *id)).collect();
+    assert_eq!(open, vec![d[0].clone()], "the main window took A over");
+}
+
+#[test]
+fn the_main_window_closing_does_not_take_over_a_window_asked_about() {
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("asked_heir", &["a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let b = h.app.new_window(tab(&d[1]), crate::wins::Place::at([80, 80]));
+    let mut locked = tab(&d[0]);
+    locked.locked = true;
+    let a = h.app.new_window(locked, crate::wins::Place::at([40, 40]));
+    let wait = |h: &mut Harness| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        h.step(Vec::new());
+    };
+    // A (the last opened) asked about, as it closes with locked tabs.
+    h.app.ask_close(a);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(a));
+    // Meanwhile the main window closes alone: it takes B over, not A (the
+    // question would go).
+    h.app.ask_close(ViewportId::ROOT);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(a), "still asked about A");
+    assert_eq!(h.app.wins.list.iter().map(|w| w.vid).collect::<Vec<_>>(), vec![ViewportId::ROOT, a]);
+    assert!(!h.app.wins.list.iter().any(|w| w.vid == b));
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    assert_eq!(ids.iter().flat_map(|id| tab_paths(&h, *id)).collect::<Vec<_>>(), vec![d[1].clone()], "the main window took B over");
+    // With no other window, it takes A over (and the question goes).
+    h.app.ask_close(ViewportId::ROOT);
+    wait(&mut h);
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert!(h.app.overlay.close_prompt.is_none());
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    assert_eq!(ids.iter().flat_map(|id| tab_paths(&h, *id)).collect::<Vec<_>>(), vec![d[0].clone()]);
+}
+
+#[test]
+fn a_window_waiting_to_be_asked_about_does_not_make_the_main_one_quit() {
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("waiting_close", &["main", "b"]);
+    let ctx = h.ctx.clone();
+    let locked = |p: &PathBuf| {
+        let mut t = crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+        t.locked = true;
+        t
+    };
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![locked(&d[0])];
+    let b = h.app.new_window(locked(&d[1]), crate::wins::Place::at([40, 40]));
+    let wait = |h: &mut Harness| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        h.step(Vec::new());
+    };
+    h.commands.clear();
+    // Alt+F4 in the main window: asked. Then in B: waits for that answer.
+    h.app.ask_close(ViewportId::ROOT);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(ViewportId::ROOT));
+    h.app.ask_close(b);
+    wait(&mut h);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(ViewportId::ROOT));
+    // Alt+F4 in the main window again, while asked: nothing more.
+    h.app.ask_close(ViewportId::ROOT);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(ViewportId::ROOT));
+    assert_eq!(h.app.wins.list.len(), 2);
+    // Answered "move them and close": the answer is used (the main window
+    // takes B over, with its locked tab), and FileR goes on.
+    h.app.overlay.close_prompt = None;
+    h.app.close_request = Some((ViewportId::ROOT, true));
+    h.step(Vec::new());
+    let mut prompts = 0;
+    for _ in 0..4 {
+        wait(&mut h);
+        if h.app.overlay.close_prompt.is_some() {
+            prompts += 1;
+            h.app.overlay.close_prompt = None;
+        }
+    }
+    assert_eq!(prompts, 0, "B taken over, not asked about");
+    assert!(!h.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "FileR goes on: {:?}", h.commands);
+    assert_eq!(h.app.wins.list.len(), 1);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let open: Vec<PathBuf> = ids.iter().flat_map(|id| tab_paths(&h, *id)).collect();
+    assert_eq!(open, vec![d[1].clone(), d[0].clone()], "B's tab, and the main window's locked one moved there");
+}
+
+#[test]
+fn a_window_asked_to_close_while_another_is_asked_about_is_asked_about_next() {
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("asked_next", &["a", "b"]);
+    let ctx = h.ctx.clone();
+    let locked = |p: &PathBuf| {
+        let mut t = crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+        t.locked = true;
+        t
+    };
+    let a = h.app.new_window(locked(&d[0]), crate::wins::Place::at([40, 40]));
+    let b = h.app.new_window(locked(&d[1]), crate::wins::Place::at([80, 80]));
+    h.app.ask_close(a);
+    h.app.ask_close(b);
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    h.step(Vec::new());
+    assert_eq!(h.app.overlay.close_prompt, Some(a));
+    // A closed as answered: then asked about B.
+    h.app.overlay.close_prompt = None;
+    h.app.close_request = Some((a, false));
+    h.step(Vec::new());
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    h.step(Vec::new());
+    assert_eq!(h.app.overlay.close_prompt, Some(b), "B's request kept");
+    assert_eq!(h.app.wins.list.len(), 2);
+}
+
+#[test]
+fn the_windows_waiting_to_be_asked_about_are_asked_about_one_by_one() {
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("waiting_one_by_one", &["main", "a", "b"]);
+    let ctx = h.ctx.clone();
+    let locked = |p: &PathBuf| {
+        let mut t = crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+        t.locked = true;
+        t
+    };
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![locked(&d[0])];
+    let a = h.app.new_window(locked(&d[1]), crate::wins::Place::at([40, 40]));
+    let b = h.app.new_window(locked(&d[2]), crate::wins::Place::at([80, 80]));
+    let wait = |h: &mut Harness| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        h.step(Vec::new());
+    };
+    h.commands.clear();
+    h.app.ask_close(a);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(a));
+    // Alt+F4 in the main window and in B while A is asked about: both wait.
+    h.app.ask_close(ViewportId::ROOT);
+    h.app.ask_close(b);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(a));
+    // A closed as answered: the main window and B are asked about one by
+    // one, not gathered together as all the windows closing.
+    h.app.overlay.close_prompt = None;
+    h.app.close_request = Some((a, false));
+    h.step(Vec::new());
+    for _ in 0..8 {
+        h.step(Vec::new());
+    }
+    wait(&mut h);
+    wait(&mut h);
+    assert!(!h.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "FileR goes on: {:?}", h.commands);
+    assert_eq!(h.app.overlay.close_prompt, Some(ViewportId::ROOT), "the main window asked about first");
+    assert_eq!(h.app.wins.list.iter().filter(|w| !w.closing).map(|w| w.vid).collect::<Vec<_>>(), vec![ViewportId::ROOT, b]);
+    // That answered (kept open): then B.
+    h.app.overlay.close_prompt = None;
+    wait(&mut h);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(b));
+    assert!(!h.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)));
+}
+
+#[test]
+fn the_main_window_taking_another_over_forgets_its_waiting_request() {
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("waiting_adopted", &["main", "a", "b"]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let locked = |p: &PathBuf| {
+        let mut t = tab(p);
+        t.locked = true;
+        t
+    };
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![locked(&d[0])];
+    h.app.new_window(tab(&d[1]), crate::wins::Place::at([40, 40]));
+    let b = h.app.new_window(locked(&d[2]), crate::wins::Place::at([80, 80]));
+    let wait = |h: &mut Harness| {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        h.step(Vec::new());
+    };
+    h.commands.clear();
+    h.app.ask_close(b);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(b));
+    // Alt+F4 in the main window: it waits. Then its tabs go, and it takes A
+    // over.
+    h.app.ask_close(ViewportId::ROOT);
+    wait(&mut h);
+    assert_eq!(h.app.overlay.close_prompt, Some(b));
+    h.app.panels[0].tabs.clear();
+    h.app.wins.main_empty = true;
+    h.step(Vec::new());
+    assert_eq!(h.app.wins.list.len(), 2, "the main window took A over");
+    // B answered "keep it open": the waiting request does not close what
+    // the main window took over.
+    h.app.overlay.close_prompt = None;
+    for _ in 0..3 {
+        wait(&mut h);
+    }
+    assert!(h.app.overlay.close_prompt.is_none());
+    assert!(!h.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "FileR goes on: {:?}", h.commands);
+    assert_eq!(h.app.wins.list.len(), 2);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    assert_eq!(ids.iter().flat_map(|id| tab_paths(&h, *id)).collect::<Vec<_>>(), vec![d[1].clone()]);
+}
+
 /// The item of the menu of the empty tab strip opening the closed tabs: after
 /// "New tab", a separator and the tab menu's 15.
 const STRIP_CLOSED: usize = 17;
