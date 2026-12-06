@@ -88,6 +88,10 @@ impl Queue {
 /// control caches such as TGitCache fill in folder states asynchronously).
 const OVERLAY_TTL: Duration = Duration::from_secs(8);
 
+/// How many overlay states are kept (one per path shown): beyond it, those
+/// not drawn longest go (asked again once drawn).
+const OVERLAYS_KEPT: usize = 4096;
+
 pub struct IconCache {
     textures: HashMap<Key, Option<TextureHandle>>,
     icons: Arc<Queue>,
@@ -103,13 +107,19 @@ pub struct IconCache {
     limit: usize,
     mode: Thumbnails,
     local: HashMap<String, bool>,
-    overlay_index: HashMap<PathBuf, (u8, Instant, bool)>,
+    /// Overlay state of each path drawn: the overlay (0 for none), when it
+    /// was asked, whether it is being asked, and the frame it was last drawn
+    /// in (see `trim_overlays`).
+    overlay_index: HashMap<PathBuf, (u8, Instant, bool, u64)>,
     /// Pixels of the icons asked for with `item_pixels` (`None` until made,
     /// or when there is none).
     pixels: HashMap<Key, Option<Arc<shell::Image>>>,
     /// The images asked to be made since `clear`, in order.
     #[cfg(test)]
     asked: Vec<Key>,
+    /// Hands in work as the workers do.
+    #[cfg(test)]
+    answers: Sender<Done>,
 }
 
 /// How many icons `item_pixels` keeps the pixels of (one per drag).
@@ -146,6 +156,8 @@ impl IconCache {
             pixels: HashMap::new(),
             #[cfg(test)]
             asked: Vec::new(),
+            #[cfg(test)]
+            answers: tx,
         }
     }
 
@@ -177,11 +189,30 @@ impl IconCache {
                     self.textures.insert(key, tex);
                 }
                 Done::OverlayIndex(path, i) => {
-                    self.overlay_index.insert(path, (i, Instant::now(), false));
+                    // Not for one let go of meanwhile: asked again once drawn.
+                    if let Some(s) = self.overlay_index.get_mut(&path) {
+                        *s = (i, Instant::now(), false, s.3);
+                    }
                 }
             }
         }
         self.trim();
+        self.trim_overlays();
+    }
+
+    /// Lets go of the overlay states of the paths drawn longest ago once
+    /// there are more than `OVERLAYS_KEPT` (with some room, so this does not
+    /// run every frame). Those on screen now are kept.
+    fn trim_overlays(&mut self) {
+        if self.overlay_index.len() <= OVERLAYS_KEPT {
+            return;
+        }
+        let mut by_age: Vec<(u64, PathBuf)> = self.overlay_index.iter().filter(|(_, s)| s.3 + 1 < self.frame).map(|(p, s)| (s.3, p.clone())).collect();
+        by_age.sort_by_key(|(f, _)| *f);
+        let over = self.overlay_index.len() - OVERLAYS_KEPT / 10 * 9;
+        for (_, p) in by_age.into_iter().take(over) {
+            self.overlay_index.remove(&p);
+        }
     }
 
     /// Lets go of the thumbnails (and icons of the icon views) drawn longest
@@ -254,7 +285,7 @@ impl IconCache {
                     }
                 }
                 Job::OverlayIndex(path) => match self.overlay_index.get(&path) {
-                    Some((0, _, true)) => {
+                    Some((0, _, true, _)) => {
                         self.overlay_index.remove(&path);
                     }
                     Some(_) => {
@@ -352,8 +383,9 @@ impl IconCache {
             return None;
         }
         let index = match self.overlay_index.get_mut(&e.path) {
-            Some((i, at, pending)) => {
+            Some((i, at, pending, drawn)) => {
                 let i = *i;
+                *drawn = self.frame;
                 if !*pending && at.elapsed() > OVERLAY_TTL {
                     *pending = true;
                     let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
@@ -362,7 +394,7 @@ impl IconCache {
                 i
             }
             None => {
-                self.overlay_index.insert(e.path.clone(), (0, Instant::now(), true));
+                self.overlay_index.insert(e.path.clone(), (0, Instant::now(), true, self.frame));
                 let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
                 self.forget(dropped);
                 0
@@ -388,6 +420,13 @@ impl IconCache {
         let mut v: Vec<u32> = self.textures.iter().filter(|(k, t)| t.is_some() && !matches!(k.0, IconKey::Overlay(_)) && !self.thumb_use.contains_key(*k)).map(|(k, _)| k.1).collect();
         v.sort();
         v
+    }
+
+    /// The overlay state kept for `path`: its overlay, and whether it is
+    /// being asked.
+    #[cfg(test)]
+    pub(crate) fn overlay_state(&self, path: &std::path::Path) -> Option<(u8, bool)> {
+        self.overlay_index.get(path).map(|s| (s.0, s.2))
     }
 
     /// How many images are asked for and not made yet.
@@ -738,6 +777,65 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlay_states_of_paths_not_drawn_are_let_go_of_beyond_the_limit() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        // The test answers in place of the overlay handlers.
+        cache.overlays.close();
+        let answer = |cache: &IconCache, path: &std::path::Path, i: u8| cache.answers.send(Done::OverlayIndex(path.to_path_buf(), i)).unwrap();
+        // The paths asked since last taken, as a worker takes them.
+        let take = |cache: &IconCache| -> Vec<PathBuf> {
+            let jobs: Vec<Job> = cache.overlays.items.lock().unwrap().drain(..).collect();
+            jobs.into_iter().filter_map(|j| if let Job::OverlayIndex(p) = j { Some(p) } else { None }).collect()
+        };
+        let entry = |i: usize| Entry::share(PathBuf::from(format!(r"C:\nowhere\{i:05}")));
+        // One drawn all along (the sidebar's, or a row kept on screen).
+        let kept = Entry::share(PathBuf::from(r"C:\nowhere\kept"));
+        cache.poll(&ctx);
+        assert!(cache.overlay(&kept, 32).is_none());
+        assert_eq!(take(&cache), vec![kept.path.clone()]);
+        answer(&cache, &kept.path, 2);
+        // Folders of 100 rows shown one after another, each for a frame;
+        // every other row answered, the others still being asked.
+        let rows = 100;
+        for page in 0..3 * OVERLAYS_KEPT / rows {
+            cache.poll(&ctx);
+            let _ = cache.overlay(&kept, 32);
+            for i in page * rows..(page + 1) * rows {
+                let _ = cache.overlay(&entry(i), 32);
+            }
+            let asked = take(&cache);
+            assert_eq!(asked.len(), rows, "the one drawn is asked again, or a row is not asked");
+            for (n, path) in asked.iter().enumerate() {
+                if n % 2 == 0 {
+                    answer(&cache, path, 3);
+                }
+            }
+            assert!(cache.overlay_index.len() <= OVERLAYS_KEPT + 2 * rows, "after {} paths: {} overlay states are kept", (page + 1) * rows, cache.overlay_index.len());
+            assert_eq!(cache.overlay_state(&kept.path), Some((2, false)), "the state of the one drawn is let go of");
+        }
+        // One let go of is asked again once drawn, and its overlay drawn.
+        let first = entry(0);
+        assert_eq!(cache.overlay_state(&first.path), None, "the first shown is kept");
+        cache.poll(&ctx);
+        assert!(cache.overlay(&first, 32).is_none());
+        assert_eq!(take(&cache), vec![first.path.clone()], "not asked again");
+        answer(&cache, &first.path, 3);
+        cache.poll(&ctx);
+        let _ = cache.overlay(&first, 32);
+        assert_eq!(cache.overlay_state(&first.path), Some((3, false)));
+        assert!(cache.asked().contains(&(IconKey::Overlay(3), 32)), "its overlay is not drawn");
+        // An answer for one let go of while asked is not kept.
+        let late = entry(1);
+        assert_eq!(cache.overlay_state(&late.path), None);
+        answer(&cache, &late.path, 3);
+        cache.poll(&ctx);
+        assert_eq!(cache.overlay_state(&late.path), None, "an answer for one let go of is kept");
     }
 
     #[test]
