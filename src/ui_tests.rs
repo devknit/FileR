@@ -1529,6 +1529,10 @@ fn the_main_window_closing_with_another_does_not_take_that_one_over() {
     }
 }
 
+/// The item of the menu of the empty tab strip opening the closed tabs: after
+/// "New tab", a separator and the tab menu's 15.
+const STRIP_CLOSED: usize = 17;
+
 #[test]
 fn the_closed_tabs_menu_works_with_the_keys() {
     use crate::app::Popup;
@@ -1553,22 +1557,24 @@ fn the_closed_tabs_menu_works_with_the_keys() {
         h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(200.0, 80.0), sel: 0, subs: Vec::new() });
         h.step(Vec::new());
         h.step(Vec::new());
-        // Past "New tab" and "Reopen closed tab" to the closed tabs.
-        h.key(Key::ArrowDown, Modifiers::NONE);
-        h.key(Key::ArrowDown, Modifiers::NONE);
+        // Down from "New tab" to the last item: the closed tabs.
+        for _ in 0..STRIP_CLOSED {
+            h.key(Key::ArrowDown, Modifiers::NONE);
+        }
         h.key(Key::ArrowRight, Modifiers::NONE);
     };
     let subs = |h: &Harness| match &h.app.overlay.popup {
         Some(Popup::StripMenu { subs, .. }) => Some(subs.iter().map(|s| (s.sel, s.from)).collect::<Vec<_>>()),
         _ => None,
     };
+    let c = STRIP_CLOSED;
     open(&mut h);
-    assert_eq!(subs(&h), Some(vec![(0, 2)]), "the list opens beside the menu");
+    assert_eq!(subs(&h), Some(vec![(0, c)]), "the list opens beside the menu");
     // Right on the window opens its tabs; Left closes them, then the list.
     h.key(Key::ArrowRight, Modifiers::NONE);
-    assert_eq!(subs(&h), Some(vec![(0, 2), (0, 0)]), "the window's menu");
+    assert_eq!(subs(&h), Some(vec![(0, c), (0, 0)]), "the window's menu");
     h.key(Key::ArrowLeft, Modifiers::NONE);
-    assert_eq!(subs(&h), Some(vec![(0, 2)]));
+    assert_eq!(subs(&h), Some(vec![(0, c)]));
     h.key(Key::ArrowLeft, Modifiers::NONE);
     assert_eq!(subs(&h), Some(vec![]));
     h.key(Key::Escape, Modifiers::NONE);
@@ -1579,7 +1585,7 @@ fn the_closed_tabs_menu_works_with_the_keys() {
     h.key(Key::ArrowRight, Modifiers::NONE);
     h.key(Key::ArrowDown, Modifiers::NONE);
     h.key(Key::ArrowDown, Modifiers::NONE);
-    assert_eq!(subs(&h), Some(vec![(0, 2), (3, 0)]));
+    assert_eq!(subs(&h), Some(vec![(0, c), (3, 0)]));
     h.key(Key::Enter, Modifiers::NONE);
     assert!(h.app.overlay.popup.is_none(), "the menus close");
     assert_eq!(tab_paths(&h, main), vec![home.clone(), d[2].clone()], "b opens after the active tab");
@@ -1658,7 +1664,7 @@ fn a_closed_tabs_menu_without_room_at_the_right_opens_at_the_left() {
     h.app.close_window(&ctx, vid, false);
     let area = |h: &Harness, key: &str| h.ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key)))).unwrap();
     // Near the right edge of the 1100-wide window.
-    h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(1000.0, 80.0), sel: 2, subs: Vec::new() });
+    h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(1000.0, 80.0), sel: STRIP_CLOSED, subs: Vec::new() });
     h.step(Vec::new());
     h.step(Vec::new());
     h.key(egui::Key::ArrowRight, Modifiers::NONE);
@@ -1722,7 +1728,7 @@ fn a_closed_window_menu_wider_than_the_last_does_not_cover_the_list() {
         let w = w as f32;
         // At the right edge: the list goes left, and so do the windows' tabs
         // when they fit there.
-        h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(w - 20.0, 80.0), sel: 2, subs: Vec::new() });
+        h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(w - 20.0, 80.0), sel: STRIP_CLOSED, subs: Vec::new() });
         step(&mut h, w, Vec::new());
         step(&mut h, w, Vec::new());
         key(&mut h, w, egui::Key::ArrowRight);
@@ -1863,6 +1869,94 @@ fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
     }
     h.step(Vec::new());
     assert!(matches!(h.app.overlay.popup, Some(crate::app::Popup::StripMenu { panel, .. }) if panel == id));
+}
+
+#[test]
+fn the_empty_tab_strip_menu_acts_on_the_active_tab() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("strip_menu_tab", &["a", "b", "c"]);
+    let ctx = h.ctx.clone();
+    let main = h.app.panels[0].id;
+    {
+        let p = h.app.panel_mut(main).unwrap();
+        p.tabs = d.iter().map(|p| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details)).collect();
+        p.active = 1;
+    }
+    let rows = |h: &Harness| -> Vec<Rect> { h.ctx.data(|m| m.get_temp(egui::Id::new(("dropdown_rows", "stripmenu")))).unwrap() };
+    // Item `i` of the menu clicked: as the tab menu's, after "New tab" and
+    // a separator.
+    let choose = |h: &mut Harness, i: usize| {
+        h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(600.0, 40.0), sel: 0, subs: Vec::new() });
+        h.step(Vec::new());
+        h.step(Vec::new());
+        let r = rows(h);
+        assert_eq!(r.len(), STRIP_CLOSED + 1, "the tab menu's items, then the closed tabs");
+        h.click(r[i].center());
+    };
+    let (left, right, duplicate, lock, close, others, all) = (2, 3, 5, 8, 10, 11, 14);
+    let active = |h: &Harness| h.app.panel(main).unwrap().active;
+    choose(&mut h, right);
+    assert!(h.app.overlay.popup.is_none());
+    assert_eq!(tab_paths(&h, main), vec![d[0].clone(), d[2].clone(), d[1].clone()], "b, the active tab, moved right");
+    assert_eq!(active(&h), 2);
+    // At the right end, as in the tab menu, "Move right" is off.
+    choose(&mut h, right);
+    assert!(h.app.overlay.popup.is_some(), "an item off takes no click");
+    assert_eq!(tab_paths(&h, main), vec![d[0].clone(), d[2].clone(), d[1].clone()]);
+    choose(&mut h, left);
+    assert_eq!(tab_paths(&h, main), vec![d[0].clone(), d[1].clone(), d[2].clone()]);
+    assert_eq!(active(&h), 1);
+    choose(&mut h, lock);
+    assert!(h.app.panel(main).unwrap().tabs[1].locked, "b locked");
+    // A locked tab is not closed.
+    choose(&mut h, close);
+    assert!(h.app.overlay.popup.is_some());
+    assert_eq!(tab_paths(&h, main).len(), 3);
+    choose(&mut h, others);
+    assert_eq!(tab_paths(&h, main), vec![d[1].clone()], "all but b closed");
+    choose(&mut h, duplicate);
+    assert_eq!(tab_paths(&h, main), vec![d[1].clone(), d[1].clone()]);
+    assert_eq!(active(&h), 1);
+    // The locked tab stays.
+    choose(&mut h, all);
+    assert_eq!(tab_paths(&h, main), vec![d[1].clone()]);
+}
+
+#[test]
+fn only_the_tab_menu_tells_the_double_click_of_the_lock() {
+    use crate::app::Popup;
+    fn texts(s: &egui::Shape, at: Rect, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) if at.contains(t.visual_bounding_rect().center()) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, at, out)),
+            _ => {}
+        }
+    }
+    let mut h = Harness::new();
+    let main = h.app.panels[0].id;
+    let double = crate::i18n::tr("key.double_click");
+    // The texts of the lock's row: after the moves, the copies and their
+    // separators, at 6 in the tab menu and 8 in the strip's.
+    let lock_row = |h: &mut Harness, popup: Popup, key: &str, i: usize| {
+        h.app.overlay.popup = Some(popup);
+        h.step(Vec::new());
+        h.step(Vec::new());
+        let rows: Vec<Rect> = h.ctx.data(|m| m.get_temp(egui::Id::new(("dropdown_rows", key)))).unwrap();
+        let mut out = Vec::new();
+        for c in &h.shapes {
+            texts(&c.shape, rows[i], &mut out);
+        }
+        h.app.overlay.popup = None;
+        h.step(Vec::new());
+        out
+    };
+    let pos = Pos2::new(300.0, 60.0);
+    let tab = lock_row(&mut h, Popup::TabMenu { panel: main, tab: 0, pos, sel: 0, subs: Vec::new() }, "tabmenu", 6);
+    assert!(tab.contains(&crate::i18n::tr("cmd.toggle_tab_lock")), "the lock's row: {tab:?}");
+    assert!(tab.contains(&double), "the tab menu tells the double click: {tab:?}");
+    let strip = lock_row(&mut h, Popup::StripMenu { panel: main, pos, sel: 0, subs: Vec::new() }, "stripmenu", 8);
+    assert_eq!(strip, vec![crate::i18n::tr("cmd.toggle_tab_lock")], "the strip's menu tells no key for the lock");
 }
 
 #[test]
