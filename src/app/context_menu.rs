@@ -3,6 +3,11 @@
 
 use super::*;
 
+/// A drop on a file through its drop handler: the file, and the effect it
+/// told on the drop (None: it refused the items, not dropped on) or why it
+/// failed.
+pub type Dropped = (PathBuf, Result<Option<u32>, String>);
+
 impl App {
     pub fn open_context_menu(&mut self, panel: u64, background: bool) {
         self.active_panel = panel;
@@ -43,6 +48,17 @@ impl App {
             match r {
                 Ok(()) => self.state.touch_recent(&path),
                 Err(e) => self.toast(trf("error.open", &[("error", &e)]), true),
+            }
+        }
+        // A file that refused a drop says so, and is no recent. One dropped
+        // on is, whatever effect it told (none for a move done as an
+        // optimized one, or a drop done later).
+        while let Ok((path, r)) = self.dropped.1.try_recv() {
+            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            match r {
+                Ok(None) => self.toast(trf("error.drop_refused", &[("name", &name)]), true),
+                Ok(Some(_)) => self.state.touch_recent(&path),
+                Err(e) => self.toast(trf("error.drop_on", &[("name", &name), ("error", &e)]), true),
             }
         }
         // A shell extension that never answers would otherwise look like a

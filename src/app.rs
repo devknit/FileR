@@ -434,6 +434,8 @@ pub struct App {
     ext_scan_rx: Option<std::sync::mpsc::Receiver<Vec<crate::shell_block::ExtDll>>>,
     /// Results of files opened with their associated application.
     opened: (std::sync::mpsc::Sender<(PathBuf, Result<(), String>)>, std::sync::mpsc::Receiver<(PathBuf, Result<(), String>)>),
+    /// Results of drops on files through their drop handler.
+    pub dropped: (std::sync::mpsc::Sender<context_menu::Dropped>, std::sync::mpsc::Receiver<context_menu::Dropped>),
     /// Context menu items of the handlers are being looked up.
     pub ext_probing: bool,
     /// Name of the item whose context menu the items were taken from.
@@ -779,6 +781,7 @@ impl App {
             ext_scan: None,
             ext_scan_rx: None,
             opened: std::sync::mpsc::channel(),
+            dropped: std::sync::mpsc::channel(),
             ext_probing: false,
             ext_sample: None,
             pending_menu: None,
@@ -1516,9 +1519,9 @@ impl App {
                     // On a thread of its own (a shell extension does the
                     // work and can take a while), kept a little for handlers
                     // that finish their work through messages.
-                    let (tx, ctx) = (self.opened.0.clone(), self.ctx.clone());
+                    let (tx, ctx) = (self.dropped.0.clone(), self.ctx.clone());
                     crate::shell::spawn_sta(Duration::from_secs(10), move || {
-                        let r = crate::shell::drop_on(&target, &files, mods.ctrl || mods.command, mods.shift, mods.alt).map(|_| ()).map_err(|e| e.message());
+                        let r = crate::shell::drop_on(&target, &files, mods.ctrl || mods.command, mods.shift, mods.alt).map_err(|e| e.message());
                         let _ = tx.send((target, r));
                         ctx.request_repaint();
                     });

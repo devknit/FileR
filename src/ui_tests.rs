@@ -1226,6 +1226,39 @@ fn a_double_click_in_the_gap_below_a_folder_opens_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A drop on a file through its drop handler (#429): one the file refused
+/// (not dropped on) is told, and the file goes into the recents once dropped
+/// on, whatever effect it told.
+#[test]
+fn a_drop_the_file_refuses_is_told_and_no_recent() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_drop_refused_{}", std::process::id()));
+    let refused = dir.join("refuses.bat");
+    let taken = dir.join("takes.bat");
+    let failed = dir.join("fails.bat");
+    let moved = dir.join("moved.zip");
+    let toast = |h: &Harness| h.app.overlay.toast.as_ref().map(|(m, e, _)| (m.clone(), *e));
+    let recent = |h: &Harness, p: &PathBuf| h.app.state.recents.contains(p);
+    h.app.dropped.0.send((refused.clone(), Ok(None))).unwrap();
+    h.step(Vec::new());
+    assert_eq!(toast(&h), Some((crate::i18n::trf("error.drop_refused", &[("name", &"refuses.bat")]), true)), "refused: told");
+    assert!(!recent(&h, &refused), "refused: no recent");
+    h.app.overlay.toast = None;
+    h.app.dropped.0.send((taken.clone(), Ok(Some(1)))).unwrap();
+    h.step(Vec::new());
+    assert_eq!(toast(&h), None, "taken: nothing told");
+    assert!(recent(&h, &taken), "taken: a recent");
+    // Dropped on, telling none (a move done as an optimized one).
+    h.app.dropped.0.send((moved.clone(), Ok(Some(0)))).unwrap();
+    h.step(Vec::new());
+    assert_eq!(toast(&h), None, "dropped on, telling none: nothing told");
+    assert!(recent(&h, &moved), "dropped on, telling none: a recent");
+    h.app.dropped.0.send((failed.clone(), Err("E".to_string()))).unwrap();
+    h.step(Vec::new());
+    assert_eq!(toast(&h), Some((crate::i18n::trf("error.drop_on", &[("name", &"fails.bat"), ("error", &"E")]), true)), "failed: told");
+    assert!(!recent(&h, &failed), "failed: no recent");
+}
+
 #[test]
 fn the_drop_tint_covers_the_row_as_drawn() {
     let mut h = Harness::new();

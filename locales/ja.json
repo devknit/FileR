@@ -258,6 +258,8 @@
   "error.rename": "名前を変更できませんでした: {error}",
   "error.create_folder": "フォルダーを作成できませんでした: {error}",
   "error.open": "開けませんでした: {error}",
+  "error.drop_refused": "「{name}」はドロップした項目を受け付けませんでした",
+  "error.drop_on": "「{name}」にドロップできませんでした: {error}",
   "order.folders_first": "フォルダーが先、ファイルが後",
   "order.files_first": "ファイルが先、フォルダーが後",
   "order.mixed": "ファイルとフォルダーを混在",

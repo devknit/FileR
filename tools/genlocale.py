@@ -263,6 +263,8 @@ t("error.exists", '"{name}" already exists', "「{name}」は既に存在しま�
 t("error.rename", "Could not rename: {error}", "名前を変更できませんでした: {error}")
 t("error.create_folder", "Could not create folder: {error}", "フォルダーを作成できませんでした: {error}")
 t("error.open", "Could not open: {error}", "開けませんでした: {error}")
+t("error.drop_refused", '"{name}" did not accept the dropped items', "「{name}」はドロップした項目を受け付けませんでした")
+t("error.drop_on", 'Could not drop on "{name}": {error}', "「{name}」にドロップできませんでした: {error}")
 t("order.folders_first", "Folders first, then files", "フォルダーが先、ファイルが後")
 t("order.files_first", "Files first, then folders", "ファイルが先、フォルダーが後")
 t("order.mixed", "Files and folders mixed", "ファイルとフォルダーを混在")
