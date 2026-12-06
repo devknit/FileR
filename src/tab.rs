@@ -1026,10 +1026,22 @@ impl Tab {
         let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         let children_paths: HashSet<&PathBuf> =
             self.children.values().flatten().map(|e| &e.path).collect();
-        // Items below are known from the walk made again (`take_next_walk`).
+        // Items below are known from the walk made again (`take_next_walk`),
+        // or from the walk in sight when it was done before the folder was
+        // read (walked again, or started over by F5).
         let below = self.renewing();
-        self.sel.set
-            .retain(|p| existing.contains(p) || children_paths.contains(p) || (below && p.parent() != Some(self.path.as_path())));
+        let unknown: HashSet<&PathBuf> = if below {
+            HashSet::new()
+        } else {
+            self.sel.set.iter().filter(|p| p.parent() != Some(self.path.as_path()) && !existing.contains(p) && !children_paths.contains(p)).collect()
+        };
+        let walked: HashSet<PathBuf> = match &self.walk {
+            Some(w) if !unknown.is_empty() => w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).filter(|p| unknown.contains(p)).cloned().collect(),
+            _ => HashSet::new(),
+        };
+        self.sel.set.retain(|p| {
+            existing.contains(p) || children_paths.contains(p) || walked.contains(p) || (below && p.parent() != Some(self.path.as_path()))
+        });
         // Taken care of by the first rows built with the items loaded.
         self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
         self.check_shown = true;
@@ -1843,7 +1855,7 @@ mod tests {
         t.toggle_subfolders();
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
-            while !(until(t) && !t.is_loading() && t.reselect.is_none()) && start.elapsed() < Duration::from_secs(5) {
+            while !(until(t) && !t.is_loading() && t.reselect.is_none() && t.settled()) && start.elapsed() < Duration::from_secs(5) {
                 t.poll(&opts, false);
                 std::thread::sleep(Duration::from_millis(10));
             }
@@ -1937,15 +1949,42 @@ mod tests {
             assert_eq!(t.renaming.is_some(), rename);
             t.renaming = None;
         }
-        // Filtered: the first match is chosen, and nothing else after.
+        // Filtered, then F5. Read before walked: no match is in sight for a
+        // while, so the first match is chosen, and nothing else after.
+        // Walked before read: the choice stays as it was.
         t.set_filter("d1".into());
         settle(&mut t, &|t| t.index_of(&far).is_some());
-        t.click(t.index_of(&far).unwrap(), false, false);
-        t.click(t.index_of(&sub.join("d13.txt")).unwrap(), true, false);
-        t.reload();
-        settle(&mut t, &|_| true);
-        assert_eq!(t.sel.set.len(), 1, "{:?}", t.sel.set);
-        assert_eq!(t.cursor_path().as_ref(), t.sel.set.iter().next());
+        let d13 = sub.join("d13.txt");
+        for walk_first in [false, true] {
+            t.click(t.index_of(&far).unwrap(), false, false);
+            t.click(t.index_of(&d13).unwrap(), true, false);
+            t.reload();
+            let start = Instant::now();
+            if walk_first {
+                let read = t.loading.take();
+                while !(t.walk.as_ref().is_some_and(|w| w.done.load(Ordering::Acquire)) && t.reselect.is_none() && !t.building) && start.elapsed() < Duration::from_secs(5) {
+                    t.poll(&opts, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                t.loading = read;
+            } else {
+                let walk = t.walk.take();
+                while (t.loading.is_some() || t.building) && start.elapsed() < Duration::from_secs(5) {
+                    t.poll(&opts, false);
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                t.walk = walk;
+            }
+            settle(&mut t, &|_| true);
+            if walk_first {
+                assert_eq!(t.sel.set, HashSet::from([far.clone(), d13.clone()]));
+                assert_eq!(t.cursor_path(), Some(d13.clone()));
+            } else {
+                let first = t.rows[0].e.path.clone();
+                assert_eq!(t.sel.set, HashSet::from([first.clone()]));
+                assert_eq!(t.cursor_path(), Some(first));
+            }
+        }
         t.set_filter(String::new());
         settle(&mut t, &|_| true);
         // Left after F5: what was chosen below is not chosen again.
@@ -1957,6 +1996,55 @@ mod tests {
         settle(&mut t, &|_| true);
         assert!(t.sel.set.is_empty());
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_items_chosen_below_stay_when_walked_again_before_the_folder_is_read() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_walk_first_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        for n in 0..10 {
+            std::fs::write(sub.join(format!("d{n:02}.txt")), "x").unwrap();
+        }
+        let (top, deep) = (base.join("a.txt"), sub.join("d05.txt"));
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.set_sort(SortKey::Name, true);
+        t.toggle_subfolders();
+        let settle = |t: &mut Tab| {
+            let start = Instant::now();
+            while !(t.settled() && t.reselect.is_none() && t.after_load.is_none()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle(&mut t);
+        // The folder changed (the watch), then F5: each time the walk is
+        // done and taken before the folder's own items come. A chosen item
+        // removed below meanwhile is let go.
+        let mut seen = Vec::new();
+        for (keep_walk, gone) in [(true, "d03.txt"), (false, "d04.txt")] {
+            t.click(t.index_of(&top).unwrap(), false, false);
+            t.click(t.index_of(&deep).unwrap(), false, true);
+            let mut chosen = t.sel.set.clone();
+            let gone = sub.join(gone);
+            assert!(chosen.remove(&gone));
+            std::fs::remove_file(&gone).unwrap();
+            t.read_again(keep_walk);
+            let read = t.loading.take();
+            settle(&mut t);
+            let walked = (t.walk.as_ref().is_some_and(|w| w.done.load(Ordering::Acquire)), t.renewing());
+            t.loading = read;
+            settle(&mut t);
+            seen.push((walked, t.sel.set == chosen, t.cursor_path(), t.anchor_path()));
+        }
+        std::fs::remove_dir_all(&base).unwrap();
+        let want = ((true, false), true, Some(deep.clone()), Some(top.clone()));
+        assert_eq!(seen, [want.clone(), want]);
     }
 
     #[test]
