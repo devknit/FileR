@@ -109,8 +109,14 @@ pub(super) enum Pick {
 
 /// The column being moved by its header: (column id, pointer offset from
 /// the left edge of the header when it was grabbed).
-fn col_drag_id(tab: u64) -> egui::Id {
+pub(super) fn col_drag_id(tab: u64) -> egui::Id {
     egui::Id::new(("col_drag", tab))
+}
+
+/// The columns' order before the column being moved was grabbed: put back
+/// when the move is cancelled (see `Pointer::cancel_drags`).
+pub(super) fn col_drag_from_id(tab: u64) -> egui::Id {
+    egui::Id::new(("col_drag_from", tab))
 }
 
 /// Until when (in `InputState::time`) the columns slide to their places.
@@ -185,7 +191,10 @@ pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, col
     let drag_id = col_drag_id(tab.id);
     let mut dragging: Option<(usize, f32)> = ui.data(|d| d.get_temp(drag_id));
     if dragging.is_some() && !ui.input(|i| i.pointer.primary_down()) {
-        ui.data_mut(|d| d.remove_temp::<(usize, f32)>(drag_id));
+        ui.data_mut(|d| {
+            d.remove_temp::<(usize, f32)>(drag_id);
+            d.remove_temp::<Vec<usize>>(col_drag_from_id(tab.id));
+        });
         dragging = None;
     }
     let menu_for: Option<usize> = ui.data(|d| d.get_temp(egui::Id::new(("col_menu", tab.id))));
@@ -213,13 +222,18 @@ pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, col
         // follows the pointer and the others make room as it passes them.
         if resp.drag_started_by(PointerButton::Primary) {
             let grab = ui.input(|i| i.pointer.press_origin()).map_or(0.0, |o| o.x - cols.slots[*col].0);
-            ui.data_mut(|d| d.insert_temp(drag_id, (*col, grab)));
+            let from = cx.col_order.clone();
+            ui.data_mut(|d| {
+                d.insert_temp(drag_id, (*col, grab));
+                d.insert_temp(col_drag_from_id(tab.id), from);
+            });
             dragging = Some((*col, grab));
         }
         if resp.drag_stopped_by(PointerButton::Primary) {
             let now = ui.input(|i| i.time);
             ui.data_mut(|d| {
                 d.remove_temp::<(usize, f32)>(drag_id);
+                d.remove_temp::<Vec<usize>>(col_drag_from_id(tab.id));
                 d.insert_temp(col_slide_id(tab.id), now + 0.3);
             });
             dragging = None;
