@@ -526,9 +526,20 @@ mod tests {
             CloseHandle(server.0 as _);
             text
         };
-        let user = own_sid(windows_sys::Win32::Security::TokenUser).unwrap();
+        // As written back: some accounts come back as an alias (the built-in
+        // Administrator, which GitHub's runners use, as "LA").
+        let only_user = unsafe {
+            let user = own_sid(windows_sys::Win32::Security::TokenUser).unwrap();
+            let w = wide(&format!("D:P(A;;FA;;;{user})"));
+            let mut sd = std::ptr::null_mut();
+            assert_ne!(windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()), 0);
+            let mut s = std::ptr::null_mut();
+            assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, DACL_SECURITY_INFORMATION, &mut s, std::ptr::null_mut()), 0);
+            LocalFree(sd);
+            local_string(s)
+        };
         // The default lets everyone and anonymous users read it.
-        assert!(sddl.starts_with(&format!("D:P(A;;FA;;;{user})")), "{sddl}");
+        assert!(sddl.starts_with(&only_user), "{sddl} (expected {only_user})");
         assert!(!sddl.contains(";;;WD)") && !sddl.contains(";;;AN)"), "{sddl}");
         assert!(sddl.contains("(ML;;NW;;;"), "{sddl}");
     }

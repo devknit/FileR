@@ -353,9 +353,12 @@ mod tests {
                 out
             }
         };
+        // The temporary folder may be named short (8.3, as on GitHub's runners)
+        // and the drag carries the long names.
+        let long = |paths: &[PathBuf]| -> Vec<PathBuf> { paths.iter().map(|p| std::fs::canonicalize(p).unwrap()).collect() };
         let same = [dir.join("aaa"), dir.join("a.txt")];
-        assert_eq!(carried(&same), same);
+        assert_eq!(long(&carried(&same)), long(&same));
         let mixed = [dir.join("aaa"), dir.join("sub").join("b.txt"), dir.join("a.txt")];
-        assert_eq!(carried(&mixed), mixed);
+        assert_eq!(long(&carried(&mixed)), long(&mixed));
     }
 }
