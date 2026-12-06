@@ -3,6 +3,26 @@
 
 use super::*;
 
+/// The commands of the tab menu (`None`: a separator), for one tab: the one
+/// clicked, or the panel's active tab in the menu of the empty tab strip.
+const TAB_MENU: [Option<Cmd>; 15] = [
+    Some(Cmd::ShiftTabLeft),
+    Some(Cmd::ShiftTabRight),
+    None,
+    Some(Cmd::DuplicateTab),
+    Some(Cmd::DuplicateTabNewWindow),
+    None,
+    Some(Cmd::ToggleTabLock),
+    None,
+    Some(Cmd::CloseTab),
+    Some(Cmd::CloseOtherTabs),
+    Some(Cmd::CloseLeftTabs),
+    Some(Cmd::CloseRightTabs),
+    Some(Cmd::CloseAllTabs),
+    None,
+    Some(Cmd::ReopenClosedTab),
+];
+
 impl App {
     // ------------------------------------------------------------ dropdowns
 
@@ -333,6 +353,41 @@ impl App {
                 }
                 }
 
+    /// The items of `cmds` (`None`: a separator) in a tab menu for tab
+    /// `tab` of panel `panel`: those that cannot act on it are off. Opened
+    /// on the tab (`on_tab`), the lock tells its double click; else (the
+    /// empty strip, where a double click maximizes) it tells none.
+    fn tab_menu_items(&self, panel: u64, tab: usize, cmds: &[Option<Cmd>], on_tab: bool) -> Vec<DItem> {
+        let locks: Vec<bool> = self.panel(panel).map(|p| p.tabs.iter().map(|t| t.locked).collect()).unwrap_or_default();
+        let n = locks.len();
+        let locked = locks.get(tab).copied().unwrap_or(false);
+        let any_open = |pick: &dyn Fn(usize) -> bool| locks.iter().enumerate().any(|(k, l)| !*l && pick(k));
+        cmds.iter()
+            .map(|c| match c {
+                None => DItem::sep(),
+                Some(c) => {
+                    let enabled = match c {
+                        Cmd::ShiftTabLeft => tab > 0,
+                        Cmd::ShiftTabRight => tab + 1 < n,
+                        Cmd::CloseTab => !locked,
+                        Cmd::CloseLeftTabs => any_open(&|k| k < tab),
+                        Cmd::CloseRightTabs => any_open(&|k| k > tab),
+                        Cmd::CloseOtherTabs => any_open(&|k| k != tab),
+                        Cmd::CloseAllTabs => any_open(&|_| true),
+                        Cmd::ReopenClosedTab => !self.closed_tabs.is_empty(),
+                        _ => true,
+                    };
+                    let d = DItem::cmd(*c).on(enabled);
+                    if *c == Cmd::ToggleTabLock {
+                        d.keys(&if on_tab { tr("key.double_click") } else { String::new() }).checkbox(locked)
+                    } else {
+                        d
+                    }
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn dropdown_popup(&mut self, ctx: &Context, popup: Popup) -> Option<Popup> {
         match popup {
             Popup::Hamburger { pos, mut sel, mut sub } => {
@@ -497,52 +552,8 @@ impl App {
                 }
             }
             Popup::TabMenu { panel, tab, pos, mut sel, mut subs } => {
-                let cmds = [
-                    Some(Cmd::ShiftTabLeft),
-                    Some(Cmd::ShiftTabRight),
-                    None,
-                    Some(Cmd::DuplicateTab),
-                    Some(Cmd::DuplicateTabNewWindow),
-                    None,
-                    Some(Cmd::ToggleTabLock),
-                    None,
-                    Some(Cmd::CloseTab),
-                    Some(Cmd::CloseOtherTabs),
-                    Some(Cmd::CloseLeftTabs),
-                    Some(Cmd::CloseRightTabs),
-                    Some(Cmd::CloseAllTabs),
-                    None,
-                    Some(Cmd::ReopenClosedTab),
-                ];
-                let locks: Vec<bool> = self.panel(panel).map(|p| p.tabs.iter().map(|t| t.locked).collect()).unwrap_or_default();
-                let n = locks.len();
-                let locked = locks.get(tab).copied().unwrap_or(false);
-                let any_open = |pick: &dyn Fn(usize) -> bool| locks.iter().enumerate().any(|(k, l)| !*l && pick(k));
-                let items: Vec<DItem> = cmds
-                    .iter()
-                    .map(|c| match c {
-                        None => DItem::sep(),
-                        Some(c) => {
-                            let enabled = match c {
-                                Cmd::ShiftTabLeft => tab > 0,
-                                Cmd::ShiftTabRight => tab + 1 < n,
-                                Cmd::CloseTab => !locked,
-                                Cmd::CloseLeftTabs => any_open(&|k| k < tab),
-                                Cmd::CloseRightTabs => any_open(&|k| k > tab),
-                                Cmd::CloseOtherTabs => any_open(&|k| k != tab),
-                                Cmd::CloseAllTabs => any_open(&|_| true),
-                                Cmd::ReopenClosedTab => !self.closed_tabs.is_empty(),
-                                _ => true,
-                            };
-                            let d = DItem::cmd(*c).on(enabled);
-                            if *c == Cmd::ToggleTabLock {
-                                d.keys(&tr("key.double_click")).checkbox(locked)
-                            } else {
-                                d
-                            }
-                        }
-                    })
-                    .collect();
+                let cmds = TAB_MENU;
+                let items = self.tab_menu_items(panel, tab, &cmds, true);
                 // After the commands: the menu of the closed tabs.
                 match self.with_closed_menus(ctx, "tabmenu", pos, &mut sel, &mut subs, items)? {
                     DResult::Close => None,
@@ -560,17 +571,18 @@ impl App {
                 }
             }
             Popup::StripMenu { panel, pos, mut sel, mut subs } => {
-                let cmds = [Cmd::NewTab, Cmd::ReopenClosedTab];
-                let items: Vec<DItem> = cmds
-                    .iter()
-                    .map(|c| DItem::cmd(*c).on(*c != Cmd::ReopenClosedTab || !self.closed_tabs.is_empty()))
-                    .collect();
+                // "New tab", then the tab menu's commands for the panel's tab.
+                let cmds: Vec<Option<Cmd>> = [Some(Cmd::NewTab), None].into_iter().chain(TAB_MENU).collect();
+                let tab = self.panel(panel).map(|p| p.active).unwrap_or(0);
+                let items = self.tab_menu_items(panel, tab, &cmds, false);
                 match self.with_closed_menus(ctx, "stripmenu", pos, &mut sel, &mut subs, items)? {
                     DResult::Close => None,
                     DResult::Chose(i) => {
                         self.active_panel = panel;
                         self.side_focus = false;
-                        self.exec(cmds[i]);
+                        if let Some(Some(c)) = cmds.get(i) {
+                            self.exec(*c);
+                        }
                         None
                     }
                     DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::StripMenu { panel, pos, sel, subs }),
