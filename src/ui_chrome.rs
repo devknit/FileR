@@ -295,7 +295,7 @@ impl App {
             } else if resp.hovered() {
                 ui.painter().rect_filled(tr_rect.shrink2(Vec2::new(1.0, 3.0)), widgets::radius(round, 6), p.hover);
             }
-            let tex = self.icons.item_icon(&icon_source(path), 32);
+            let tex = self.icons.item_icon(&icon_source(path), small_icon_px(ui.ctx().pixels_per_point()));
             let icon_x = if narrow { tr_rect.center().x } else { tr_rect.left() + 18.0 };
             image(ui, tex, Pos2::new(icon_x, tr_rect.center().y), 16.0);
             let color = if active || resp.hovered() { p.text } else { p.text.gamma_multiply(0.75) };
@@ -695,7 +695,7 @@ impl App {
             if !q.is_empty() && !item.label.to_lowercase().contains(q) {
                 continue;
             }
-            let tex = self.icons.item_icon(&item.icon, 32);
+            let tex = self.icons.item_icon(&item.icon, small_icon_px(ui.ctx().pixels_per_point()));
             let h = if item.used.is_some() { row_h + 8.0 } else { row_h };
             let resp = self.place_row(ui, h, tex, &item.label, current == item.path, item.used, 0.0, true);
             let resp = match &item.tip {
@@ -852,7 +852,7 @@ impl App {
     fn bm_path_row(&mut self, ui: &mut Ui, row_h: f32, at: &[usize], link: &crate::bookmarks::Link, indent: f32, current: &Path, mods: egui::Modifiers, movable: bool) {
         use crate::app::BmOp;
         let p = link.path.as_path();
-        let tex = self.icons.item_icon(&icon_source(p), 32);
+        let tex = self.icons.item_icon(&icon_source(p), small_icon_px(ui.ctx().pixels_per_point()));
         let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
         let label = if renaming { String::new() } else { link.label() };
         let resp = self.place_row(ui, row_h, tex, &label, current == p, None, indent, movable && !renaming);

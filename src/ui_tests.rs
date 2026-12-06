@@ -2927,6 +2927,63 @@ fn step_for(h: &mut Harness, secs: f32, done: impl Fn(&Harness) -> bool) -> bool
 }
 
 #[test]
+fn icons_and_the_inspectors_thumbnail_are_made_for_the_scale_of_the_window() {
+    use crate::icons::IconKey;
+    let mut h = Harness::new();
+    // A folder with a file in it, and a bitmap Windows makes a thumbnail of
+    // that the inspector shows as neither text nor an image (`.dib`).
+    let dir = inspector_dir("scale");
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("inner.txt"), "x").unwrap();
+    let (w, ht) = (200u32, 100u32);
+    let mut bmp = b"BM".to_vec();
+    for v in [54 + w * ht * 3, 0, 54, 40, w, ht] {
+        bmp.extend_from_slice(&v.to_le_bytes());
+    }
+    bmp.extend_from_slice(&[1, 0, 24, 0]);
+    bmp.extend_from_slice(&[0u8; 24]);
+    bmp.extend(std::iter::repeat_n([0u8, 0, 255], (w * ht) as usize).flatten());
+    std::fs::write(dir.join("wide.dib"), bmp).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let thumbs = |h: &Harness| h.app.icons.asked().into_iter().filter(|(k, _)| matches!(k, IconKey::Thumb(..))).map(|(_, px)| px).collect::<Vec<_>>();
+    // The sizes of the icons asked for.
+    let small = |h: &Harness| {
+        let mut v: Vec<u32> = h.app.icons.asked().into_iter().filter(|(k, _)| !matches!(k, IconKey::Thumb(..) | IconKey::Overlay(_))).map(|(_, px)| px).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    h.app.exec(Cmd::ToggleInspector);
+    for (ppp, icon_px, thumb_px) in [(2.5, 40, 512), (3.0, 48, 640), (1.25, 32, 256)] {
+        // On a monitor of this scale, with nothing made yet.
+        h.ctx.set_pixels_per_point(ppp);
+        h.app.icons.clear();
+        // The tab strip, the sidebar and the inspector of a folder.
+        h.app.tab_mut().move_cursor(0, false);
+        assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "inner.txt"), "shows {:?}", inspector_shows(&h));
+        // The GoTo palette listing the folder.
+        let mut st = crate::palette::PaletteState::default();
+        st.query = format!("{}\\", dir.display());
+        h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+        let wide = crate::ui_chrome::icon_source(&dir.join("wide.dib"));
+        assert!(step_for(&mut h, 5.0, |h| h.app.icons.asked().iter().any(|(k, _)| matches!(k, IconKey::Item(s, 0) if *s == wide))), "the palette lists the folder at {ppp}");
+        h.app.overlay.popup = None;
+        // Not drawn larger than made; the listing's own (20 px at 125 %)
+        // aside, the 16 pt icons share one size.
+        let made = small(&h);
+        assert!(made.iter().all(|&px| px as f32 >= 16.0 * ppp) && made.contains(&icon_px), "at {ppp} pixels per point: {made:?}");
+        // The thumbnail of the bitmap.
+        h.app.tab_mut().move_cursor(1, false);
+        assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(binary)"), "shows {:?}", inspector_shows(&h));
+        step_for(&mut h, 0.2, |_| false);
+        assert_eq!(thumbs(&h), [thumb_px], "at {ppp} pixels per point");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_inspector_reads_a_file_again_when_it_is_written_and_only_then() {
     let mut h = Harness::new();
     let dir = file_in_inspector(&mut h, "a.txt", "one");

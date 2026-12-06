@@ -23,6 +23,10 @@ const IMAGE_LIMIT: u64 = 96 * 1024 * 1024;
 /// down, or it would be kept (and drawn) with hundreds of megabytes.
 const PREVIEW_PIXELS: f64 = 4096.0 * 4096.0;
 
+/// The most points the thumbnail of a file not shown as text or an image
+/// is drawn in (four fifths of 256).
+const THUMB_PT: f32 = 204.8;
+
 enum Content {
     Empty,
     Text {
@@ -1114,10 +1118,10 @@ impl Inspector {
             }
             Content::Binary => {
                 if let Some(e) = entry {
-                    if let Some(t) = f.icons.entry_thumb(e, 256) {
-                        let side = body.width().min(body.height()).min(256.0) * 0.8;
-                        let r = Rect::from_center_size(body.center(), Vec2::splat(side));
-                        bui.painter().image(t, r, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                    if let Some(t) = f.icons.entry_thumb(e, thumb_px(bui.ctx().pixels_per_point())) {
+                        let side = (body.width().min(body.height()) * 0.8).min(THUMB_PT);
+                        let size = bui.ctx().tex_manager().read().meta(t).map_or([1, 1], |m| m.size);
+                        bui.painter().image(t, thumb_rect(body.center(), side, size), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                     }
                     f.status.push(fsutil::type_label(e));
                     f.status.push(fsutil::format_size(e.size));
@@ -1486,6 +1490,21 @@ fn chosen_channels(chosen: [bool; 4], color: bool, alpha: bool) -> [bool; 4] {
     [rgb(0), rgb(1), rgb(2), chosen[3] && alpha]
 }
 
+/// Pixels to make the thumbnail drawn in `THUMB_PT` in at `ppp` pixels per
+/// point, so that it is not drawn larger than made.
+fn thumb_px(ppp: f32) -> u32 {
+    (THUMB_PT * ppp).ceil() as u32
+}
+
+/// Where a thumbnail of `size` pixels is drawn: as large as fits in a
+/// square of `side` points around `center`, its shape kept (a video's is
+/// wider than high).
+fn thumb_rect(center: Pos2, side: f32, size: [usize; 2]) -> Rect {
+    let [w, h] = size.map(|s| s.max(1) as f32);
+    let s = side / w.max(h);
+    Rect::from_center_size(center, Vec2::new(w * s, h * s))
+}
+
 /// The longest side an image of `w` × `h` is shown with: no longer than
 /// `max_side`, and no more pixels than `PREVIEW_PIXELS`.
 fn preview_side(w: u32, h: u32, max_side: u32) -> u32 {
@@ -1790,6 +1809,24 @@ mod tests {
         assert_eq!(d.size, [5016, 3344], "in the same proportions");
         let d = decoded(image::DynamicImage::new_rgb8(4000, 3000), 32768);
         assert_eq!(d.size, [4000, 3000], "a photo of fewer pixels stays as it is");
+    }
+
+    #[test]
+    fn a_thumbnail_is_made_for_the_scale_and_drawn_in_its_shape() {
+        use super::{thumb_px, thumb_rect, THUMB_PT};
+        use egui::{Pos2, Vec2};
+        // Not drawn larger than made (256 px drawn in 307 px at 150 %).
+        for ppp in [1.0, 1.25, 1.5, 2.0, 2.5, 3.0] {
+            assert!(thumb_px(ppp) as f32 >= THUMB_PT * ppp, "at {ppp}");
+        }
+        // The same key as before (256) at 125 % and less.
+        assert_eq!(crate::icons::thumb_bucket(thumb_px(1.0)), 256);
+        assert_eq!(crate::icons::thumb_bucket(thumb_px(1.25)), 256);
+        let c = Pos2::new(100.0, 100.0);
+        assert_eq!(thumb_rect(c, 200.0, [256, 256]).size(), Vec2::splat(200.0));
+        assert_eq!(thumb_rect(c, 200.0, [256, 144]).size(), Vec2::new(200.0, 112.5), "a video's, not stretched to a square");
+        assert_eq!(thumb_rect(c, 200.0, [100, 400]).size(), Vec2::new(50.0, 200.0));
+        assert_eq!(thumb_rect(c, 200.0, [256, 144]).center(), c);
     }
 
     const PX: [u8; 4] = [10, 20, 30, 40];

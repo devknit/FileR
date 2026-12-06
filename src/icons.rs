@@ -105,6 +105,9 @@ pub struct IconCache {
     /// Pixels of the icons asked for with `item_pixels` (`None` until made,
     /// or when there is none).
     pixels: HashMap<Key, Option<Arc<shell::Image>>>,
+    /// The images asked to be made since `clear`, in order.
+    #[cfg(test)]
+    asked: Vec<Key>,
 }
 
 /// How many icons `item_pixels` keeps the pixels of (one per drag).
@@ -139,6 +142,8 @@ impl IconCache {
             local: HashMap::new(),
             overlay_index: HashMap::new(),
             pixels: HashMap::new(),
+            #[cfg(test)]
+            asked: Vec::new(),
         }
     }
 
@@ -207,6 +212,8 @@ impl IconCache {
         let thumb = matches!(k.0, IconKey::Thumb(..));
         let overlay = matches!(k.0, IconKey::Overlay(_));
         self.textures.insert(k.clone(), None);
+        #[cfg(test)]
+        self.asked.push(k.clone());
         let job = Job::Image { key: k, source: source.to_string(), thumb };
         let dropped = if thumb {
             self.thumbs.push(job)
@@ -277,8 +284,7 @@ impl IconCache {
             return None;
         }
         let source = e.path.to_string_lossy();
-        let bucket = px.next_power_of_two().clamp(32, 256);
-        self.get(IconKey::Thumb(source.to_string(), stamp(e)), bucket, &source)
+        self.get(IconKey::Thumb(source.to_string(), stamp(e)), thumb_bucket(px), &source)
     }
 
     /// Icon of any shell item (path or `::{CLSID}` parsing name).
@@ -337,6 +343,13 @@ impl IconCache {
         self.get(IconKey::Overlay(index), bucket, "")
     }
 
+    /// The images asked to be made since `clear` (not those made before,
+    /// nor those still being made then), with their sizes.
+    #[cfg(test)]
+    pub(crate) fn asked(&self) -> Vec<(IconKey, u32)> {
+        self.asked.clone()
+    }
+
     pub fn clear(&mut self) {
         self.textures.clear();
         self.overlay_index.clear();
@@ -344,6 +357,8 @@ impl IconCache {
         self.thumb_bytes = 0;
         self.local.clear();
         self.pixels.clear();
+        #[cfg(test)]
+        self.asked.clear();
     }
 }
 
@@ -353,6 +368,17 @@ impl Drop for IconCache {
         self.icons.close();
         self.thumbs.close();
         self.overlays.close();
+    }
+}
+
+/// Pixels a thumbnail asked for in `px` is made in: powers of two up to
+/// 256 (zooming makes few sizes), then steps of 128 up to 1024 (one drawn
+/// in 260 px, as at 125 % or more, is not made in 512).
+pub(crate) fn thumb_bucket(px: u32) -> u32 {
+    if px <= 256 {
+        px.next_power_of_two().clamp(32, 256)
+    } else {
+        (px.div_ceil(128) * 128).min(1024)
     }
 }
 
@@ -443,6 +469,17 @@ mod tests {
         assert_eq!(dropped.len(), 2000);
         assert!(matches!(&dropped[0], Job::OverlayIndex(p) if *p == PathBuf::from("C:/nowhere/0")), "the oldest first");
         assert_eq!(q.items.lock().unwrap().len(), 2001);
+    }
+
+    #[test]
+    fn a_thumbnail_is_made_as_large_as_it_is_drawn_in_few_sizes() {
+        // As before up to 256: powers of two.
+        assert_eq!([16, 33, 100, 205, 256].map(thumb_bucket), [32, 64, 128, 256, 256]);
+        // Larger (the inspector's at 150 %, 250 %, 300 %; the largest icons
+        // at 125 % and 400 %): not smaller than drawn, and at most 1024.
+        for (px, bucket) in [(308, 384), (512, 512), (615, 640), (320, 384), (1024, 1024), (1300, 1024)] {
+            assert_eq!(thumb_bucket(px), bucket, "{px}");
+        }
     }
 
     #[test]

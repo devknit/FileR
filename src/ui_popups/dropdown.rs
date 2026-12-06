@@ -2,6 +2,7 @@
 //! menu, the view menu.
 
 use super::*;
+use crate::ui_chrome::small_icon_px;
 
 /// The commands of the tab menu (`None`: a separator), for one tab: the one
 /// clicked, or the panel's active tab in the menu of the empty tab strip.
@@ -595,7 +596,7 @@ impl App {
                     .unwrap_or_default();
                 let items: Vec<DItem> = tabs
                     .iter()
-                    .map(|(t, path, active)| DItem::new(t.clone()).tex(self.icons.item_icon(&icon_source(path), 32)).check(*active))
+                    .map(|(t, path, active)| DItem::new(t.clone()).tex(self.icons.item_icon(&icon_source(path), small_icon_px(ctx.pixels_per_point()))).check(*active))
                     .collect();
                 match self.dropdown(ctx, "tablist", pos, &mut sel, &items) {
                     DResult::Close => None,
@@ -616,7 +617,7 @@ impl App {
                         .iter()
                         .map(|p| {
                             let label = if fsutil::is_this_pc(&dir) { fsutil::Entry::drive(&crate::platform::DriveInfo { root: p.clone(), letter: p.to_string_lossy().chars().next().unwrap_or('?'), label: String::new(), kind: crate::platform::drive_kind(&p.to_string_lossy()), total: 0, free: 0 }).name } else { fsutil::display_name(p) };
-                            DItem::new(label).tex(self.icons.item_icon(&icon_source(p), 32))
+                            DItem::new(label).tex(self.icons.item_icon(&icon_source(p), small_icon_px(ctx.pixels_per_point())))
                         })
                         .collect()
                 };
@@ -642,7 +643,7 @@ impl App {
                 paths.extend(back.iter().rev().cloned());
                 let items: Vec<DItem> = paths
                     .iter()
-                    .map(|p| DItem::new(fsutil::display_name(p)).tex(self.icons.item_icon(&icon_source(p), 32)).check(*p == cur))
+                    .map(|p| DItem::new(fsutil::display_name(p)).tex(self.icons.item_icon(&icon_source(p), small_icon_px(ctx.pixels_per_point()))).check(*p == cur))
                     .collect();
                 match self.dropdown(ctx, "history", pos, &mut sel, &items) {
                     DResult::Close => None,
@@ -699,7 +700,7 @@ impl App {
                 let items: Vec<DItem> = if recents.is_empty() {
                     vec![DItem::new(tr("dropdown.no_recents")).on(false)]
                 } else {
-                    recents.iter().map(|p| DItem::new(fsutil::display_name(p)).tex(self.icons.item_icon(&icon_source(p), 32)).keys(&compact(p.parent().unwrap_or(p)))).collect()
+                    recents.iter().map(|p| DItem::new(fsutil::display_name(p)).tex(self.icons.item_icon(&icon_source(p), small_icon_px(ctx.pixels_per_point()))).keys(&compact(p.parent().unwrap_or(p)))).collect()
                 };
                 match self.dropdown(ctx, "recents", pos, &mut sel, &items) {
                     DResult::Close => None,
