@@ -164,6 +164,14 @@ impl WinManager {
     pub fn focused(&self) -> usize {
         self.list.iter().position(|w| w.vid == self.last_focused && !w.closing).unwrap_or(0)
     }
+
+    /// The window the main one takes over when it closes or empties: the
+    /// last opened of those staying, neither closing nor in `leaving`
+    /// (asked to close with it). Taking over one of those would keep its
+    /// tabs in the main window, and out of the closed windows.
+    pub fn heir(&self, leaving: &[ViewportId]) -> Option<usize> {
+        self.list.iter().rposition(|w| !w.closing && !leaving.contains(&w.vid)).filter(|k| *k != 0)
+    }
 }
 
 pub const WINDOW_SIZE: Vec2 = Vec2::new(1100.0, 680.0);
@@ -625,7 +633,8 @@ impl App {
     pub fn close_window(&mut self, ctx: &Context, vid: ViewportId, carry: bool) {
         self.activate(0);
         let Some(w) = self.wins.list.iter().position(|x| x.vid == vid) else { return };
-        if self.wins.list.len() == 1 {
+        let heir = self.wins.heir(&[]);
+        if w == 0 && heir.is_none() {
             // The other windows closed meanwhile: closes as the only one.
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::Close);
             return;
@@ -640,8 +649,8 @@ impl App {
                 p.tabs = rest;
             }
         }
-        if w == 0 {
-            self.adopt_window(ctx, self.wins.list.len() - 1);
+        if let (0, Some(k)) = (w, heir) {
+            self.adopt_window(ctx, k);
         } else {
             self.drop_window(w);
         }

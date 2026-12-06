@@ -1258,6 +1258,50 @@ fn the_main_window_closing_is_kept_but_a_window_left_empty_is_not() {
 }
 
 #[test]
+fn the_main_window_closing_with_another_does_not_take_that_one_over() {
+    use egui::ViewportId;
+    // Window B (the last opened) and the main one asked to close together
+    // (within the time the requests are gathered), in either order, with
+    // window A staying.
+    for main_first in [false, true] {
+        let mut h = Harness::new();
+        let (_dirs, d) = ClosedDirs::new(&format!("closing_together_{main_first}"), &["main", "a", "b"]);
+        let ctx = h.ctx.clone();
+        let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+        let main = h.app.panels[0].id;
+        h.app.panel_mut(main).unwrap().tabs = vec![tab(&d[0])];
+        h.app.new_window(tab(&d[1]), crate::wins::Place::at([40, 40]));
+        let b = h.app.new_window(tab(&d[2]), crate::wins::Place::at([80, 80]));
+        h.app.closed_tabs.clear();
+        let asked = if main_first { [ViewportId::ROOT, b] } else { [b, ViewportId::ROOT] };
+        for vid in asked {
+            h.app.ask_close(vid);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        // A frame of every window: the requests taken, the closed windows
+        // removed.
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+        let app = &mut h.app;
+        let out = h.ctx.run(raw, |ctx| {
+            app.frame(ctx);
+            app.show_windows(ctx);
+        });
+        assert_eq!(h.app.wins.list.len(), 1, "main_first {main_first}");
+        let commands = out.viewport_output.get(&ViewportId::ROOT).map(|v| v.commands.clone()).unwrap_or_default();
+        assert!(!commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "FileR goes on: {commands:?}");
+        let mut ids = Vec::new();
+        h.app.root.leaves(&mut ids);
+        let open: Vec<PathBuf> = ids.iter().flat_map(|id| tab_paths(&h, *id)).collect();
+        assert_eq!(open, vec![d[1].clone()], "the main window took A over, not B (main_first {main_first})");
+        assert_eq!(h.app.closed_tabs.len(), 2, "both closed windows kept (main_first {main_first})");
+        let mut closed = vec![closed_window_tabs(&h, 0), closed_window_tabs(&h, 1)];
+        closed.sort();
+        assert_eq!(closed, vec![vec![d[2].clone()], vec![d[0].clone()]], "B's tabs and the main window's (main_first {main_first})");
+    }
+}
+
+#[test]
 fn the_closed_tabs_menu_works_with_the_keys() {
     use crate::app::Popup;
     use egui::Key;
