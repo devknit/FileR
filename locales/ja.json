@@ -165,6 +165,8 @@
   "inspector.fit": "全体を表示",
   "inspector.actual_size": "実際のサイズ",
   "inspector.none": "表示する項目がありません",
+  "inspector.cannot_read_again": "読み直せません",
+  "inspector.cannot_read_again_tip": "ときどき読み直します。F5 ですぐに読み直します。",
   "inspector.items": "{count} 項目",
   "inspector.lines": "{count} 行",
   "inspector.truncated": "(先頭のみ)",
