@@ -46,6 +46,8 @@ pub struct Progress {
     pub answer: Option<(Choice, bool)>,
     /// The items chosen (and the job's sources) left out.
     pub skipped: usize,
+    /// The items moved by renaming them (source, target): never busy.
+    pub renamed: Vec<(PathBuf, PathBuf)>,
 }
 
 /// What to do with an item whose name is already in the target folder.
@@ -640,6 +642,7 @@ impl Worker {
                 let moved = if replace { replace_file(src, &target) } else { fsutil::rename_no_replace(src, &target) };
                 match moved {
                     Ok(()) => {
+                        self.progress.lock().unwrap().renamed.push((src.clone(), target));
                         self.add_item();
                         break None;
                     }

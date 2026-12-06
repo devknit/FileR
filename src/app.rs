@@ -1037,11 +1037,16 @@ impl App {
         let here = self.here();
         self.overlay.clash_asked(self.jobs.iter().any(|j| j.clash().is_some()), here);
         let mut finished = Vec::new();
+        // What the jobs done changed.
+        let mut changed = Vec::new();
         self.jobs.retain(|j| {
             let p = j.progress.lock().unwrap();
             if p.finished {
                 let mut seen = std::collections::HashSet::new();
                 let called_off = p.busy.iter().filter(|b| b.cancel && seen.insert(b.item)).count();
+                // A source copied is not changed.
+                changed.extend(p.busy.iter().filter(|b| b.role != ops::Role::CopyFrom).map(|b| b.path.clone()));
+                changed.extend(p.renamed.iter().flat_map(|(s, t)| [s.clone(), t.clone()]));
                 finished.push((j.kind, j.count, p.errors.clone(), p.not_trashed.clone(), j.cancel.load(std::sync::atomic::Ordering::Relaxed), called_off, p.skipped));
                 false
             } else {
@@ -1094,7 +1099,7 @@ impl App {
                 t.refresh();
             }
         }
-        self.stats.clear();
+        self.stats.forget_changed(&changed);
     }
 
     /// Looks for a newer release in the background. A check asked for tells
