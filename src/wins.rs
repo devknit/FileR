@@ -742,12 +742,20 @@ impl App {
                 }
             }
             if let Some(v) = td.floating {
-                // In that window's points: egui puts it in pixels by its own
-                // (not known before it is first drawn: as it is).
-                let ppp = ctx.pixels_per_point();
-                let theirs = ctx.input_for(v, |i| i.viewport().native_pixels_per_point.map(|_| i.pixels_per_point)).unwrap_or(ppp);
-                let at = at * (ppp / theirs);
-                ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
+                // Moved in pixels by the scale of the monitor it is on now:
+                // its scale as last drawn is the old one for a frame once
+                // the move takes it onto a monitor of another scale.
+                let hwnd = self.wins.list.iter().position(|w| w.vid == v).map_or(0, |i| self.hwnd_of(i));
+                if hwnd != 0 && !cfg!(test) {
+                    crate::platform::follow_pointer(hwnd, [td.grab.x, td.grab.y], ctx.zoom_factor());
+                } else {
+                    // In that window's points: egui puts it in pixels by its own
+                    // (not known before it is first drawn: as it is).
+                    let ppp = ctx.pixels_per_point();
+                    let theirs = ctx.input_for(v, |i| i.viewport().native_pixels_per_point.map(|_| i.pixels_per_point)).unwrap_or(ppp);
+                    let at = at * (ppp / theirs);
+                    ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
+                }
                 // Over another window the tab is shown there as a tab, as
                 // in a browser; the window following the pointer turns
                 // invisible so that window stays in sight.
