@@ -415,26 +415,26 @@ pub fn list_drives() -> Vec<DriveInfo> {
 
 /// True while the primary mouse button is physically held down (the right
 /// one when the buttons are swapped).
-/// Visible top-level windows of the calling thread made by winit (the
-/// app's own windows).
+/// Top-level windows of the calling thread made by winit (the app's own
+/// windows): the visible ones, and the hidden ones too if `hidden`.
 #[cfg_attr(test, allow(dead_code))]
-pub fn thread_windows() -> Vec<isize> {
+pub fn thread_windows(hidden: bool) -> Vec<isize> {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, IsWindowVisible};
     unsafe extern "system" fn each(h: windows_sys::Win32::Foundation::HWND, l: windows_sys::Win32::Foundation::LPARAM) -> i32 {
-        let out = &mut *(l as *mut Vec<isize>);
+        let out = &mut *(l as *mut Vec<(isize, bool)>);
         let mut buf = [0u16; 64];
         let n = GetClassNameW(h, buf.as_mut_ptr(), 64);
-        if IsWindowVisible(h) != 0 && String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Window Class" {
-            out.push(h as isize);
+        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Window Class" {
+            out.push((h as isize, IsWindowVisible(h) != 0));
         }
         1
     }
-    let mut out: Vec<isize> = Vec::new();
+    let mut out: Vec<(isize, bool)> = Vec::new();
     unsafe {
         EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut out as *mut _ as isize);
     }
-    out
+    out.into_iter().filter(|(_, visible)| hidden || *visible).map(|(h, _)| h).collect()
 }
 
 /// The top-most visible window at a screen point (physical pixels),
@@ -533,13 +533,85 @@ pub fn on_a_monitor(pos: [i32; 2], size: [f32; 2]) -> bool {
     unsafe { !MonitorFromPoint(POINT { x: x as i32, y: y as i32 }, MONITOR_DEFAULTTONULL).is_null() }
 }
 
-/// Moves a hidden window's top-left corner to `at` (pixels), then maximizes
-/// it there if asked (on the monitor it is on now), keeping it hidden.
-/// Moved onto a monitor of another scale, the window is resized for it
-/// (winit keeps its size in points), and may be moved again: then it is
-/// moved once more.
-pub fn place_hidden(hwnd: isize, at: [i32; 2], maximized: bool) {
-    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, ShowWindow, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_MAXIMIZE};
+/// Where a window goes back to when neither maximized nor minimized (its
+/// rectangle on the screen, physical pixels: left, top, right, bottom), and
+/// whether it is maximized (or goes back to that from minimized).
+pub fn normal_place(hwnd: isize) -> Option<((i32, i32, i32, i32), bool)> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, IsIconic, IsZoomed, WINDOWPLACEMENT, WPF_RESTORETOMAXIMIZED};
+    if hwnd == 0 {
+        return None;
+    }
+    let (zoomed, iconic) = unsafe { (IsZoomed(hwnd as _) != 0, IsIconic(hwnd as _) != 0) };
+    if !zoomed && !iconic {
+        return window_rect(hwnd).map(|r| (r, false));
+    }
+    let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if unsafe { GetWindowPlacement(hwnd as _, &mut wp) } == 0 {
+        return None;
+    }
+    // In workspace coordinates: those of the screen less the part of the
+    // window's monitor taken by the taskbar on its left or top.
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    let (dx, dy) = if unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0 {
+        (mi.rcWork.left - mi.rcMonitor.left, mi.rcWork.top - mi.rcMonitor.top)
+    } else {
+        (0, 0)
+    };
+    let r = wp.rcNormalPosition;
+    Some(((r.left + dx, r.top + dy, r.right + dx, r.bottom + dy), zoomed || wp.flags & WPF_RESTORETOMAXIMIZED != 0))
+}
+
+/// Maximizes a hidden window on the monitor it is on, and keeps it hidden
+/// until `let_show`. Windows shows a hidden window it maximizes
+/// (`ShowWindow(SW_MAXIMIZE)`), and winit, which hides it again at once,
+/// does so to a maximized window each time it changes its flags while the
+/// window is hidden: a moment on the screen before it has been drawn. Until
+/// `let_show`, the window is kept from showing by taking the showing out of
+/// each change of its place (`WM_WINDOWPOSCHANGING`).
+pub fn maximize_hidden(hwnd: isize) {
+    use windows_sys::Win32::UI::Shell::SetWindowSubclass;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_MAXIMIZE};
+    if hwnd == 0 {
+        return;
+    }
+    unsafe {
+        if SetWindowSubclass(hwnd as _, Some(keep_hidden), KEEP_HIDDEN, 0) != 0 {
+            ShowWindow(hwnd as _, SW_MAXIMIZE);
+        }
+    }
+}
+
+/// Lets a window kept hidden by `maximize_hidden` show again (nothing for
+/// any other window).
+pub fn let_show(hwnd: isize) {
+    if hwnd != 0 {
+        unsafe {
+            windows_sys::Win32::UI::Shell::RemoveWindowSubclass(hwnd as _, Some(keep_hidden), KEEP_HIDDEN);
+        }
+    }
+}
+
+/// The id of `keep_hidden` among a window's subclasses.
+const KEEP_HIDDEN: usize = 0x4652_4b48;
+
+unsafe extern "system" fn keep_hidden(hwnd: windows_sys::Win32::Foundation::HWND, msg: u32, wparam: usize, lparam: isize, _: usize, _: usize) -> isize {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SWP_SHOWWINDOW, WINDOWPOS, WM_WINDOWPOSCHANGING};
+    if msg == WM_WINDOWPOSCHANGING && lparam != 0 {
+        let pos = &mut *(lparam as *mut WINDOWPOS);
+        pos.flags &= !SWP_SHOWWINDOW;
+    }
+    windows_sys::Win32::UI::Shell::DefSubclassProc(hwnd, msg, wparam, lparam)
+}
+
+/// Moves a hidden window's top-left corner to `at` (pixels), keeping it
+/// hidden. Moved onto a monitor of another scale, the window is resized
+/// for it (winit keeps its size in points), and may be moved again: then it
+/// is moved once more.
+pub fn place_hidden(hwnd: isize, at: [i32; 2]) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
     if hwnd == 0 {
         return;
     }
@@ -549,13 +621,6 @@ pub fn place_hidden(hwnd: isize, at: [i32; 2], maximized: bool) {
         }
         unsafe {
             SetWindowPos(hwnd as _, std::ptr::null_mut(), at[0], at[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-        }
-    }
-    if maximized {
-        // As winit maximizes a hidden window.
-        unsafe {
-            ShowWindow(hwnd as _, SW_MAXIMIZE);
-            ShowWindow(hwnd as _, SW_HIDE);
         }
     }
 }
@@ -795,5 +860,30 @@ mod tests {
         assert!(cut_of(&2u32.to_le_bytes()));
         assert!(!cut_of(&5u32.to_le_bytes()));
         assert!(!cut_of(&[2, 0]), "too short to hold a drop effect");
+    }
+
+    #[test]
+    fn a_hidden_window_is_maximized_without_showing_and_keeps_where_it_goes_back_to() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, IsWindowVisible, IsZoomed, ShowWindow, SW_HIDE, SW_MAXIMIZE, WS_OVERLAPPEDWINDOW};
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let hwnd = unsafe { CreateWindowExW(0, class.as_ptr(), null(), WS_OVERLAPPEDWINDOW, 120, 80, 640, 400, null_mut(), null_mut(), null_mut(), null()) } as isize;
+        assert_ne!(hwnd, 0);
+        let normal = window_rect(hwnd).expect("a rectangle");
+        assert_eq!(normal_place(hwnd), Some((normal, false)));
+        maximize_hidden(hwnd);
+        unsafe {
+            assert_eq!(IsZoomed(hwnd as _), 1);
+            assert_eq!(IsWindowVisible(hwnd as _), 0);
+            // As winit does to a maximized window when it changes its flags.
+            ShowWindow(hwnd as _, SW_MAXIMIZE);
+            assert_eq!(IsWindowVisible(hwnd as _), 0);
+            ShowWindow(hwnd as _, SW_HIDE);
+        }
+        assert_ne!(window_rect(hwnd), Some(normal));
+        assert_eq!(normal_place(hwnd), Some((normal, true)));
+        let_show(hwnd);
+        unsafe {
+            DestroyWindow(hwnd as _);
+        }
     }
 }

@@ -157,7 +157,7 @@ impl App {
         let active = active.unwrap_or(panels[0].id);
         self.panels.extend(panels);
         let size = w.size.unwrap_or(crate::wins::WINDOW_SIZE);
-        self.add_window(root, active, w.pos_px.map(crate::wins::Place::at), size);
+        self.add_window(root, active, w.pos_px.map(crate::wins::Place::at), size, w.maximized);
         true
     }
 
