@@ -83,6 +83,13 @@ impl Overlay {
         self.popup_vid.is_none_or(|v| v == vid)
     }
 
+    /// Window `vid` is drawn, in front (`focused`) or not: the popup is left
+    /// behind when this is its window and no longer in front, or another
+    /// window is in front instead (#393). One not yet placed is not.
+    pub fn popup_left_behind(&self, vid: ViewportId, focused: bool) -> bool {
+        self.popup.is_some() && self.popup_vid.is_some_and(|v| (v == vid) != focused)
+    }
+
     pub fn confirm_in(&self, vid: ViewportId) -> bool {
         self.confirm_vid.is_none_or(|v| v == vid)
     }
@@ -166,6 +173,21 @@ mod tests {
         o.clash_asked(true, b);
         assert!(o.clash_in(b));
         assert!(!o.clash_all, "a new question starts unticked");
+    }
+
+    #[test]
+    fn a_popup_is_left_behind_once_its_window_is_not_in_front() {
+        use crate::app::Popup;
+        let (a, b) = (ViewportId::from_hash_of("a"), ViewportId::from_hash_of("b"));
+        let mut o = Overlay::default();
+        assert!(!o.popup_left_behind(a, false), "no popup");
+        let _ = o.open_popup(Popup::Recents { pos: egui::Pos2::ZERO, sel: 0 }, a);
+        assert!(!o.popup_left_behind(a, true), "its window in front");
+        assert!(!o.popup_left_behind(b, false), "another window behind");
+        assert!(o.popup_left_behind(a, false), "its window behind");
+        assert!(o.popup_left_behind(b, true), "another window in front");
+        o.popup_vid = None;
+        assert!(!o.popup_left_behind(a, false) && !o.popup_left_behind(b, true), "not yet placed");
     }
 
     #[test]

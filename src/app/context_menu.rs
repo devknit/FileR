@@ -62,6 +62,13 @@ impl App {
                         self.menus.close(token);
                         continue;
                     };
+                    // The window right-clicked no longer in front (another
+                    // window of FileR taken meanwhile): not shown, as it
+                    // would close at once there (#393).
+                    if self.wins.last_focused != vid {
+                        self.menus.close(token);
+                        continue;
+                    }
                     let mut icons = HashMap::new();
                 fn walk(ctx: &Context, items: &[crate::shell::MenuItem], path: &mut Vec<usize>, out: &mut HashMap<Vec<usize>, egui::TextureHandle>) {
                     for (i, it) in items.iter().enumerate() {
@@ -74,9 +81,8 @@ impl App {
                     }
                 }
                     walk(&self.ctx, &items, &mut Vec::new(), &mut icons);
-                    self.open_popup(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons });
                     // In the window right-clicked, not the one handling the reply.
-                    self.overlay.popup_vid = Some(vid);
+                    self.open_popup_in(Popup::Context { st: PaletteState::default(), token, items, stack: Vec::new(), paths, anchor, icons }, vid);
                     self.ctx.request_repaint_of(vid);
                 }
                 Reply::Failed { token, error } => {

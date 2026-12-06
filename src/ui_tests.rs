@@ -3700,6 +3700,141 @@ fn a_context_menu_replaced_from_another_window_is_released() {
 }
 
 #[test]
+fn a_context_menu_built_for_a_window_left_meanwhile_is_not_shown() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::shell_menu::Target;
+    use egui::ViewportId;
+    use std::time::{Duration, Instant};
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let other = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    h.step(Vec::new());
+    let dir = std::env::temp_dir().join(format!("filer_menu_left_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "x").unwrap();
+    // Right-clicked in the other window; while the menu is built, a
+    // bookmark is edited in the main one (in front).
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bookmark_op(BmOp::Edit(vec![0]));
+    h.step(Vec::new());
+    let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
+    edit.name = "typed".into();
+    let token = h.app.menus.request(0, Target::Items(vec![file.clone()]));
+    h.app.pending_menu = Some((token, Pos2::ZERO, vec![file.clone()], Instant::now(), other));
+    let start = Instant::now();
+    while h.app.pending_menu.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");
+        h.step(Vec::new());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Some(Popup::BookmarkEdit { edit, .. }) = &h.app.overlay.popup else { panic!("the editor stays") };
+    assert_eq!(edit.name, "typed");
+    assert_eq!(h.app.overlay.popup_vid, Some(ViewportId::ROOT));
+    // Right-clicked in the window in front: shown there.
+    h.app.overlay.popup = None;
+    h.step(Vec::new());
+    let token = h.app.menus.request(0, Target::Items(vec![file.clone()]));
+    h.app.pending_menu = Some((token, Pos2::ZERO, vec![file.clone()], Instant::now(), ViewportId::ROOT));
+    let start = Instant::now();
+    while h.app.pending_menu.is_some() {
+        assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");
+        h.step(Vec::new());
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(matches!(h.app.overlay.popup, Some(Popup::Context { .. })), "shown in the window right-clicked");
+    assert_eq!(h.app.overlay.popup_vid, Some(ViewportId::ROOT));
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.popup.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A frame of the main window with it not in front (another app, a window
+/// of the shell).
+fn step_behind(h: &mut Harness) {
+    h.time += 1.0 / 60.0;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), focused: false, ..Default::default() };
+    let app = &mut h.app;
+    let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+}
+
+#[test]
+fn a_popup_closes_once_its_window_is_not_in_front() {
+    use crate::app::Popup;
+    use crate::shell_menu::{Reply, Target};
+    use egui::ViewportId;
+    use std::time::{Duration, Instant};
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let recents = || Popup::Recents { pos: Pos2::new(100.0, 100.0), sel: 0 };
+    // Another app (or a window of the shell) in front: the menu closes.
+    h.app.wins.last_focused = ViewportId::ROOT;
+    h.app.open_popup(recents());
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_some(), "in front: it stays");
+    step_behind(&mut h);
+    assert!(h.app.overlay.popup.is_none(), "behind: it closes");
+    // Another window of FileR in front: the menu of this one closes, and the
+    // keys reach the window in front.
+    let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+    let other = h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    h.step(Vec::new());
+    let _ = h.app.overlay.open_popup(recents(), other);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "another window in front: it closes");
+    assert!(!h.app.dialog_open(), "the keys reach the window in front");
+    // A context menu closed so is released: of two menus of the shell, a
+    // command of the one closed does not run (it fails, held, as no item
+    // has this id).
+    let dir = std::env::temp_dir().join(format!("filer_menu_behind_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("a.txt");
+    std::fs::write(&file, "x").unwrap();
+    let first = h.app.menus.request(0, Target::Items(vec![file.clone()]));
+    let second = h.app.menus.request(0, Target::Items(vec![file.clone()]));
+    let start = Instant::now();
+    let mut ready = Vec::new();
+    while ready.len() < 2 {
+        assert!(start.elapsed() < Duration::from_secs(30), "no menus within 30 s");
+        for r in h.app.menus.poll() {
+            match r {
+                Reply::Ready { token, .. } => ready.push(token),
+                Reply::Failed { error, .. } => panic!("{error}"),
+                _ => {}
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let menu = Popup::Context { st: Default::default(), token: first, items: Vec::new(), stack: Vec::new(), paths: Vec::new(), anchor: Pos2::ZERO, icons: Default::default() };
+    h.app.wins.last_focused = ViewportId::ROOT;
+    h.app.open_popup(menu);
+    step_behind(&mut h);
+    assert!(h.app.overlay.popup.is_none(), "the context menu closes");
+    h.app.menus.invoke(first, 0, 0x7FF0);
+    h.app.menus.invoke(second, 0, 0x7FF0);
+    let start = Instant::now();
+    let mut failed = Vec::new();
+    let mut settled = None;
+    while settled.is_none_or(|at: Instant| at.elapsed() < Duration::from_millis(500)) {
+        assert!(start.elapsed() < Duration::from_secs(30), "no answer within 30 s");
+        for r in h.app.menus.poll() {
+            if let Reply::Failed { token, .. } = r {
+                failed.push(token);
+                if token == second {
+                    settled = Some(Instant::now());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.app.menus.close(second);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(failed, vec![second], "the menu closed is released");
+}
+
+#[test]
 fn only_the_dialog_in_front_takes_the_keys() {
     use crate::app::GdrivePrompt;
     use crate::ops::{Choice, Clash, Job, OpKind, Progress};
@@ -3820,6 +3955,38 @@ fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
     h.step(Vec::new());
     assert!(h.app.overlay.popup.is_none(), "nothing to edit");
     assert!(h.app.held_bm_edit.is_none());
+}
+
+#[test]
+fn a_bookmark_being_edited_is_kept_while_its_window_is_not_in_front() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    h.app.bookmark_op(BmOp::Edit(vec![0]));
+    h.step(Vec::new());
+    let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
+    edit.name = "typed".into();
+    // Another app in front (to copy a path, say): the editor closes, kept.
+    step_behind(&mut h);
+    assert!(h.app.overlay.popup.is_none());
+    step_behind(&mut h);
+    assert!(h.app.overlay.popup.is_none(), "not opened again while behind");
+    h.step(Vec::new());
+    let Some(Popup::BookmarkEdit { edit, .. }) = &h.app.overlay.popup else { panic!("the editor comes back in front") };
+    assert_eq!(edit.name, "typed");
+    assert!(h.app.held_bm_edit.is_none());
+    // Replaced by a popup of another window: kept for its own window.
+    let other = ViewportId::from_hash_of("filer_bm_edit_other");
+    let Some(Popup::BookmarkEdit { at, edit }) = h.app.overlay.popup.take() else { unreachable!() };
+    let _ = h.app.overlay.open_popup(Popup::BookmarkEdit { at, edit }, other);
+    h.app.wins.last_focused = ViewportId::ROOT;
+    h.app.open_popup(Popup::Recents { pos: Pos2::new(100.0, 100.0), sel: 0 });
+    let held = h.app.held_bm_edit.as_ref().map(|(at, _, edit, vid)| (at.clone(), edit.name.clone(), *vid));
+    assert_eq!(held, Some((vec![0], "typed".to_string(), other)));
+    h.app.held_bm_edit = None;
+    h.app.overlay.popup = None;
 }
 
 #[test]
