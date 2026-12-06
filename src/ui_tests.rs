@@ -495,6 +495,116 @@ fn only_the_left_button_drags_in_a_panel() {
 }
 
 #[test]
+fn another_button_clicked_while_the_left_drags_drops_nothing() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    // Drag with the left button from `from` to `to`; there, click `other`
+    // (if any) and go on a little before releasing the left one. Tells
+    // whether anything was still dragged after the other click.
+    let drag_with = |h: &mut Harness, from: Pos2, to: Pos2, other: Option<PointerButton>| -> bool {
+        h.move_to(from);
+        h.button(true);
+        for k in 1..=12 {
+            h.move_to(from + (to - from) * (k as f32 / 12.0));
+        }
+        let mut held = true;
+        if let Some(button) = other {
+            for pressed in [true, false] {
+                h.step(vec![Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE }]);
+            }
+            h.step(Vec::new());
+            held = egui::DragAndDrop::has_any_payload(&h.ctx);
+            h.move_to(to + Vec2::new(1.0, 0.0));
+            h.move_to(to);
+        }
+        h.button(false);
+        h.step(Vec::new());
+        h.step(Vec::new());
+        held
+    };
+    // Each in a fresh window: the other click is a click of its own (see
+    // #468), which may open a menu or a tab.
+    let others = [None, Some(PointerButton::Secondary), Some(PointerButton::Middle)];
+    for other in others {
+        // An item dragged onto a folder.
+        let mut h = Harness::new();
+        let dir = std::env::temp_dir().join(format!("filer_other_button_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let id = h.app.panels[0].id;
+        h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(id, 2);
+        let r = h.app.panel_rect(id);
+        let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+        let row_h = h.app.row_h(16.0);
+        let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+        let file = Pos2::new(r.left() + 120.0, top + pitch + row_h / 2.0);
+        let folder = Pos2::new(r.left() + 140.0, top + row_h / 2.0);
+        let held = drag_with(&mut h, file, folder, other);
+        assert!(other.is_none() || !held, "{other:?}: the other click ends the drag");
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs(if other.is_none() { 5 } else { 1 }) && dir.join("a.txt").exists() {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(dir.join("sub").join("a.txt").exists(), other.is_none(), "{other:?}: the item moved into the folder");
+        assert_eq!(dir.join("a.txt").exists(), other.is_some(), "{other:?}: the item stays");
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(h);
+        // A sidebar section and a bookmark dragged below others.
+        let mut h = Harness::new();
+        h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
+        for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+            h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+        }
+        h.settle_sidebar();
+        let row = |h: &Harness, key: &SideKey| h.app.side_rows.iter().find(|r| &r.key == key).map(|r| r.rect).expect("the row");
+        let sections = h.app.state.sidebar.sections();
+        let headers: Vec<SideKey> = h.app.side_rows.iter().filter(|r| matches!(r.key, SideKey::Header(_))).map(|r| r.key.clone()).collect();
+        let (from, to) = (row(&h, &headers[0]).center(), row(&h, &headers[1]));
+        drag_with(&mut h, from, Pos2::new(to.center().x, to.bottom() - 2.0), other);
+        h.step(Vec::new());
+        assert_eq!(h.app.state.sidebar.sections() != sections, other.is_none(), "{other:?}: the section moved ({sections:?})");
+        drop(h);
+        let mut h = Harness::new();
+        h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+        for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+            h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+        }
+        h.settle_sidebar();
+        let names = |h: &Harness| h.app.bm_tree().iter().map(|b| if let Bm::Folder { name, .. } = b { name.clone() } else { String::new() }).collect::<Vec<_>>();
+        let before = names(&h);
+        let (from, to) = (row(&h, &SideKey::Bm(vec![0])).center(), row(&h, &SideKey::Bm(vec![2])));
+        drag_with(&mut h, from, Pos2::new(to.center().x, to.bottom() - 2.0), other);
+        h.step(Vec::new());
+        assert_eq!(names(&h) != before, other.is_none(), "{other:?}: the bookmark moved ({before:?})");
+    }
+}
+
+#[test]
+fn only_the_left_button_shows_the_window_edge_resizes() {
+    let mut h = Harness::new();
+    let edge = Pos2::new(2.0, 400.0);
+    for button in [PointerButton::Secondary, PointerButton::Middle, PointerButton::Primary] {
+        let press = |h: &mut Harness, pressed: bool| h.step(vec![Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE }]);
+        h.move_to(edge);
+        assert_eq!(h.cursor, egui::CursorIcon::ResizeWest, "{button:?}: hovering the edge");
+        press(&mut h, true);
+        for k in 1..=6 {
+            h.move_to(edge + Vec2::new(0.0, 8.0 * k as f32));
+        }
+        h.step(Vec::new());
+        let looks = h.cursor == egui::CursorIcon::ResizeWest;
+        press(&mut h, false);
+        h.step(Vec::new());
+        assert_eq!(looks, button == PointerButton::Primary, "{button:?}: the pointer looks like resizing the window while held");
+        h.move_to(Pos2::new(500.0, 400.0));
+    }
+}
+
+#[test]
 fn a_slow_drag_on_the_zoom_box_moves_the_zoom_below_30() {
     use crate::app::BOTTOM_H;
     let mut h = Harness::new();

@@ -517,7 +517,7 @@ impl App {
         ];
         for (k, (r, dir, cursor)) in zones.into_iter().enumerate() {
             let resp = ui.interact(r, ui.id().with(("border", k)), Sense::drag());
-            if resp.hovered() {
+            if resp.dragged_by(PointerButton::Primary) || (resp.hovered() && !resp.dragged()) {
                 ui.ctx().set_cursor_icon(cursor);
             }
             if resp.drag_started_by(PointerButton::Primary) {
@@ -648,7 +648,7 @@ impl App {
                 if from.0 != sec {
                     insertion_line(ui, r, after, self.pal.accent);
                 }
-                if let Some(from) = resp.dnd_release_payload::<SideSection>() {
+                if let Some(from) = crate::tab::take_dropped::<SideSection>(&resp) {
                     if from.0 != sec {
                         self.acts.push(Act::SidebarSectionMove { from: from.0.to_string(), to: sec.to_string(), after });
                     }
@@ -718,7 +718,7 @@ impl App {
                     if from.0 == sec && from.1 != item.key {
                         insertion_line(ui, resp.rect, after, self.pal.accent);
                     }
-                    if let Some(from) = resp.dnd_release_payload::<SideItem>() {
+                    if let Some(from) = crate::tab::take_dropped::<SideItem>(&resp) {
                         if from.0 == sec && from.1 != item.key {
                             self.acts.push(Act::SidebarMove { section: sec.to_string(), from: from.1.clone(), to: item.key.clone(), after });
                         }
@@ -1043,7 +1043,7 @@ impl App {
         } else {
             insertion_line(ui, r, place == Place::After, self.pal.accent);
         }
-        if let Some(from) = resp.dnd_release_payload::<BmDrag>() {
+        if let Some(from) = crate::tab::take_dropped::<BmDrag>(resp) {
             self.acts.push(Act::Bookmarks(crate::app::BmOp::Move(from.0.clone(), at.to_vec(), place)));
         }
     }
