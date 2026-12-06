@@ -19,6 +19,8 @@ struct Harness {
     shapes: Vec<egui::epaint::ClippedShape>,
     /// Whether the last frame stepped turned the IME on.
     ime: bool,
+    /// The pointer's look the last frame stepped asked for.
+    cursor: egui::CursorIcon,
 }
 
 impl Harness {
@@ -62,7 +64,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -85,6 +87,7 @@ impl Harness {
         }
         self.shapes = out.shapes;
         self.ime = out.platform_output.ime.is_some();
+        self.cursor = out.platform_output.cursor_icon;
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -343,6 +346,152 @@ fn only_the_left_button_drags_a_tab_or_the_window() {
         press(&mut h, false);
         h.step(Vec::new());
     }
+}
+
+#[test]
+fn only_the_left_button_resizes_the_sidebar_and_the_panels() {
+    use crate::app::TITLE_H;
+    // Press `button` at `from`, move to `to`, tell whether the pointer looks
+    // like `look` while held there, release.
+    let drag_by = |h: &mut Harness, button: PointerButton, from: Pos2, to: Pos2, look: egui::CursorIcon| -> bool {
+        let press = |h: &mut Harness, pressed: bool| h.step(vec![Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE }]);
+        h.move_to(from);
+        press(h, true);
+        for k in 1..=8 {
+            h.move_to(from + (to - from) * (k as f32 / 8.0));
+        }
+        h.step(Vec::new());
+        let looks = h.cursor == look;
+        press(h, false);
+        h.step(Vec::new());
+        h.step(Vec::new());
+        looks
+    };
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    let to = h.guide(first, crate::tab::TabZone::Right);
+    h.drag(h.tab_center(first, 0), to);
+    assert_eq!(h.layout(), vec![1, 1], "split right");
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (left, right) = (ids[0], ids[1]);
+    for button in [PointerButton::Secondary, PointerButton::Middle, PointerButton::Primary] {
+        let primary = button == PointerButton::Primary;
+        // The sidebar's edge (its right end, where the panels begin).
+        let r = h.app.panel_rect(left);
+        let edge = Pos2::new(r.left(), r.top() + TITLE_H + 200.0);
+        let before = h.app.sidebar_w;
+        let looks = drag_by(&mut h, button, edge, edge - Vec2::new(40.0, 0.0), egui::CursorIcon::ResizeHorizontal);
+        assert_eq!(h.app.sidebar_w != before, primary, "{button:?}: the sidebar is resized");
+        assert_eq!(looks, primary, "{button:?}: the pointer looks like resizing the sidebar");
+        // The splitter between the two panels.
+        let at = h.app.panel_rect(right).left();
+        let split = Pos2::new(at - 0.5, h.app.panel_rect(right).center().y);
+        let looks = drag_by(&mut h, button, split, split - Vec2::new(60.0, 0.0), egui::CursorIcon::ResizeHorizontal);
+        assert_eq!(h.app.panel_rect(right).left() != at, primary, "{button:?}: the panels are resized");
+        assert_eq!(looks, primary, "{button:?}: the pointer looks like resizing the panels");
+    }
+}
+#[test]
+fn only_the_left_button_drags_in_a_panel() {
+    use crate::app::{BOTTOM_H, HEADER_H, TITLE_H, TOOLBAR_H};
+    // Press `button` at `from`, move to `to` in `steps` steps (one jumps
+    // there at once), release there.
+    let drag_by = |h: &mut Harness, button: PointerButton, from: Pos2, to: Pos2, steps: usize, held: &mut dyn FnMut(&mut Harness)| {
+        let press = |h: &mut Harness, pressed: bool| h.step(vec![Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE }]);
+        h.move_to(from);
+        press(h, true);
+        for k in 1..=steps {
+            h.move_to(from + (to - from) * (k as f32 / steps as f32));
+        }
+        h.step(Vec::new());
+        held(h);
+        press(h, false);
+        h.step(Vec::new());
+        h.step(Vec::new());
+    };
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_left_only_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+    let name_x = r.left() + 120.0;
+    let file = Pos2::new(name_x, top + pitch + row_h / 2.0);
+    let folder = Pos2::new(name_x + 20.0, top + row_h / 2.0);
+    // The last column's header and its left edge (the edge resizes it).
+    let last = *h.app.panel(id).unwrap().tab().columns.last().unwrap();
+    let last_w = h.app.panel(id).unwrap().tab().col_widths[last];
+    let header_y = top - HEADER_H / 2.0;
+    let edge = Pos2::new(r.right() - 12.0 - last_w, header_y);
+    let header = edge + Vec2::new(last_w / 2.0, 0.0);
+    // The zoom box at the right end of the bottom bar.
+    let zoom_box = Pos2::new(r.right() - 6.0 - 25.0, r.bottom() - BOTTOM_H / 2.0);
+    for button in [PointerButton::Secondary, PointerButton::Middle, PointerButton::Primary] {
+        let left = button == PointerButton::Primary;
+        // An item dragged onto a folder: picked up by the left button only,
+        // and dropped by none (the left one goes back to the item itself).
+        let mut picked = false;
+        drag_by(&mut h, button, file, folder, 12, &mut |h| {
+            picked = egui::DragAndDrop::has_any_payload(&h.ctx);
+            if left {
+                h.move_to(file);
+            }
+        });
+        assert_eq!(picked, left, "{button:?}: the item is picked up");
+        for _ in 0..20 {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(dir.join("a.txt").exists() && !dir.join("sub").join("a.txt").exists(), "{button:?}: nothing moved");
+        // A column header dragged far at once moves the column; its edge
+        // resizes it.
+        let order = h.app.panel(id).unwrap().tab().columns.clone();
+        drag_by(&mut h, button, header, Pos2::new(r.left() + 40.0, header_y), 1, &mut |_| {});
+        assert_eq!(h.app.panel(id).unwrap().tab().columns != order, left, "{button:?}: the column moves");
+        h.app.panel_mut(id).unwrap().tab_mut().columns = order;
+        for _ in 0..30 {
+            h.step(Vec::new());
+        }
+        // Away from the edge (unless it follows), the pointer looks like
+        // resizing only while the left button resizes.
+        let mut resizing = false;
+        drag_by(&mut h, button, edge, edge - Vec2::new(40.0, 0.0), 8, &mut |h| resizing = h.cursor == egui::CursorIcon::ResizeHorizontal);
+        assert_eq!(resizing, left, "{button:?}: the pointer looks like resizing the column");
+        let w = h.app.panel(id).unwrap().tab().col_widths[last];
+        assert_eq!(w != last_w, left, "{button:?}: the column is resized");
+        h.app.panel_mut(id).unwrap().tab_mut().col_widths[last] = last_w;
+        h.step(Vec::new());
+        // The zoom box scrubs the zoom sideways (in long steps: below 30 %
+        // each step snaps to the nearest 10 %).
+        let zoom = h.app.panel(id).unwrap().tab().zoom;
+        drag_by(&mut h, button, zoom_box, zoom_box + Vec2::new(60.0, 0.0), 2, &mut |_| {});
+        assert_eq!(h.app.panel(id).unwrap().tab().zoom != zoom, left, "{button:?}: the zoom changes");
+        h.app.panel_mut(id).unwrap().tab_mut().set_zoom(zoom);
+        h.step(Vec::new());
+    }
+    // The inspector's edge resizes it.
+    h.app.exec(Cmd::ToggleInspector);
+    h.step(Vec::new());
+    let area = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+    let y = area.center().y;
+    for button in [PointerButton::Secondary, PointerButton::Middle, PointerButton::Primary] {
+        let before = h.app.inspector_w;
+        let x = area.right() - crate::app::inspector_extent(area.width(), before, crate::app::INSPECTOR_MIN_W);
+        let mut resizing = false;
+        drag_by(&mut h, button, Pos2::new(x, y), Pos2::new(x - 80.0, y), 8, &mut |h| resizing = h.cursor == egui::CursorIcon::ResizeHorizontal);
+        assert_eq!(h.app.inspector_w != before, button == PointerButton::Primary, "{button:?}: the inspector is resized");
+        assert_eq!(resizing, button == PointerButton::Primary, "{button:?}: the pointer looks like resizing the inspector");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

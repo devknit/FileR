@@ -211,12 +211,12 @@ pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, col
         }
         // Drag a column header sideways to move the column: the header
         // follows the pointer and the others make room as it passes them.
-        if resp.drag_started() {
+        if resp.drag_started_by(PointerButton::Primary) {
             let grab = ui.input(|i| i.pointer.press_origin()).map_or(0.0, |o| o.x - cols.slots[*col].0);
             ui.data_mut(|d| d.insert_temp(drag_id, (*col, grab)));
             dragging = Some((*col, grab));
         }
-        if resp.drag_stopped() {
+        if resp.drag_stopped_by(PointerButton::Primary) {
             let now = ui.input(|i| i.time);
             ui.data_mut(|d| {
                 d.remove_temp::<(usize, f32)>(drag_id);
@@ -247,10 +247,10 @@ pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, col
             // takes up the rest, so next to it the other neighbour changes.
             let hr = Rect::from_center_size(Pos2::new(*l, r.center().y), Vec2::new(6.0, r.height()));
             let hresp = ui.interact(hr, ui.id().with(("colsize", tab.id, *col)), Sense::drag());
-            if hresp.hovered() || hresp.dragged() {
+            if hresp.dragged_by(PointerButton::Primary) || (hresp.hovered() && !hresp.dragged()) {
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
-            if hresp.dragged() {
+            if hresp.dragged_by(PointerButton::Primary) {
                 let order: Vec<usize> = items.iter().map(|it| it.0).collect();
                 move_edge(&order, v, &mut cx.col_w[..], hresp.drag_delta().x);
             }

@@ -195,13 +195,14 @@ impl App {
             ui.painter().rect_filled(fill, widgets::radius(round, 4), p.accent);
         }
         ui.painter().text(zr.center(), Align2::CENTER_CENTER, format!("{zoom}%"), font.clone(), if zoom > 0 { Color32::WHITE } else { p.text });
-        if zresp.dragged() {
+        if zresp.dragged_by(PointerButton::Primary) {
             // Dragging the box sideways scrubs the zoom.
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             let acc_id = ui.id().with(("zoom_acc", id));
+            let dx = zresp.drag_delta().x;
             let acc = ui.data_mut(|d| {
                 let v = d.get_temp_mut_or(acc_id, 0.0f32);
-                *v += zresp.drag_delta().x * 0.5;
+                *v += dx * 0.5;
                 let whole = v.trunc();
                 *v -= whole;
                 whole

@@ -263,7 +263,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
 
             // As in File Pilot, a drag that starts outside the name column
             // selects with a rubber band instead of dragging the item.
-            let outside_name = resp.drag_started()
+            let outside_name = resp.drag_started_by(PointerButton::Primary)
                 && ui.input(|inp| inp.pointer.press_origin()).is_some_and(|o| o.x < cols.name().0 || o.x > cols.name().1);
             if outside_name {
                 cx.pointer.band_pending = ui.input(|inp| inp.pointer.press_origin());

@@ -3,7 +3,7 @@
 
 use crate::theme::{glyph, icon_font, Palette};
 use crate::widgets::{self, chip, highlighted, paint_glyph, paint_switch};
-use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Key, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, TextureId, Ui, Vec2};
 
 /// The rows of a palette, each with what choosing it does. A row and its
 /// target are added together, so the two never get out of step (a row
@@ -603,7 +603,7 @@ fn paint_row(
             // the track keeps following the pointer.
             let on_track = |pos: Pos2| pos.x >= sr.left() - 10.0 && pos.x <= sr.right() + 10.0;
             let started_on_track = resp.ctx.input(|inp| inp.pointer.press_origin()).is_some_and(on_track);
-            if (resp.clicked() || resp.dragged()) && started_on_track {
+            if (resp.clicked() || resp.dragged_by(PointerButton::Primary)) && started_on_track {
                 if let Some(pos) = resp.interact_pointer_pos() {
                     *ev = PEvent::SetValue(i, ((pos.x - sr.left()) / sr.width()).clamp(0.0, 1.0));
                 }
