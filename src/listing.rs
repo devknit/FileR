@@ -16,6 +16,13 @@ use std::time::{Duration, Instant};
 /// Items found together (the folder's, or a batch of the walk).
 pub type Chunk = Arc<Vec<Arc<Entry>>>;
 
+/// The folders and files in the folders counted so far (by path), for
+/// sorting by the Folders / Files columns.
+pub type FolderCounts = Arc<HashMap<PathBuf, (usize, usize)>>;
+
+/// The rank of a folder not counted yet (sorted by a count).
+const UNCOUNTED: u64 = u64::MAX;
+
 /// How items are ordered.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Order {
@@ -25,16 +32,28 @@ pub struct Order {
 }
 
 impl Order {
-    /// `lx` and `ly` rank the kinds' names (for sorting by type).
-    fn cmp(&self, x: &Entry, y: &Entry, lx: u32, ly: u32) -> Ordering {
+    /// Sorted by the Folders / Files columns.
+    pub fn by_count(&self) -> bool {
+        matches!(self.key, SortKey::Folders | SortKey::Files)
+    }
+
+    /// `lx` and `ly` rank the kinds' names (for sorting by type), or are
+    /// the counts (for sorting by them).
+    fn cmp(&self, x: &Entry, y: &Entry, lx: u64, ly: u64) -> Ordering {
         let group = match self.folders {
             FolderOrder::FoldersFirst => y.is_dir.cmp(&x.is_dir),
             FolderOrder::FilesFirst => x.is_dir.cmp(&y.is_dir),
             FolderOrder::Mixed => Ordering::Equal,
         };
         group.then_with(|| {
+            // Folders not counted yet go last whichever the direction, by
+            // name: those counted keep their places as more are counted.
+            if self.by_count() && (lx == UNCOUNTED) != (ly == UNCOUNTED) {
+                return (lx == UNCOUNTED).cmp(&(ly == UNCOUNTED));
+            }
             let o = match self.key {
-                SortKey::Name | SortKey::Folders | SortKey::Files => fsutil::natural_cmp(&x.name, &y.name),
+                SortKey::Name => fsutil::natural_cmp(&x.name, &y.name),
+                SortKey::Folders | SortKey::Files => lx.cmp(&ly),
                 // By the kind's name (as shown), then the extension.
                 SortKey::Type => lx.cmp(&ly).then_with(|| x.ext.cmp(&y.ext)),
                 SortKey::Modified => x.modified.cmp(&y.modified),
@@ -50,24 +69,27 @@ impl Order {
     /// Sorts `items` (stable: equal items keep their order); `None` when
     /// `stale` says the order is no longer wanted, as sorting millions of
     /// items takes seconds.
-    pub fn sort(&self, items: Vec<Arc<Entry>>, stale: &dyn Fn() -> bool) -> Option<Vec<Arc<Entry>>> {
-        if self.key != SortKey::Type {
-            return sort_stoppable(items, &|x: &Arc<Entry>, y: &Arc<Entry>| self.cmp(x, y, 0, 0), stale);
-        }
-        // The kinds' names are looked up once for each kind, and ranked.
-        let mut labels: HashMap<(Option<&str>, bool, &str, bool), String> = HashMap::new();
-        for e in &items {
-            labels.entry((e.kind.as_deref(), e.drive.is_some(), e.ext.as_str(), e.is_dir)).or_insert_with(|| fsutil::type_label(e));
-        }
-        let mut names: Vec<&String> = labels.values().collect();
-        names.sort_by(|a, b| fsutil::natural_cmp(a, b));
-        names.dedup();
-        let rank: HashMap<&str, u32> = names.iter().enumerate().map(|(i0, n)| (n.as_str(), i0 as u32)).collect();
-        let ranked: Vec<(u32, &Arc<Entry>)> = items
-            .iter()
-            .map(|e| (rank[labels[&(e.kind.as_deref(), e.drive.is_some(), e.ext.as_str(), e.is_dir)].as_str()], e))
-            .collect();
-        let ranked = sort_stoppable(ranked, &|(lx, x): &(u32, &Arc<Entry>), (ly, y): &(u32, &Arc<Entry>)| self.cmp(x, y, *lx, *ly), stale)?;
+    pub fn sort(&self, items: Vec<Arc<Entry>>, counts: &FolderCounts, stale: &dyn Fn() -> bool) -> Option<Vec<Arc<Entry>>> {
+        let ranked: Vec<(u64, &Arc<Entry>)> = match self.key {
+            SortKey::Type => {
+                // The kinds' names are looked up once for each kind, and ranked.
+                let mut labels: HashMap<(Option<&str>, bool, &str, bool), String> = HashMap::new();
+                for e in &items {
+                    labels.entry((e.kind.as_deref(), e.drive.is_some(), e.ext.as_str(), e.is_dir)).or_insert_with(|| fsutil::type_label(e));
+                }
+                let mut names: Vec<&String> = labels.values().collect();
+                names.sort_by(|a, b| fsutil::natural_cmp(a, b));
+                names.dedup();
+                let rank: HashMap<&str, u64> = names.iter().enumerate().map(|(i0, n)| (n.as_str(), i0 as u64)).collect();
+                items.iter().map(|e| (rank[labels[&(e.kind.as_deref(), e.drive.is_some(), e.ext.as_str(), e.is_dir)].as_str()], e)).collect()
+            }
+            SortKey::Folders | SortKey::Files => {
+                let files = self.key == SortKey::Files;
+                items.iter().map(|e| (count_rank(e, counts, files), e)).collect()
+            }
+            _ => return sort_stoppable(items, &|x: &Arc<Entry>, y: &Arc<Entry>| self.cmp(x, y, 0, 0), stale),
+        };
+        let ranked = sort_stoppable(ranked, &|(lx, x): &(u64, &Arc<Entry>), (ly, y): &(u64, &Arc<Entry>)| self.cmp(x, y, *lx, *ly), stale)?;
         Some(ranked.into_iter().map(|(_, e)| e.clone()).collect())
     }
 
@@ -75,6 +97,19 @@ impl Order {
     /// `stale` says the order is no longer wanted.
     fn merge(&self, a: Vec<Arc<Entry>>, b: Vec<Arc<Entry>>, stale: &dyn Fn() -> bool) -> Option<Vec<Arc<Entry>>> {
         merge_by(a, b, &|x: &Arc<Entry>, y: &Arc<Entry>| self.cmp(x, y, 0, 0), stale)
+    }
+}
+
+/// What an item counts when sorted by `Folders` / `Files` (`files`): a
+/// folder its count once known, anything else none (shown as "--", as an
+/// empty folder is).
+fn count_rank(e: &Entry, counts: &FolderCounts, files: bool) -> u64 {
+    if !e.is_dir || e.drive.is_some() {
+        return 0;
+    }
+    match counts.get(&e.path) {
+        Some(&(dirs, n)) => (if files { n } else { dirs }) as u64,
+        None => UNCOUNTED,
     }
 }
 
@@ -164,6 +199,9 @@ pub struct Request {
     /// The filter (lower case).
     pub query: String,
     pub order: Order,
+    /// Used when sorted by a count; `counts_gen` changes with them.
+    pub counts: FolderCounts,
+    pub counts_gen: u64,
     pub show: Show,
     pub tree: Option<Tree>,
     /// Paths whose rows are looked for.
@@ -183,6 +221,9 @@ pub struct Built {
 pub struct Builder {
     data_gen: u64,
     order: Option<Order>,
+    /// The counts sorted by (when sorted by a count). Not kept: the tab
+    /// adds to them in place (`Arc::make_mut`) once the rows are built.
+    counts_gen: u64,
     used: usize,
     sorted: Vec<Arc<Entry>>,
 }
@@ -190,27 +231,31 @@ pub struct Builder {
 impl Builder {
     /// Builds the rows; `None` when `stale` says they are no longer wanted.
     pub fn build(&mut self, req: &Request, stale: &dyn Fn() -> bool) -> Option<Built> {
-        let same = self.data_gen == req.data_gen && self.order == Some(req.order) && self.used <= req.chunks.len();
+        // More folders counted: sorted again.
+        let counted = !req.order.by_count() || self.counts_gen == req.counts_gen;
+        let same = self.data_gen == req.data_gen && self.order == Some(req.order) && counted && self.used <= req.chunks.len();
         if !same || self.used < req.chunks.len() {
             // Taken as unsorted until sorted again.
             self.order = None;
             let sorted = if !same {
                 let all: Vec<Arc<Entry>> = req.chunks.iter().flat_map(|c| c.iter().cloned()).collect();
-                req.order.sort(all, stale)?
+                req.order.sort(all, &req.counts, stale)?
             } else {
                 let more: Vec<Arc<Entry>> = req.chunks[self.used..].iter().flat_map(|c| c.iter().cloned()).collect();
-                if req.order.key == SortKey::Type {
+                // Ranked items are ranked among all.
+                if req.order.key == SortKey::Type || req.order.by_count() {
                     let mut all = std::mem::take(&mut self.sorted);
                     all.extend(more);
-                    req.order.sort(all, stale)?
+                    req.order.sort(all, &req.counts, stale)?
                 } else {
-                    let more = req.order.sort(more, stale)?;
+                    let more = req.order.sort(more, &req.counts, stale)?;
                     req.order.merge(std::mem::take(&mut self.sorted), more, stale)?
                 }
             };
             self.sorted = sorted;
             self.data_gen = req.data_gen;
             self.order = Some(req.order);
+            self.counts_gen = req.counts_gen;
             self.used = req.chunks.len();
         }
         if stale() {
@@ -264,7 +309,7 @@ impl Cx<'_> {
     fn push(&mut self, e: &Arc<Entry>, depth: u16, counts: &mut Counts) {
         let kids = self.expanded(e).map(|k| {
             let shown: Vec<Arc<Entry>> = k.iter().filter(|c| self.req.show.visible(c)).cloned().collect();
-            self.req.order.sort(shown, &|| false).unwrap_or_default()
+            self.req.order.sort(shown, &self.req.counts, &|| false).unwrap_or_default()
         });
         let Some(hl) = self.query.matches(&e.name) else {
             // Keep expanded folders whose children match.
@@ -369,7 +414,7 @@ mod tests {
     }
 
     fn request(gen: u64, chunks: Vec<Chunk>, query: &str, order: Order) -> Request {
-        Request { gen, data_gen: 1, chunks, query: query.to_string(), order, show: Show::default(), tree: None, find: vec![Some(PathBuf::from("C:/d2/readme.md"))] }
+        Request { gen, data_gen: 1, chunks, query: query.to_string(), order, counts: FolderCounts::default(), counts_gen: 0, show: Show::default(), tree: None, find: vec![Some(PathBuf::from("C:/d2/readme.md"))] }
     }
 
     fn paths(b: &Built) -> Vec<PathBuf> {
@@ -397,6 +442,49 @@ mod tests {
         let order = Order { key: SortKey::Name, ascending: true, folders: FolderOrder::FoldersFirst };
         let names: Vec<String> = Builder::default().build(&request(1, chunks()[..1].to_vec(), "", order), &|| false).unwrap().rows.iter().map(|r| r.e.name.clone()).collect();
         assert_eq!(names, ["a", "sub", "B.PNG", "b.png", "file1.txt", "File2.txt", "file10.txt", "readme.md", "x007.md", "x7.md"]);
+    }
+
+    #[test]
+    fn sorting_by_a_count_puts_the_folders_not_counted_yet_last() {
+        let items: Vec<Arc<Entry>> = ["few", "many", "none", "later", "same", "b.txt", "a.txt"].iter().map(|n| entry(&format!("C:/d/{n}"), !n.contains('.'), 0)).collect();
+        let path = |n: &str| PathBuf::from(format!("C:/d/{n}"));
+        let counts: FolderCounts = Arc::new(HashMap::from([
+            (path("few"), (1, 30)),
+            (path("many"), (9, 10)),
+            (path("none"), (0, 0)),
+            (path("same"), (1, 20)),
+        ]));
+        let names = |key, ascending, folders, counts: &FolderCounts| -> Vec<String> {
+            let mut req = request(1, vec![Arc::new(items.clone())], "", Order { key, ascending, folders });
+            req.counts = counts.clone();
+            req.counts_gen = 1;
+            Builder::default().build(&req, &|| false).unwrap().rows.iter().map(|r| r.e.name.clone()).collect()
+        };
+        let (dirs_first, mixed) = (FolderOrder::FoldersFirst, FolderOrder::Mixed);
+        // Equal counts by name; files (no count) by name.
+        assert_eq!(names(SortKey::Folders, true, dirs_first, &counts), ["none", "few", "same", "many", "later", "a.txt", "b.txt"]);
+        assert_eq!(names(SortKey::Folders, false, dirs_first, &counts), ["many", "few", "same", "none", "later", "a.txt", "b.txt"]);
+        assert_eq!(names(SortKey::Files, true, dirs_first, &counts), ["none", "many", "same", "few", "later", "a.txt", "b.txt"]);
+        assert_eq!(names(SortKey::Files, false, dirs_first, &counts), ["few", "same", "many", "none", "later", "a.txt", "b.txt"]);
+        // Mixed: files count none, as an empty folder.
+        assert_eq!(names(SortKey::Files, true, mixed, &counts), ["a.txt", "b.txt", "none", "many", "same", "few", "later"]);
+        assert_eq!(names(SortKey::Files, false, mixed, &counts), ["few", "same", "many", "a.txt", "b.txt", "none", "later"]);
+        // Nothing counted yet: by name.
+        assert_eq!(names(SortKey::Files, false, dirs_first, &FolderCounts::default()), ["few", "later", "many", "none", "same", "a.txt", "b.txt"]);
+        // Counted later: the same builder sorts again, and the items found
+        // later are sorted among all.
+        let order = Order { key: SortKey::Folders, ascending: false, folders: dirs_first };
+        let (head, tail) = items.split_at(3);
+        let mut b = Builder::default();
+        let mut req = request(1, vec![Arc::new(head.to_vec())], "", order);
+        b.build(&req, &|| false).unwrap();
+        req.counts = counts.clone();
+        req.counts_gen = 1;
+        let step: Vec<String> = b.build(&req, &|| false).unwrap().rows.iter().map(|r| r.e.name.clone()).collect();
+        assert_eq!(step, ["many", "few", "none"]);
+        req.chunks.push(Arc::new(tail.to_vec()));
+        let step: Vec<String> = b.build(&req, &|| false).unwrap().rows.iter().map(|r| r.e.name.clone()).collect();
+        assert_eq!(step, names(SortKey::Folders, false, dirs_first, &counts));
     }
 
     #[test]

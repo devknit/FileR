@@ -259,6 +259,20 @@ pub struct Tab {
     dirty: bool,
     /// The walk found more since the rows were asked for.
     grown: bool,
+    /// The folders counted (when sorted by a count; see `take_counts`), and
+    /// those counted since the rows were asked for (added as they are).
+    folder_counts: crate::listing::FolderCounts,
+    counts_gen: u64,
+    counts_new: Vec<(PathBuf, (usize, usize))>,
+    /// Counted since the rows were asked for, and when the rows were last
+    /// asked for so.
+    recounted: bool,
+    counts_at: Option<Instant>,
+    /// How far the folders listed were asked for.
+    counts_scan: Option<CountScan>,
+    /// The item chosen when the folder was read, kept in sight while the
+    /// rows are sorted again as folders are counted (until then).
+    follow: Option<(PathBuf, Instant)>,
     /// Rows were asked for that may leave out items chosen (filtered,
     /// folded, hidden or read again): what is chosen is checked against
     /// them once they come. Rows asked for only as the walk found more
@@ -331,6 +345,39 @@ pub struct Tab {
 /// Listings up to this many items are built while the frame waits.
 const SMALL_LISTING: usize = 20_000;
 
+/// How often the rows sorted by a count are sorted again as more folders
+/// are counted.
+const RECOUNT_EVERY: Duration = Duration::from_millis(300);
+
+/// Folders a tab sorted by a count leaves waiting to be counted at most
+/// (`FolderStats` lets go of the oldest of a long queue).
+const ASK_AT_ONCE: usize = 1000;
+
+/// How long the item chosen when the folder was read is kept in sight.
+const FOLLOW_FOR: Duration = Duration::from_secs(2);
+
+/// How far the folders listed were asked for their counts.
+struct CountScan {
+    /// The items scanned (see `Tab::data_gen`).
+    data_gen: u64,
+    /// The counts taken in so far (see `FolderStats::counted`).
+    seen: (u64, usize),
+    /// The next item whose count known is taken in, and the next one asked
+    /// for (a few at a time): (chunk, item), the chunk of the folder's items
+    /// (0) or of what the walk found (1 on).
+    take: (usize, usize),
+    ask: (usize, usize),
+    /// The folders taken in (listed), and `seen` when they were last all
+    /// asked for again (some let go of by `FolderStats` are not counted).
+    folders: usize,
+    asked_again: Option<(u64, usize)>,
+    /// The tree folders read when the children were taken in.
+    children: usize,
+    /// The counts before the items were replaced, kept until those of the
+    /// folders listed are known again.
+    before: crate::listing::FolderCounts,
+}
+
 /// What was chosen below when the walk started over (see `reselect`).
 struct Reselect {
     items: HashSet<PathBuf>,
@@ -369,6 +416,13 @@ impl Tab {
             counts: Counts::default(),
             dirty: true,
             grown: false,
+            folder_counts: Default::default(),
+            counts_gen: 0,
+            counts_new: Vec::new(),
+            recounted: false,
+            counts_at: None,
+            counts_scan: None,
+            follow: None,
             check_shown: false,
             worker: crate::listing::Worker::new(ctx.clone()),
             gen: 0,
@@ -445,7 +499,7 @@ impl Tab {
     /// or built, nor found by the walk and not taken yet (it is done once
     /// its last items are put by, before they are taken).
     pub fn settled(&self) -> bool {
-        !self.is_loading() && !self.dirty && !self.grown && self.walk.as_ref().is_none_or(|w| w.done.load(Ordering::Acquire) && w.results.lock().unwrap().is_empty())
+        !self.is_loading() && !self.dirty && !self.grown && !self.recounted && self.walk.as_ref().is_none_or(|w| w.done.load(Ordering::Acquire) && w.results.lock().unwrap().is_empty())
     }
 
     /// The walk is being made again behind the items found before.
@@ -897,7 +951,8 @@ impl Tab {
     }
 
     /// Integrates background results; `watch` enables change detection.
-    pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
+    /// `stats` gives the counts of the folders (to sort by them).
+    pub fn poll(&mut self, opts: &ListOptions, watch: bool, mut stats: Option<&mut crate::folder_stats::FolderStats>) {
         // Chosen otherwise meanwhile: what was chosen below is not again.
         if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.sel.set.len() || r.seen.2 != self.cursor_path() || r.seen.3 != self.anchor_path() || r.seen.1 != self.choice_sum()) {
             self.reselect = None;
@@ -913,7 +968,7 @@ impl Tab {
                         self.loading = None;
                     }
                     if res.gen == self.load_gen {
-                        self.apply_load(res, opts);
+                        self.apply_load(res, opts, stats.as_deref_mut());
                     }
                 }
                 Err(TryRecvError::Disconnected) => self.loading = None,
@@ -988,10 +1043,23 @@ impl Tab {
             self.last_list_opts = lo;
             self.dirty = true;
         }
+        if let Some(s) = stats {
+            self.take_counts(s);
+        }
+        // More counted: sorted again, at most every `RECOUNT_EVERY`.
+        let recount = self.recounted
+            && !self.building
+            && match self.counts_at.map(|at| at.elapsed()) {
+                Some(gone) if gone < RECOUNT_EVERY => {
+                    self.ctx.request_repaint_after(RECOUNT_EVERY - gone);
+                    false
+                }
+                _ => true,
+            };
         // A change asks for new rows at once (those being built for the
-        // old state are dropped); more found by the walk waits for the rows
-        // being built, or they would never be finished.
-        if self.dirty || (self.grown && !self.building) {
+        // old state are dropped); more found by the walk or counted waits
+        // for the rows being built, or they would never be finished.
+        if self.dirty || (self.grown && !self.building) || recount {
             self.rebuild(opts);
         } else {
             self.take_built(Duration::ZERO);
@@ -999,7 +1067,144 @@ impl Tab {
         self.note_choice();
     }
 
-    fn apply_load(&mut self, res: LoadResult, opts: &ListOptions) {
+    /// Sorted by a count: takes in the counts of the folders listed, and
+    /// asks `stats` for those not counted yet, a few at a time (see
+    /// `ASK_AT_ONCE`). Only what is new is looked at: the folders counted
+    /// since (`FolderStats::counted_since`), the items found since, and all
+    /// of them only when they are replaced or the counts forgotten. The
+    /// counts known are taken in whatever waits to be counted. Those taken
+    /// in are added to the rows when they are next asked for (see `poll`);
+    /// a count forgotten stays until counted again.
+    fn take_counts(&mut self, stats: &mut crate::folder_stats::FolderStats) {
+        if !matches!(self.sort, SortKey::Folders | SortKey::Files) {
+            if self.counts_scan.is_some() {
+                self.counts_scan = None;
+                self.folder_counts = Default::default();
+                self.counts_gen += 1;
+                self.counts_new.clear();
+                self.recounted = false;
+                self.follow = None;
+            }
+            return;
+        }
+        let mut scan = match self.counts_scan.take() {
+            Some(s) if s.data_gen == self.data_gen => s,
+            old => {
+                // The items replaced: the counts known so far stay until
+                // those of the items now are known (even replaced again
+                // before that, as a folder read in parts is).
+                let mut before = std::mem::take(&mut self.folder_counts);
+                if let Some(o) = old.filter(|o| !o.before.is_empty()) {
+                    let mut all = (*o.before).clone();
+                    all.extend(before.iter().map(|(p, c)| (p.clone(), *c)));
+                    all.extend(self.counts_new.drain(..));
+                    before = Arc::new(all);
+                } else if !self.counts_new.is_empty() {
+                    Arc::make_mut(&mut before).extend(self.counts_new.drain(..));
+                }
+                self.counts_gen += 1;
+                CountScan { data_gen: self.data_gen, seen: stats.counted(), take: (0, 0), ask: (0, 0), folders: 0, asked_again: None, children: usize::MAX, before }
+            }
+        };
+        match stats.counted_since(scan.seen) {
+            Some(new) => {
+                for (p, c) in new {
+                    if self.listed_folder(p) {
+                        self.note_count(p, *c);
+                    }
+                }
+            }
+            // Forgotten, or too many since: each folder asked for again.
+            None => {
+                scan.take = (0, 0);
+                scan.ask = (0, 0);
+                scan.folders = 0;
+                scan.children = usize::MAX;
+            }
+        }
+        scan.seen = stats.counted();
+        let chunks: Vec<Chunk> = std::iter::once(self.entries.clone()).chain(self.walk.iter().flat_map(|w| w.found.iter().cloned())).collect();
+        // Known (counted, or before): taken in, all of them.
+        while let Some(chunk) = chunks.get(scan.take.0) {
+            for e in &chunk[scan.take.1.min(chunk.len())..] {
+                if e.is_dir && e.drive.is_none() {
+                    scan.folders += 1;
+                    if let Some(c) = stats.known(&e.path).or_else(|| scan.before.get(&e.path).copied()) {
+                        self.note_count(&e.path, c);
+                    }
+                }
+            }
+            scan.take = (scan.take.0 + 1, 0);
+        }
+        scan.take = (chunks.len() - 1, chunks.last().map_or(0, |c| c.len()));
+        // Not counted yet: asked for while few wait.
+        let mut room = ASK_AT_ONCE.saturating_sub(stats.waiting());
+        while let Some(chunk) = chunks.get(scan.ask.0).filter(|_| room > 0) {
+            while room > 0 && scan.ask.1 < chunk.len() {
+                let e = &chunk[scan.ask.1];
+                scan.ask.1 += 1;
+                if e.is_dir && e.drive.is_none() && stats.ask_counts(&e.path) {
+                    room -= 1;
+                }
+            }
+            if scan.ask.1 >= chunk.len() && scan.ask.0 + 1 < chunks.len() {
+                scan.ask = (scan.ask.0 + 1, 0);
+            } else if scan.ask.1 >= chunk.len() {
+                break;
+            }
+        }
+        // All asked for and none waits, yet some are not counted (let go of
+        // from a long queue): asked for again, once for each count come.
+        let asked_all = scan.ask.0 + 1 >= chunks.len() && chunks.last().is_some_and(|c| scan.ask.1 >= c.len());
+        if asked_all && room == ASK_AT_ONCE && self.counts_new.is_empty() && self.folder_counts.len() < scan.folders && scan.asked_again != Some(scan.seen) {
+            scan.asked_again = Some(scan.seen);
+            scan.ask = (0, 0);
+            self.ctx.request_repaint();
+        }
+        if scan.children != self.children.len() {
+            scan.children = self.children.len();
+            let kids: Vec<PathBuf> = self.children.values().flatten().filter(|e| e.is_dir && e.drive.is_none()).map(|e| e.path.clone()).collect();
+            for p in kids {
+                if let Some(c) = stats.known(&p).or_else(|| scan.before.get(&p).copied()) {
+                    self.note_count(&p, c);
+                }
+                stats.ask_counts(&p);
+            }
+        }
+        // Everything listed taken in: what was before is no longer needed.
+        let walking = self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Acquire));
+        if !walking && self.loading.is_none() && !scan.before.is_empty() {
+            scan.before = Default::default();
+        }
+        self.counts_scan = Some(scan);
+    }
+
+    /// A folder whose counts the listing sorts by: in the folder (anywhere
+    /// below it with the subfolders), or in a tree folder read.
+    fn listed_folder(&self, p: &Path) -> bool {
+        if fsutil::is_this_pc(&self.path) {
+            return false;
+        }
+        match p.parent() {
+            _ if self.walk.is_some() => p.starts_with(&self.path) && p != self.path,
+            Some(q) => q == self.path || self.children.contains_key(q),
+            None => false,
+        }
+    }
+
+    /// The listing was scrolled by hand (the wheel, the scroll bar, ...):
+    /// the item chosen when the folder was read is no longer kept in sight.
+    pub fn scrolled_by_hand(&mut self) {
+        self.follow = None;
+    }
+
+    fn note_count(&mut self, path: &Path, c: (usize, usize)) {
+        if self.folder_counts.get(path) != Some(&c) {
+            self.counts_new.push((path.to_path_buf(), c));
+            self.recounted = true;
+        }
+    }
+    fn apply_load(&mut self, res: LoadResult, opts: &ListOptions, stats: Option<&mut crate::folder_stats::FolderStats>) {
         self.dir_mtime = res.mtime;
         match res.result {
             Ok(entries) => {
@@ -1045,6 +1250,10 @@ impl Tab {
         // Taken care of by the first rows built with the items loaded.
         self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
         self.check_shown = true;
+        // Sorted by the counts known from the first rows.
+        if let Some(s) = stats {
+            self.take_counts(s);
+        }
         self.rebuild(opts);
     }
 
@@ -1063,6 +1272,14 @@ impl Tab {
         });
         self.asked_cursor = self.cursor_path();
         self.asked_anchor = self.anchor_path();
+        if !self.counts_new.is_empty() {
+            Arc::make_mut(&mut self.folder_counts).extend(self.counts_new.drain(..));
+            self.counts_gen += 1;
+        }
+        if self.recounted {
+            self.recounted = false;
+            self.counts_at = Some(Instant::now());
+        }
         let after = self.after_load.as_ref();
         self.worker.send(crate::listing::Request {
             gen: self.gen,
@@ -1070,6 +1287,8 @@ impl Tab {
             chunks,
             query: self.filter.trim().to_lowercase(),
             order: crate::listing::Order { key: self.sort, ascending: self.ascending, folders: self.folder_order },
+            counts: self.folder_counts.clone(),
+            counts_gen: self.counts_gen,
             show: crate::listing::Show {
                 hidden: opts.show_hidden,
                 system: opts.show_system,
@@ -1136,6 +1355,9 @@ impl Tab {
             // are already back on their own items (`found[0]`, `found[3]`).
             if let (true, Some(k), Some(i)) = (a.select, a.keep, b.found[1]) {
                 self.move_cursor_and_anchor(i);
+                if self.counts_scan.is_some() {
+                    self.follow = Some((k.clone(), Instant::now()));
+                }
                 self.sel.set = HashSet::from([k]);
                 self.scroll_to_cursor = true;
             }
@@ -1148,6 +1370,15 @@ impl Tab {
                     path: r,
                     focus: crate::widgets::FieldFocus::Give,
                 });
+            }
+        }
+        // Sorted again as folders are counted: the item chosen when the
+        // folder was read stays in sight, until chosen otherwise.
+        if let Some((p, at)) = &self.follow {
+            if at.elapsed() > FOLLOW_FOR || self.cursor_path().as_ref() != Some(p) {
+                self.follow = None;
+            } else {
+                self.scroll_to_cursor = true;
             }
         }
         // Walked again: the cursor and anchor go back on their items.
@@ -1513,7 +1744,7 @@ mod tests {
         assert!(t.is_expanded(&sub), "shown open at once");
         let start = Instant::now();
         while !t.children.contains_key(&inner) && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         let names: Vec<&str> = t.children.get(&sub).map(|k| k.iter().map(|e| e.name.as_str()).collect()).unwrap_or_default();
@@ -1524,7 +1755,7 @@ mod tests {
         t.expand(&inner, false);
         t.collapse(&inner);
         std::thread::sleep(Duration::from_millis(200));
-        t.poll(&opts, false);
+        t.poll(&opts, false, None);
         assert!(!t.is_expanded(&inner));
         std::fs::remove_dir_all(&base).unwrap();
     }
@@ -1543,7 +1774,7 @@ mod tests {
         t.set_sort(SortKey::Name, true);
         let start = Instant::now();
         while t.rows.len() < 50 && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         let names = |t: &Tab| {
@@ -1554,7 +1785,7 @@ mod tests {
         // Reversed: Shift+Down goes on from the item clicked, now at 47.
         t.click(2, false, false);
         t.set_sort(SortKey::Name, false);
-        t.poll(&opts, false);
+        t.poll(&opts, false, None);
         assert_eq!(t.cursor(), Some(47));
         t.move_cursor(48, true);
         assert_eq!(names(&t), ["f01.txt", "f02.txt"]);
@@ -1562,17 +1793,237 @@ mod tests {
         t.click(47, false, false);
         t.click(44, false, true);
         t.set_sort(SortKey::Name, true);
-        t.poll(&opts, false);
+        t.poll(&opts, false, None);
         t.move_cursor(4, true);
         assert_eq!(names(&t), ["f02.txt", "f03.txt", "f04.txt"]);
         // The anchor filtered out: Shift chooses from the cursor.
         t.click(2, false, false);
         t.click(5, false, true);
         t.set_filter("*5.txt".into());
-        t.poll(&opts, false);
+        t.poll(&opts, false, None);
         assert_eq!(t.cursor_path(), Some(base.join("f05.txt")));
         t.move_cursor(1, true);
         assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rows_sorted_by_a_count_are_sorted_again_as_folders_are_counted() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_by_count_{}", std::process::id()));
+        // Folders and files in each folder.
+        for (name, dirs, files) in [("a", 1, 3), ("b", 3, 0), ("c", 0, 2), ("d", 2, 1)] {
+            for n in 0..dirs {
+                std::fs::create_dir_all(base.join(name).join(format!("s{n}"))).unwrap();
+            }
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            for n in 0..files {
+                std::fs::write(base.join(name).join(format!("f{n}.txt")), "x").unwrap();
+            }
+        }
+        std::fs::write(base.join("z.txt"), "x").unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let mut stats = crate::folder_stats::FolderStats::new(&ctx);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+        // As the app does each frame.
+        let frame = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats| {
+            stats.poll();
+            t.poll(&opts, false, Some(stats));
+        };
+        let settle = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats, want: &[&str]| {
+            let start = Instant::now();
+            while !(shown(t) == want && t.settled() && !t.building) && start.elapsed() < Duration::from_secs(10) {
+                frame(t, stats);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            shown(t)
+        };
+        t.set_sort(SortKey::Name, true);
+        assert_eq!(settle(&mut t, &mut stats, &["a", "b", "c", "d", "z.txt"]), ["a", "b", "c", "d", "z.txt"]);
+        assert_eq!(stats.asked(), 0, "sorted otherwise: no folder asked for");
+        // "c" chosen; sorted by a count before any is known: by name.
+        t.click(2, false, false);
+        t.set_sort(SortKey::Folders, false);
+        frame(&mut t, &mut stats);
+        assert_eq!(shown(&t), ["a", "b", "c", "d", "z.txt"]);
+        assert_eq!(settle(&mut t, &mut stats, &["b", "d", "a", "c", "z.txt"]), ["b", "d", "a", "c", "z.txt"]);
+        assert_eq!((t.cursor_path(), t.sel.set.len()), (Some(base.join("c")), 1), "the choice kept");
+        assert!(t.sel.set.contains(&base.join("c")));
+        // Nothing counted since: the rows are not asked for again.
+        let (gen, counts_gen) = (t.gen, t.counts_gen);
+        for _ in 0..1000 {
+            frame(&mut t, &mut stats);
+        }
+        assert_eq!((t.gen, t.counts_gen), (gen, counts_gen));
+        // Sorted otherwise and back: the counts known sort the first rows.
+        t.set_sort(SortKey::Name, true);
+        frame(&mut t, &mut stats);
+        assert_eq!(shown(&t), ["a", "b", "c", "d", "z.txt"]);
+        t.set_sort(SortKey::Folders, false);
+        frame(&mut t, &mut stats);
+        assert_eq!(shown(&t), ["b", "d", "a", "c", "z.txt"]);
+        // Into "a" and back (the folder opens sorted so again): the first
+        // rows are by the counts already, and "a" (chosen again) is kept in
+        // sight as the rows are sorted again.
+        t.remember_view();
+        t.navigate(base.join("a"));
+        settle(&mut t, &mut stats, &["s0", "f0.txt", "f1.txt", "f2.txt"]);
+        t.go_back();
+        let start = Instant::now();
+        while (t.after_load.is_some() || t.rows.len() != 5) && start.elapsed() < Duration::from_secs(5) {
+            frame(&mut t, &mut stats);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(shown(&t), ["b", "d", "a", "c", "z.txt"], "the first rows after going back");
+        assert_eq!(t.cursor_path(), Some(base.join("a")));
+        assert!(t.follow.is_some());
+        // Sorted again while followed: scrolled to "a" (the view takes the
+        // flag each frame).
+        t.scroll_to_cursor = false;
+        t.set_sort(SortKey::Folders, true);
+        assert_eq!(settle(&mut t, &mut stats, &["c", "a", "d", "b", "z.txt"]), ["c", "a", "d", "b", "z.txt"]);
+        assert!(t.scroll_to_cursor, "kept in sight");
+        // Scrolled by hand (the wheel): sorted again, left where it is.
+        t.scroll_to_cursor = false;
+        t.scrolled_by_hand();
+        t.set_sort(SortKey::Files, true);
+        assert_eq!(settle(&mut t, &mut stats, &["b", "d", "c", "a", "z.txt"]), ["b", "d", "c", "a", "z.txt"]);
+        assert!(!t.scroll_to_cursor, "the place scrolled to kept");
+        assert_eq!(t.cursor_path(), Some(base.join("a")));
+        // The counts forgotten (as after a copy): the rows stay as they are.
+        let gen = t.gen;
+        stats.clear();
+        for _ in 0..30 {
+            frame(&mut t, &mut stats);
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert_eq!((t.gen, t.folder_counts.len()), (gen, 4), "kept, and counted again the same");
+        assert_eq!(shown(&t), ["b", "d", "c", "a", "z.txt"]);
+        crate::views::clear();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_counts_known_sort_the_rows_however_many_wait_to_be_counted() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_by_count_many_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // More folders than are asked for at once; k % 3 folders in each.
+        let n = ASK_AT_ONCE + 200;
+        for k in 0..n {
+            let d = base.join(format!("d{k:04}"));
+            std::fs::create_dir_all(&d).unwrap();
+            for s in 0..k % 3 {
+                std::fs::create_dir(d.join(format!("s{s}"))).unwrap();
+            }
+        }
+        let mut want: Vec<(usize, String)> = (0..n).map(|k| (k % 3, format!("d{k:04}"))).collect();
+        want.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let want: Vec<String> = want.into_iter().map(|(_, s)| s).collect();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let mut stats = crate::folder_stats::FolderStats::idle(&ctx);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+        let loaded = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats, rows: usize| {
+            let start = Instant::now();
+            while (t.after_load.is_some() || t.is_loading() || t.rows.len() != rows || t.building) && start.elapsed() < Duration::from_secs(10) {
+                stats.poll();
+                t.poll(&opts, false, Some(stats));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        t.set_sort(SortKey::Folders, false);
+        t.remember_view();
+        loaded(&mut t, &mut stats, n);
+        // All counted, a part at a time.
+        let start = Instant::now();
+        while shown(&t) != want && start.elapsed() < Duration::from_secs(20) {
+            stats.count_waiting();
+            std::thread::sleep(RECOUNT_EVERY);
+            t.poll(&opts, false, Some(&mut stats));
+            loaded(&mut t, &mut stats, n);
+        }
+        assert_eq!(shown(&t), want);
+        // Many waiting to be counted (other folders shown): into a folder and
+        // back, the counts known sort the first rows.
+        let fill = |stats: &mut crate::folder_stats::FolderStats| {
+            for i in 0..ASK_AT_ONCE + 500 {
+                stats.get(&PathBuf::from(format!("Z:/nowhere/{i}")), false);
+            }
+        };
+        fill(&mut stats);
+        t.navigate(base.join("d0002"));
+        loaded(&mut t, &mut stats, 2);
+        t.go_back();
+        loaded(&mut t, &mut stats, n);
+        assert!(shown(&t) == want, "the first rows after going back");
+        // Read again with the counts forgotten (F5): those before sort them.
+        stats.clear();
+        fill(&mut stats);
+        t.refresh();
+        loaded(&mut t, &mut stats, n);
+        assert!(shown(&t) == want, "the first rows read again");
+        assert_eq!(t.folder_counts.len() + t.counts_new.len(), n);
+        crate::views::clear();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn the_folders_let_go_of_before_they_are_counted_are_asked_for_again() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_by_count_again_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for (name, subs) in [("a", 1), ("b", 3), ("c", 0), ("d", 2)] {
+            let d = base.join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            for s in 0..subs {
+                std::fs::create_dir(d.join(format!("s{s}"))).unwrap();
+            }
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let mut stats = crate::folder_stats::FolderStats::idle(&ctx);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+        let loaded = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats| {
+            let start = Instant::now();
+            while (t.after_load.is_some() || t.is_loading() || t.rows.len() != 4 || t.building) && start.elapsed() < Duration::from_secs(10) {
+                stats.poll();
+                t.poll(&opts, false, Some(stats));
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        t.set_sort(SortKey::Folders, false);
+        loaded(&mut t, &mut stats);
+        for _ in 0..10 {
+            t.poll(&opts, false, Some(&mut stats));
+        }
+        assert_eq!(stats.asked(), 4, "all asked for");
+        // Let go of from a long queue before they are counted, and the rest
+        // counted: none of them waits any longer.
+        for i in 0..3001 {
+            stats.get(&PathBuf::from(format!("Z:/nowhere/{i}")), false);
+        }
+        stats.count_waiting();
+        assert_eq!(stats.waiting(), 0);
+        assert!(base.read_dir().unwrap().all(|e| stats.known(&e.unwrap().path()).is_none()), "none counted");
+        // Asked for again, and sorted by the counts.
+        let want = ["b", "d", "a", "c"];
+        let start = Instant::now();
+        while shown(&t) != want && start.elapsed() < Duration::from_secs(10) {
+            for _ in 0..3 {
+                t.poll(&opts, false, Some(&mut stats));
+            }
+            stats.count_waiting();
+            std::thread::sleep(RECOUNT_EVERY);
+            t.poll(&opts, false, Some(&mut stats));
+            loaded(&mut t, &mut stats);
+        }
+        assert_eq!(shown(&t), want);
+        crate::views::clear();
         std::fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1591,7 +2042,7 @@ mod tests {
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
-                t.poll(&opts, false);
+                t.poll(&opts, false, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1638,7 +2089,7 @@ mod tests {
         t.set_sort(SortKey::Name, true);
         let start = Instant::now();
         while !(t.rows.len() == 10 && t.settled()) && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         // Read again with the cursor on f02, then moved to f05 before the
@@ -1649,7 +2100,7 @@ mod tests {
         t.rebuild(&opts);
         let start = Instant::now();
         while t.after_load.is_some() && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         let spots = (t.cursor_path(), t.anchor_path());
@@ -1676,7 +2127,7 @@ mod tests {
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && !t.is_loading() && t.reselect.is_none() && t.settled()) && start.elapsed() < Duration::from_secs(5) {
-                t.poll(&opts, false);
+                t.poll(&opts, false, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1715,7 +2166,7 @@ mod tests {
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
-                t.poll(&opts, false);
+                t.poll(&opts, false, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1765,7 +2216,7 @@ mod tests {
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
-                t.poll(&opts, false);
+                t.poll(&opts, false, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1774,7 +2225,7 @@ mod tests {
         let busy = base.join("f05.txt");
         t.click(t.index_of(&busy).unwrap(), false, false);
         crate::ops::set_busy_here(Some(vec![(busy.clone(), 0.5, crate::ops::Role::CopyFrom)]));
-        t.poll(&opts, false);
+        t.poll(&opts, false, None);
         // Read again (F5), and built again in another order.
         t.refresh();
         settle(&mut t, &|t| t.after_load.is_none());
@@ -1807,7 +2258,7 @@ mod tests {
         t.toggle_subfolders();
         let start = Instant::now();
         while !t.settled() && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(t.index_of(&sub.join("a.txt")).is_some());
@@ -1816,7 +2267,7 @@ mod tests {
         assert!(!t.settled(), "being read");
         let start = Instant::now();
         while !t.settled() && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(t.index_of(&sub.join("a.txt")).is_some());
@@ -1826,10 +2277,10 @@ mod tests {
         t.walk.as_ref().unwrap().results.lock().unwrap().push(late);
         assert!(!t.is_loading());
         assert!(!t.settled(), "found and not taken");
-        t.poll(&opts, false);
+        t.poll(&opts, false, None);
         let start = Instant::now();
         while !t.settled() && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(t.index_of(&sub.join("late.txt")).is_some(), "in the rows once settled");
@@ -1856,7 +2307,7 @@ mod tests {
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && !t.is_loading() && t.reselect.is_none() && t.settled()) && start.elapsed() < Duration::from_secs(5) {
-                t.poll(&opts, false);
+                t.poll(&opts, false, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         };
@@ -1871,7 +2322,7 @@ mod tests {
         assert!(t.is_loading(), "walked again behind");
         let start = Instant::now();
         while (t.loading.is_some() || t.next_walk.is_some()) && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             assert!(t.index_of(&deep).is_some(), "the walk does not start over in sight");
             assert_eq!(t.cursor_path(), Some(deep.clone()));
             assert_eq!(t.sel.set, HashSet::from([deep.clone()]));
@@ -1896,13 +2347,13 @@ mod tests {
         t.reload();
         let start = Instant::now();
         while t.loading.is_some() && start.elapsed() < Duration::from_secs(5) {
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(5));
         }
         while t.is_loading() && start.elapsed() < Duration::from_secs(5) {
             assert!(t.index_of(&sub.join("d01.txt")).is_none());
             assert!(t.sel.set.iter().all(|p| p.exists()), "{:?}", t.sel.set);
-            t.poll(&opts, false);
+            t.poll(&opts, false, None);
             std::thread::sleep(Duration::from_millis(5));
         }
         assert!(t.index_of(&sub.join("d01.txt")).is_none());
@@ -1963,14 +2414,14 @@ mod tests {
             if walk_first {
                 let read = t.loading.take();
                 while !(t.walk.as_ref().is_some_and(|w| w.done.load(Ordering::Acquire)) && t.reselect.is_none() && !t.building) && start.elapsed() < Duration::from_secs(5) {
-                    t.poll(&opts, false);
+                    t.poll(&opts, false, None);
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 t.loading = read;
             } else {
                 let walk = t.walk.take();
                 while (t.loading.is_some() || t.building) && start.elapsed() < Duration::from_secs(5) {
-                    t.poll(&opts, false);
+                    t.poll(&opts, false, None);
                     std::thread::sleep(Duration::from_millis(10));
                 }
                 t.walk = walk;
@@ -2018,7 +2469,7 @@ mod tests {
         let settle = |t: &mut Tab| {
             let start = Instant::now();
             while !(t.settled() && t.reselect.is_none() && t.after_load.is_none()) && start.elapsed() < Duration::from_secs(5) {
-                t.poll(&opts, false);
+                t.poll(&opts, false, None);
                 std::thread::sleep(Duration::from_millis(10));
             }
         };

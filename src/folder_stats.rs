@@ -23,6 +23,9 @@ use std::time::{Duration, Instant};
 /// How long a walk goes on once no tab shows its folder.
 const LET_GO_AFTER: Duration = Duration::from_secs(1);
 
+/// The counts kept for `counted_since` (the oldest half is let go of).
+const LOG_KEEP: usize = 1 << 16;
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Stat {
     pub dirs: usize,
@@ -90,6 +93,12 @@ pub struct FolderStats {
     counts: Arc<Queue>,
     sizes: Arc<Queue>,
     generation: Generation,
+    /// The folders counted, in the order the counts came (see
+    /// `counted_since`): `log[0]` is the `log_start`th; `epoch` changes
+    /// when the counts are forgotten.
+    log: Vec<(PathBuf, (usize, usize))>,
+    log_start: usize,
+    epoch: u64,
     tx: Sender<Done>,
     rx: Receiver<Done>,
     ctx: egui::Context,
@@ -108,6 +117,9 @@ impl FolderStats {
             counts: Arc::new(Queue::default()),
             sizes: Arc::new(Queue::default()),
             generation: Generation::default(),
+            log: Vec::new(),
+            log_start: 0,
+            epoch: 0,
             tx,
             rx,
             ctx: ctx.clone(),
@@ -153,12 +165,80 @@ impl FolderStats {
             if matches!(d.found, Found::Size(_)) && self.sizing.get(&d.path).is_some_and(|s| Arc::ptr_eq(&s.dropped, &d.dropped)) {
                 self.sizing.remove(&d.path);
             }
+            if let Found::Counts(dirs, files) = d.found {
+                self.log.push((d.path.clone(), (dirs, files)));
+                if self.log.len() > LOG_KEEP {
+                    self.log.drain(..LOG_KEEP / 2);
+                    self.log_start += LOG_KEEP / 2;
+                }
+            }
             let known = self.map.entry(d.path).or_default();
             match d.found {
                 Found::Counts(dirs, files) => known.counts = Work::Done((dirs, files)),
                 Found::Size(s) => known.size = Work::Done(s),
             }
         }
+    }
+
+    /// Where the folders counted so far end (to ask `counted_since` later).
+    pub fn counted(&self) -> (u64, usize) {
+        (self.epoch, self.log_start + self.log.len())
+    }
+
+    /// The folders counted since `counted` gave `from`; `None` when the
+    /// counts were forgotten since, or so many came that the first are no
+    /// longer kept (each folder must then be asked for again).
+    pub fn counted_since(&self, from: (u64, usize)) -> Option<&[(PathBuf, (usize, usize))]> {
+        if from.0 != self.epoch || from.1 < self.log_start {
+            return None;
+        }
+        self.log.get(from.1 - self.log_start..)
+    }
+
+    /// The counts of a folder when known (it is not asked for).
+    pub fn known(&self, path: &Path) -> Option<(usize, usize)> {
+        match self.map.get(path)?.counts {
+            Work::Done(c) => Some(c),
+            _ => None,
+        }
+    }
+
+    /// Asks for the counts of a folder (not its size); true when it was
+    /// not asked for yet (it now waits to be counted).
+    pub fn ask_counts(&mut self, path: &Path) -> bool {
+        let asked = self.map.get(path).is_some_and(|k| k.counts != Work::NotAsked);
+        if !asked {
+            self.get(path, false);
+        }
+        !asked
+    }
+
+    /// The folders waiting to be counted.
+    pub fn waiting(&self) -> usize {
+        self.counts.items.lock().unwrap().len()
+    }
+
+    /// The folders asked for (counted or not).
+    #[cfg(test)]
+    pub fn asked(&self) -> usize {
+        self.map.len()
+    }
+
+    /// One that counts only when told (`count_waiting`), and sizes nothing.
+    #[cfg(test)]
+    pub fn idle(ctx: &egui::Context) -> Self {
+        Self::with_workers(ctx, 0, 0)
+    }
+
+    /// Counts the folders waiting (as the workers would), and takes the
+    /// counts in.
+    #[cfg(test)]
+    pub fn count_waiting(&mut self) {
+        loop {
+            let Some(job) = self.counts.items.lock().unwrap().pop() else { break };
+            serve(job, &self.generation, &self.tx, count).unwrap();
+        }
+        self.poll();
     }
 
     /// Stat of a folder; schedules calculation the first time it is asked for.
@@ -275,6 +355,9 @@ impl FolderStats {
         self.sizes.items.lock().unwrap().clear();
         self.map.clear();
         self.sizing.clear();
+        self.log.clear();
+        self.log_start = 0;
+        self.epoch += 1;
     }
 }
 
@@ -380,6 +463,30 @@ mod tests {
         assert!(st.sizing);
         assert_eq!(st.size, None);
         assert_eq!(stats.sizes.items.lock().unwrap().len(), 1, "not asked for twice");
+    }
+
+    #[test]
+    fn the_folders_counted_since_are_told_until_forgotten() {
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
+        let dir = std::env::temp_dir();
+        let from = stats.counted();
+        assert_eq!(stats.counted_since(from).map(|n| n.len()), Some(0));
+        stats.get(&dir, false);
+        let job = take(&stats.counts);
+        run(&stats, job, count);
+        stats.poll();
+        let new = stats.counted_since(from).expect("still kept");
+        assert_eq!((new.len(), new[0].0 == dir), (1, true));
+        assert_eq!(stats.counted_since(stats.counted()).map(|n| n.len()), Some(0));
+        // Many more: the first are let go of, and those behind are told so.
+        for i in 0..LOG_KEEP {
+            stats.tx.send(Done { path: PathBuf::from(format!("C:/n/{i}")), generation: stats.generation.now(), dropped: Arc::default(), found: Found::Counts(0, 0) }).unwrap();
+        }
+        stats.poll();
+        assert!(stats.counted_since(from).is_none());
+        let late = stats.counted();
+        stats.clear();
+        assert!(stats.counted_since(late).is_none(), "forgotten");
     }
 
     #[test]
