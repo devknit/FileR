@@ -741,6 +741,12 @@ impl App {
                 if let Some(w) = self.window_of(td.drag.panel) {
                     let single = matches!(self.root_of(w), Node::Leaf(_)) && self.panel(td.drag.panel).is_some_and(|p| p.tabs.len() == 1);
                     if single && !copy {
+                        // Maximized, it first goes back to its own size, as
+                        // when its title bar is dragged: moving it would
+                        // leave it maximized where it is let go.
+                        if let Some(grab) = crate::platform::restore_to_follow(self.hwnd_of(w), crate::platform::cursor_pos(), ctx.zoom_factor()) {
+                            td.grab = Vec2::new(grab[0], grab[1]);
+                        }
                         td.floating = Some(self.wins.list[w].vid);
                         ctx.send_viewport_cmd_to(self.wins.list[w].vid, ViewportCommand::WindowLevel(egui::WindowLevel::AlwaysOnTop));
                     }
