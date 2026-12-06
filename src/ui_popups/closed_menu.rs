@@ -125,6 +125,34 @@ impl App {
         false
     }
 
+    /// Menu `key` of `items` with the item opening the menu of the closed
+    /// tabs after them, and that menu (`subs`) beside it: the item chosen,
+    /// or → on it, opens the menu; a click in it keeps this one open. `None`
+    /// when a closed tab or window was chosen (every menu closes); else the
+    /// result for `items`.
+    pub(super) fn with_closed_menus(&mut self, ctx: &Context, key: &str, pos: Pos2, sel: &mut usize, subs: &mut Vec<SubMenu>, mut items: Vec<DItem>) -> Option<DResult> {
+        if self.closed_menus(ctx, key, subs) {
+            return None;
+        }
+        let closed = items.len();
+        items.push(self.closed_menu_item());
+        let in_subs = self.pressed_in_closed_menus(ctx, subs, 0);
+        Some(match self.dropdown(ctx, key, pos, sel, &items) {
+            DResult::Close if in_subs => DResult::None,
+            DResult::Chose(i) if i == closed => {
+                *subs = self.open_closed_menu(ctx, key, i, pos);
+                DResult::None
+            }
+            r @ (DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_)) => {
+                if subs.is_empty() && *sel == closed && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
+                    *subs = self.open_closed_menu(ctx, key, *sel, pos);
+                }
+                r
+            }
+            r => r,
+        })
+    }
+
     /// The menu of the closed tabs opens beside item `i` of menu `key`.
     pub(super) fn open_closed_menu(&self, ctx: &Context, key: &str, i: usize, pos: Pos2) -> Vec<SubMenu> {
         vec![SubMenu { pos: self.beside_item(ctx, key, i).unwrap_or(pos), sel: 0, from: i }]
@@ -142,9 +170,6 @@ fn opened_left(ctx: &Context, key: &str, parent: &str) -> bool {
     matches!((area(ctx, key), area(ctx, parent)), (Some(r), Some(p)) if r.center().x < p.center().x)
 }
 
-/// The margins and stroke of a dropdown around its items, across.
-const FRAME_W: f32 = 14.0;
-
 /// Where menu `key` opens at the left of menu `parent`, and whether it fits
 /// there (else it is cut at the screen's left) (`None` before either was
 /// drawn).
@@ -160,18 +185,41 @@ fn fitting((x, fits): (f32, bool)) -> Option<f32> {
     fits.then_some(x)
 }
 
-/// A menu `key` opened at the right of menu `parent` that did not fit there
-/// (the dropdown would move it left, over the parent) goes to the parent's
-/// left instead; so does one opened from a menu that went left (`left`), as
-/// Windows' menus do, when it fits there (else it stays at the right, over
-/// the grandparent only). Told by its width as the dropdown moves it, not by
-/// where it was drawn: a menu shown for the first time is placed for egui's
+/// Menu `key` beside menu `parent`, placed by `place_beside` for its width
+/// as last drawn. Told by its width as the dropdown moves it, not by where
+/// it was drawn: a menu shown for the first time is placed for egui's
 /// default size.
 fn fit_beside(ctx: &Context, key: &str, parent: &str, left: bool, s: &mut SubMenu) {
-    let (Some(r), Some((x, fits))) = (area(ctx, key), left_of(ctx, key, parent)) else { return };
-    let no_room = s.pos.x + (r.width() - FRAME_W) > ctx.screen_rect().right() - 8.0 + 0.5;
-    if ((left && fits) || no_room) && (x - s.pos.x).abs() > 0.5 {
+    let (Some(r), Some(p)) = (area(ctx, key), area(ctx, parent)) else { return };
+    let x = place_beside(ctx.screen_rect(), p, r.width(), s.pos.x, left);
+    if (x - s.pos.x).abs() > 0.5 {
         s.pos.x = x;
         ctx.request_repaint();
+    }
+}
+
+/// Where a menu `width` wide (with its frame), at `x` beside menu `parent`,
+/// goes. One at the parent's right that does not fit there (the dropdown
+/// would move it left, over the parent) goes to the parent's left instead;
+/// so does one opened from a menu that went left (`left`), as Windows'
+/// menus do, when it fits there (else it stays at the right, over the
+/// grandparent only). With room at neither side, it goes to the side with
+/// more (over the parent the least). One left at the parent's left by an
+/// older width (a narrower menu's) that no longer fits there goes back to
+/// the right when the right is the side for it now.
+pub(super) fn place_beside(screen: Rect, parent: Rect, width: f32, x: f32, left: bool) -> f32 {
+    let edge = screen.left() + 4.0;
+    let right_edge = screen.right() - 8.0 + 0.5;
+    let at_left = parent.left() + 4.0 - width;
+    let at_right = parent.right() - 4.0;
+    let fits_left = at_left >= edge - 0.5;
+    let fits_right = at_right + width <= right_edge;
+    let rather_left = fits_left || (!fits_right && at_left - edge > right_edge - (at_right + width));
+    if (left && fits_left) || (x + width > right_edge && rather_left) {
+        at_left.max(edge)
+    } else if x < at_right - 0.5 && !rather_left {
+        at_right
+    } else {
+        x
     }
 }

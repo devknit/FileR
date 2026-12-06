@@ -310,9 +310,7 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<R
     if hidden && resp.has_focus() {
         // egui keeps the IME on only for a field seen: kept on, its window
         // at the top left of the listing.
-        let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
-        let cursor = Rect::from_min_size(r.left_top(), Vec2::new(1.0, r.height()));
-        ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * r, cursor_rect: to_global * cursor }));
+        widgets::keep_ime(ui.ctx(), ui.layer_id(), r);
     }
     // The focus is given in a frame without an arrow (see
     // `widgets::give_focus`), the listing taking no keys meanwhile (see

@@ -81,14 +81,14 @@ impl App {
         let width = (label_w + key_w + 80.0 + extra).clamp(min_w, 560.0);
         let row_h = self.dropdown_row_h();
         let screen = ctx.screen_rect();
-        // The frame around the list: margins and stroke.
-        let frame_h = 14.0;
-        let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + frame_h;
+        // The frame around the list: margins and stroke, down and across.
+        let frame = 14.0;
+        let total_h: f32 = items.iter().map(|d| if d.sep { 9.0 } else { row_h }).sum::<f32>() + frame;
         // A menu takes the height of the window below its title bar (the
         // window's buttons stay clear) and scrolls only when that is short.
         let top = screen.top() + TITLE_H;
         let bottom = screen.bottom() - 8.0;
-        let max_h = (bottom - top).max(row_h * 3.0 + frame_h);
+        let max_h = (bottom - top).max(row_h * 3.0 + frame);
         // The whole menu's height as last shown (the estimate from the rows
         // can be off), so a menu above the point ends right at it. Not the
         // height it was cut to: a menu cut once would stay cut.
@@ -102,7 +102,7 @@ impl App {
         let scrolls = full_h > max_h + 0.5;
         // A list that scrolls keeps its items clear of the scroll bar.
         let row_w = if scrolls { width - 18.0 } else { width };
-        let x = pos.x.min(screen.right() - width - 8.0).max(screen.left() + 4.0);
+        let x = pos.x.min(screen.right() - (width + frame) - 8.0).max(screen.left() + 4.0);
         // Below the point; else above it when it fits there; else moved up
         // only as far as needed to fit (not pinned to the top of the window).
         let y = if pos.y + h <= bottom {
@@ -112,7 +112,7 @@ impl App {
         } else {
             (bottom - h).max(top)
         };
-        let list_max_h = (bottom - y - frame_h).max(row_h);
+        let list_max_h = (bottom - y - frame).max(row_h);
 
         // Dragging an item that can move: (item, pointer offset from its top).
         let drag_id = egui::Id::new(("dropdown_drag", key));
@@ -145,7 +145,7 @@ impl App {
                         // with (egui's default of 400) or had last time.
                         let sa = egui::ScrollArea::vertical()
                             .max_height(list_max_h)
-                            .min_scrolled_height((full_h - frame_h).min(list_max_h))
+                            .min_scrolled_height((full_h - frame).min(list_max_h))
                             .auto_shrink([false, true])
                             .show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
@@ -220,7 +220,7 @@ impl App {
                     });
             });
         ctx.data_mut(|m| m.insert_temp(egui::Id::new(("dropdown_rows", key)), rows));
-        let measured = content_h + frame_h;
+        let measured = content_h + frame;
         if content_h > 0.0 && (measured - full_h).abs() > 0.5 {
             ctx.data_mut(|m| m.insert_temp(full_h_id, measured));
             ctx.request_repaint();
@@ -358,10 +358,22 @@ impl App {
                 let sub_id = egui::Id::new(("dropdown", "hamburger_gdrive"));
                 if let (Some(mut ssel), Some(main_r)) = (sub, ctx.memory(|m| m.area_rect(main_id))) {
                     let row_h = self.dropdown_row_h();
-                    let at = Pos2::new(main_r.right() - 4.0, main_r.top() + 6.0 + 5.0 * row_h + 2.0 * 9.0);
+                    let mut at = Pos2::new(main_r.right() - 4.0, main_r.top() + 6.0 + 5.0 * row_h + 2.0 * 9.0);
+                    // At the left when it has no room at the right, as the
+                    // menu of the closed tabs; placed for its width as last
+                    // drawn, again when that changed.
+                    let sub_w = ctx.memory(|m| m.area_rect(sub_id)).map(|r| r.width());
+                    if let Some(w) = sub_w {
+                        at.x = super::closed_menu::place_beside(ctx.screen_rect(), main_r, w, at.x, false);
+                    }
                     let (sub_items, acts) = self.gdrive_menu();
                     let left = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowLeft));
-                    match self.dropdown(ctx, "hamburger_gdrive", at, &mut ssel, &sub_items) {
+                    let shown = self.dropdown(ctx, "hamburger_gdrive", at, &mut ssel, &sub_items);
+                    let drawn_w = ctx.memory(|m| m.area_rect(sub_id)).map(|r| r.width());
+                    if drawn_w.is_some_and(|d| sub_w.is_none_or(|w| (d - w).abs() > 0.5)) {
+                        ctx.request_repaint();
+                    }
+                    match shown {
                         DResult::Chose(i) => {
                             if let Some(act) = acts.get(i).copied().flatten() {
                                 self.gdrive_menu_act(act);
@@ -502,16 +514,11 @@ impl App {
                     None,
                     Some(Cmd::ReopenClosedTab),
                 ];
-                // After the commands: the menu of the closed tabs.
-                let closed = cmds.len();
-                if self.closed_menus(ctx, "tabmenu", &mut subs) {
-                    return None;
-                }
                 let locks: Vec<bool> = self.panel(panel).map(|p| p.tabs.iter().map(|t| t.locked).collect()).unwrap_or_default();
                 let n = locks.len();
                 let locked = locks.get(tab).copied().unwrap_or(false);
                 let any_open = |pick: &dyn Fn(usize) -> bool| locks.iter().enumerate().any(|(k, l)| !*l && pick(k));
-                let mut items: Vec<DItem> = cmds
+                let items: Vec<DItem> = cmds
                     .iter()
                     .map(|c| match c {
                         None => DItem::sep(),
@@ -536,15 +543,9 @@ impl App {
                         }
                     })
                     .collect();
-                items.push(self.closed_menu_item());
-                let in_subs = self.pressed_in_closed_menus(ctx, &subs, 0);
-                match self.dropdown(ctx, "tabmenu", pos, &mut sel, &items) {
-                    DResult::Close if in_subs => Some(Popup::TabMenu { panel, tab, pos, sel, subs }),
+                // After the commands: the menu of the closed tabs.
+                match self.with_closed_menus(ctx, "tabmenu", pos, &mut sel, &mut subs, items)? {
                     DResult::Close => None,
-                    DResult::Chose(i) if i == closed => {
-                        let subs = self.open_closed_menu(ctx, "tabmenu", i, pos);
-                        Some(Popup::TabMenu { panel, tab, pos, sel, subs })
-                    }
                     DResult::Chose(i) => {
                         self.active_panel = panel;
                         if let Some(p) = self.panel_mut(panel) {
@@ -555,45 +556,24 @@ impl App {
                         }
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => {
-                        if subs.is_empty() && sel == closed && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-                            subs = self.open_closed_menu(ctx, "tabmenu", sel, pos);
-                        }
-                        Some(Popup::TabMenu { panel, tab, pos, sel, subs })
-                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::TabMenu { panel, tab, pos, sel, subs }),
                 }
             }
             Popup::StripMenu { panel, pos, mut sel, mut subs } => {
                 let cmds = [Cmd::NewTab, Cmd::ReopenClosedTab];
-                let closed = cmds.len();
-                if self.closed_menus(ctx, "stripmenu", &mut subs) {
-                    return None;
-                }
-                let mut items: Vec<DItem> = cmds
+                let items: Vec<DItem> = cmds
                     .iter()
                     .map(|c| DItem::cmd(*c).on(*c != Cmd::ReopenClosedTab || !self.closed_tabs.is_empty()))
                     .collect();
-                items.push(self.closed_menu_item());
-                let in_subs = self.pressed_in_closed_menus(ctx, &subs, 0);
-                match self.dropdown(ctx, "stripmenu", pos, &mut sel, &items) {
-                    DResult::Close if in_subs => Some(Popup::StripMenu { panel, pos, sel, subs }),
+                match self.with_closed_menus(ctx, "stripmenu", pos, &mut sel, &mut subs, items)? {
                     DResult::Close => None,
-                    DResult::Chose(i) if i == closed => {
-                        let subs = self.open_closed_menu(ctx, "stripmenu", i, pos);
-                        Some(Popup::StripMenu { panel, pos, sel, subs })
-                    }
                     DResult::Chose(i) => {
                         self.active_panel = panel;
                         self.side_focus = false;
                         self.exec(cmds[i]);
                         None
                     }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => {
-                        if subs.is_empty() && sel == closed && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
-                            subs = self.open_closed_menu(ctx, "stripmenu", sel, pos);
-                        }
-                        Some(Popup::StripMenu { panel, pos, sel, subs })
-                    }
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::StripMenu { panel, pos, sel, subs }),
                 }
             }
             Popup::TabList { panel, pos, mut sel } => {
