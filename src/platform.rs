@@ -560,6 +560,32 @@ pub fn place_hidden(hwnd: isize, at: [i32; 2], maximized: bool) {
     }
 }
 
+/// Moves a window so that the pointer is `grab` from its top-left corner:
+/// `grab` in points, turned into pixels by `zoom` and the scale of the
+/// monitor the window is on. A move onto a monitor of another scale changes
+/// that scale, and winit then moves the window where Windows suggests (see
+/// WM_DPICHANGED): the window is moved once more at once, by the new scale,
+/// before it is drawn there.
+pub fn follow_pointer(hwnd: isize, grab: [f32; 2], zoom: f32) {
+    use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+    if hwnd == 0 {
+        return;
+    }
+    let (x, y) = cursor_pos();
+    for _ in 0..2 {
+        let dpi = unsafe { GetDpiForWindow(hwnd as _) };
+        let scale = if dpi > 0 { dpi as f32 / 96.0 } else { 1.0 } * zoom;
+        let at = [x - (grab[0] * scale).round() as i32, y - (grab[1] * scale).round() as i32];
+        if window_rect(hwnd).is_some_and(|(l, t, _, _)| [l, t] == at) {
+            break;
+        }
+        unsafe {
+            SetWindowPos(hwnd as _, std::ptr::null_mut(), at[0], at[1], 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        }
+    }
+}
+
 /// The shell's name for a kind of file ("テキスト ドキュメント") by its
 /// extension, or for folders. Taken from the registry by name only
 /// (SHGFI_USEFILEATTRIBUTES): the file is not opened and no shell extension
