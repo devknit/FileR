@@ -155,12 +155,11 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
     }
 }
 
-pub(super) fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
+pub(super) fn background_interact(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     empty_clicks(cx, tab, resp);
     // Drops on the empty part are taken after the items were drawn (see
     // `rubber_band`): the background contains the pointer under every item.
     cx.pointer.drag_over_item = false;
-    let _ = ui;
 }
 
 /// Clicks on the empty part of a listing (or on a column of a row other

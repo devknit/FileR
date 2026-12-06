@@ -114,7 +114,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     let font = FontId::proportional(cx.font_px);
     let n = tab.rows.len();
     let bg = ui.interact(body, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
-    background_interact(ui, cx, tab, &bg);
+    background_interact(cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("rows", tab.id));
     // show_rows puts the item spacing between rows: that is the pitch.
@@ -289,7 +289,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
     let n = tab.rows.len();
     let ncols = n.div_ceil(rows_per_col);
     let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
-    background_interact(ui, cx, tab, &bg);
+    background_interact(cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("listcols", tab.id));
     let mut area_sc = egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, false])
@@ -381,7 +381,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
     let n = tab.rows.len();
     let nrows = n.div_ceil(per_row);
     let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
-    background_interact(ui, cx, tab, &bg);
+    background_interact(cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("tiles", tab.id));
     let cursor_row = tab.cursor().map(|c| c / per_row);

@@ -33,7 +33,7 @@ impl App {
         }
         if !ctx.screen_rect().contains(pointer) && self.hwnd != 0 && !paths.is_empty() {
             // Over another of our windows: FileR carries the drag on there.
-            let over = self.window_under(ctx, None);
+            let over = self.window_under(None);
             if over.is_some_and(|w| w != self.wins.cur) {
                 let mods = ctx.input(|i| i.modifiers);
                 self.wins.file_cross = Some(crate::wins::FileCross { paths, mods });

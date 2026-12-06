@@ -526,7 +526,7 @@ impl App {
     }
 
     /// The window under the pointer (ignoring the one following it).
-    pub fn window_under(&self, _ctx: &Context, floating: Option<ViewportId>) -> Option<usize> {
+    pub fn window_under(&self, floating: Option<ViewportId>) -> Option<usize> {
         #[cfg(test)]
         {
             let _ = floating;
@@ -583,7 +583,7 @@ impl App {
                     }
                 }
             }
-            self.wins.tab_target = self.window_under(ctx, td.floating);
+            self.wins.tab_target = self.window_under(td.floating);
             if self.wins.tab_target.is_none() && td.floating.is_none() && !cfg!(test) {
                 // Left every window: the tab becomes a window of its own,
                 // following the pointer.
@@ -664,7 +664,7 @@ impl App {
         }
         let Some(fc) = self.wins.file_cross.take() else { return };
         egui::DragAndDrop::clear_payload(ctx);
-        let Some(w) = self.window_under(ctx, None) else { return };
+        let Some(w) = self.window_under(None) else { return };
         let vid = self.wins.list[w].vid;
         let ppp = self.ppp_of(ctx, w);
         let (x, y) = crate::platform::cursor_pos();
@@ -686,7 +686,7 @@ impl App {
     /// they would go into, tinted, and what dropping does, by the pointer.
     pub fn draw_file_cross(&mut self, ctx: &Context) {
         let Some(fc) = &self.wins.file_cross else { return };
-        if cfg!(test) || self.window_under(ctx, None) != Some(self.wins.cur) {
+        if cfg!(test) || self.window_under(None) != Some(self.wins.cur) {
             return;
         }
         let (x, y) = crate::platform::cursor_pos();
