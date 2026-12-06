@@ -9,7 +9,6 @@ use std::collections::HashMap;
 use std::fmt::Display;
 use std::ffi::c_void;
 use std::fs::{self, OpenOptions};
-use std::os::windows::ffi::OsStrExt;
 use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,6 +198,26 @@ static TEST_HOLD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 // within `CopyFileExW`).
 #[cfg(test)]
 static TEST_CANCEL_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+// Sources whose move finds a file (`true`: a folder holding one) made at
+// the path paired with it, just before it is moved (each once, in turn): as
+// if another program had made it meanwhile.
+#[cfg(test)]
+static TEST_APPEAR: Mutex<Vec<(PathBuf, PathBuf, bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_appear(src: &Path) {
+    let mut a = TEST_APPEAR.lock().unwrap();
+    if let Some(i) = a.iter().position(|(s, ..)| s == src) {
+        let (_, path, folder) = a.remove(i);
+        if folder {
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("y.txt"), b"made meanwhile").unwrap();
+        } else {
+            fs::write(path, b"made meanwhile").unwrap();
+        }
+    }
+}
 
 pub struct Job {
     pub id: u64,
@@ -586,40 +605,55 @@ impl Worker {
                 fsutil::unique_target_but(dest, &name.to_string_lossy(), is_dir, |p| taken.contains_key(&key(p)))
             };
             let mut replace = false;
-            let target = if same || (before.is_none() && fs::symlink_metadata(&first).is_err()) {
-                unique(&taken)
-            } else {
-                let more = is_dir || n + 1 < sources.len();
-                let choice = self.resolve_as(src, &first, before.as_deref(), false, more, !is_dir && sources.len() == 1);
-                match Placed::of(choice, &first, || unique(&taken)) {
-                    Placed::Cancelled => return,
-                    Placed::Skipped => {
-                        self.progress.lock().unwrap().skipped += 1;
-                        continue;
+            // A name taken after it was looked at (by another program, say)
+            // is not replaced: asked about as a clash then, or, kept both,
+            // another name is found.
+            let (mut kept_both, mut taken_meanwhile) = (false, 0);
+            let target = loop {
+                let target = if kept_both || same || (before.is_none() && fs::symlink_metadata(&first).is_err()) {
+                    unique(&taken)
+                } else {
+                    let more = is_dir || n + 1 < sources.len();
+                    let choice = self.resolve_as(src, &first, before.as_deref(), false, more, !is_dir && sources.len() == 1);
+                    match Placed::of(choice, &first, || unique(&taken)) {
+                        Placed::Cancelled => return,
+                        Placed::Skipped => {
+                            self.progress.lock().unwrap().skipped += 1;
+                            break None;
+                        }
+                        Placed::At(target, over) => {
+                            replace = over;
+                            kept_both = !over;
+                            target
+                        }
                     }
-                    Placed::At(target, over) => {
-                        replace = over;
-                        target
+                };
+                // A folder merged into one there is moved item by item. Only
+                // on another drive is a move copied and the source removed: a
+                // file in use would leave the source half removed. Over an
+                // item not copied yet, it is copied after it.
+                if !mv || (replace && (is_dir || before.is_some())) {
+                    break Some(target);
+                }
+                #[cfg(test)]
+                test_appear(src);
+                let moved = if replace { replace_file(src, &target) } else { fsutil::rename_no_replace(src, &target) };
+                match moved {
+                    Ok(()) => {
+                        self.add_item();
+                        break None;
+                    }
+                    Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => break Some(target),
+                    Err(e) if !replace && e.kind() == std::io::ErrorKind::AlreadyExists && taken_meanwhile < 2 => taken_meanwhile += 1,
+                    Err(e) => {
+                        self.error(src, e);
+                        break None;
                     }
                 }
             };
-            // A folder merged into one there is moved item by item. Only on
-            // another drive is a move copied and the source removed: a file
-            // in use would leave the source half removed. Over an item not
-            // copied yet, it is copied after it.
-            if mv && !(replace && (is_dir || before.is_some())) {
-                match replace_file(src, &target) {
-                    Ok(()) => {
-                        self.add_item();
-                        continue;
-                    }
-                    Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE as i32) => {}
-                    Err(e) => {
-                        self.error(src, e);
-                        continue;
-                    }
-                }
-            }
+            let Some(target) = target else {
+                continue;
+            };
             taken.insert(key(&target), src.clone());
             pending.push((src.clone(), target, replace, replace && before.is_some()));
         }
@@ -851,7 +885,7 @@ impl Worker {
             #[cfg(test)]
             src,
         };
-        let (from, to) = (long_wide(src), long_wide(dst));
+        let (from, to) = (fsutil::long_wide(src), fsutil::long_wide(dst));
         let flags = COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
         let copied = unsafe {
             CopyFileExW(from.as_ptr(), to.as_ptr(), Some(progress), &mut c as *mut Copying as *const c_void, std::ptr::null_mut(), flags)
@@ -980,23 +1014,8 @@ fn copy_folder_meta(dst: &Path, md: &fs::Metadata) {
     }
     let attributes = md.file_attributes() & FOLDER_ATTRIBUTES;
     if attributes != 0 {
-        unsafe { SetFileAttributesW(long_wide(dst).as_ptr(), attributes) };
+        unsafe { SetFileAttributesW(fsutil::long_wide(dst).as_ptr(), attributes) };
     }
-}
-
-/// `path` for the wide-string Win32 calls; a long one with `\\?\` in front.
-fn long_wide(path: &Path) -> Vec<u16> {
-    let slash = u16::from(b'\\');
-    let wide: Vec<u16> = path.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { slash } else { c }).collect();
-    let verbatim = wide.starts_with(&[slash, slash]) && wide.get(2).is_some_and(|&c| c == u16::from(b'?') || c == u16::from(b'.'));
-    let (prefix, skip) = if wide.len() < 248 || !path.is_absolute() || verbatim {
-        ("", 0)
-    } else if wide.starts_with(&[slash, slash]) {
-        (r"\\?\UNC", 1)
-    } else {
-        (r"\\?\", 0)
-    };
-    prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain(Some(0)).collect()
 }
 
 /// What a path is, by its attributes. A junction or a link to a folder is a
@@ -1624,6 +1643,7 @@ mod tests {
 
     /// `path` by its short (8.3) name, if it has one.
     fn short_name(path: &Path) -> Option<PathBuf> {
+        use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut buf = vec![0u16; 1024];
@@ -1786,7 +1806,7 @@ mod tests {
     }
 
     fn set_attributes(path: &Path, attributes: u32) {
-        assert_ne!(unsafe { SetFileAttributesW(long_wide(path).as_ptr(), attributes) }, 0);
+        assert_ne!(unsafe { SetFileAttributesW(fsutil::long_wide(path).as_ptr(), attributes) }, 0);
     }
 
     fn attributes(path: &Path) -> u32 {
@@ -1887,6 +1907,111 @@ mod tests {
         assert_eq!(fs::read_to_string(src.join("a.txt")).unwrap(), "a", "nothing of the source goes");
         assert!(!dst.join("f").exists(), "nothing is copied");
         drop(locked);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_name_taken_while_moving_is_not_replaced() {
+        let base = base("taken");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let ctx = egui::Context::default();
+        let appear = |s: &Path, at: &Path| TEST_APPEAR.lock().unwrap().push((s.to_path_buf(), at.to_path_buf(), false));
+        let made = |p: &Path| fs::read_to_string(p).unwrap() == "made meanwhile";
+
+        // Free when looked at, taken before it is moved: asked about.
+        fs::write(src.join("a.txt"), "a").unwrap();
+        appear(&src.join("a.txt"), &dst.join("a.txt"));
+        let job = start(OpKind::Move, vec![src.join("a.txt")], Some(dst.clone()), ctx.clone());
+        assert_eq!(answer(&job, Choice::KeepBoth, false).target, dst.join("a.txt"));
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert!(made(&dst.join("a.txt")));
+        assert_eq!(fs::read_to_string(dst.join("a (2).txt")).unwrap(), "a");
+        assert!(!src.join("a.txt").exists());
+
+        // Skipped then: the source stays.
+        fs::write(src.join("c.txt"), "c").unwrap();
+        appear(&src.join("c.txt"), &dst.join("c.txt"));
+        let job = start(OpKind::Move, vec![src.join("c.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Skip, false);
+        wait(&job);
+        assert!(made(&dst.join("c.txt")));
+        assert_eq!(fs::read_to_string(src.join("c.txt")).unwrap(), "c");
+        assert_eq!(job.progress.lock().unwrap().skipped, 1);
+
+        // Kept both, the other name taken meanwhile: another, not asked.
+        fs::write(src.join("b.txt"), "b").unwrap();
+        fs::write(dst.join("b.txt"), "old").unwrap();
+        appear(&src.join("b.txt"), &dst.join("b (2).txt"));
+        let job = start(OpKind::Move, vec![src.join("b.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::KeepBoth, false);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(fs::read_to_string(dst.join("b.txt")).unwrap(), "old");
+        assert!(made(&dst.join("b (2).txt")));
+        assert_eq!(fs::read_to_string(dst.join("b (3).txt")).unwrap(), "b");
+
+        // A folder, a file of its name made meanwhile.
+        fs::create_dir(src.join("d")).unwrap();
+        fs::write(src.join("d").join("x.txt"), "x").unwrap();
+        appear(&src.join("d"), &dst.join("d"));
+        let job = start(OpKind::Move, vec![src.join("d")], Some(dst.clone()), ctx.clone());
+        let c = answer(&job, Choice::KeepBoth, false);
+        assert!(c.src_dir && !c.target_dir);
+        wait(&job);
+        assert!(made(&dst.join("d")));
+        assert_eq!(fs::read_to_string(dst.join("d (2)").join("x.txt")).unwrap(), "x");
+        assert!(!src.join("d").exists());
+
+        // Answered for all before: the same answer, not asked again.
+        fs::write(src.join("e.txt"), "e").unwrap();
+        fs::write(src.join("f.txt"), "f").unwrap();
+        fs::write(dst.join("e.txt"), "old").unwrap();
+        appear(&src.join("f.txt"), &dst.join("f.txt"));
+        let job = start(OpKind::Move, vec![src.join("e.txt"), src.join("f.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::KeepBoth, true);
+        wait(&job);
+        assert!(job.clash().is_none());
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(fs::read_to_string(dst.join("e (2).txt")).unwrap(), "e");
+        assert!(made(&dst.join("f.txt")));
+        assert_eq!(fs::read_to_string(dst.join("f (2).txt")).unwrap(), "f");
+
+        // Overwritten when asked again: a file replaced, a folder merged.
+        fs::write(src.join("g.txt"), "g").unwrap();
+        appear(&src.join("g.txt"), &dst.join("g.txt"));
+        let job = start(OpKind::Move, vec![src.join("g.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(fs::read_to_string(dst.join("g.txt")).unwrap(), "g");
+        assert!(!src.join("g.txt").exists());
+        fs::create_dir(src.join("h")).unwrap();
+        fs::write(src.join("h").join("x.txt"), "x").unwrap();
+        TEST_APPEAR.lock().unwrap().push((src.join("h"), dst.join("h"), true));
+        let job = start(OpKind::Move, vec![src.join("h")], Some(dst.clone()), ctx.clone());
+        let c = answer(&job, Choice::Overwrite, false);
+        assert!(c.src_dir && c.target_dir);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(fs::read_to_string(dst.join("h").join("x.txt")).unwrap(), "x");
+        assert!(made(&dst.join("h").join("y.txt")));
+        assert!(!src.join("h").exists());
+
+        // Taken three times in a row: an error, the source stays.
+        fs::write(src.join("k.txt"), "k").unwrap();
+        fs::write(dst.join("k.txt"), "old").unwrap();
+        for n in 2..=4 {
+            appear(&src.join("k.txt"), &dst.join(format!("k ({n}).txt")));
+        }
+        let job = start(OpKind::Move, vec![src.join("k.txt")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::KeepBoth, false);
+        wait(&job);
+        assert_eq!(job.progress.lock().unwrap().errors.len(), 1);
+        assert_eq!(fs::read_to_string(src.join("k.txt")).unwrap(), "k");
+        assert_eq!(fs::read_to_string(dst.join("k.txt")).unwrap(), "old");
+        assert!((2..=4).all(|n| made(&dst.join(format!("k ({n}).txt")))));
+        assert!(!dst.join("k (5).txt").exists());
         fs::remove_dir_all(&base).unwrap();
     }
 
