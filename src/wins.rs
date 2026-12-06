@@ -5,7 +5,7 @@
 //! `active_panel`, ...), so the rest of the code works on "the current
 //! window" as before. Panels of all windows live together in `App::panels`.
 
-use crate::app::{Act, App, Panel, Popup};
+use crate::app::{Act, App, Closed, ClosedTab, ClosedWindow, Panel, Popup};
 use crate::bookmarks::BmPath;
 use crate::layout::Node;
 use crate::tab::{Tab, TabDrag};
@@ -286,11 +286,19 @@ impl App {
         let panel = Panel::new(tab);
         let id = panel.id;
         self.panels.push(panel);
+        self.add_window(Node::Leaf(id), id, Some(at), WINDOW_SIZE)
+    }
+
+    /// Opens a window on the panels of `root` (already in `panels`), its
+    /// top-left corner at `at` (screen points; else a little below and
+    /// right of the window last in the foreground).
+    pub fn add_window(&mut self, root: Node, active_panel: u64, at: Option<Pos2>, size: Vec2) -> ViewportId {
+        let at = at.unwrap_or_else(|| self.next_window_at());
         let vid = self.wins.new_vid();
         self.wins.list.push(Win {
             vid,
-            st: WinState { root: Node::Leaf(id), active_panel: id, ..Default::default() },
-            builder: window_builder(Some(at), WINDOW_SIZE),
+            st: WinState { root, active_panel, ..Default::default() },
+            builder: window_builder(Some(at), size),
             closing: false,
             hidden_frames: Some(0),
             focus_on_show: true,
@@ -298,9 +306,9 @@ impl App {
         vid
     }
 
-    /// Opens a window on `path`, a little below and right of the window
-    /// last in the foreground.
-    pub fn open_window(&mut self, path: std::path::PathBuf) -> ViewportId {
+    /// Where a window opened now goes: a little below and right of the
+    /// window last in the foreground, not right over another window.
+    fn next_window_at(&self) -> Pos2 {
         let ppp = self.ctx.pixels_per_point();
         let i = self.focused_window();
         let corner = |k: usize| crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, _, _)| Pos2::new(l as f32 / ppp, t as f32 / ppp));
@@ -310,9 +318,45 @@ impl App {
         while corners.iter().any(|c| (*c - at).length() < 8.0) {
             at += Vec2::splat(32.0);
         }
+        at
+    }
+
+    /// Opens a window on `path`, a little below and right of the window
+    /// last in the foreground.
+    pub fn open_window(&mut self, path: std::path::PathBuf) -> ViewportId {
+        let at = self.next_window_at();
         let view = self.tab().view;
         let tab = Tab::new(&self.ctx, path, view);
         self.new_window(tab, at)
+    }
+
+    /// Window `i` as it is, to open again once closed (None without tabs:
+    /// its tabs were dragged away).
+    fn closed_window_of(&self, i: usize, ppp: f32) -> Option<ClosedWindow> {
+        let mut root = self.root_of(i).clone();
+        let mut active_panel = if i == self.wins.cur { self.active_panel } else { self.wins.list[i].st.active_panel };
+        let mut ids = Vec::new();
+        root.leaves(&mut ids);
+        let mut panels = Vec::new();
+        for id in ids {
+            let Some(p) = self.panel(id) else { continue };
+            if p.tabs.is_empty() {
+                if !root.remove(id) {
+                    return None;
+                }
+                continue;
+            }
+            let tabs = p.tabs.iter().enumerate().map(|(k, t)| ClosedTab::of(id, k, t)).collect();
+            panels.push((id, tabs, p.active.min(p.tabs.len() - 1)));
+        }
+        if panels.is_empty() {
+            return None;
+        }
+        if !panels.iter().any(|p| p.0 == active_panel) {
+            active_panel = panels[0].0;
+        }
+        let outer = crate::platform::window_rect(self.hwnd_of(i)).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
+        Some(ClosedWindow { root, panels, active_panel, outer })
     }
 
     /// Shows window `i` once it has been drawn (the second frame: egui
@@ -381,6 +425,11 @@ impl App {
     /// Removes window `i` (not the main one) and its panels.
     fn drop_window(&mut self, i: usize) {
         self.activate(0);
+        let ctx = self.ctx.clone();
+        let ppp = self.ppp_of(&ctx, i);
+        if let Some(w) = self.closed_window_of(i, ppp) {
+            self.remember([Closed::Window(w)]);
+        }
         let mut ids = Vec::new();
         self.wins.list[i].st.root.leaves(&mut ids);
         self.panels.retain(|p| !ids.contains(&p.id));
@@ -418,6 +467,10 @@ impl App {
         // In the main window's points: it takes the place.
         let ppp = self.ppp_of(ctx, 0);
         let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
+        // The main window's own tabs close with it (none when it emptied).
+        if let Some(w) = self.closed_window_of(0, ppp) {
+            self.remember([Closed::Window(w)]);
+        }
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
         self.panels.retain(|p| !ids.contains(&p.id));

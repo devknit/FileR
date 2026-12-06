@@ -70,31 +70,134 @@ impl App {
     /// Keeps `closed` (in the order closed) to open again, the oldest
     /// going past `CLOSED_TABS`.
     fn remember_closed(&mut self, closed: Vec<ClosedTab>) {
+        self.remember(closed.into_iter().map(Closed::Tab));
+    }
+
+    /// Keeps tabs or windows closed (in the order closed) to open again,
+    /// the oldest going past `CLOSED_TABS`.
+    pub fn remember(&mut self, closed: impl IntoIterator<Item = Closed>) {
         self.closed_tabs.extend(closed);
         let over = self.closed_tabs.len().saturating_sub(CLOSED_TABS);
         self.closed_tabs.drain(..over);
     }
 
-    /// Opens again the tab closed last whose folder is still there: at its
-    /// place in its panel when that panel is in this window, or else after
-    /// the active tab of the active panel.
+    /// Opens again what was closed last whose folders are still there: a
+    /// window in a new window; a tab at its place in its panel when that
+    /// panel is in this window, or else after the active tab of the active
+    /// panel.
     pub fn reopen_closed_tab(&mut self) {
-        let ctx = self.ctx.clone();
+        while let Some(c) = self.closed_tabs.pop() {
+            match c {
+                Closed::Tab(c) => {
+                    if c.there() {
+                        self.reopen_tab(c, true);
+                        return;
+                    }
+                }
+                Closed::Window(w) => {
+                    if self.reopen_window(w) {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Opens closed tab `c` in this window: at its place in its panel when
+    /// `in_place` and that panel is here, or else after the active tab of
+    /// the active panel.
+    pub fn reopen_tab(&mut self, c: ClosedTab, in_place: bool) {
         let mut here = Vec::new();
         self.root.leaves(&mut here);
-        while let Some(c) = self.closed_tabs.pop() {
-            if !(fsutil::is_this_pc(&c.path) || c.path.is_dir()) {
+        let tab = c.open(&self.ctx.clone());
+        let panel = if in_place && here.contains(&c.panel) { c.panel } else { self.active_panel };
+        let Some(p) = self.panel_mut(panel) else { return };
+        let at = if panel == c.panel && in_place { c.index.min(p.tabs.len()) } else { (p.active + 1).min(p.tabs.len()) };
+        p.tabs.insert(at, tab);
+        p.active = at;
+        self.active_panel = panel;
+        self.side_focus = false;
+    }
+
+    /// Opens closed window `w` again in a new window, as it was: its panels
+    /// and their tabs (those whose folders are still there), the active
+    /// ones, its place and size. False when none of its folders is left.
+    pub fn reopen_window(&mut self, w: ClosedWindow) -> bool {
+        let ctx = self.ctx.clone();
+        let mut root = w.root.clone();
+        let mut ids = Vec::new();
+        w.root.leaves(&mut ids);
+        let mut panels: Vec<Panel> = Vec::new();
+        let mut active = None;
+        for id in ids {
+            let Some((_, tabs, act)) = w.panels.iter().find(|p| p.0 == id) else { continue };
+            let kept: Vec<(usize, &ClosedTab)> = tabs.iter().enumerate().filter(|(_, t)| t.there()).collect();
+            if kept.is_empty() {
+                if !root.remove(id) && panels.is_empty() {
+                    // The last panel: the window has nothing left.
+                    return false;
+                }
                 continue;
             }
-            let tab = c.open(&ctx);
-            let panel = if here.contains(&c.panel) { c.panel } else { self.active_panel };
-            let Some(p) = self.panel_mut(panel) else { return };
-            let at = if panel == c.panel { c.index.min(p.tabs.len()) } else { (p.active + 1).min(p.tabs.len()) };
-            p.tabs.insert(at, tab);
-            p.active = at;
-            self.active_panel = panel;
-            self.side_focus = false;
-            return;
+            // The active tab, where it is among those kept.
+            let at = kept.iter().filter(|(i, _)| *i < *act).count();
+            let mut it = kept.into_iter().map(|(_, t)| t.open(&ctx));
+            let mut p = Panel::new(it.next().expect("a tab kept"));
+            p.tabs.extend(it);
+            p.active = at.min(p.tabs.len() - 1);
+            root.rename(id, p.id);
+            if id == w.active_panel {
+                active = Some(p.id);
+            }
+            panels.push(p);
+        }
+        if panels.is_empty() {
+            return false;
+        }
+        let active = active.unwrap_or(panels[0].id);
+        self.panels.extend(panels);
+        let (at, size) = match w.outer {
+            Some(r) => (Some(r.min), r.size()),
+            None => (None, crate::wins::WINDOW_SIZE),
+        };
+        self.add_window(root, active, at, size);
+        true
+    }
+
+    /// Opens again the `k`-th item of the closed tabs and windows (newest
+    /// first), in this window: a tab after the active tab of the active
+    /// panel, a window in a new window.
+    pub fn reopen_closed_at(&mut self, k: usize) {
+        let Some(i) = self.closed_tabs.len().checked_sub(k + 1) else { return };
+        match self.closed_tabs.remove(i) {
+            Closed::Tab(c) => {
+                if c.there() {
+                    self.reopen_tab(c, false);
+                } else {
+                    self.toast(trf("closed.gone", &[("name", &fsutil::display_name(&c.path))]), true);
+                }
+            }
+            Closed::Window(w) => {
+                if !self.reopen_window(w) {
+                    self.toast(tr("closed.window_gone"), true);
+                }
+            }
+        }
+    }
+
+    /// Opens again, in this window, tab `t` of the `k`-th closed item
+    /// (newest first), a window: the tab leaves it.
+    pub fn reopen_closed_window_tab(&mut self, k: usize, t: usize) {
+        let Some(i) = self.closed_tabs.len().checked_sub(k + 1) else { return };
+        let Some(Closed::Window(w)) = self.closed_tabs.get_mut(i) else { return };
+        let Some((c, left)) = w.take_tab(t) else { return };
+        if !left {
+            self.closed_tabs.remove(i);
+        }
+        if c.there() {
+            self.reopen_tab(c, false);
+        } else {
+            self.toast(trf("closed.gone", &[("name", &fsutil::display_name(&c.path))]), true);
         }
     }
 

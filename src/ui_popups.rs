@@ -16,6 +16,7 @@ use crate::widgets::{self, paint_glyph};
 use egui::{Align2, Color32, Context, FontId, Key, Modifiers, Pos2, Rect, Sense, Stroke, TextureId, Vec2};
 use std::path::{Path, PathBuf};
 
+mod closed_menu;
 mod dialogs;
 mod dropdown;
 mod options;

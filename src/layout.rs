@@ -141,6 +141,21 @@ impl Node {
 
     /// Removes leaf `id`; its sibling takes the parent's place. Returns false
     /// when `id` is the only leaf.
+    /// Panel `from` is panel `to` now.
+    pub fn rename(&mut self, from: u64, to: u64) {
+        match self {
+            Node::Leaf(id) => {
+                if *id == from {
+                    *id = to;
+                }
+            }
+            Node::Split { a, b, .. } => {
+                a.rename(from, to);
+                b.rename(from, to);
+            }
+        }
+    }
+
     pub fn remove(&mut self, id: u64) -> bool {
         let Node::Split { a, b, .. } = self else {
             return false;
