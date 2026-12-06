@@ -538,6 +538,13 @@ pub struct App {
     pub applied_corners: Option<bool>,
     /// A drag handed to Windows ate the button release; send egui one.
     inject_release: bool,
+    /// Buttons pressed while the left one dragged, one bit each by
+    /// `PointerButton`: their presses were dropped, and so are their
+    /// releases (see `other_buttons_cancel_drags`).
+    swallowed_buttons: u8,
+    /// A drag was cancelled while the left button stays held: other buttons
+    /// pressed until it is let go are dropped too.
+    drag_cancelled: bool,
     /// Requests of FileRs started later (bring forward, new window, open).
     instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Asked>>,
     /// "Open in FileR" in Explorer's menus as last registered (and the
@@ -879,6 +886,8 @@ impl App {
             applied_misc: None,
             applied_corners: None,
             inject_release: false,
+            swallowed_buttons: 0,
+            drag_cancelled: false,
             instance_rx: None,
             explorer_menu_applied: None,
             handoff_pending: false,
@@ -1630,7 +1639,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn raw_input_hook(&mut self, _ctx: &Context, raw_input: &mut egui::RawInput) {
+    fn raw_input_hook(&mut self, ctx: &Context, raw_input: &mut egui::RawInput) {
+        self.other_buttons_cancel_drags(ctx, &mut raw_input.events);
         if std::mem::take(&mut self.inject_release) {
             let pos = raw_input.events.iter().rev().find_map(|e| match e {
                 egui::Event::PointerMoved(p) => Some(*p),
@@ -1662,6 +1672,110 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Something is dragged with the left button: an item, a tab, files over
+    /// another window, or anything egui drags (`left`: egui takes the left
+    /// button as held).
+    fn left_drags(&self, ctx: &Context, left: bool) -> bool {
+        self.wins.tab_drag.is_some() || self.wins.file_cross.is_some() || (left && (egui::DragAndDrop::has_any_payload(ctx) || ctx.dragged_id().is_some()))
+    }
+
+    /// In the main window's input, before egui sees it: while the left
+    /// button drags, another button pressed cancels the drag, as in
+    /// Explorer. Its press and its release are dropped: egui would take
+    /// them for a click on what is under the pointer (a middle click
+    /// opening the folder there in a new tab). A button held from before
+    /// the drag cancels it as it is let go, and Escape cancels a tab or
+    /// files over another window, as egui cancels its own drags. The other
+    /// windows get no `raw_input_hook` from eframe: see
+    /// `other_buttons_cancel_drags_late`.
+    fn other_buttons_cancel_drags(&mut self, ctx: &Context, events: &mut Vec<egui::Event>) {
+        use egui::{Event, Key, PointerButton};
+        let mut left = ctx.input(|i| i.pointer.primary_down());
+        if !left {
+            self.drag_cancelled = false;
+        }
+        let mut active = self.drag_cancelled || self.left_drags(ctx, left);
+        let ours = self.wins.tab_drag.is_some() || self.wins.file_cross.is_some();
+        let mut cancel = false;
+        let swallowed = &mut self.swallowed_buttons;
+        events.retain(|e| match *e {
+            Event::PointerButton { button: PointerButton::Primary, pressed, .. } => {
+                left = pressed;
+                active &= pressed;
+                true
+            }
+            Event::PointerButton { button, pressed, .. } => {
+                let bit = 1u8 << button as u8;
+                if pressed && active {
+                    *swallowed |= bit;
+                    cancel = true;
+                    false
+                } else if pressed {
+                    *swallowed &= !bit;
+                    true
+                } else if *swallowed & bit != 0 {
+                    *swallowed &= !bit;
+                    false
+                } else {
+                    cancel |= active;
+                    true
+                }
+            }
+            Event::Key { key: Key::Escape, pressed: true, .. } if active && ours => {
+                cancel = true;
+                false
+            }
+            _ => true,
+        });
+        if cancel {
+            self.cancel_drags(ctx);
+            self.drag_cancelled = left;
+        } else if !left {
+            self.drag_cancelled = false;
+        }
+    }
+
+    /// In a window other than the main one, once egui has taken the input:
+    /// another button (or Escape, for a tab or files over another window)
+    /// cancels the drag as in `other_buttons_cancel_drags`. The click it
+    /// makes cannot be dropped there.
+    fn other_buttons_cancel_drags_late(&mut self, ctx: &Context) {
+        use egui::{Event, Key, PointerButton};
+        let left = ctx.input(|i| i.pointer.primary_down());
+        if !self.left_drags(ctx, left) {
+            return;
+        }
+        let ours = self.wins.tab_drag.is_some() || self.wins.file_cross.is_some();
+        let cancel = ctx.input(|i| {
+            i.raw.events.iter().any(|e| match *e {
+                Event::PointerButton { button, .. } => button != PointerButton::Primary,
+                Event::Key { key: Key::Escape, pressed: true, .. } => ours,
+                _ => false,
+            })
+        });
+        if cancel {
+            self.cancel_drags(ctx);
+        }
+    }
+
+    /// Cancels whatever the left button drags: egui's drag and its payload,
+    /// a tab, files over another window, and what a listing keeps while
+    /// the button is held (the rubber band, a column moved by its header).
+    /// Nothing is dropped.
+    fn cancel_drags(&mut self, ctx: &Context) {
+        egui::DragAndDrop::clear_payload(ctx);
+        ctx.stop_dragging();
+        self.wins.file_cross = None;
+        self.cancel_tab_drag(ctx);
+        for p in &mut self.panels {
+            let shown = p.active;
+            for (i, t) in p.tabs.iter_mut().enumerate() {
+                p.pointer.cancel_drags(ctx, t, i == shown);
+            }
+        }
+        ctx.request_repaint();
+    }
+
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
         self.activate(0);
@@ -1707,6 +1821,9 @@ impl App {
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
         self.wins.drawing = Some(vid);
+        if vid != egui::ViewportId::ROOT {
+            self.other_buttons_cancel_drags_late(ctx);
+        }
         crate::widgets::note_clicks(ctx);
         let focused = ctx.input(|i| i.focused);
         if focused {

@@ -825,12 +825,13 @@ impl App {
         }
     }
 
-    /// Where the dragged tab is (screen points), and whether the button is
-    /// still held.
+    /// Where the dragged tab is (screen points), and whether the left
+    /// button is still held. Another button cancels the drag before (see
+    /// `App::other_buttons_cancel_drags`).
     fn drag_pointer(&self, ctx: &Context) -> (Option<Pos2>, bool) {
         #[cfg(test)]
         {
-            (ctx.pointer_latest_pos(), !ctx.input(|i| i.pointer.any_released()))
+            (ctx.pointer_latest_pos(), !ctx.input(|i| i.pointer.primary_released()))
         }
         #[cfg(not(test))]
         {
@@ -966,7 +967,20 @@ impl App {
             ctx.request_repaint();
             return;
         }
-        // Released.
+        self.end_tab_drag(ctx, td, copy, false);
+    }
+
+    /// Cancels the drag of a tab (another button pressed, Escape): it drops
+    /// nowhere. A window that followed the pointer stays where it is, an
+    /// ordinary window again, as when let go outside every window.
+    pub fn cancel_tab_drag(&mut self, ctx: &Context) {
+        let Some(td) = self.wins.tab_drag else { return };
+        self.wins.tab_drop = None;
+        self.end_tab_drag(ctx, td, false, true);
+    }
+
+    /// Ends the drag of a tab, let go (or `cancelled`): applies the drop.
+    fn end_tab_drag(&mut self, ctx: &Context, td: TabDragState, copy: bool, cancelled: bool) {
         self.wins.tab_drag = None;
         self.wins.tab_target = None;
         if let Some(v) = td.floating {
@@ -986,7 +1000,7 @@ impl App {
                 let copy = copy && td.floating.is_none();
                 self.acts.push(Act::DropTab { from: td.drag.panel, index: td.drag.index, to, zone, copy });
             }
-            None if td.floating.is_none() => self.acts.push(Act::TearOffTab { from: td.drag.panel, index: td.drag.index, copy }),
+            None if td.floating.is_none() && !cancelled => self.acts.push(Act::TearOffTab { from: td.drag.panel, index: td.drag.index, copy }),
             None => {}
         }
     }

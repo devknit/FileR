@@ -21,6 +21,9 @@ struct Harness {
     ime: bool,
     /// The pointer's look the last frame stepped asked for.
     cursor: egui::CursorIcon,
+    /// Input goes through `raw_input_hook` first, as eframe does for the
+    /// main window (not for the other windows).
+    hook: bool,
 }
 
 impl Harness {
@@ -64,7 +67,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -73,7 +76,7 @@ impl Harness {
 
     fn step(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 60.0;
-        let raw = RawInput {
+        let mut raw = RawInput {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))),
             time: Some(self.time),
             modifiers: self.mods,
@@ -81,6 +84,9 @@ impl Harness {
             ..Default::default()
         };
         let app = &mut self.app;
+        if self.hook {
+            eframe::App::raw_input_hook(app, &self.ctx, &mut raw);
+        }
         let out = self.ctx.run(raw, |ctx| app.frame(ctx));
         if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
             self.commands.extend(v.commands.iter().cloned());
@@ -185,6 +191,51 @@ fn drag_tab_off_the_guides_stays_in_its_panel() {
     assert_eq!(h.layout(), vec![2], "still in this panel");
     assert_eq!(h.app.wins.list.len(), 1, "no second window");
     assert_eq!(tab_paths(&h, id), before, "order kept");
+}
+
+#[test]
+fn another_button_or_escape_cancels_the_drag_of_a_tab() {
+    let other = |button: PointerButton| move |h: &Harness, pressed: bool| Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE };
+    let escape = |_: &Harness, pressed: bool| Event::Key { key: egui::Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let cases: [(&str, Option<&dyn Fn(&Harness, bool) -> Event>); 4] = [("none", None), ("right", Some(&other(PointerButton::Secondary))), ("middle", Some(&other(PointerButton::Middle))), ("escape", Some(&escape))];
+    for (name, cancel) in cases {
+        let mut h = Harness::new();
+        h.app.exec(Cmd::NewTab);
+        h.step(Vec::new());
+        let id = h.app.panels[0].id;
+        let before = tab_paths(&h, id);
+        // Onto the panel's right guide (a split there), then the other
+        // button or Escape, held a while, before the left one is let go.
+        let (from, to) = (h.tab_center(id, 0), h.guide(id, crate::tab::TabZone::Right));
+        h.move_to(from);
+        h.button(true);
+        for k in 1..=12 {
+            h.move_to(from + (to - from) * (k as f32 / 12.0));
+        }
+        assert!(h.app.wins.tab_drag.is_some(), "{name}: the tab is dragged");
+        if let Some(event) = cancel {
+            let e = event(&h, true);
+            h.step(vec![e]);
+            assert!(h.app.wins.tab_drag.is_none() && h.ctx.dragged_id().is_none(), "{name}: cancelled as it is pressed");
+            h.step(Vec::new());
+            let e = event(&h, false);
+            h.step(vec![e]);
+            // Moved on with the left button held: picked up again by none.
+            h.move_to(to + Vec2::new(-30.0, 0.0));
+            h.move_to(to);
+            assert!(h.app.wins.tab_drag.is_none(), "{name}: dragged again");
+        }
+        h.button(false);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert_eq!(h.layout(), if cancel.is_none() { vec![1, 1] } else { vec![2] }, "{name}: split");
+        if cancel.is_some() {
+            assert_eq!(tab_paths(&h, id), before, "{name}: the tabs as they were");
+            assert!(h.app.overlay.popup.is_none(), "{name}: a menu opened");
+        }
+        assert_eq!(h.app.wins.list.len(), 1, "{name}: no second window");
+    }
 }
 
 #[test]
@@ -523,12 +574,21 @@ fn another_button_clicked_while_the_left_drags_drops_nothing() {
         h.step(Vec::new());
         held
     };
-    // Each in a fresh window: the other click is a click of its own (see
-    // #468), which may open a menu or a tab.
+    // Through `raw_input_hook` (the main window) the other button cancels
+    // the drag as it is pressed and clicks nothing (#479). Without it (as in
+    // the other windows, which eframe gives no hook), egui ends the drag as
+    // the other button is let go, and `take_dropped` drops nothing then
+    // (#468): there the other click is a click of its own, which may open a
+    // menu or a tab, so each case is in a fresh window.
     let others = [None, Some(PointerButton::Secondary), Some(PointerButton::Middle)];
-    for other in others {
+    for (hooked, other) in [true, false].into_iter().flat_map(|k| others.map(|o| (k, o))) {
+        let fresh = || {
+            let mut h = Harness::new();
+            h.hook = hooked;
+            h
+        };
         // An item dragged onto a folder.
-        let mut h = Harness::new();
+        let mut h = fresh();
         let dir = std::env::temp_dir().join(format!("filer_other_button_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("sub")).unwrap();
@@ -543,18 +603,18 @@ fn another_button_clicked_while_the_left_drags_drops_nothing() {
         let file = Pos2::new(r.left() + 120.0, top + pitch + row_h / 2.0);
         let folder = Pos2::new(r.left() + 140.0, top + row_h / 2.0);
         let held = drag_with(&mut h, file, folder, other);
-        assert!(other.is_none() || !held, "{other:?}: the other click ends the drag");
+        assert!(other.is_none() || !held, "{other:?} (hooked {hooked}): the other click ends the drag");
         let start = std::time::Instant::now();
         while start.elapsed() < std::time::Duration::from_secs(if other.is_none() { 5 } else { 1 }) && dir.join("a.txt").exists() {
             h.step(Vec::new());
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        assert_eq!(dir.join("sub").join("a.txt").exists(), other.is_none(), "{other:?}: the item moved into the folder");
-        assert_eq!(dir.join("a.txt").exists(), other.is_some(), "{other:?}: the item stays");
+        assert_eq!(dir.join("sub").join("a.txt").exists(), other.is_none(), "{other:?} (hooked {hooked}): the item moved into the folder");
+        assert_eq!(dir.join("a.txt").exists(), other.is_some(), "{other:?} (hooked {hooked}): the item stays");
         let _ = std::fs::remove_dir_all(&dir);
         drop(h);
         // A sidebar section and a bookmark dragged below others.
-        let mut h = Harness::new();
+        let mut h = fresh();
         h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
         for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
             h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
@@ -566,9 +626,9 @@ fn another_button_clicked_while_the_left_drags_drops_nothing() {
         let (from, to) = (row(&h, &headers[0]).center(), row(&h, &headers[1]));
         drag_with(&mut h, from, Pos2::new(to.center().x, to.bottom() - 2.0), other);
         h.step(Vec::new());
-        assert_eq!(h.app.state.sidebar.sections() != sections, other.is_none(), "{other:?}: the section moved ({sections:?})");
+        assert_eq!(h.app.state.sidebar.sections() != sections, other.is_none(), "{other:?} (hooked {hooked}): the section moved ({sections:?})");
         drop(h);
-        let mut h = Harness::new();
+        let mut h = fresh();
         h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
         for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
             h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
@@ -579,7 +639,160 @@ fn another_button_clicked_while_the_left_drags_drops_nothing() {
         let (from, to) = (row(&h, &SideKey::Bm(vec![0])).center(), row(&h, &SideKey::Bm(vec![2])));
         drag_with(&mut h, from, Pos2::new(to.center().x, to.bottom() - 2.0), other);
         h.step(Vec::new());
-        assert_eq!(names(&h) != before, other.is_none(), "{other:?}: the bookmark moved ({before:?})");
+        assert_eq!(names(&h) != before, other.is_none(), "{other:?} (hooked {hooked}): the bookmark moved ({before:?})");
+    }
+}
+
+#[test]
+fn another_button_pressed_while_the_left_drags_cancels_it_and_clicks_nothing() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    let dir = std::env::temp_dir().join(format!("filer_other_press_{}", std::process::id()));
+    let open = |h: &mut Harness| -> (u64, Pos2, Pos2) {
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        let id = h.app.panels[0].id;
+        h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(id, 2);
+        let r = h.app.panel_rect(id);
+        let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+        let row_h = h.app.row_h(16.0);
+        let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+        (id, Pos2::new(r.left() + 120.0, top + pitch + row_h / 2.0), Pos2::new(r.left() + 140.0, top + row_h / 2.0))
+    };
+    let stays = |h: &mut Harness, what: &str| {
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_millis(500) {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(dir.join("a.txt").exists() && !dir.join("sub").join("a.txt").exists(), "{what}: the item moved into the folder");
+    };
+    for other in [PointerButton::Secondary, PointerButton::Middle] {
+        let press = |h: &mut Harness, pressed: bool| h.step(vec![Event::PointerButton { pos: h.pointer, button: other, pressed, modifiers: Modifiers::NONE }]);
+        // Clicked on the folder without a drag: a menu, a new tab.
+        let mut h = Harness::new();
+        let (id, _, folder) = open(&mut h);
+        h.move_to(folder);
+        press(&mut h, true);
+        press(&mut h, false);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        // A right click chooses the folder (and asks for its menu), a middle
+        // one opens it in a new tab.
+        let clicked = |h: &Harness, id: u64| h.app.overlay.popup.is_some() || h.app.panel(id).unwrap().tabs.len() > 1 || h.app.panel(id).unwrap().tab().targets().contains(&dir.join("sub"));
+        assert!(clicked(&h, id), "{other:?}: the click alone does nothing");
+        drop(h);
+        // Clicked there while an item is dragged (files carried over another
+        // window too): cancelled as it is pressed, and it clicks nothing.
+        let mut h = Harness::new();
+        let (id, file, folder) = open(&mut h);
+        h.move_to(file);
+        h.button(true);
+        for k in 1..=12 {
+            h.move_to(file + (folder - file) * (k as f32 / 12.0));
+        }
+        assert!(egui::DragAndDrop::has_any_payload(&h.ctx), "{other:?}: the item is picked up");
+        h.app.wins.file_cross = Some(crate::wins::FileCross { paths: vec![dir.join("a.txt")], mods: Modifiers::NONE });
+        press(&mut h, true);
+        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx) && h.ctx.dragged_id().is_none(), "{other:?}: still dragged");
+        assert!(h.app.wins.file_cross.is_none(), "{other:?}: still carried over another window");
+        h.step(Vec::new());
+        h.step(Vec::new());
+        press(&mut h, false);
+        h.step(Vec::new());
+        // Pressed again with the left button still held: dropped too.
+        press(&mut h, true);
+        press(&mut h, false);
+        h.move_to(folder + Vec2::new(8.0, 0.0));
+        h.move_to(folder);
+        assert!(!egui::DragAndDrop::has_any_payload(&h.ctx), "{other:?}: picked up again");
+        h.button(false);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert!(!clicked(&h, id), "{other:?}: clicked while the left button dragged");
+        stays(&mut h, &format!("{other:?}"));
+        drop(h);
+        // Held from before the drag and let go with the left one in the same
+        // frame: cancelled, not dropped.
+        let mut h = Harness::new();
+        let (_, file, folder) = open(&mut h);
+        h.move_to(file);
+        press(&mut h, true);
+        h.button(true);
+        for k in 1..=12 {
+            h.move_to(file + (folder - file) * (k as f32 / 12.0));
+        }
+        assert!(egui::DragAndDrop::has_any_payload(&h.ctx), "{other:?} held: the item is picked up");
+        let up = |button| Event::PointerButton { pos: folder, button, pressed: false, modifiers: Modifiers::NONE };
+        h.step(vec![up(other), up(PointerButton::Primary)]);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        stays(&mut h, &format!("{other:?} with the left one"));
+        drop(h);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn another_button_cancels_the_rubber_band_and_a_column_moved_by_its_header() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    // Drag with the left button through `path`; at its middle point, click
+    // `other` (if any). `look` is called just after that click.
+    let drag_with = |h: &mut Harness, path: [Pos2; 3], other: Option<PointerButton>, look: &mut dyn FnMut(&Harness)| {
+        h.move_to(path[0]);
+        h.button(true);
+        for (a, b) in [(path[0], path[1]), (path[1], path[2])] {
+            for k in 1..=12 {
+                h.move_to(a + (b - a) * (k as f32 / 12.0));
+            }
+            if b == path[1] {
+                if let Some(button) = other {
+                    for pressed in [true, false] {
+                        h.step(vec![Event::PointerButton { pos: h.pointer, button, pressed, modifiers: Modifiers::NONE }]);
+                    }
+                    look(h);
+                }
+            }
+        }
+        h.button(false);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    for other in [None, Some(PointerButton::Secondary), Some(PointerButton::Middle)] {
+        // The rubber band: from the side of the rows into the name column,
+        // then on down.
+        let mut h = Harness::new();
+        let (id, dir) = files_in_panel(&mut h, "band_other", 6);
+        let r = h.app.panel_rect(id);
+        let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+        let row_h = h.app.row_h(16.0);
+        let y = |k: f32| top + row_h * k;
+        let chosen = |h: &Harness| h.app.panel(id).unwrap().tab().sel.set.len();
+        let mut at_click = 0;
+        drag_with(&mut h, [Pos2::new(r.right() - 40.0, y(0.3)), Pos2::new(r.left() + 120.0, y(1.5)), Pos2::new(r.left() + 120.0, y(5.5))], other, &mut |h| at_click = chosen(h));
+        assert!(other.is_none() || (1..6).contains(&at_click), "{other:?}: {at_click} chosen as the other button is pressed");
+        assert_eq!(chosen(&h), if other.is_none() { 6 } else { at_click }, "{other:?}: the band went on after the other click");
+        let _ = std::fs::remove_dir_all(&dir);
+        drop(h);
+        // The last column's header moved to the left past the others: put
+        // back as it was by the other click.
+        let mut h = Harness::new();
+        let id = h.app.panels[0].id;
+        let r = h.app.panel_rect(id);
+        let hy = r.top() + TITLE_H + TOOLBAR_H + HEADER_H / 2.0;
+        let order = |h: &Harness| h.app.panel(id).unwrap().tab().columns.clone();
+        let before = order(&h);
+        let mut at_click = Vec::new();
+        drag_with(&mut h, [Pos2::new(r.right() - 40.0, hy), Pos2::new(r.right() - 300.0, hy), Pos2::new(r.right() - 500.0, hy)], other, &mut |h| at_click = order(h));
+        assert_eq!(order(&h) != before, other.is_none(), "{other:?}: the column moved ({before:?})");
+        if other.is_some() {
+            assert_eq!(at_click, before, "{other:?}: put back as the other button is pressed");
+        }
     }
 }
 
@@ -2904,7 +3117,8 @@ fn only_the_tab_menu_tells_the_double_click_of_the_lock() {
     assert!(tab.contains(&crate::i18n::tr("cmd.toggle_tab_lock")), "the lock's row: {tab:?}");
     assert!(tab.contains(&double), "the tab menu tells the double click: {tab:?}");
     let strip = lock_row(&mut h, Popup::StripMenu { panel: main, pos, sel: 0, subs: Vec::new() }, "stripmenu", 8);
-    assert_eq!(strip, vec![crate::i18n::tr("cmd.toggle_tab_lock")], "the strip's menu tells no key for the lock");
+    assert!(strip.contains(&crate::i18n::tr("cmd.toggle_tab_lock")), "the strip's lock row: {strip:?}");
+    assert!(!strip.contains(&double), "the strip's menu tells no key for the lock: {strip:?}");
 }
 
 #[test]

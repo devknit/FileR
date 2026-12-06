@@ -87,6 +87,22 @@ pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>, texts: &D
     }
 }
 
+/// How a drag handed to Windows goes on by the keys alone (None: it goes
+/// on, unless the pointer is back over our window). Escape cancels it, and
+/// so does the right or middle button pressed, as in Explorer; the left
+/// button let go drops it.
+fn next_by_keys(escape: bool, keys: u32) -> Option<windows::core::HRESULT> {
+    use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP};
+    use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_MBUTTON, MK_RBUTTON};
+    if escape || keys & (MK_RBUTTON.0 | MK_MBUTTON.0) != 0 {
+        Some(DRAGDROP_S_CANCEL)
+    } else if keys & MK_LBUTTON.0 == 0 {
+        Some(DRAGDROP_S_DROP)
+    } else {
+        None
+    }
+}
+
 struct DragSource {
     hwnd: isize,
     data: windows::Win32::System::Com::IDataObject,
@@ -106,14 +122,10 @@ struct DragSourceRef {
 
 impl windows::Win32::System::Ole::IDropSource_Impl for DragSourceRef_Impl {
     fn QueryContinueDrag(&self, escape: windows::Win32::Foundation::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
-        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, POINT, S_OK};
-        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, POINT, S_OK};
         use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
-        if escape.as_bool() {
-            return DRAGDROP_S_CANCEL;
-        }
-        if keys.0 & MK_LBUTTON.0 == 0 {
-            return DRAGDROP_S_DROP;
+        if let Some(next) = next_by_keys(escape.as_bool(), keys.0) {
+            return next;
         }
         let mut pt = POINT::default();
         let over_us = unsafe { GetCursorPos(&mut pt).is_ok() && GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize == self.inner.hwnd };
@@ -336,6 +348,26 @@ unsafe fn hand_drop(target: &windows::Win32::System::Ole::IDropTarget, data: &wi
 mod tests {
     use super::*;
     use crate::shell::com_init;
+
+    #[test]
+    fn another_button_pressed_cancels_a_drag_out() {
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP};
+        use windows::Win32::System::SystemServices::{MK_CONTROL, MK_LBUTTON, MK_MBUTTON, MK_RBUTTON, MK_SHIFT};
+        let (left, alt) = (MK_LBUTTON.0, 0x20);
+        // The left button held, with modifiers or not: it goes on.
+        for keys in [left, left | MK_CONTROL.0, left | MK_SHIFT.0, left | alt] {
+            assert_eq!(next_by_keys(false, keys), None, "{keys:#x}");
+        }
+        // Let go: dropped.
+        assert_eq!(next_by_keys(false, 0), Some(DRAGDROP_S_DROP));
+        assert_eq!(next_by_keys(false, MK_CONTROL.0), Some(DRAGDROP_S_DROP));
+        // Escape, or the right or middle button pressed (the left one let go
+        // with it or not): cancelled.
+        assert_eq!(next_by_keys(true, left), Some(DRAGDROP_S_CANCEL));
+        for keys in [left | MK_RBUTTON.0, left | MK_MBUTTON.0, MK_RBUTTON.0, MK_MBUTTON.0] {
+            assert_eq!(next_by_keys(false, keys), Some(DRAGDROP_S_CANCEL), "{keys:#x}");
+        }
+    }
 
     #[test]
     fn a_drag_carries_items_of_different_folders() {

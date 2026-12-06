@@ -189,6 +189,24 @@ fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     }
 }
 
+impl super::Pointer {
+    /// Cancels what the left button drags in the listing of `tab` (see
+    /// `App::cancel_drags`): the rubber band, and a column moved by its
+    /// header, which goes back where it was if `tab` is `shown` (one not
+    /// shown keeps its columns as they are, the drag merely forgotten).
+    pub fn cancel_drags(&mut self, ctx: &egui::Context, tab: &mut Tab, shown: bool) {
+        self.band = None;
+        self.band_pending = None;
+        let from = ctx.data_mut(|d| {
+            d.remove_temp::<(usize, f32)>(super::column_ui::col_drag_id(tab.id))?;
+            d.remove_temp::<Vec<usize>>(super::column_ui::col_drag_from_id(tab.id))
+        });
+        if let Some(from) = from.filter(|_| shown) {
+            tab.columns = from;
+        }
+    }
+}
+
 /// Rubber-band selection from the empty part of a listing: a dashed
 /// accent rectangle with a translucent fill; every item it touches is
 /// selected (added to the selection with Ctrl). Dragging past an edge
