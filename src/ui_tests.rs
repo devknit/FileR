@@ -495,6 +495,51 @@ fn only_the_left_button_drags_in_a_panel() {
 }
 
 #[test]
+fn a_slow_drag_on_the_zoom_box_moves_the_zoom_below_30() {
+    use crate::app::BOTTOM_H;
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    let r = h.app.panel_rect(id);
+    let zoom_box = Pos2::new(r.right() - 6.0 - 25.0, r.bottom() - BOTTOM_H / 2.0);
+    // Start at `zoom`, press on the box, move by each of `moves` (one frame
+    // each), release; the zoom after every frame.
+    let scrub = |h: &mut Harness, zoom: u32, moves: &[f32]| -> Vec<u32> {
+        h.app.panel_mut(id).unwrap().tab_mut().set_zoom(zoom);
+        h.move_to(zoom_box);
+        h.button(true);
+        let mut seen = Vec::new();
+        for dx in moves {
+            h.move_to(h.pointer + Vec2::new(*dx, 0.0));
+            seen.push(h.app.panel(id).unwrap().tab().zoom);
+        }
+        h.button(false);
+        h.step(Vec::new());
+        h.move_to(Pos2::new(r.center().x, r.center().y));
+        seen
+    };
+    // Above 30 % and fast, as before: 1 % for 2 points, and what goes past
+    // either end is not carried back.
+    assert_eq!(scrub(&mut h, 50, &[30.0, 30.0]).last(), Some(&80));
+    assert_eq!(scrub(&mut h, 50, &[-30.0, -30.0]).last(), Some(&20));
+    assert_eq!(scrub(&mut h, 90, &[40.0, -20.0]), vec![100, 90]);
+    assert_eq!(scrub(&mut h, 20, &[-60.0, 20.0]), vec![0, 10]);
+    // Slowly (1 % a frame) up from 0 % and down from 30 %: it goes through
+    // the 10 % steps.
+    let up = scrub(&mut h, 0, &[2.0; 40]);
+    assert!(up.windows(2).all(|w| w[0] <= w[1]), "{up:?}");
+    assert!(up.contains(&10) && up.contains(&20) && *up.last().unwrap() >= 30, "{up:?}");
+    let down = scrub(&mut h, 30, &[-2.0; 40]);
+    assert!(down.windows(2).all(|w| w[0] >= w[1]), "{down:?}");
+    assert!(down.contains(&20) && down.contains(&10) && *down.last().unwrap() == 0, "{down:?}");
+    // Even more slowly (half a percent a frame).
+    let slower = scrub(&mut h, 0, &[1.0; 80]);
+    assert!(*slower.last().unwrap() >= 30, "{slower:?}");
+    // A click (no drag) leaves it alone.
+    assert_eq!(scrub(&mut h, 20, &[]), Vec::<u32>::new());
+    assert_eq!(h.app.panel(id).unwrap().tab().zoom, 20);
+}
+
+#[test]
 fn dragged_tab_leaves_its_strip_until_dropped() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);

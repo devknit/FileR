@@ -198,19 +198,28 @@ impl App {
         if zresp.dragged_by(PointerButton::Primary) {
             // Dragging the box sideways scrubs the zoom.
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            // The unsnapped zoom the drag has reached (and the part of a
+            // percent not yet added) is kept, so that below 30 %, where the
+            // zoom snaps to 10 % steps, small moves add up instead of each
+            // snapping back.
             let acc_id = ui.id().with(("zoom_acc", id));
             let dx = zresp.drag_delta().x;
-            let acc = ui.data_mut(|d| {
-                let v = d.get_temp_mut_or(acc_id, 0.0f32);
-                *v += dx * 0.5;
-                let whole = v.trunc();
-                *v -= whole;
-                whole
+            let zoom_now = self.panels[pi].tab().zoom;
+            let started = zresp.drag_started_by(PointerButton::Primary);
+            let raw = ui.data_mut(|d| {
+                let (frac, raw) = d.get_temp_mut_or(acc_id, (0.0f32, zoom_now));
+                if started || ViewMode::snap_zoom(*raw) != zoom_now {
+                    *frac = 0.0;
+                    *raw = zoom_now;
+                }
+                *frac += dx * 0.5;
+                let whole = frac.trunc();
+                *frac -= whole;
+                *raw = (*raw as f32 + whole).clamp(0.0, 100.0) as u32;
+                *raw
             });
-            if acc != 0.0 {
-                let t = self.panels[pi].tab_mut();
-                let z = (t.zoom as f32 + acc).clamp(0.0, 100.0) as u32;
-                t.set_zoom(z);
+            if ViewMode::snap_zoom(raw) != zoom_now {
+                self.panels[pi].tab_mut().set_zoom(raw);
             }
         }
         let anchor = Rect::from_min_max(vr.min, zr.max);
