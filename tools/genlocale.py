@@ -293,6 +293,7 @@ opts = {
     "language": ("Language", "言語", "Language of the user interface. Add languages by placing JSON files in the language files folder.", "画面の表示言語。言語ファイルのフォルダーに JSON を置くと言語を追加できます。"),
     "font_size": ("Font Size", "フォント サイズ", "Determines the scale of the whole UI.", "UI 全体の大きさを決めます。"),
     "inspector_font_size": ("Inspector Font Size", "インスペクターのフォント サイズ", "Font size used to display text contents in the inspector.", "インスペクターでテキストを表示するときの文字サイズ。"),
+    "inspector_grows_window": ("Inspector Widens the Window", "インスペクターでウィンドウを広げる", "Opening the inspector widens the window by its size instead of narrowing the panel (lengthens it when the inspector is below), and closing it narrows the window by as much again. Maximized or full screen, the size the window goes back to changes instead. Not while it is snapped.", "インスペクターを開くとき、パネルを狭めずに、その分だけウィンドウを広げます（下に開くときは縦に伸ばします）。閉じると、その分だけ狭めます。最大化・全画面のときは、元に戻したときの大きさを変えます。スナップしているときは変えません。"),
     "animations": ("Animations", "アニメーション", "Applies animations to new popups, view scrolling and the text cursor.", "ポップアップの表示やスクロール、テキストカーソルにアニメーションを付けます。"),
     "show_tooltips": ("Show Tooltips", "ツールチップを表示", "Show tooltips when hovering over files, folders and interface elements.", "ファイルやフォルダー、画面の部品にポインターを重ねたときにツールチップを表示します。"),
     "overscroll": ("Scroll Past Last Item", "最後の項目より先までスクロール", "Lets the file list scroll past its last item, so the end of the list is not stuck at the bottom edge.", "ファイルの一覧で最後の項目より先までスクロールできるようにし、一覧の終わりが下端に張り付かないようにします。"),

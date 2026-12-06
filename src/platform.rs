@@ -590,6 +590,74 @@ pub fn put_window(hwnd: isize, rect: (i32, i32, i32, i32), maximized: bool) {
     }
 }
 
+/// Whether a window is at the size the user gave it: neither minimized,
+/// maximized nor snapped beside others (snapped, it is of another size than
+/// the one it goes back to; the places may differ by the taskbar's part).
+pub fn sized_freely(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    if hwnd == 0 || unsafe { IsZoomed(hwnd as _) != 0 || IsIconic(hwnd as _) != 0 } {
+        return false;
+    }
+    let size = |r: (i32, i32, i32, i32)| (r.2 - r.0, r.3 - r.1);
+    matches!((window_rect(hwnd), normal_rect(hwnd)), (Some(now), Some(back)) if size(now) == size(back))
+}
+
+/// Whether a window is maximized (not minimized from it).
+pub fn is_maximized(hwnd: isize) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsZoomed};
+    hwnd != 0 && unsafe { IsZoomed(hwnd as _) != 0 && IsIconic(hwnd as _) == 0 }
+}
+
+/// Changes where a window goes back to (`rect`, as `normal_place` gives
+/// it) and nothing else: maximized, it stays so.
+pub fn set_normal_rect(hwnd: isize, rect: (i32, i32, i32, i32)) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowPlacement, SetWindowPlacement, WINDOWPLACEMENT};
+    if hwnd == 0 {
+        return;
+    }
+    let mut wp: WINDOWPLACEMENT = unsafe { std::mem::zeroed() };
+    wp.length = std::mem::size_of::<WINDOWPLACEMENT>() as u32;
+    if unsafe { GetWindowPlacement(hwnd as _, &mut wp) } == 0 {
+        return;
+    }
+    let (dx, dy) = workspace_offset(hwnd);
+    wp.rcNormalPosition = RECT { left: rect.0 - dx, top: rect.1 - dy, right: rect.2 - dx, bottom: rect.3 - dy };
+    unsafe {
+        SetWindowPlacement(hwnd as _, &wp);
+    }
+}
+
+/// The work area (pixels: left, top, right, bottom) of the monitor a
+/// window is mostly on: the monitor but the taskbar.
+pub fn work_area(hwnd: isize) -> Option<(i32, i32, i32, i32)> {
+    monitor_info(hwnd).map(|mi| (mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom))
+}
+
+fn monitor_info(hwnd: isize) -> Option<windows_sys::Win32::Graphics::Gdi::MONITORINFO> {
+    use windows_sys::Win32::Graphics::Gdi::{GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST};
+    if hwnd == 0 {
+        return None;
+    }
+    let mut mi: MONITORINFO = unsafe { std::mem::zeroed() };
+    mi.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+    (unsafe { GetMonitorInfoW(MonitorFromWindow(hwnd as _, MONITOR_DEFAULTTONEAREST), &mut mi) } != 0).then_some(mi)
+}
+
+/// Moves and sizes a window to `rect` (pixels: left, top, right, bottom),
+/// not activating it nor changing its place among the windows; then where
+/// it is (Windows keeps it from going under its least size).
+pub fn set_window_rect(hwnd: isize, rect: (i32, i32, i32, i32)) -> Option<(i32, i32, i32, i32)> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOZORDER};
+    if hwnd == 0 {
+        return None;
+    }
+    unsafe {
+        SetWindowPos(hwnd as _, std::ptr::null_mut(), rect.0, rect.1, rect.2 - rect.0, rect.3 - rect.1, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    window_rect(hwnd)
+}
+
 /// The rectangle of a window's placement (where it goes back to when
 /// maximized, minimized or snapped beside others), on the screen.
 fn normal_rect(hwnd: isize) -> Option<(i32, i32, i32, i32)> {

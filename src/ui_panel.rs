@@ -178,7 +178,10 @@ impl App {
             let insp = panels[pi].inspector.as_mut().unwrap();
             match ev {
                 crate::inspector::Event::Close => panels[pi].close_inspector(),
-                crate::inspector::Event::ToggleLayout => insp.below = !insp.below,
+                crate::inspector::Event::ToggleLayout => {
+                    let below = !insp.below;
+                    panels[pi].toggle_inspector(below);
+                }
                 crate::inspector::Event::FilterMenu(anchor) => {
                     let sel = usize::from(!insp.nearest);
                     self.acts.push(Act::Popup(Popup::InspectorFilter { panel: id, anchor, sel }));

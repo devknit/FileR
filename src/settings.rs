@@ -136,6 +136,10 @@ pub struct Options {
     pub language: String,
     pub font_size: f32,
     pub inspector_font_size: f32,
+    /// Opening the inspector widens the window by it (lengthens, below the
+    /// listing) instead of narrowing the panel; closing it narrows the
+    /// window again.
+    pub inspector_grows_window: bool,
     /// 0.0 = compact, 1.0 = roomy.
     pub spacing: f32,
     pub animations: bool,
@@ -211,6 +215,7 @@ impl Default for Options {
             language: "auto".into(),
             font_size: 10.0,
             inspector_font_size: 10.0,
+            inspector_grows_window: false,
             spacing: 0.5,
             animations: true,
             round_corners: true,
