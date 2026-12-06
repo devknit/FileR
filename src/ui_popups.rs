@@ -320,16 +320,21 @@ const GOTO_SHOWN: usize = 400;
 /// The entries of a folder whose names match `partial` (all of them when it
 /// is empty), at most `GOTO_SHOWN`: matched first, so that a name far down a
 /// big folder is still found. `skip` (the typed path, shown on its own) is
-/// left out.
+/// left out: spelled as typed, when one is (in a folder telling case apart,
+/// `A` is another entry than the typed `a`), else in any case.
 fn goto_matches<'a>(entries: &'a [(PathBuf, bool)], partial: &str, skip: Option<&Path>) -> Vec<(&'a PathBuf, String, Vec<(usize, usize)>)> {
     let query = crate::tab::Query::new(partial);
     let skip = skip.map(|p| p.to_string_lossy());
+    let exact = skip.as_ref().is_some_and(|s| entries.iter().any(|(sub, _)| sub.to_string_lossy() == *s));
     entries
         .iter()
         .filter_map(|(sub, _)| {
             let name = fsutil::display_name(sub);
             let hl = query.matches(&name)?;
-            let skipped = skip.as_ref().is_some_and(|s| sub.to_string_lossy().eq_ignore_ascii_case(s));
+            let skipped = skip.as_ref().is_some_and(|s| {
+                let sub = sub.to_string_lossy();
+                if exact { sub == *s } else { sub.eq_ignore_ascii_case(s) }
+            });
             (!skipped).then_some((sub, name, hl))
         })
         .take(GOTO_SHOWN)
@@ -434,5 +439,16 @@ mod tests {
         let names: Vec<&str> = found.iter().map(|f| f.1.as_str()).collect();
         assert!(!names.contains(&"a0001"), "the typed path is shown on its own");
         assert!(names.contains(&"a0000") && names.contains(&"a0002"));
+    }
+
+    #[test]
+    fn goto_leaves_out_only_the_typed_path_where_a_and_capital_a_are_both_there() {
+        let entries = folder(&["a".into(), "A".into(), "b".into()]);
+        let names = |typed: &str| -> Vec<String> { goto_matches(&entries, "", Some(Path::new(typed))).into_iter().map(|f| f.1).collect() };
+        assert_eq!(names("C:/dir/a"), ["A", "b"], "a folder telling case apart");
+        assert_eq!(names("C:/dir/A"), ["a", "b"]);
+        let entries = folder(&["Work".into(), "b".into()]);
+        let found: Vec<String> = goto_matches(&entries, "", Some(Path::new("C:/DIR/work"))).into_iter().map(|f| f.1).collect();
+        assert_eq!(found, ["b"], "typed in another case");
     }
 }
