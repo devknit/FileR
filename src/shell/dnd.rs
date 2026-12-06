@@ -272,8 +272,9 @@ pub fn has_drop_handler(ext: &str) -> bool {
 /// Drops `paths` on the file `target` through its own drop handler (a
 /// program runs with them, a script gets them...), as Explorer does. The
 /// modifier keys pick copy (Ctrl), move (Shift) or link (Alt). Returns the
-/// effect the handler took (0: refused).
-pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<u32> {
+/// effect the handler told on the drop (None: it refused them, not dropped
+/// on).
+pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<Option<u32>> {
     use windows::Win32::Foundation::POINTL;
     use windows::Win32::System::Ole::IDropTarget;
     use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
@@ -302,10 +303,12 @@ pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: b
 
 /// Drags `data` onto `target` and drops it there (with the modifier `keys`
 /// at `pt`), calling the target as `DoDragDrop` does. Returns the effect the
-/// target took (0: refused). A target that refuses (none of copy, move and
-/// link) or fails once entered is left (`DragLeave`), not dropped on; one
-/// that fails on entering was never entered.
-unsafe fn hand_drop(target: &windows::Win32::System::Ole::IDropTarget, data: &windows::Win32::System::Com::IDataObject, keys: u32, pt: windows::Win32::Foundation::POINTL) -> windows::core::Result<u32> {
+/// target told on the drop, None when it refused them before (none of copy,
+/// move and link): it is then left (`DragLeave`), not dropped on. The effect
+/// told on the drop may be none though the target took them (a move done
+/// as an optimized one, a drop done later). A target that fails once
+/// entered is left too; one that fails on entering was never entered.
+unsafe fn hand_drop(target: &windows::Win32::System::Ole::IDropTarget, data: &windows::Win32::System::Com::IDataObject, keys: u32, pt: windows::Win32::Foundation::POINTL) -> windows::core::Result<Option<u32>> {
     use windows::Win32::System::Ole::{DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
     use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_LBUTTON};
     let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
@@ -313,7 +316,7 @@ unsafe fn hand_drop(target: &windows::Win32::System::Ole::IDropTarget, data: &wi
     target.DragEnter(data, MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
     if effect.0 & all.0 == 0 {
         let _ = target.DragLeave();
-        return Ok(0);
+        return Ok(None);
     }
     let mut effect = all;
     if let Err(e) = target.DragOver(MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect) {
@@ -322,11 +325,11 @@ unsafe fn hand_drop(target: &windows::Win32::System::Ole::IDropTarget, data: &wi
     }
     if effect.0 & all.0 == 0 {
         let _ = target.DragLeave();
-        return Ok(0);
+        return Ok(None);
     }
     let mut effect = all;
     target.Drop(data, MODIFIERKEYS_FLAGS(keys), pt, &mut effect)?;
-    Ok(effect.0)
+    Ok(Some(effect.0 & all.0))
 }
 
 #[cfg(test)]
@@ -385,6 +388,8 @@ mod tests {
     struct Target {
         enter: Result<u32, windows::core::HRESULT>,
         over: Result<u32, windows::core::HRESULT>,
+        /// What the drop tells, when not as `over`.
+        dropped: Option<u32>,
         calls: std::rc::Rc<std::cell::RefCell<Vec<&'static str>>>,
     }
 
@@ -409,7 +414,7 @@ mod tests {
             Ok(())
         }
         fn Drop(&self, _: Option<&windows::Win32::System::Com::IDataObject>, _: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS, _: &windows::Win32::Foundation::POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
-            self.answer("Drop", self.over, effect)
+            self.answer("Drop", self.dropped.map(Ok).unwrap_or(self.over), effect)
         }
     }
 
@@ -420,21 +425,27 @@ mod tests {
         let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
         com_init();
         let (_pidls, data) = unsafe { data_object(HWND::default(), &[std::env::temp_dir()]) }.unwrap();
-        let run = |enter: Result<u32, windows::core::HRESULT>, over: Result<u32, windows::core::HRESULT>| {
+        let drop_as = |enter: Result<u32, windows::core::HRESULT>, over: Result<u32, windows::core::HRESULT>, dropped: Option<u32>| {
             let calls = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
-            let target: IDropTarget = Target { enter, over, calls: calls.clone() }.into();
+            let target: IDropTarget = Target { enter, over, dropped, calls: calls.clone() }.into();
             let r = unsafe { hand_drop(&target, &data, 0, POINTL::default()) }.map_err(|e| e.code());
             let calls = calls.borrow().clone();
             (r, calls)
         };
+        let run = |enter, over| drop_as(enter, over, None);
         // Taken: copy.
-        assert_eq!(run(Ok(1), Ok(1)), (Ok(1), vec!["DragEnter", "DragOver", "Drop"]));
+        assert_eq!(run(Ok(1), Ok(1)), (Ok(Some(1)), vec!["DragEnter", "DragOver", "Drop"]));
+        // Taken with scrolling too: only the copy is told.
+        assert_eq!(run(Ok(1), Ok(0x8000_0001)), (Ok(Some(1)), vec!["DragEnter", "DragOver", "Drop"]));
+        // Dropped on, telling none (an optimized move, a drop done later):
+        // dropped all the same, not refused.
+        assert_eq!(drop_as(Ok(2), Ok(2), Some(0)), (Ok(Some(0)), vec!["DragEnter", "DragOver", "Drop"]));
         // Refused on entering: it is left.
-        assert_eq!(run(Ok(0), Ok(1)), (Ok(0), vec!["DragEnter", "DragLeave"]));
+        assert_eq!(run(Ok(0), Ok(1)), (Ok(None), vec!["DragEnter", "DragLeave"]));
         // Refused over it: it is left, not dropped on.
-        assert_eq!(run(Ok(1), Ok(0)), (Ok(0), vec!["DragEnter", "DragOver", "DragLeave"]));
+        assert_eq!(run(Ok(1), Ok(0)), (Ok(None), vec!["DragEnter", "DragOver", "DragLeave"]));
         // Only scrolling over it: none of copy, move and link.
-        assert_eq!(run(Ok(1), Ok(0x8000_0000)), (Ok(0), vec!["DragEnter", "DragOver", "DragLeave"]));
+        assert_eq!(run(Ok(1), Ok(0x8000_0000)), (Ok(None), vec!["DragEnter", "DragOver", "DragLeave"]));
         // Failed over it: it is left all the same.
         assert_eq!(run(Ok(1), Err(E_UNEXPECTED)), (Err(E_UNEXPECTED), vec!["DragEnter", "DragOver", "DragLeave"]));
         // Failed on entering: never entered, so not left.
