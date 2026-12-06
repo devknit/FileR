@@ -292,6 +292,15 @@ impl FieldFocus {
     }
 }
 
+/// Keeps the IME on for a field in `rect` of `layer` this frame, its window
+/// at the field's left: egui keeps it on only for a field with the focus,
+/// and seen.
+pub fn keep_ime(ctx: &egui::Context, layer: egui::LayerId, rect: Rect) {
+    let to_global = ctx.layer_transform_to_global(layer).unwrap_or_default();
+    let cursor = Rect::from_min_size(rect.left_top(), Vec2::new(1.0, rect.height()));
+    ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * rect, cursor_rect: to_global * cursor }));
+}
+
 /// Gives the focus to the field of `resp` while `focus` says so, in a frame
 /// without an arrow (an arrow pressed as the field is shown is dropped).
 /// egui moves the focus with an arrow (to a widget beside the field) in the
@@ -308,9 +317,7 @@ pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
         // The IME on from the frame the field is shown, not only once it
         // has the focus (a frame or a key later): a letter typed meanwhile
         // goes through it, as in Explorer (#357).
-        let to_global = ctx.layer_transform_to_global(resp.layer_id).unwrap_or_default();
-        let cursor = egui::Rect::from_min_size(resp.rect.left_top(), Vec2::new(1.0, resp.rect.height()));
-        ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * resp.rect, cursor_rect: to_global * cursor }));
+        keep_ime(ctx, resp.layer_id, resp.rect);
     }
     if *focus == FieldFocus::Held {
         if arrow_pressed(ctx) && resp.has_focus() && ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(given)) == Some((pass.0, pass.1.wrapping_sub(1))) {

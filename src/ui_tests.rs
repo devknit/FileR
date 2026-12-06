@@ -1107,6 +1107,42 @@ fn the_google_drive_submenu_opens_and_takes_clicks() {
 }
 
 #[test]
+fn the_google_drive_submenu_without_room_at_the_right_opens_at_the_left() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let area = |h: &Harness, key: &str| h.ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key)))).unwrap();
+    // A frame on a window `w` wide.
+    let step = |h: &mut Harness, w: f32| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 680.0))), time: Some(h.time), ..Default::default() };
+        let app = &mut h.app;
+        let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+    };
+    // At the left of a wide window: at the right of the menu. Near its
+    // right edge: at the left of the menu. In a window too narrow for
+    // either: at the side with more room, at the window's edge.
+    for (w, x, way) in [(1100.0, 10.0, 0), (1100.0, 1000.0, 1), (480.0, 10.0, 2)] {
+        h.app.overlay.popup = Some(Popup::Hamburger { pos: Pos2::new(x, 40.0), sel: 7, sub: Some(0) });
+        for _ in 0..4 {
+            step(&mut h, w);
+        }
+        let (main, sub) = (area(&h, "hamburger"), area(&h, "hamburger_gdrive"));
+        let at = format!("in {w} at {x}: {main:?} {sub:?}");
+        match way {
+            0 => assert!(sub.left() >= main.right() - 4.5, "at the right, {at}"),
+            1 => assert!(sub.right() <= main.left() + 4.5, "at the left, {at}"),
+            _ => {
+                assert!(main.right() - 4.0 + sub.width() > w - 8.0 && main.left() + 4.0 - sub.width() < 4.0, "fits neither side, {at}");
+                assert!((sub.right() - (w - 8.0)).abs() < 0.5, "at the right edge, {at}");
+            }
+        }
+        assert!(sub.right() <= w - 8.0 + 0.5 && sub.left() >= 4.0 - 0.5, "in the window, {at}");
+        h.app.overlay.popup = None;
+        step(&mut h, w);
+    }
+}
+
+#[test]
 fn many_tabs_stay_clear_of_the_window_buttons() {
     let mut h = Harness::new();
     let id = h.app.panels[0].id;
@@ -1555,6 +1591,88 @@ fn a_closed_tabs_menu_without_room_at_the_right_opens_at_the_left() {
 }
 
 #[test]
+fn a_menu_at_the_right_edge_keeps_its_frame_in_the_window() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let main = h.app.panels[0].id;
+    let area = |h: &Harness, key: &str| h.ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key)))).unwrap();
+    // The frame (margins and stroke) counts: 8 points from the right edge
+    // of the 1100-wide window, as the bottom is.
+    h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(1090.0, 80.0), sel: 0, subs: Vec::new() });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let menu = area(&h, "stripmenu");
+    assert!((menu.right() - (1100.0 - 8.0)).abs() < 0.5, "8 points from the right edge: {menu:?}");
+}
+
+#[test]
+fn a_closed_window_menu_wider_than_the_last_does_not_cover_the_list() {
+    use crate::app::Popup;
+    let mut h = Harness::new();
+    let long = "a_medium_folder_name_x";
+    let (_dirs, d) = ClosedDirs::new("closed_menu_wider", &["a", "b", long]);
+    let ctx = h.ctx.clone();
+    let tab = |p: &PathBuf| crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+    let main = h.app.panels[0].id;
+    h.app.closed_tabs.clear();
+    // Two closed windows: the newest with a tab of a long name.
+    for (first, second) in [(&d[0], &d[1]), (&d[0], &d[2])] {
+        let vid = h.app.new_window(tab(first), crate::wins::Place::at([40, 40]));
+        let other = h.app.wins.list[1].st.active_panel;
+        h.app.panel_mut(other).unwrap().tabs.push(tab(second));
+        h.app.close_window(&ctx, vid, false);
+    }
+    let area = |h: &Harness, key: &str| h.ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key)))).unwrap();
+    let step = |h: &mut Harness, w: f32, events: Vec<Event>| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(w, 680.0))), time: Some(h.time), events, ..Default::default() };
+        let app = &mut h.app;
+        let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+    };
+    let key = |h: &mut Harness, w: f32, k: egui::Key| {
+        for pressed in [true, false] {
+            step(h, w, vec![Event::Key { key: k, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE }]);
+        }
+        step(h, w, Vec::new());
+    };
+    let (mut lefts, mut rights) = (0, 0);
+    for w in (520..=1100).step_by(10) {
+        let w = w as f32;
+        // At the right edge: the list goes left, and so do the windows' tabs
+        // when they fit there.
+        h.app.overlay.popup = Some(Popup::StripMenu { panel: main, pos: Pos2::new(w - 20.0, 80.0), sel: 2, subs: Vec::new() });
+        step(&mut h, w, Vec::new());
+        step(&mut h, w, Vec::new());
+        key(&mut h, w, egui::Key::ArrowRight);
+        // The older window's tabs (short names) first, then the newer's.
+        key(&mut h, w, egui::Key::ArrowDown);
+        key(&mut h, w, egui::Key::ArrowRight);
+        key(&mut h, w, egui::Key::ArrowLeft);
+        key(&mut h, w, egui::Key::ArrowUp);
+        key(&mut h, w, egui::Key::ArrowRight);
+        for _ in 0..3 {
+            step(&mut h, w, Vec::new());
+        }
+        assert!(matches!(&h.app.overlay.popup, Some(Popup::StripMenu { subs, .. }) if subs.len() == 2 && subs[1].from == 0), "the newer window's menu is open at {w}");
+        let (list, window) = (area(&h, "closed_list"), area(&h, "closed_window"));
+        let at = format!("at {w}: {list:?} {window:?}");
+        // At the left when it fits there; else at the right when it fits
+        // there (the left chosen for the older one's width is out of date).
+        if list.left() + 4.0 - window.width() >= 4.0 - 0.5 {
+            lefts += 1;
+            assert!(window.right() <= list.left() + 4.5, "the window's tabs at the list's left {at}");
+        } else if list.right() - 4.0 + window.width() <= w - 8.0 + 0.5 {
+            rights += 1;
+            assert!(window.left() >= list.right() - 4.5, "the window's tabs at the list's right {at}");
+        }
+        h.app.overlay.popup = None;
+        step(&mut h, w, Vec::new());
+    }
+    assert!(lefts > 0 && rights > 0, "both ways were tried: {lefts} {rights}");
+}
+
+#[test]
 fn a_closed_window_menu_opens_the_way_the_closed_tabs_menu_did() {
     use crate::app::Popup;
     let mut h = Harness::new();
@@ -1581,9 +1699,9 @@ fn a_closed_window_menu_opens_the_way_the_closed_tabs_menu_did() {
         }
         step(h, w, Vec::new());
     };
-    // The dropdown moves a menu left when its items (the area without its
-    // frame) pass 8 points from the right edge.
-    let fits_right = |x: f32, r: Rect, w: f32| x + r.width() - 14.0 <= w - 8.0 + 0.5;
+    // The dropdown moves a menu left when it (with its frame) passes 8
+    // points from the right edge.
+    let fits_right = |x: f32, r: Rect, w: f32| x + r.width() <= w - 8.0 + 0.5;
     let fits_left = |x: f32, r: Rect| x - r.width() >= 4.0 - 0.5;
     let (mut lefts, mut rights, mut window_lefts, mut window_rights) = (0, 0, 0, 0);
     for (w, key) in [(1100.0, "stripmenu"), (1100.0, "tabmenu"), (520.0, "stripmenu"), (520.0, "tabmenu")] {
@@ -1631,8 +1749,10 @@ fn a_closed_window_menu_opens_the_way_the_closed_tabs_menu_did() {
                 lefts += 1;
                 if fits_left(menu.left() + 4.0, list) {
                     assert!(list.right() <= menu.left() + 4.5, "the list at the menu's left, {at}");
+                } else if menu.left() + 4.0 - list.width() - 4.0 > (w - 8.0 + 0.5) - (menu.right() - 4.0 + list.width()) {
+                    assert!(list.left() <= 4.5, "the list at the window's left edge (more room there), {at}");
                 } else {
-                    assert!(list.left() <= 4.5, "the list at the window's left edge, {at}");
+                    assert!(list.right() >= w - 8.5, "the list at the window's right edge (more room there), {at}");
                 }
                 // The way the list went, when the window's tabs fit there;
                 // else at its right (over the menu only, not over the list).
