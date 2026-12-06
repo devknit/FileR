@@ -39,9 +39,12 @@ pub struct Overlay {
 }
 
 impl Overlay {
-    pub fn open_popup(&mut self, popup: Popup, at: ViewportId) {
-        self.popup = Some(popup);
+    /// Opens `popup` in window `at`, in place of the one open (in this
+    /// window or another): returned, to release what it holds (#394).
+    #[must_use = "a context menu replaced holds the shell's menu"]
+    pub fn open_popup(&mut self, popup: Popup, at: ViewportId) -> Option<Popup> {
         self.popup_vid = Some(at);
+        self.popup.replace(popup)
     }
 
     pub fn open_confirm(&mut self, confirm: Confirm, at: ViewportId) {
