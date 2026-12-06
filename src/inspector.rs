@@ -19,6 +19,10 @@ mod text;
 
 const IMAGE_LIMIT: u64 = 96 * 1024 * 1024;
 
+/// The most pixels an image is shown with (64 MB): a larger photo is scaled
+/// down, or it would be kept (and drawn) with hundreds of megabytes.
+const PREVIEW_PIXELS: f64 = 4096.0 * 4096.0;
+
 enum Content {
     Empty,
     Text {
@@ -193,6 +197,7 @@ enum Drag {
 impl Drop for Inspector {
     fn drop(&mut self) {
         self.forget_image();
+        self.forget_compose();
         self.forget_content();
         self.forget_stamp();
     }
@@ -202,20 +207,34 @@ impl Drop for Inspector {
 /// broken), or a file that could not be opened (another has it, letting no
 /// one read it), and why.
 enum Decode {
-    Image(Decoded),
+    /// The image, and it as drawn with the channels chosen when it was asked
+    /// for.
+    Image(Arc<Decoded>, ([bool; 4], Arc<ColorImage>)),
     Broken,
     Unreadable(String),
 }
 
-/// A decoded image: unmultiplied RGBA, and which channels its file has.
+/// A decoded image: as drawn with every channel it has, and which channels
+/// its file has.
 struct Decoded {
     size: [usize; 2],
     /// The image's own size (`size` is smaller when it was scaled down to
-    /// fit in a texture).
+    /// fit in a texture, or to `PREVIEW_PIXELS`).
     full: [usize; 2],
-    rgba: Vec<u8>,
+    /// The pixels as drawn with every channel (opaque, those of the image).
+    all: Arc<ColorImage>,
+    /// The pixels unmultiplied, kept for an image with alpha only (`all` has
+    /// them multiplied by it).
+    rgba: Option<Vec<u8>>,
     color: bool,
     alpha: bool,
+}
+
+impl Decoded {
+    /// The channels drawn when all are chosen.
+    fn every_channel(&self) -> [bool; 4] {
+        shown_channels([true; 4], self.color, self.alpha)
+    }
 }
 
 pub struct Inspector {
@@ -228,7 +247,9 @@ pub struct Inspector {
     content: Content,
     image: Option<TextureHandle>,
     image_size: [usize; 2],
-    image_rx: Option<Receiver<Decode>>,
+    /// The image being read and decoded, what tells those doing it that it
+    /// is still wanted, and the number of the asking.
+    image_rx: Option<(Receiver<Decode>, Arc<()>, u64)>,
     content_rx: Option<Receiver<Content>>,
     /// The size and time of change of what is shown, as last known: from
     /// the listing, or asked off the UI thread now and then.
@@ -261,7 +282,11 @@ pub struct Inspector {
     /// How many times what is shown was read (or decoded).
     #[cfg(test)]
     reads: usize,
-    source: Option<Decoded>,
+    source: Option<Arc<Decoded>>,
+    /// The image as drawn with these channels (made off the UI thread).
+    drawn: Option<([bool; 4], Arc<ColorImage>)>,
+    /// It being drawn with these channels, off the UI thread.
+    compose_rx: Option<([bool; 4], Receiver<Arc<ColorImage>>)>,
     /// R, G, B and A as chosen (see `shown_channels` for those drawn).
     channels: [bool; 4],
     /// Pixels drawn with the nearest filter instead of bilinear.
@@ -341,6 +366,8 @@ impl Inspector {
             #[cfg(test)]
             reads: 0,
             source: None,
+            drawn: None,
+            compose_rx: None,
             channels: [true; 4],
             nearest: false,
             outline: false,
@@ -450,9 +477,7 @@ impl Inspector {
         self.failures += 1;
         self.retry_at = Some(std::time::Instant::now() + CHECK_EVERY * 2u32.pow((self.failures - 1).min(4)));
         if !kept {
-            self.image = None;
-            self.source = None;
-            self.uploaded = None;
+            self.let_go_of_image();
             self.let_go_of_places();
             self.content = Content::Error(why.clone());
         }
@@ -606,11 +631,9 @@ impl Inspector {
     }
 
     fn unload(&mut self) {
-        self.image = None;
         self.forget_image();
         self.forget_content();
-        self.source = None;
-        self.uploaded = None;
+        self.let_go_of_image();
         self.filter.clear();
         self.fit = true;
         self.navs.clear();
@@ -636,11 +659,28 @@ impl Inspector {
         }
     }
 
-    /// No longer waits for the image asked for: still waiting to be decoded,
-    /// it is not, and the other inspectors' come sooner.
+    /// Lets go of the image shown, and of it as drawn.
+    fn let_go_of_image(&mut self) {
+        self.forget_compose();
+        self.image = None;
+        self.source = None;
+        self.drawn = None;
+        self.uploaded = None;
+    }
+
+    /// No longer waits for the image asked for: still waiting to be read or
+    /// decoded, it is not, and the other inspectors' come sooner.
     fn forget_image(&mut self) {
-        if self.image_rx.take().is_some() {
-            decoder().forget(self.id);
+        if let Some((_, _, serial)) = self.image_rx.take() {
+            image_readers().forget(self.id);
+            decoder().forget(serial);
+        }
+    }
+
+    /// No longer waits for the image to be drawn with other channels.
+    fn forget_compose(&mut self) {
+        if self.compose_rx.take().is_some() {
+            composer().forget(self.id);
         }
     }
 
@@ -707,16 +747,54 @@ impl Inspector {
         }
     }
 
-    /// Decodes an image off the UI thread.
+    /// Reads and decodes an image off the UI thread.
     fn decode_later(&mut self, ctx: &egui::Context, e: &Entry) {
-        let (tx, rx) = channel();
-        let path = e.path.clone();
-        let ctx = ctx.clone();
         // Larger than a texture can be, an image would stop the app when
         // uploaded: it is shown scaled down.
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
-        decoder().ask(self.id, DecodeJob { path, max_side, tx, ctx });
-        self.image_rx = Some(rx);
+        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, self.channels, ctx.clone()));
+    }
+
+    /// Draws the image with the channels shown, off the UI thread (only
+    /// when they are not all of them), and makes the texture of it.
+    fn upload(&mut self, ctx: &egui::Context) {
+        let Some(src) = self.source.clone() else { return };
+        let want = shown_channels(self.channels, src.color, src.alpha);
+        if let Some((on, rx)) = &self.compose_rx {
+            match rx.try_recv() {
+                // Drawn with channels no longer chosen, it is not shown.
+                Ok(img) => {
+                    if *on == want {
+                        self.drawn = Some((*on, img));
+                    }
+                    self.compose_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => self.compose_rx = None,
+                Err(TryRecvError::Empty) => {}
+            }
+        }
+        if self.drawn.as_ref().map(|d| d.0) == Some(want) {
+            self.forget_compose();
+        } else if self.compose_rx.as_ref().map(|c| c.0) != Some(want) {
+            if want == src.every_channel() {
+                self.forget_compose();
+                self.drawn = Some((want, src.all.clone()));
+            } else {
+                let (tx, rx) = channel();
+                composer().ask(self.id, ComposeJob { src, on: want, tx, ctx: ctx.clone() });
+                self.compose_rx = Some((want, rx));
+            }
+        }
+        // What is drawn stays until it is drawn with the channels chosen.
+        let Some((on, img)) = &self.drawn else { return };
+        if self.uploaded != Some((*on, self.nearest)) {
+            let options = if self.nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+            match &mut self.image {
+                Some(tex) => tex.set(img.clone(), options),
+                None => self.image = Some(ctx.load_texture("inspector", img.clone(), options)),
+            }
+            self.uploaded = Some((*on, self.nearest));
+        }
     }
 
     /// Reads what is shown again when it changed: the listing gave it
@@ -838,7 +916,7 @@ impl Inspector {
             self.read_well();
             self.load(ui.ctx(), entry);
         }
-        if let Some(rx) = &self.image_rx {
+        if let Some((rx, _, _)) = &self.image_rx {
             let got = match rx.try_recv() {
                 Ok(img) => Some(img),
                 // The decoding stopped on this image (it panicked): not shown.
@@ -855,14 +933,15 @@ impl Inspector {
                     // Read again, an image is made anew (and may no longer be one).
                     self.uploaded = None;
                     match img {
-                        Decode::Image(img) => {
+                        Decode::Image(img, drawn) => {
+                            self.forget_compose();
                             self.image_size = img.full;
                             self.source = Some(img);
+                            self.drawn = Some(drawn);
                             self.content = Content::Image;
                         }
                         _ => {
-                            self.image = None;
-                            self.source = None;
+                            self.let_go_of_image();
                             self.content = Content::Binary;
                         }
                     }
@@ -890,18 +969,7 @@ impl Inspector {
         if let Some(e) = entry.filter(|_| !moved) {
             self.reload_if_changed(ui.ctx(), e);
         }
-        if let Some(src) = &self.source {
-            let shown = shown_channels(self.channels, src.color, src.alpha);
-            if self.uploaded != Some((shown, self.nearest)) {
-                let img = ColorImage::from_rgba_unmultiplied(src.size, &compose(&src.rgba, shown));
-                let options = if self.nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
-                match &mut self.image {
-                    Some(tex) => tex.set(img, options),
-                    None => self.image = Some(ui.ctx().load_texture("inspector", img, options)),
-                }
-                self.uploaded = Some((shown, self.nearest));
-            }
-        }
+        self.upload(ui.ctx());
 
         let mut ev = Event::None;
         ui.painter().rect_filled(rect, 0.0, p.bg);
@@ -1418,16 +1486,26 @@ fn chosen_channels(chosen: [bool; 4], color: bool, alpha: bool) -> [bool; 4] {
     [rgb(0), rgb(1), rgb(2), chosen[3] && alpha]
 }
 
-/// RGBA pixels showing the channels `on`: two or more of R, G and B in
-/// their colors (the others at 0); one of them, or A alone, in gray. Opaque
-/// unless A is on.
-/// An image as the inspector shows it: no side longer than `max_side`.
+/// The longest side an image of `w` × `h` is shown with: no longer than
+/// `max_side`, and no more pixels than `PREVIEW_PIXELS`.
+fn preview_side(w: u32, h: u32, max_side: u32) -> u32 {
+    let fewer = (PREVIEW_PIXELS / (w.max(1) as f64 * h.max(1) as f64)).sqrt() * w.max(h) as f64;
+    max_side.min(fewer as u32).max(1)
+}
+
+/// An image as the inspector shows it: no side longer than `max_side`, no
+/// more pixels than `PREVIEW_PIXELS`.
 fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     let ct = i.color();
     let full = [i.width() as usize, i.height() as usize];
-    let i = if i.width() > max_side || i.height() > max_side { i.resize(max_side, max_side, image::imageops::FilterType::Triangle) } else { i };
-    let rgba = i.to_rgba8();
-    Decoded { size: [rgba.width() as usize, rgba.height() as usize], full, rgba: rgba.into_raw(), color: ct.has_color(), alpha: ct.has_alpha() }
+    let side = preview_side(i.width(), i.height(), max_side);
+    // Each pixel shown the average of those it covers: quicker than a
+    // filter, and without its copy of the image in floats.
+    let i = if i.width() > side || i.height() > side { i.thumbnail(side, side) } else { i };
+    let rgba = i.into_rgba8();
+    let size = [rgba.width() as usize, rgba.height() as usize];
+    let all = Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
+    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha() }
 }
 
 struct ReadJob {
@@ -1470,10 +1548,36 @@ fn readers() -> &'static Lanes<(ReadJob, Sender<Content>)> {
 }
 
 struct DecodeJob {
+    /// The number of this asking, its place in the decoder's queue.
+    serial: u64,
     path: PathBuf,
     max_side: u32,
+    /// The channels chosen: it is drawn with them.
+    on: [bool; 4],
     tx: Sender<Decode>,
     ctx: egui::Context,
+    /// Gone once the inspector no longer waits for it.
+    wanted: std::sync::Weak<()>,
+}
+
+impl DecodeJob {
+    fn send(self, img: Decode) {
+        let _ = self.tx.send(img);
+        self.ctx.request_repaint();
+    }
+}
+
+/// Reads and decodes the image at `path` off the UI thread, for the
+/// inspector `from`, to be drawn with the channels `on`: it comes by the
+/// receiver, while what is given with it is kept; the number of the asking
+/// lets go of it in the decoder's queue.
+fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, on: [bool; 4], ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    let (tx, rx) = channel();
+    let wanted = Arc::new(());
+    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, on, tx, ctx, wanted: Arc::downgrade(&wanted) });
+    (rx, wanted, serial)
 }
 
 /// The files that take this long to read (as on a slow drive).
@@ -1509,42 +1613,125 @@ fn stampers() -> &'static Lanes<StampJob> {
     })
 }
 
-/// Decodes the images shown, one at a time. A decoding cannot be stopped:
-/// when the cursor moves on quickly, the images passed over while one is
-/// decoded are not decoded at all.
-fn decoder() -> &'static OneAtATime<DecodeJob> {
-    static DECODER: OnceLock<OneAtATime<DecodeJob>> = OnceLock::new();
-    DECODER.get_or_init(|| {
-        OneAtATime::new(|job: DecodeJob| {
-            // A file that cannot be opened is told from one that is not an
-            // image: it may be read once another lets go of it.
-            let img = match image::ImageReader::open(&job.path) {
-                Ok(reader) => reader.decode().map_or(Decode::Broken, |i| Decode::Image(decoded(i, job.max_side))),
-                Err(err) => Decode::Unreadable(err.to_string()),
-            };
-            let _ = job.tx.send(img);
-            job.ctx.request_repaint();
+/// Reads the images shown into memory, one at a time on each drive: a drive
+/// that does not answer holds up only its own, not the decoding of the
+/// others. One that cannot be opened or read through is told from one that
+/// is not an image: it may be read once another lets go of it.
+fn image_readers() -> &'static Lanes<DecodeJob> {
+    static READERS: OnceLock<Lanes<DecodeJob>> = OnceLock::new();
+    READERS.get_or_init(|| {
+        Lanes::new(|job: DecodeJob| {
+            if job.wanted.strong_count() == 0 {
+                return;
+            }
+            #[cfg(test)]
+            {
+                let slow = slow_reads().lock().unwrap().iter().find(|(p, _)| *p == job.path).map(|(_, d)| *d);
+                if let Some(d) = slow {
+                    std::thread::sleep(d);
+                }
+            }
+            match read_image(&job.path, IMAGE_LIMIT) {
+                // Each asking has a place of its own in the decoder's queue:
+                // one no longer wanted, if it comes after the next, does not
+                // take that one's place (it is let go of when its turn comes).
+                Ok(Some(bytes)) if job.wanted.strong_count() > 0 => decoder().ask(job.serial, (job, bytes)),
+                Ok(Some(_)) => {}
+                Ok(None) => job.send(Decode::Broken),
+                Err(err) => job.send(Decode::Unreadable(err.to_string())),
+            }
         })
     })
 }
 
-fn compose(src: &[u8], on: [bool; 4]) -> Vec<u8> {
-    let colors: Vec<usize> = (0..3).filter(|&c| on[c]).collect();
-    let mut out = Vec::with_capacity(src.len());
-    for px in src.chunks_exact(4) {
-        let a = if on[3] { px[3] } else { 255 };
-        match colors.as_slice() {
-            [] => out.extend_from_slice(&[px[3], px[3], px[3], 255]),
-            [c] => out.extend_from_slice(&[px[*c], px[*c], px[*c], a]),
-            _ => out.extend_from_slice(&[
-                if on[0] { px[0] } else { 0 },
-                if on[1] { px[1] } else { 0 },
-                if on[2] { px[2] } else { 0 },
-                a,
-            ]),
-        }
+/// The bytes of the image at `path`; none if it has grown past `limit`
+/// since it was listed (it is not read on).
+fn read_image(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() as u64 <= limit).then_some(bytes))
+}
+
+/// Decodes the images read, one at a time. A decoding cannot be stopped:
+/// when the cursor moves on quickly, the images passed over while one is
+/// decoded are not decoded at all.
+fn decoder() -> &'static OneAtATime<(DecodeJob, Vec<u8>)> {
+    static DECODER: OnceLock<OneAtATime<(DecodeJob, Vec<u8>)>> = OnceLock::new();
+    DECODER.get_or_init(|| {
+        OneAtATime::new(|(job, bytes): (DecodeJob, Vec<u8>)| {
+            if job.wanted.strong_count() == 0 {
+                return;
+            }
+            let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes));
+            // Of the format its name says, as when opened by its name.
+            if let Ok(format) = image::ImageFormat::from_path(&job.path) {
+                reader.set_format(format);
+            }
+            let img = match reader.decode() {
+                Ok(i) => {
+                    let d = decoded(i, job.max_side);
+                    let on = shown_channels(job.on, d.color, d.alpha);
+                    let drawn = composed(&d, on);
+                    Decode::Image(Arc::new(d), (on, drawn))
+                }
+                Err(_) => Decode::Broken,
+            };
+            job.send(img);
+        })
+    })
+}
+
+struct ComposeJob {
+    src: Arc<Decoded>,
+    on: [bool; 4],
+    tx: Sender<Arc<ColorImage>>,
+    ctx: egui::Context,
+}
+
+/// Draws the images shown with the channels chosen, one at a time: only the
+/// last channels each inspector chose are drawn.
+fn composer() -> &'static OneAtATime<ComposeJob> {
+    static COMPOSER: OnceLock<OneAtATime<ComposeJob>> = OnceLock::new();
+    COMPOSER.get_or_init(|| {
+        OneAtATime::new(|job: ComposeJob| {
+            if job.tx.send(composed(&job.src, job.on)).is_ok() {
+                job.ctx.request_repaint();
+            }
+        })
+    })
+}
+
+/// The image `src` as drawn with the channels `on` (those it has): with all
+/// of them, the one it has (not made again).
+fn composed(src: &Decoded, on: [bool; 4]) -> Arc<ColorImage> {
+    if on == src.every_channel() {
+        return src.all.clone();
     }
-    out
+    #[cfg(test)]
+    composed_on().lock().unwrap().push((std::thread::current().id(), src.size[0] * src.size[1]));
+    let px = |p: [u8; 4]| {
+        let [r, g, b, a] = compose(p, on);
+        Color32::from_rgba_unmultiplied(r, g, b, a)
+    };
+    let pixels = match &src.rgba {
+        Some(rgba) => rgba.as_chunks::<4>().0.iter().map(|p| px(*p)).collect(),
+        None => src.all.pixels.iter().map(|c| px(c.to_array())).collect(),
+    };
+    Arc::new(ColorImage { size: src.size, pixels })
+}
+
+/// An RGBA pixel showing the channels `on`: two or more of R, G and B in
+/// their colors (the others at 0); one of them, or A alone, in gray. Opaque
+/// unless A is on.
+fn compose(px: [u8; 4], on: [bool; 4]) -> [u8; 4] {
+    let a = if on[3] { px[3] } else { 255 };
+    let mut colors = (0..3).filter(|&c| on[c]);
+    match (colors.next(), colors.next()) {
+        (None, _) => [px[3], px[3], px[3], 255],
+        (Some(c), None) => [px[c], px[c], px[c], a],
+        _ => [if on[0] { px[0] } else { 0 }, if on[1] { px[1] } else { 0 }, if on[2] { px[2] } else { 0 }, a],
+    }
 }
 
 fn paint_checker(ui: &Ui, rect: Rect, p: &Palette) {
@@ -1565,6 +1752,21 @@ fn paint_checker(ui: &Ui, rect: Rect, p: &Palette) {
     }
 }
 
+/// The threads the images were drawn on with other channels, and the
+/// images' pixels.
+#[cfg(test)]
+pub fn composed_on() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>> {
+    static ON: OnceLock<std::sync::Mutex<Vec<(std::thread::ThreadId, usize)>>> = OnceLock::new();
+    ON.get_or_init(Default::default)
+}
+
+/// Reads and decodes the image at `path`, as an inspector does.
+#[cfg(test)]
+fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<()>) {
+    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, [true; 4], egui::Context::default());
+    (rx, wanted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{compose, decoded, shown_channels};
@@ -1575,21 +1777,31 @@ mod tests {
         let d = decoded(img.clone(), 128);
         assert_eq!(d.full, [300, 100], "its own size is kept");
         assert_eq!(d.size, [128, 43]);
-        assert_eq!(d.rgba.len(), 128 * 43 * 4);
+        assert_eq!(d.all.pixels.len(), 128 * 43);
         let d = decoded(img, 300);
         assert_eq!(d.size, [300, 100], "one that fits stays as it is");
+    }
+
+    #[test]
+    fn a_large_photo_is_shown_with_fewer_pixels() {
+        let d = decoded(image::DynamicImage::new_rgb8(6000, 4000), 32768);
+        assert_eq!(d.full, [6000, 4000], "its own size is kept");
+        assert!(d.size[0] * d.size[1] <= 4096 * 4096, "shown with {:?}", d.size);
+        assert_eq!(d.size, [5016, 3344], "in the same proportions");
+        let d = decoded(image::DynamicImage::new_rgb8(4000, 3000), 32768);
+        assert_eq!(d.size, [4000, 3000], "a photo of fewer pixels stays as it is");
     }
 
     const PX: [u8; 4] = [10, 20, 30, 40];
 
     #[test]
     fn channels_combine_in_color_and_alone_in_gray() {
-        assert_eq!(compose(&PX, [true; 4]), PX, "all channels: the image as it is");
-        assert_eq!(compose(&PX, [true, true, false, true]), [10, 20, 0, 40], "R and G in their colors");
-        assert_eq!(compose(&PX, [true, false, true, false]), [10, 0, 30, 255], "without A it is opaque");
-        assert_eq!(compose(&PX, [false, true, false, false]), [20, 20, 20, 255], "G alone in gray");
-        assert_eq!(compose(&PX, [false, false, true, true]), [30, 30, 30, 40], "B alone keeps A when A is on");
-        assert_eq!(compose(&PX, [false, false, false, true]), [40, 40, 40, 255], "A alone in gray");
+        assert_eq!(compose(PX, [true; 4]), PX, "all channels: the image as it is");
+        assert_eq!(compose(PX, [true, true, false, true]), [10, 20, 0, 40], "R and G in their colors");
+        assert_eq!(compose(PX, [true, false, true, false]), [10, 0, 30, 255], "without A it is opaque");
+        assert_eq!(compose(PX, [false, true, false, false]), [20, 20, 20, 255], "G alone in gray");
+        assert_eq!(compose(PX, [false, false, true, true]), [30, 30, 30, 40], "B alone keeps A when A is on");
+        assert_eq!(compose(PX, [false, false, false, true]), [40, 40, 40, 255], "A alone in gray");
     }
 
     #[test]
@@ -1641,6 +1853,71 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(1500), "waited {:?} for the slow one", start.elapsed());
         assert!(slow_rx.try_recv().is_err(), "the slow one is still being read");
         assert!(matches!(slow_rx.recv_timeout(Duration::from_secs(10)).unwrap(), Content::Text { .. }));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn channels_chosen_again_before_others_are_drawn_are_not_drawn_over() {
+        use super::{decoded, Inspector};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        let ctx = egui::Context::default();
+        let mut i = Inspector::new(false);
+        i.source = Some(Arc::new(decoded(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(7, 5, image::Rgb([10, 20, 30]))), 4096)));
+        let drawn = |i: &Inspector| i.drawn.as_ref().map(|(on, img)| (*on, img.pixels[0].r()));
+        let (r, g) = ([true, false, false, false], [false, true, false, false]);
+        i.channels = g;
+        let start = Instant::now();
+        while drawn(&i) != Some((g, 20)) && start.elapsed() < Duration::from_secs(5) {
+            i.upload(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(drawn(&i), Some((g, 20)), "G alone is drawn");
+        // R alone, then G alone again before R is drawn.
+        i.channels = r;
+        i.upload(&ctx);
+        i.channels = g;
+        for _ in 0..60 {
+            i.upload(&ctx);
+            assert_eq!(drawn(&i), Some((g, 20)), "R, no longer chosen, is drawn over G");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn an_image_grown_past_the_limit_is_not_read_whole() {
+        use super::read_image;
+        let dir = std::env::temp_dir().join(format!("filer_insp_grown_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("grown.png");
+        std::fs::write(&file, [7u8; 10]).unwrap();
+        assert_eq!(read_image(&file, 10).unwrap().map(|b| b.len()), Some(10), "up to the limit it is read");
+        assert_eq!(read_image(&file, 9).unwrap(), None, "past it, it is not");
+        assert!(read_image(&dir.join("gone.png"), 10).is_err(), "one that cannot be opened");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_image_read_slowly_holds_up_no_image_on_another_drive() {
+        use super::{decode_for_test, read_slowly, Decode};
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("filer_insp_slow_image_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["slow.png", "quick.png"] {
+            image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 40])).save(dir.join(name)).unwrap();
+        }
+        // Written with `\\?\` before it, the path is on another drive for
+        // the lanes (as a server that does not answer is).
+        let slow = std::path::PathBuf::from(format!(r"\\?\{}", dir.join("slow.png").display()));
+        read_slowly(&slow, Duration::from_millis(3000));
+        let (slow_rx, _slow) = decode_for_test(u64::MAX - 3, &slow);
+        std::thread::sleep(Duration::from_millis(100));
+        let start = Instant::now();
+        let (quick_rx, _quick) = decode_for_test(u64::MAX - 4, &dir.join("quick.png"));
+        assert!(matches!(quick_rx.recv_timeout(Duration::from_secs(10)).unwrap(), Decode::Image(..)));
+        assert!(start.elapsed() < Duration::from_millis(1500), "waited {:?} for the slow one", start.elapsed());
+        assert!(slow_rx.try_recv().is_err(), "the slow one is still being read");
+        assert!(matches!(slow_rx.recv_timeout(Duration::from_secs(10)).unwrap(), Decode::Image(..)));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

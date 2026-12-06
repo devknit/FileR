@@ -2055,6 +2055,53 @@ fn an_image_that_cannot_be_read_again_for_a_moment_stays_shown() {
 }
 
 #[test]
+fn an_image_that_cannot_be_read_partway_for_a_moment_stays_shown() {
+    let png = |side: u32| {
+        let mut bytes = Vec::new();
+        image::RgbaImage::from_pixel(side, side, image::Rgba([10, 20, 30, 40])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+        bytes
+    };
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "locked.png", png(2));
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().image_size();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(size(&h), [2, 2]);
+    {
+        // Another locks it while it writes: it opens, but reading it fails.
+        std::fs::write(dir.join("locked.png"), png(3)).unwrap();
+        let held = std::fs::File::options().read(true).write(true).open(dir.join("locked.png")).unwrap();
+        held.lock().unwrap();
+        step_for(&mut h, 3.5, |_| false);
+        assert_eq!(inspector_shows(&h), "(image)", "the image stays, not shown as a file it cannot show");
+        assert_eq!(size(&h), [2, 2]);
+    }
+    assert!(step_for(&mut h, 5.0, |h| size(h) == [3, 3]), "read again once it can be: {:?}", size(&h));
+    assert_eq!(inspector_shows(&h), "(image)");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_inspector_composes_no_image_on_the_ui_thread() {
+    let mut bytes = Vec::new();
+    // Of a size of its own, told from the other tests' images.
+    image::RgbaImage::from_pixel(7, 5, image::Rgba([10, 20, 30, 40])).write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "seven.png", bytes);
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let ui = std::thread::current().id();
+    let composed = || crate::inspector::composed_on().lock().unwrap().iter().filter(|(_, n)| *n == 35).map(|(t, _)| *t).collect::<Vec<_>>();
+    let before = composed().len();
+    h.app.active_mut().inspector.as_mut().unwrap().nearest = true;
+    step_for(&mut h, 0.5, |_| false);
+    assert_eq!(composed().len(), before, "the filter alone composes nothing");
+    h.app.active_mut().inspector.as_mut().unwrap().solo_channel(0);
+    assert!(step_for(&mut h, 5.0, |_| composed().len() > before), "R alone is composed");
+    step_for(&mut h, 0.5, |_| false);
+    assert!(composed().iter().all(|t| *t != ui), "composed on the UI thread");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_inspector_shows_an_image_once_it_is_written_whole() {
     let mut h = Harness::new();
     let dir = file_in_inspector(&mut h, "w.png", "not yet an image");
