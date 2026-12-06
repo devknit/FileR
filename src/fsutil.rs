@@ -619,6 +619,35 @@ pub fn unique_target_but(dir: &Path, name: &str, is_dir: bool, taken: impl Fn(&P
     unreachable!()
 }
 
+/// Renames (moves) `from` to `to` without replacing what is there: an item
+/// at `to`, a broken link too, gives `ErrorKind::AlreadyExists`. In a
+/// folder that tells upper and lower case apart, `README` is another item
+/// than `readme`; elsewhere a change of case only renames the item itself.
+/// On another drive, `ERROR_NOT_SAME_DEVICE` (it is not copied).
+pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+    if unsafe { MoveFileExW(long_wide(from).as_ptr(), long_wide(to).as_ptr(), 0) } == 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// `path` for the wide-string Win32 calls; a long one with `\\?\` in front.
+pub fn long_wide(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let slash = u16::from(b'\\');
+    let wide: Vec<u16> = path.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { slash } else { c }).collect();
+    let verbatim = wide.starts_with(&[slash, slash]) && wide.get(2).is_some_and(|&c| c == u16::from(b'?') || c == u16::from(b'.'));
+    let (prefix, skip) = if wide.len() < 248 || !path.is_absolute() || verbatim {
+        ("", 0)
+    } else if wide.starts_with(&[slash, slash]) {
+        (r"\\?\UNC", 1)
+    } else {
+        (r"\\?\", 0)
+    };
+    prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain(Some(0)).collect()
+}
+
 /// Returns the i18n key of the problem when `name` is not a valid file name.
 pub fn validate_name(name: &str) -> Result<(), &'static str> {
     if name.trim().is_empty() {
@@ -722,6 +751,68 @@ mod tests {
         assert!(!is_within(&target.join("sub"), &link));
         assert!(is_within(&link.join("sub"), &target));
         std::fs::remove_dir(&link).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_rename_never_replaces_another_item() {
+        use std::io::ErrorKind::AlreadyExists;
+        let names = |d: &Path| {
+            let mut n: Vec<String> = std::fs::read_dir(d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            n.sort();
+            n
+        };
+        let dir = std::env::temp_dir().join(format!("filer_no_replace_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("a.txt"), b"a").unwrap();
+        std::fs::write(dir.join("b.txt"), b"b").unwrap();
+        assert_eq!(rename_no_replace(&dir.join("a.txt"), &dir.join("b.txt")).unwrap_err().kind(), AlreadyExists);
+        assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
+        assert_eq!(rename_no_replace(&dir.join("a.txt"), &dir.join("folder")).unwrap_err().kind(), AlreadyExists);
+        // Only the case changed: the item itself, a file or a folder.
+        rename_no_replace(&dir.join("a.txt"), &dir.join("A.TXT")).unwrap();
+        rename_no_replace(&dir.join("folder"), &dir.join("Folder")).unwrap();
+        assert_eq!(names(&dir), ["A.TXT", "Folder", "b.txt"]);
+        // A path longer than MAX_PATH.
+        let deep = dir.join("Folder").join("d".repeat(120)).join("e".repeat(120));
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("x.txt"), b"x").unwrap();
+        rename_no_replace(&deep.join("x.txt"), &deep.join("y.txt")).unwrap();
+        assert!(deep.join("y.txt").exists() && !deep.join("x.txt").exists());
+        // A broken link is there too (when links can be made).
+        if std::os::windows::fs::symlink_file(dir.join("gone"), dir.join("link")).is_ok() {
+            assert_eq!(rename_no_replace(&dir.join("b.txt"), &dir.join("link")).unwrap_err().kind(), AlreadyExists);
+            assert_eq!(std::fs::read(dir.join("b.txt")).unwrap(), b"b");
+            std::fs::remove_file(dir.join("link")).unwrap();
+        }
+        // A folder telling upper and lower case apart (when it can be made
+        // so): `README` is another file than `readme`.
+        let exact = dir.join("exact");
+        std::fs::create_dir(&exact).unwrap();
+        let sensitive = {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            std::process::Command::new("fsutil")
+                .args(["file", "setCaseSensitiveInfo"])
+                .arg(&exact)
+                .arg("enable")
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .is_ok_and(|o| o.status.success())
+        };
+        if sensitive {
+            std::fs::write(exact.join("readme"), b"lower").unwrap();
+            std::fs::write(exact.join("README"), b"UPPER").unwrap();
+            assert_eq!(rename_no_replace(&exact.join("readme"), &exact.join("README")).unwrap_err().kind(), AlreadyExists);
+            assert_eq!(names(&exact), ["README", "readme"]);
+            assert_eq!(std::fs::read(exact.join("README")).unwrap(), b"UPPER");
+            std::fs::remove_file(exact.join("README")).unwrap();
+            rename_no_replace(&exact.join("readme"), &exact.join("README")).unwrap();
+            assert_eq!(names(&exact), ["README"]);
+        } else {
+            eprintln!("a folder telling case apart could not be made: not tried");
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
