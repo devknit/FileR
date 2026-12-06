@@ -10,10 +10,12 @@
 //! folders the tabs show (`keep_below`), after a short while: going back at
 //! once does not start it over. What a tab shows is asked for again while
 //! it is drawn, so scrolling never drops a walk.
+//!
+//! A file operation done forgets only what it changed (`forget_changed`).
 
 use crate::background::Generation;
 use crate::fsutil;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -48,6 +50,8 @@ enum Work<T> {
 struct Known {
     counts: Work<(usize, usize)>,
     size: Work<Option<u64>>,
+    /// Set to drop the counting asked for (see `forget_changed`).
+    counting: Option<Arc<AtomicBool>>,
 }
 
 struct Job {
@@ -159,7 +163,9 @@ impl FolderStats {
     pub fn poll(&mut self) {
         let now = self.generation.now();
         while let Ok(d) = self.rx.try_recv() {
-            if d.generation != now {
+            // Dropped once it was on its way: what it found may be from
+            // before a change (see `forget_changed`).
+            if d.generation != now || d.dropped.load(Ordering::Relaxed) {
                 continue;
             }
             if matches!(d.found, Found::Size(_)) && self.sizing.get(&d.path).is_some_and(|s| Arc::ptr_eq(&s.dropped, &d.dropped)) {
@@ -281,6 +287,8 @@ impl FolderStats {
         let dropped = Arc::new(AtomicBool::new(false));
         if !counts {
             self.sizing.insert(path.to_path_buf(), Sizing { dropped: dropped.clone(), unwanted_since: None });
+        } else if let Some(known) = self.map.get_mut(path) {
+            known.counting = Some(dropped.clone());
         }
         let queue = if counts { &self.counts } else { &self.sizes };
         let mut q = queue.items.lock().unwrap();
@@ -310,7 +318,8 @@ impl FolderStats {
 
     /// Drops the sizes of the folders below none of `shown` (the folders
     /// the tabs show) for a while: a walk under way stops, and the folder is
-    /// asked for again if it is shown again.
+    /// asked for again if it is shown again. This PC (an empty path, which
+    /// every path starts with) holds none of them.
     pub fn keep_below(&mut self, shown: &[&Path], now: Instant) {
         if self.sizing.is_empty() {
             return;
@@ -318,7 +327,7 @@ impl FolderStats {
         let mut let_go = Vec::new();
         let mut wait = None::<Duration>;
         for (path, s) in self.sizing.iter_mut() {
-            if shown.iter().any(|f| path.starts_with(f)) {
+            if shown.iter().any(|f| !fsutil::is_this_pc(f) && path.starts_with(f)) {
                 s.unwanted_since = None;
                 continue;
             }
@@ -345,6 +354,49 @@ impl FolderStats {
                 known.size = Work::NotAsked;
             }
         }
+        self.sizes.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
+    }
+
+    /// Forgets what a file operation changed, `paths` being the items it
+    /// moved or removed and where they and those copied went (not the
+    /// sources copied, which stay as they were): all that is known of
+    /// the folders at or below them and of those holding them, and the
+    /// sizes of those further up (spelled in any case). Work on them under
+    /// way or queued is dropped; the rest goes on. They are asked for again
+    /// when shown; the counts of the others stay (`counted_since` goes on).
+    pub fn forget_changed(&mut self, paths: &[PathBuf]) {
+        let fold = |p: &Path| PathBuf::from(p.as_os_str().to_string_lossy().to_lowercase());
+        let changed: HashSet<PathBuf> = paths.iter().map(|p| fold(p)).collect();
+        if changed.is_empty() {
+            return;
+        }
+        let holders: HashSet<&Path> = changed.iter().filter_map(|p| p.parent()).collect();
+        let above: HashSet<&Path> = changed.iter().flat_map(|p| p.ancestors().skip(2)).collect();
+        let (mut gone, mut resize) = (Vec::new(), Vec::new());
+        for path in self.map.keys() {
+            let f = fold(path);
+            if holders.contains(f.as_path()) || f.ancestors().any(|a| changed.contains(a)) {
+                gone.push(path.clone());
+            } else if above.contains(f.as_path()) {
+                resize.push(path.clone());
+            }
+        }
+        for path in &gone {
+            if let Some(c) = self.map.remove(path).and_then(|k| k.counting) {
+                c.store(true, Ordering::Relaxed);
+            }
+        }
+        for path in &resize {
+            if let Some(known) = self.map.get_mut(path) {
+                known.size = Work::NotAsked;
+            }
+        }
+        for path in gone.iter().chain(&resize) {
+            if let Some(s) = self.sizing.remove(path) {
+                s.dropped.store(true, Ordering::Relaxed);
+            }
+        }
+        self.counts.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
         self.sizes.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
     }
 
@@ -599,6 +651,133 @@ mod tests {
         stats.keep_below(&[new], t0 + LET_GO_AFTER * 13);
         assert!(stats.sizes.items.lock().unwrap().is_empty());
         assert_eq!(stats.map[&deep].size, Work::NotAsked);
+    }
+
+    #[test]
+    fn a_tab_showing_this_pc_keeps_no_walk() {
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
+        let (old, new) = (Path::new(r"C:\old"), Path::new(r"C:\new"));
+        let big = old.join("big");
+        let t0 = Instant::now();
+        stats.get(&big, true);
+        stats.keep_below(&[old], t0);
+        // Another tab shows This PC (an empty path, which all start with).
+        stats.keep_below(&[new, Path::new("")], t0 + LET_GO_AFTER);
+        stats.keep_below(&[new, Path::new("")], t0 + LET_GO_AFTER * 2);
+        assert!(stats.sizes.items.lock().unwrap().is_empty(), "dropped");
+        assert_eq!(stats.map[&big].size, Work::NotAsked);
+        assert!(stats.sizing.is_empty());
+    }
+
+    fn size_of_seven(_: &Path, _: &dyn Fn() -> bool) -> Option<Found> {
+        Some(Found::Size(Some(7)))
+    }
+
+    /// Asks for `path` and takes in what the workers find (a size of 7).
+    fn found(stats: &mut FolderStats, path: &Path) {
+        stats.get(path, true);
+        for (queue, task) in [(&stats.counts, count as Task), (&stats.sizes, size_of_seven as Task)] {
+            let job = {
+                let mut q = queue.items.lock().unwrap();
+                let i = q.iter().position(|j| j.path == path).expect("asked");
+                q.remove(i)
+            };
+            serve(job, &stats.generation, &stats.tx, task).unwrap();
+        }
+        stats.poll();
+        assert_eq!(stats.map[path].size, Work::Done(Some(7)));
+    }
+
+    #[test]
+    fn an_operation_forgets_only_what_it_changed() {
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
+        let all = [r"C:\", r"C:\a", r"C:\a\src", r"C:\a\src\deep", r"C:\b", r"C:\b\dst", r"C:\b\dst\src", r"C:\b\near", r"C:\other", r"D:\x"];
+        for p in all {
+            found(&mut stats, Path::new(p));
+        }
+        let from = stats.counted();
+        // C:\a\src moved into C:\b\dst (spelled in another case).
+        stats.forget_changed(&[PathBuf::from(r"C:\a\src"), PathBuf::from(r"c:\B\DST\src")]);
+        let size = |stats: &FolderStats, p: &str| stats.map.get(Path::new(p)).map(|k| (matches!(k.counts, Work::Done(_)), k.size));
+        for p in [r"C:\a", r"C:\a\src", r"C:\a\src\deep", r"C:\b\dst", r"C:\b\dst\src"] {
+            assert_eq!(size(&stats, p), None, "{p}: held them, or at or below");
+        }
+        assert_eq!(size(&stats, r"C:\b"), Some((true, Work::NotAsked)), "above: its size only");
+        assert_eq!(size(&stats, r"C:\"), Some((true, Work::NotAsked)));
+        for p in [r"C:\b\near", r"C:\other", r"D:\x"] {
+            assert_eq!(size(&stats, p), Some((true, Work::Done(Some(7)))), "{p}: kept");
+        }
+        assert_eq!(stats.counted_since(from).map(|n| n.len()), Some(0), "the counts of the others stay");
+        // Asked for again when shown.
+        stats.get(Path::new(r"C:\a"), true);
+        stats.get(Path::new(r"C:\b"), true);
+        assert_eq!(stats.counts.items.lock().unwrap().len(), 1);
+        assert_eq!(stats.sizes.items.lock().unwrap().len(), 2);
+        stats.forget_changed(&[]);
+        assert_eq!(stats.map.len(), all.len() - 5 + 1);
+    }
+
+    #[test]
+    fn what_was_found_before_a_change_is_not_taken_after_it() {
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
+        let dir = std::env::temp_dir();
+        stats.get(&dir, true);
+        // The workers have taken the jobs; the operation ends meanwhile.
+        let counting = take(&stats.counts);
+        let sizing = take(&stats.sizes);
+        run(&stats, sizing, size_of_seven);
+        stats.forget_changed(&[dir.join("filer_copied.txt")]);
+        run(&stats, counting, count);
+        stats.poll();
+        assert!(stats.map.is_empty(), "neither taken");
+        assert!(stats.sizing.is_empty());
+        assert!(stats.get(&dir, true).is_none());
+        assert_eq!((stats.counts.items.lock().unwrap().len(), stats.sizes.items.lock().unwrap().len()), (1, 1), "asked for again");
+    }
+
+    /// A walk that does not end until it is no longer wanted ("held"), or
+    /// one that ends at once.
+    fn endless_if_held(path: &Path, stale: &dyn Fn() -> bool) -> Option<Found> {
+        if path.ends_with("held") {
+            HELD_WALKING.store(true, Ordering::SeqCst);
+            while !stale() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            HELD_WALKING.store(false, Ordering::SeqCst);
+            return None;
+        }
+        Some(Found::Size(Some(7)))
+    }
+
+    static HELD_WALKING: AtomicBool = AtomicBool::new(false);
+
+    #[test]
+    fn an_operation_elsewhere_lets_a_walk_go_on() {
+        let ctx = egui::Context::default();
+        let mut stats = FolderStats::with_workers(&ctx, 0, 0);
+        // One thread for the sizes: the folder walked holds it.
+        stats.spawn(&stats.sizes, &ctx, endless_if_held);
+        let held = PathBuf::from(r"C:\keep\held");
+        let waiting = PathBuf::from(r"D:\copied\to");
+        stats.get(&held, true);
+        wait_for("the folder is being walked", || HELD_WALKING.load(Ordering::SeqCst));
+        stats.get(&waiting, true);
+        // Done on another drive: what waits there is dropped, the walk goes on.
+        stats.forget_changed(&[waiting.join("a.txt")]);
+        assert!(stats.sizes.items.lock().unwrap().is_empty());
+        assert!(!stats.map.contains_key(&waiting));
+        std::thread::sleep(Duration::from_millis(50));
+        stats.poll();
+        assert!(HELD_WALKING.load(Ordering::SeqCst), "not started over");
+        assert_eq!(stats.map[&held].size, Work::Pending);
+        // Done below it: the walk stops, and is asked for again when shown.
+        stats.forget_changed(&[held.join("sub").join("b.txt")]);
+        wait_for("the walk stopped", || !HELD_WALKING.load(Ordering::SeqCst));
+        assert_eq!(stats.map[&held].size, Work::NotAsked);
+        stats.get(&held, true);
+        wait_for("walked again", || HELD_WALKING.load(Ordering::SeqCst));
+        stats.clear();
+        wait_for("stopped by clear", || !HELD_WALKING.load(Ordering::SeqCst));
     }
 
     #[test]

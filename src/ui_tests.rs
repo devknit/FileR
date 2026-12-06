@@ -601,6 +601,87 @@ fn rows_sorted_again_by_a_count_do_not_pull_back_what_the_wheel_scrolled() {
 }
 
 #[test]
+fn an_operation_done_counts_again_only_the_folders_it_changed() {
+    use crate::ops::OpKind;
+    use crate::tab::SortKey;
+    let mut h = Harness::new();
+    let _views = crate::views_test_lock();
+    let dir = std::env::temp_dir().join(format!("filer_job_forgets_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (list, from, other) = (dir.join("list"), dir.join("from"), dir.join("other"));
+    let (a, b) = (list.join("a"), list.join("b"));
+    for (d, files) in [(&a, 1), (&b, 2), (&from, 3), (&other, 1)] {
+        std::fs::create_dir_all(d).unwrap();
+        for n in 0..files {
+            std::fs::write(d.join(format!("{}{n}.txt", d.file_name().unwrap().to_string_lossy())), b"12345").unwrap();
+        }
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(list.clone());
+    h.wait_listed(id, 2);
+    {
+        let t = h.app.panel_mut(id).unwrap().tab_mut();
+        t.set_sort(SortKey::Files, false);
+        t.remember_view();
+    }
+    let names = |h: &Harness| h.app.panel(id).unwrap().tab().rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+    let sized = |h: &mut Harness, p: &std::path::Path| h.app.stats.get(p, true).filter(|s| !s.sizing).and_then(|s| s.size);
+    assert!(step_for(&mut h, 10.0, |h| names(h) == ["b", "a"]), "{:?}", names(&h));
+    for p in [&other, &a, &list, &from] {
+        let start = std::time::Instant::now();
+        while sized(&mut h, p).is_none() && start.elapsed() < std::time::Duration::from_secs(10) {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+    }
+    assert_eq!([sized(&mut h, &other), sized(&mut h, &a), sized(&mut h, &list), sized(&mut h, &from)], [Some(5), Some(5), Some(15), Some(15)]);
+    // Two files copied into "a": "a" and those above are counted again.
+    let run = |h: &mut Harness, kind: OpKind, sources: Vec<PathBuf>, dest: &std::path::Path| {
+        h.app.start_job(kind, sources, Some(dest.to_path_buf()));
+        assert!(step_for(h, 10.0, |h| h.app.jobs.is_empty()), "the job ends");
+    };
+    run(&mut h, OpKind::Copy, vec![from.join("from0.txt"), from.join("from1.txt")], &a);
+    assert_eq!(h.app.stats.known(&other), Some((0, 1)), "elsewhere: kept");
+    assert_eq!(h.app.stats.get(&other, true).map(|s| (s.size, s.sizing)), Some((Some(5), false)), "not walked again");
+    assert_eq!(h.app.stats.known(&from), Some((0, 3)), "copied from: kept");
+    assert_eq!(h.app.stats.get(&from, true).map(|s| (s.size, s.sizing)), Some((Some(15), false)), "copied from: not walked again");
+    assert_eq!(h.app.stats.known(&a), None, "the folder copied into: counted again");
+    assert!(step_for(&mut h, 10.0, |h| names(h) == ["a", "b"]), "sorted by the counts now: {:?}", names(&h));
+    assert_eq!(h.app.stats.known(&a), Some((0, 3)));
+    for (p, want) in [(&a, 15), (&list, 25)] {
+        let start = std::time::Instant::now();
+        while sized(&mut h, p) != Some(want) && start.elapsed() < std::time::Duration::from_secs(10) {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        assert_eq!(sized(&mut h, p), Some(want), "{}", p.display());
+    }
+    // Moved within the drive (renamed, never busy): where it was and where
+    // it went are counted again, the rest is kept.
+    let start = std::time::Instant::now();
+    while (sized(&mut h, &from).is_none() || h.app.stats.known(&from).is_none()) && start.elapsed() < std::time::Duration::from_secs(10) {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert_eq!((h.app.stats.known(&from), sized(&mut h, &from)), (Some((0, 3)), Some(15)));
+    run(&mut h, OpKind::Move, vec![from.join("from2.txt")], &b);
+    assert_eq!(h.app.stats.known(&other), Some((0, 1)), "elsewhere: kept");
+    assert_eq!(h.app.stats.get(&other, true).map(|s| (s.size, s.sizing)), Some((Some(5), false)), "not walked again");
+    assert_eq!((h.app.stats.known(&from), h.app.stats.known(&b)), (None, None), "where it was and where it went");
+    assert!(step_for(&mut h, 10.0, |h| h.app.stats.known(&b) == Some((0, 3))));
+    assert_eq!(names(&h), ["a", "b"]);
+    let start = std::time::Instant::now();
+    while (sized(&mut h, &from), sized(&mut h, &b)) != (Some(10), Some(15)) && start.elapsed() < std::time::Duration::from_secs(10) {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert_eq!((sized(&mut h, &from), sized(&mut h, &b)), (Some(10), Some(15)));
+    assert_eq!(h.app.stats.known(&from), Some((0, 2)));
+    crate::views::clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_band_icons_{}", std::process::id()));
