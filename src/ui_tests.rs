@@ -272,6 +272,25 @@ fn drag_tab_within_strip_reorders() {
 }
 
 #[test]
+fn dragged_tab_is_held_where_it_was_pressed() {
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let id = h.app.panels[0].id;
+    let from = h.tab_center(id, 1);
+    let (x, w, _) = h.app.strips[&id];
+    h.move_to(from);
+    h.button(true);
+    // One long move, as when the pointer is quick: the drag starts there.
+    h.move_to(from + Vec2::new(30.0, -25.0));
+    let td = h.app.wins.tab_drag.expect("dragging");
+    assert_eq!(td.grab, from.to_vec2(), "from the window's corner to where the tab was pressed");
+    assert!((x + w + 2.0 + td.in_tab.x - from.x).abs() < 1.0 && td.in_tab.y > 0.0, "in the tab, where it was pressed: {:?}", td.in_tab);
+    h.button(false);
+    h.step(Vec::new());
+}
+
+#[test]
 fn dragged_tab_leaves_its_strip_until_dropped() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);
