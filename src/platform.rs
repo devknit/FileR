@@ -1028,6 +1028,34 @@ pub fn capture_mouse(hwnd: isize) {
     }
 }
 
+/// Lets the left button go in window `hwnd` as its egui sees it, when the
+/// release went elsewhere (Windows' drag and drop takes it): for a window
+/// other than the main one, whose input FileR cannot touch (eframe gives
+/// `raw_input_hook` for the main window only). Posted to the window for
+/// winit to pass on, after a move to where the pointer is now: winit hands
+/// a button to egui only at a known position, and the pointer may have
+/// left the window. Moved there by way of a point next to it: winit passes
+/// on no move to where it last saw the pointer, which egui may have
+/// forgotten since (the pointer left the window).
+pub fn post_left_release(hwnd: isize) {
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP, WM_MOUSEMOVE};
+    if hwnd == 0 {
+        return;
+    }
+    let (x, y) = cursor_pos();
+    let mut p = POINT { x, y };
+    unsafe {
+        ScreenToClient(hwnd as _, &mut p);
+    }
+    let at = |x: i32| ((p.y as u16 as u32) << 16 | x as u16 as u32) as isize;
+    unsafe {
+        PostMessageW(hwnd as _, WM_MOUSEMOVE, 0, at(p.x + 1));
+        PostMessageW(hwnd as _, WM_MOUSEMOVE, 0, at(p.x));
+        PostMessageW(hwnd as _, WM_LBUTTONUP, 0, at(p.x));
+    }
+}
+
 pub fn primary_button_down() -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
