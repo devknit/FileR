@@ -8,7 +8,7 @@
 //! that builds menus, icons or overlays registers for itself (`com_init`).
 
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows::core::{implement, IUnknown, GUID, PCWSTR};
 use windows::Win32::Foundation::{BOOL, CLASS_E_CLASSNOTAVAILABLE, ERROR_SUCCESS};
@@ -18,6 +18,12 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Registry::{
     RegEnumKeyExW, RegGetValueW, HKEY, HKEY_CLASSES_ROOT, RRF_RT_REG_EXPAND_SZ,
     RRF_RT_REG_SZ,
+};
+
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowLongPtrW, PostMessageW, RegisterClassW, SetWindowLongPtrW, GWLP_USERDATA, HWND_MESSAGE,
+    WM_APP, WNDCLASSW,
 };
 
 use crate::win::{open_key, wide, Owned};
@@ -38,11 +44,25 @@ impl IClassFactory_Impl for Refuse_Impl {
     }
 }
 
-/// DLL file names to keep out, set once at startup (changes need a restart:
-/// a loaded DLL cannot be taken out again).
-static IGNORED: OnceLock<Vec<String>> = OnceLock::new();
-/// The COM classes those DLLs serve, looked up on first use.
-static CLASSES: OnceLock<Vec<(String, GUID)>> = OnceLock::new();
+/// The DLLs kept out and the classes they serve: one for the process
+/// (`BLOCK`); tests make their own.
+struct Block {
+    /// DLL file names to keep out, set once at startup (changes need a restart:
+    /// a loaded DLL cannot be taken out again).
+    ignored: OnceLock<Vec<String>>,
+    /// The COM classes those DLLs serve, looked up on first use.
+    classes: OnceLock<Vec<(String, GUID)>>,
+    /// Looks up the classes of the DLLs (`classes_of`).
+    scan: fn(&[String]) -> Vec<String>,
+    /// The thread that set the DLLs (the UI thread). It does not wait for
+    /// the lookup (#405): it registers once the lookup is done, from its
+    /// message loop.
+    ui_thread: OnceLock<std::thread::ThreadId>,
+    /// Message-only windows of threads to register once the lookup is done.
+    waiting: Mutex<Vec<isize>>,
+}
+
+static BLOCK: Block = Block::new(classes_of);
 
 thread_local! {
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
@@ -50,43 +70,111 @@ thread_local! {
 
 /// Sets the DLLs to keep out and starts looking up their classes in the
 /// background (a registry scan of ~0.3 s that should not delay startup).
+/// Called on the UI thread, which then does not wait for the lookup.
 pub fn configure(dlls: &[String]) {
-    let list: Vec<String> = dlls.iter().map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect();
-    let any = !list.is_empty();
-    let _ = IGNORED.set(list);
-    if any {
-        std::thread::spawn(|| {
-            classes();
-        });
-    }
-}
-
-/// The classes of the ignored DLLs; the first caller scans, others wait.
-fn classes() -> &'static Vec<(String, GUID)> {
-    CLASSES.get_or_init(|| {
-        let dlls = IGNORED.get().cloned().unwrap_or_default();
-        classes_of(&dlls)
-            .into_iter()
-            .filter_map(|c| {
-                let w = wide(&c);
-                unsafe { CLSIDFromString(PCWSTR(w.as_ptr())) }.ok().map(|g| (c, g))
-            })
-            .collect()
-    })
+    BLOCK.configure(dlls);
 }
 
 /// Classes kept out in this process (0 until a thread registered).
 pub fn blocked_classes() -> usize {
-    CLASSES.get().map_or(0, |c| c.len())
+    BLOCK.classes.get().map_or(0, |c| c.len())
 }
 
 /// Called right after COM is initialized on a thread.
 pub fn register_on_this_thread() {
-    let Some(dlls) = IGNORED.get() else { return };
-    if dlls.is_empty() || REGISTERED.with(|r| r.replace(true)) {
-        return;
+    BLOCK.register_on_this_thread();
+}
+
+impl Block {
+    const fn new(scan: fn(&[String]) -> Vec<String>) -> Self {
+        Block { ignored: OnceLock::new(), classes: OnceLock::new(), scan, ui_thread: OnceLock::new(), waiting: Mutex::new(Vec::new()) }
     }
-    let classes = classes();
+
+    fn configure(&'static self, dlls: &[String]) {
+        let list: Vec<String> = dlls.iter().map(|d| d.trim().to_string()).filter(|d| !d.is_empty()).collect();
+        let any = !list.is_empty();
+        let _ = self.ignored.set(list);
+        let _ = self.ui_thread.set(std::thread::current().id());
+        if any {
+            std::thread::spawn(move || {
+                self.classes();
+                // After the lookup is set: a thread that found it not done
+                // under the lock is in the list by now.
+                for hwnd in std::mem::take(&mut *self.waiting.lock().unwrap_or_else(|e| e.into_inner())) {
+                    unsafe { PostMessageW(hwnd as HWND, WM_APP, 0, 0) };
+                }
+            });
+        }
+    }
+
+    /// The classes of the ignored DLLs; the first caller scans, others wait.
+    fn classes(&self) -> &Vec<(String, GUID)> {
+        self.classes.get_or_init(|| {
+            let dlls = self.ignored.get().cloned().unwrap_or_default();
+            (self.scan)(&dlls)
+                .into_iter()
+                .filter_map(|c| {
+                    let w = wide(&c);
+                    unsafe { CLSIDFromString(PCWSTR(w.as_ptr())) }.ok().map(|g| (c, g))
+                })
+                .collect()
+        })
+    }
+
+    fn register_on_this_thread(&'static self) {
+        let Some(dlls) = self.ignored.get() else { return };
+        if dlls.is_empty() || REGISTERED.with(|r| r.replace(true)) {
+            return;
+        }
+        if self.ui_thread.get() == Some(&std::thread::current().id()) {
+            let mut waiting = self.waiting.lock().unwrap_or_else(|e| e.into_inner());
+            if self.classes.get().is_none() {
+                if let Some(hwnd) = self.wake_window() {
+                    waiting.push(hwnd);
+                    return;
+                }
+            }
+        }
+        register(self.classes());
+    }
+
+    /// A message-only window of this thread that registers the classes
+    /// when the lookup posts it `WM_APP`, then closes.
+    fn wake_window(&'static self) -> Option<isize> {
+        static CLASS: OnceLock<bool> = OnceLock::new();
+        let name = wide("FileR.ShellBlockWake");
+        let registered = *CLASS.get_or_init(|| unsafe {
+            let class = WNDCLASSW { lpfnWndProc: Some(wake_proc), lpszClassName: name.as_ptr(), ..std::mem::zeroed() };
+            RegisterClassW(&class) != 0
+        });
+        if !registered {
+            return None;
+        }
+        unsafe {
+            let hwnd = CreateWindowExW(0, name.as_ptr(), std::ptr::null(), 0, 0, 0, 0, 0, HWND_MESSAGE, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null());
+            if hwnd.is_null() {
+                return None;
+            }
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, self as *const Block as isize);
+            Some(hwnd as isize)
+        }
+    }
+}
+
+unsafe extern "system" fn wake_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if msg == WM_APP {
+        let block = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Block;
+        if let Some(classes) = block.as_ref().and_then(|b| b.classes.get()) {
+            register(classes);
+            DestroyWindow(hwnd);
+        }
+        return 0;
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Keeps `classes` out of this thread's apartment.
+fn register(classes: &[(String, GUID)]) {
     let factory: IClassFactory = Refuse.into();
     for (_, clsid) in classes {
         // The registration lasts as long as the thread's apartment.
@@ -334,6 +422,61 @@ mod tests {
         // shell32.dll serves many classes on every Windows install.
         let c = super::classes_of(&["shell32.dll".to_string()]);
         assert!(!c.is_empty());
+    }
+
+    /// Holds the lookup of the test below until the test lets it go.
+    static GATE: (std::sync::Mutex<bool>, std::sync::Condvar) = (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+    fn held_scan(dlls: &[String]) -> Vec<String> {
+        let (open, cv) = &GATE;
+        let guard = open.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = cv.wait_timeout_while(guard, std::time::Duration::from_secs(10), |o| !*o);
+        super::classes_of(dlls)
+    }
+
+    /// Whether this thread is refused the zip folder (a class of zipfldr.dll).
+    fn zip_refused() -> bool {
+        use windows::Win32::System::Com::CoCreateInstance;
+        let clsid = super::GUID::from_u128(0xE88DCCE0_B7B3_11d1_A9F0_00AA0060FA31);
+        let r: windows::core::Result<super::IUnknown> = unsafe { CoCreateInstance(&clsid, None, super::CLSCTX_INPROC_SERVER) };
+        matches!(r, Err(e) if e.code() == super::CLASS_E_CLASSNOTAVAILABLE)
+    }
+
+    #[test]
+    fn the_ui_thread_does_not_wait_for_the_lookup_and_registers_once_it_is_done() {
+        use std::time::{Duration, Instant};
+        static BLOCK: super::Block = super::Block::new(held_scan);
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        // Threads of their own: what is registered stays with a thread.
+        let ui = std::thread::spawn(|| {
+            crate::shell::com_init();
+            BLOCK.configure(&["zipfldr.dll".to_string()]);
+            let (tx, rx) = std::sync::mpsc::channel();
+            let worker = std::thread::spawn(move || {
+                crate::shell::com_init();
+                BLOCK.register_on_this_thread();
+                let _ = tx.send(zip_refused());
+            });
+            let start = Instant::now();
+            BLOCK.register_on_this_thread();
+            assert!(start.elapsed() < Duration::from_secs(5), "the UI thread waited for the lookup");
+            assert!(BLOCK.classes.get().is_none());
+            // Another thread with COM waits for the lookup, and is refused
+            // the classes as soon as it goes on.
+            assert!(rx.recv_timeout(Duration::from_millis(300)).is_err(), "the other thread did not wait");
+            *GATE.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+            GATE.1.notify_all();
+            assert!(rx.recv_timeout(Duration::from_secs(20)).unwrap(), "not refused on the other thread");
+            worker.join().unwrap();
+            // The UI thread registers from its message loop (one pass a frame).
+            let start = Instant::now();
+            while !zip_refused() {
+                assert!(start.elapsed() < Duration::from_secs(20), "never registered on the UI thread");
+                crate::shell::pump_messages();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        });
+        ui.join().unwrap();
     }
 
     #[test]
