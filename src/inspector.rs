@@ -37,6 +37,8 @@ enum Content {
         markdown: Option<crate::markdown::Doc>,
         /// The table of a CSV or TSV file.
         table: Option<crate::csv::Table>,
+        /// The heights of the lines wrapped, once laid out.
+        wrapped: std::sync::Mutex<text::Wrapped>,
     },
     Image,
     Folder(Vec<Entry>),
@@ -100,6 +102,7 @@ fn read_content(path: &std::path::Path, is_dir: bool, ext: &str) -> Content {
             truncated,
             markdown: crate::markdown::is_markdown(ext).then(|| crate::markdown::prepare(&text)),
             table: crate::csv::delimiter(ext).map(|d| crate::csv::Table::parse(&text, d)),
+            wrapped: Default::default(),
         },
         Ok(None) => Content::Binary,
         Err(err) => Content::Error(err.to_string()),
@@ -1136,7 +1139,7 @@ impl Inspector {
             Content::Folder(list) => self.folder_body(&mut bui, &mut f, list),
             Content::Text { lines, encoding, truncated, markdown: Some(doc), .. } if preview => self.markdown_body(&mut bui, &mut f, lines, encoding, truncated, doc),
             Content::Text { encoding, truncated, table: Some(table), .. } if as_table => self.table_body(&mut bui, &mut f, encoding, truncated, table),
-            Content::Text { lines, encoding, truncated, .. } => self.text_body(&mut bui, &mut f, lines, encoding, truncated),
+            Content::Text { lines, encoding, truncated, wrapped, .. } => self.text_body(&mut bui, &mut f, lines, encoding, truncated, wrapped),
             Content::Image => self.image_body(&mut bui, &mut f),
         }
         self.content = content;
