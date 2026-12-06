@@ -102,7 +102,13 @@ pub struct IconCache {
     mode: Thumbnails,
     local: HashMap<String, bool>,
     overlay_index: HashMap<PathBuf, (u8, Instant, bool)>,
+    /// Pixels of the icons asked for with `item_pixels` (`None` until made,
+    /// or when there is none).
+    pixels: HashMap<Key, Option<Arc<shell::Image>>>,
 }
+
+/// How many icons `item_pixels` keeps the pixels of (one per drag).
+const PIXELS_KEPT: usize = 8;
 
 const PER_ITEM_EXT: &[&str] = &[
     "exe", "ico", "lnk", "url", "cur", "ani", "msc", "scr", "cpl", "appref-ms", "website",
@@ -132,6 +138,7 @@ impl IconCache {
             mode: Thumbnails::LocalDisk,
             local: HashMap::new(),
             overlay_index: HashMap::new(),
+            pixels: HashMap::new(),
         }
     }
 
@@ -147,6 +154,10 @@ impl IconCache {
         while let Ok(done) = self.rx.try_recv() {
             match done {
                 Done::Image(key, img) => {
+                    let img = img.map(Arc::new);
+                    if let Some(kept) = self.pixels.get_mut(&key) {
+                        *kept = img.clone();
+                    }
                     let tex = img.map(|img| texture(ctx, &format!("icon-{key:?}"), &img));
                     if matches!(key.0, IconKey::Thumb(..)) {
                         let bytes = tex.as_ref().map_or(0, |t| t.size()[0] * t.size()[1] * 4);
@@ -217,6 +228,9 @@ impl IconCache {
                     if self.textures.get(&key).is_some_and(|t| t.is_none()) {
                         self.textures.remove(&key);
                     }
+                    if self.pixels.get(&key).is_some_and(|p| p.is_none()) {
+                        self.pixels.remove(&key);
+                    }
                 }
                 Job::OverlayIndex(path) => match self.overlay_index.get(&path) {
                     Some((0, _, true)) => {
@@ -272,6 +286,28 @@ impl IconCache {
         self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name)
     }
 
+    /// Pixels of the icon `item_icon` gives, for handing to Windows (the
+    /// image of files dragged out of the window). Made by the workers as
+    /// the texture is, never on this thread: `None` until then.
+    pub fn item_pixels(&mut self, parsing_name: &str, px: u32) -> Option<Arc<shell::Image>> {
+        let k = (IconKey::Item(parsing_name.to_string(), 0), px);
+        if let Some(kept) = self.pixels.get(&k) {
+            return kept.clone();
+        }
+        if self.pixels.len() >= PIXELS_KEPT {
+            self.pixels.clear();
+        }
+        self.pixels.insert(k.clone(), None);
+        if self.textures.contains_key(&k) {
+            // The texture was made without keeping its pixels: made again.
+            let dropped = self.icons.push(Job::Image { key: k, source: parsing_name.to_string(), thumb: false });
+            self.forget(dropped);
+        } else {
+            self.get(k.0, px, parsing_name);
+        }
+        None
+    }
+
     /// Overlay (e.g. TortoiseGit state) to draw on top of an entry's icon.
     pub fn overlay(&mut self, e: &Entry, px: u32) -> Option<TextureId> {
         if e.drive.is_some() {
@@ -307,6 +343,7 @@ impl IconCache {
         self.thumb_use.clear();
         self.thumb_bytes = 0;
         self.local.clear();
+        self.pixels.clear();
     }
 }
 
@@ -406,6 +443,29 @@ mod tests {
         assert_eq!(dropped.len(), 2000);
         assert!(matches!(&dropped[0], Job::OverlayIndex(p) if *p == PathBuf::from("C:/nowhere/0")), "the oldest first");
         assert_eq!(q.items.lock().unwrap().len(), 2001);
+    }
+
+    #[test]
+    fn pixels_come_for_an_icon_already_drawn() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let exe = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let wait = |cache: &mut IconCache, done: &mut dyn FnMut(&mut IconCache) -> bool| {
+            let start = Instant::now();
+            while !done(cache) {
+                assert!(start.elapsed() < Duration::from_secs(20), "never made");
+                std::thread::sleep(Duration::from_millis(20));
+                cache.poll(&ctx);
+            }
+        };
+        wait(&mut cache, &mut |c| c.item_icon(&exe, 48).is_some());
+        assert!(cache.item_pixels(&exe, 48).is_none(), "made on this thread");
+        wait(&mut cache, &mut |c| c.item_pixels(&exe, 48).is_some());
+        let img = cache.item_pixels(&exe, 48).unwrap();
+        assert!(img.width > 0 && img.rgba.len() == img.width * img.height * 4);
+        assert!(cache.item_icon(&exe, 48).is_some(), "the icon stays drawn");
     }
 
     #[test]
