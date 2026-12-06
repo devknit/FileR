@@ -468,7 +468,7 @@ impl App {
         for s in splitters {
             ui.painter().rect_filled(s.rect.shrink2(if s.vertical { Vec2::new(0.0, 2.0) } else { Vec2::new(2.0, 0.0) }), 0.0, self.pal.chrome);
             let resp = ui.interact(s.rect, ui.id().with(("split", s.path.clone())), Sense::drag());
-            if resp.hovered() || resp.dragged_by(PointerButton::Primary) {
+            if resp.dragged_by(PointerButton::Primary) || (resp.hovered() && !resp.dragged()) {
                 ui.ctx().set_cursor_icon(if s.vertical { CursorIcon::ResizeVertical } else { CursorIcon::ResizeHorizontal });
             }
             if resp.dragged_by(PointerButton::Primary) {
@@ -489,7 +489,7 @@ impl App {
     fn sidebar_resizer(&mut self, ui: &mut Ui, side: Rect) {
         let r = Rect::from_min_max(Pos2::new(side.right() - 2.0, side.top() + TITLE_H), Pos2::new(side.right() + 3.0, side.bottom()));
         let resp = ui.interact(r, ui.id().with("side_resize"), Sense::drag());
-        if resp.hovered() || resp.dragged_by(PointerButton::Primary) {
+        if resp.dragged_by(PointerButton::Primary) || (resp.hovered() && !resp.dragged()) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
         }
         if resp.dragged_by(PointerButton::Primary) {

@@ -12,7 +12,7 @@ use crate::settings::{Options, ViewMode};
 use crate::tab::{DragPaths, Tab};
 use crate::theme::{glyph, Palette};
 use crate::widgets::{self, highlighted, paint_glyph, paint_icon_button};
-use egui::{Align2, Color32, CornerRadius, FontId, Modifiers, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
+use egui::{Align2, Color32, CornerRadius, FontId, Modifiers, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, Vec2};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
@@ -225,7 +225,7 @@ impl App {
             Rect::from_min_max(Pos2::new(ir.left() - 2.0, ir.top()), Pos2::new(ir.left() + 3.0, ir.bottom()))
         };
         let resp = ui.interact(r, ui.id().with(("insp_resize", id)), Sense::click_and_drag());
-        if resp.hovered() || resp.dragged() {
+        if resp.dragged_by(PointerButton::Primary) || (resp.hovered() && !resp.dragged()) {
             ui.ctx().set_cursor_icon(if below { egui::CursorIcon::ResizeVertical } else { egui::CursorIcon::ResizeHorizontal });
             let line = if below {
                 Rect::from_min_max(Pos2::new(ir.left(), ir.top() - 1.0), Pos2::new(ir.right(), ir.top() + 1.0))
@@ -240,7 +240,7 @@ impl App {
             } else {
                 self.inspector_w = crate::app::INSPECTOR_W;
             }
-        } else if resp.dragged() {
+        } else if resp.dragged_by(PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let (min, max) = (crate::app::INSPECTOR_MIN, crate::app::INSPECTOR_MAX);
                 if below && area.height() > 0.0 {

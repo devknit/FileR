@@ -184,12 +184,12 @@ impl App {
                                 let mut draw_r = r;
                                 if can_move {
                                     let k = movable.iter().position(|m| *m == i).unwrap_or(0);
-                                    if resp.drag_started() {
+                                    if resp.drag_started_by(egui::PointerButton::Primary) {
                                         let grab = resp.interact_pointer_pos().map_or(row_h / 2.0, |pp| pp.y - r.top());
                                         ctx.data_mut(|m| m.insert_temp(drag_id, (i, grab)));
                                         dragging = Some((i, grab));
                                     }
-                                    if resp.hovered() || dragging.is_some() {
+                                    if (resp.hovered() && !resp.dragged()) || dragging.is_some() {
                                         ui.ctx().set_cursor_icon(if dragging.is_some() { egui::CursorIcon::Grabbing } else { egui::CursorIcon::Grab });
                                     }
                                     // The first movable row is where the movable block starts.
@@ -967,10 +967,10 @@ impl App {
                         let knob = Pos2::new(track.center().x, y_of(zoom));
                         let knob_rect = Rect::from_center_size(knob, Vec2::splat(18.0));
                         let kresp = ui.interact(knob_rect, ui.id().with("view_knob"), Sense::drag());
-                        let knob_color = if kresp.hovered() || kresp.dragged() { Color32::from_gray(225) } else { p.accent };
+                        let knob_color = if kresp.dragged_by(egui::PointerButton::Primary) || (kresp.hovered() && !kresp.dragged()) { Color32::from_gray(225) } else { p.accent };
                         ui.painter().circle_filled(knob, 8.0, knob_color);
                         ui.painter().circle_stroke(knob, 8.0, Stroke::new(1.0_f32, p.accent));
-                        if kresp.dragged() {
+                        if kresp.dragged_by(egui::PointerButton::Primary) {
                             if let Some(pt) = ctx.pointer_latest_pos() {
                                 let f = ((y_of(0) - pt.y) / range).clamp(0.0, 1.0);
                                 set_zoom = Some((f * 100.0).round() as u32);

@@ -69,7 +69,7 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
         cx.acts.push(Act::ActivatePanel(cx.panel));
         cx.acts.push(Act::NewTabAt(e.path.clone()));
     }
-    if resp.drag_started() {
+    if resp.drag_started_by(PointerButton::Primary) {
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
@@ -211,7 +211,7 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
         let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
         cx.pointer.band = Some(super::Band { origin: to_content(p), base });
     }
-    if bg.drag_started() && tab.renaming.is_none() {
+    if bg.drag_started_by(PointerButton::Primary) && tab.renaming.is_none() {
         if let Some(p) = bg.interact_pointer_pos() {
             if !cx.active {
                 cx.acts.push(Act::ActivatePanel(cx.panel));
