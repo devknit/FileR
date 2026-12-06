@@ -128,14 +128,17 @@ pub enum DropOp {
 /// within a volume and copies to another one (all of them, when some are on
 /// another one). Into the folder the items are all already in, only a copy
 /// (Ctrl) or a shortcut does something; items from several folders (as the
-/// tree selects them) move but for those already there.
+/// tree selects them) move but for those already there. Only a folder
+/// spelled the same is known to be the one they are in without asking the
+/// file system (this runs every frame of a drag): `a` and `A` may be two
+/// folders; whether they are is `drop_sources`' to say.
 pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
     let ctrl = mods.ctrl || mods.command;
     if mods.alt || (ctrl && mods.shift) {
         DropOp::Link
     } else if ctrl {
         DropOp::Copy
-    } else if !paths.is_empty() && paths.iter().all(|p| p.parent().is_some_and(|d| crate::fsutil::same_spelling(d, dest))) {
+    } else if !paths.is_empty() && paths.iter().all(|p| p.parent().is_some_and(|d| spelled_alike(d, dest))) {
         DropOp::Nothing
     } else if mods.shift {
         DropOp::Move
@@ -144,6 +147,15 @@ pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp 
     } else {
         DropOp::Move
     }
+}
+
+/// Whether the folders `a` and `b` are spelled alike: their names in the
+/// same case (a drive letter in any).
+fn spelled_alike(a: &Path, b: &Path) -> bool {
+    fn names(p: &Path) -> impl Iterator<Item = std::path::Component<'_>> {
+        p.components().filter(|c| matches!(c, std::path::Component::Normal(_)))
+    }
+    crate::fsutil::same_spelling(a, b) && names(a).eq(names(b))
 }
 
 /// Some of `paths` are on another volume than `dest`. The volume is asked
@@ -1784,8 +1796,13 @@ mod tests {
         assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), none), DropOp::Move, "b.txt is not there yet");
         assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), egui::Modifiers::SHIFT), DropOp::Move);
         assert_eq!(drop_op(&mixed, Path::new(r"C:\x\sub"), none), DropOp::Move);
-        let together = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\X\b.txt")];
+        let together = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"c:\x\b.txt")];
         assert_eq!(drop_op(&together, Path::new(r"C:\x"), none), DropOp::Nothing, "all already there");
+        // Spelled in another case, the folder may be another one: the file
+        // system says when they are dropped.
+        let other_case = vec![PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\X\b.txt")];
+        assert_eq!(drop_op(&other_case, Path::new(r"C:\x"), none), DropOp::Move);
+        assert!(drop_sources(other_case, Path::new(r"C:\x"), none).is_empty(), "C:\\ does not tell case apart");
         let drives = [PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"E:\y\b.txt")];
         assert_eq!(drop_op(&drives, Path::new(r"C:\z"), none), DropOp::Copy, "b.txt is on another drive");
         assert_eq!(drop_op(&drives, Path::new(r"C:\z"), egui::Modifiers::SHIFT), DropOp::Move);
@@ -1794,6 +1811,32 @@ mod tests {
         assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), none), [PathBuf::from(r"E:\y\b.txt")], "aaa is not duplicated");
         assert_eq!(drop_sources(mixed.to_vec(), Path::new(r"C:\x"), none), [PathBuf::from(r"C:\x\sub\b.txt")]);
         assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), egui::Modifiers::CTRL), into_one, "Ctrl duplicates");
+    }
+
+    /// Run only where a folder can be made to tell case apart.
+    #[test]
+    fn drops_from_a_into_capital_a_move_where_the_folder_tells_them_apart() {
+        let none = egui::Modifiers::NONE;
+        let dir = std::env::temp_dir().join(format!("filer_drop_case_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        if !crate::fsutil::make_case_sensitive(&dir) {
+            eprintln!("skipped: a folder cannot be made to tell case apart here");
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        std::fs::create_dir(dir.join("a")).unwrap();
+        std::fs::create_dir(dir.join("A")).unwrap();
+        std::fs::write(dir.join("a").join("x.txt"), b"x").unwrap();
+        let file = vec![dir.join("a").join("x.txt")];
+        assert_eq!(drop_op(&file, &dir.join("A"), none), DropOp::Move);
+        assert_eq!(drop_sources(file.clone(), &dir.join("A"), none), file);
+        assert_eq!(drop_op(&file, &dir.join("a"), none), DropOp::Nothing, "its own folder");
+        // The folders above do not tell case apart.
+        let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
+        assert_eq!(drop_op(&file, &upper.join("a"), none), DropOp::Move);
+        assert!(drop_sources(file, &upper.join("a"), none).is_empty(), "the same folder");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
