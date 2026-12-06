@@ -14,7 +14,7 @@ impl App {
     pub(super) fn beside_item(&self, ctx: &Context, key: &str, i: usize) -> Option<Pos2> {
         let rows: Vec<Rect> = ctx.data(|m| m.get_temp(egui::Id::new(("dropdown_rows", key))))?;
         let row = rows.get(i)?;
-        let menu = ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key))))?;
+        let menu = area(ctx, key)?;
         Some(Pos2::new(menu.right() - 4.0, row.top() - 6.0))
     }
 
@@ -24,7 +24,7 @@ impl App {
         let keys = [LIST, WINDOW];
         let press = ctx.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()).flatten());
         let Some(at) = press else { return false };
-        keys.iter().take(subs.len()).skip(skip).any(|k| ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", *k)))).is_some_and(|r| r.contains(at)))
+        keys.iter().take(subs.len()).skip(skip).any(|k| area(ctx, k).is_some_and(|r| r.contains(at)))
     }
 
     /// The item of the tab menus opening the menu of the closed tabs.
@@ -69,7 +69,7 @@ impl App {
                         DResult::Close => subs.truncate(1),
                         _ if back => subs.truncate(1),
                         _ => {
-                            fit_beside(ctx, WINDOW, LIST, &mut s);
+                            fit_beside(ctx, WINDOW, LIST, opened_left(ctx, LIST, parent), &mut s);
                             subs[1] = s;
                         }
                     }
@@ -88,7 +88,13 @@ impl App {
             let in_window_menu = self.pressed_in_closed_menus(ctx, subs, 1);
             let back = left(ctx);
             let base = s.pos;
-            let open_window = |this: &Self, i: usize| SubMenu { pos: this.beside_item(ctx, LIST, i).unwrap_or(base + Vec2::new(200.0, 0.0)), sel: 0, from: i };
+            let open_window = |this: &Self, i: usize| {
+                let mut pos = this.beside_item(ctx, LIST, i).unwrap_or(base + Vec2::new(200.0, 0.0));
+                if let Some(x) = left_of(ctx, WINDOW, LIST).filter(|_| opened_left(ctx, LIST, parent)).and_then(fitting) {
+                    pos.x = x;
+                }
+                SubMenu { pos, sel: 0, from: i }
+            };
             match self.dropdown(ctx, LIST, s.pos, &mut s.sel, &items) {
                 DResult::Chose(i) => match list.get(i) {
                     Some(Closed::Window(_)) => {
@@ -106,7 +112,7 @@ impl App {
                 DResult::Close => subs.clear(),
                 _ if back => subs.clear(),
                 _ => {
-                    fit_beside(ctx, LIST, parent, &mut s);
+                    fit_beside(ctx, LIST, parent, false, &mut s);
                     subs[0] = s;
                     let on_window = matches!(list.get(s.sel), Some(Closed::Window(_)));
                     if subs.len() == 1 && on_window && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::ArrowRight)) {
@@ -125,16 +131,47 @@ impl App {
     }
 }
 
+/// The place of menu `key` as last drawn.
+fn area(ctx: &Context, key: &str) -> Option<Rect> {
+    ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", key))))
+}
+
+/// Menu `key` went to the left of menu `parent` (it had no room at the
+/// right), as last drawn.
+fn opened_left(ctx: &Context, key: &str, parent: &str) -> bool {
+    matches!((area(ctx, key), area(ctx, parent)), (Some(r), Some(p)) if r.center().x < p.center().x)
+}
+
+/// The margins and stroke of a dropdown around its items, across.
+const FRAME_W: f32 = 14.0;
+
+/// Where menu `key` opens at the left of menu `parent`, and whether it fits
+/// there (else it is cut at the screen's left) (`None` before either was
+/// drawn).
+fn left_of(ctx: &Context, key: &str, parent: &str) -> Option<(f32, bool)> {
+    let (r, p) = (area(ctx, key)?, area(ctx, parent)?);
+    let edge = ctx.screen_rect().left() + 4.0;
+    let x = p.left() + 4.0 - r.width();
+    Some((x.max(edge), x >= edge - 0.5))
+}
+
+/// The place at the left, when the menu fits there.
+fn fitting((x, fits): (f32, bool)) -> Option<f32> {
+    fits.then_some(x)
+}
+
 /// A menu `key` opened at the right of menu `parent` that did not fit there
-/// (moved left, over the parent) goes to the parent's left instead.
-fn fit_beside(ctx: &Context, key: &str, parent: &str, s: &mut SubMenu) {
-    let area = |k: &str| ctx.memory(|m| m.area_rect(egui::Id::new(("dropdown", k))));
-    let (Some(r), Some(p)) = (area(key), area(parent)) else { return };
-    if r.left() < s.pos.x - 0.5 {
-        let x = (p.left() + 4.0 - r.width()).max(ctx.screen_rect().left() + 4.0);
-        if (x - s.pos.x).abs() > 0.5 {
-            s.pos.x = x;
-            ctx.request_repaint();
-        }
+/// (the dropdown would move it left, over the parent) goes to the parent's
+/// left instead; so does one opened from a menu that went left (`left`), as
+/// Windows' menus do, when it fits there (else it stays at the right, over
+/// the grandparent only). Told by its width as the dropdown moves it, not by
+/// where it was drawn: a menu shown for the first time is placed for egui's
+/// default size.
+fn fit_beside(ctx: &Context, key: &str, parent: &str, left: bool, s: &mut SubMenu) {
+    let (Some(r), Some((x, fits))) = (area(ctx, key), left_of(ctx, key, parent)) else { return };
+    let no_room = s.pos.x + (r.width() - FRAME_W) > ctx.screen_rect().right() - 8.0 + 0.5;
+    if ((left && fits) || no_room) && (x - s.pos.x).abs() > 0.5 {
+        s.pos.x = x;
+        ctx.request_repaint();
     }
 }
