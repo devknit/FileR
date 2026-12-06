@@ -4,8 +4,17 @@
 
 use super::*;
 
-/// Size of the dragged item's icon, on the card and handed to Windows.
-const DRAG_IMAGE_PX: u32 = 96;
+/// Size of the dragged item's icon, on the card and handed to Windows, in
+/// points: made in pixels for the window's scale (96 at 100 %, 120 at
+/// 125 %, 192 at 200 %).
+const DRAG_IMAGE_PT: f32 = 96.0;
+
+/// Pixels of the dragged item's icon at `ppp` pixels per point. One size
+/// for the card and the image handed to Windows, so that one job makes
+/// both; in steps of 8 so a scale gives few sizes.
+fn drag_image_px(ppp: f32) -> u32 {
+    ((DRAG_IMAGE_PT * ppp / 8.0).round() as u32 * 8).clamp(32, 256)
+}
 
 impl App {
     /// While files are dragged: the dragged item under the pointer with what
@@ -53,7 +62,7 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
-            let image = self.drag_image(&paths[0]);
+            let image = self.drag_image(&paths[0], ctx.pixels_per_point());
             let texts = [tr("drag.copy"), tr("drag.move"), tr("drag.link")];
             let out = crate::shell::drag_out(self.hwnd, &paths, image.as_deref(), &texts);
             ctx.request_repaint();
@@ -97,8 +106,9 @@ impl App {
         };
         // Asked for while the card is shown, so it is ready on leaving (and
         // before the card's icon, so that one job makes both).
-        let _ = self.drag_image(&paths[0]);
-        let tex = self.icons.item_icon(&crate::ui_chrome::icon_source(&paths[0]), DRAG_IMAGE_PX);
+        let ppp = ctx.pixels_per_point();
+        let _ = self.drag_image(&paths[0], ppp);
+        let tex = self.icons.item_icon(&crate::ui_chrome::icon_source(&paths[0]), drag_image_px(ppp));
         // Painted on a layer of its own without widgets, so the rows and
         // tabs under the pointer keep seeing it (an Area here would take
         // the hit test and hide every drop target).
@@ -130,9 +140,10 @@ impl App {
     /// The image handed to Windows for a drag leaving the window: the icon
     /// on the card, made by the icon workers (a thumbnail handler would
     /// hold the window here, and ignore the Thumbnails setting). `None`
-    /// until made: the drag then leaves without an image.
-    fn drag_image(&mut self, path: &Path) -> Option<Arc<crate::shell::Image>> {
-        self.icons.item_pixels(&crate::ui_chrome::icon_source(path), DRAG_IMAGE_PX)
+    /// until made: the drag then leaves without an image. Made for the
+    /// scale of the window it leaves (`ppp`), as the card is drawn there.
+    fn drag_image(&mut self, path: &Path, ppp: f32) -> Option<Arc<crate::shell::Image>> {
+        self.icons.item_pixels(&crate::ui_chrome::icon_source(path), drag_image_px(ppp))
     }
 }
 
@@ -174,11 +185,11 @@ mod tests {
         let mut app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), None);
         app.icons.configure(crate::settings::Thumbnails::Always, 64);
         // Asking does not make the image on this (the UI) thread.
-        assert!(app.drag_image(&bmp).is_none(), "made on the UI thread");
+        assert!(app.drag_image(&bmp, 1.0).is_none(), "made on the UI thread");
         let start = Instant::now();
         let img = loop {
             app.icons.poll(&ctx);
-            if let Some(img) = app.drag_image(&bmp) {
+            if let Some(img) = app.drag_image(&bmp, 1.0) {
                 break img;
             }
             assert!(start.elapsed() < Duration::from_secs(20), "the image never came");
@@ -189,7 +200,38 @@ mod tests {
         let red = img.rgba.chunks_exact(4).filter(|p| p[0] > 200 && p[1] < 60 && p[2] < 60).count();
         assert!(red * 2 < img.width * img.height, "a thumbnail: {red} of {} pixels red", img.width * img.height);
         // Leaving the window again takes the same pixels, not made again.
-        assert!(Arc::ptr_eq(&img, &app.drag_image(&bmp).unwrap()));
+        assert!(Arc::ptr_eq(&img, &app.drag_image(&bmp, 1.0).unwrap()));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_card_and_the_image_of_a_drag_out_follow_the_scale_of_the_window() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        crate::shell::com_init();
+        assert_eq!([1.0, 1.25, 1.5, 2.0, 3.0].map(drag_image_px), [96, 120, 144, 192, 256]);
+        let dir = std::env::temp_dir().join(format!("filer_drag_scale_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bmp = dir.join("red.bmp");
+        red_bmp(&bmp);
+        let source = crate::ui_chrome::icon_source(&bmp);
+        let ctx = Context::default();
+        let mut app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), None);
+        for (ppp, px) in [(1.25, 120), (2.0, 192)] {
+            let start = Instant::now();
+            let img = loop {
+                app.icons.poll(&ctx);
+                if let Some(img) = app.drag_image(&bmp, ppp) {
+                    break img;
+                }
+                assert!(start.elapsed() < Duration::from_secs(20), "the image never came");
+                std::thread::sleep(Duration::from_millis(20));
+            };
+            assert_eq!((img.width, img.height), (px as usize, px as usize), "at {ppp} pixels per point");
+            // The card draws the texture the same job made.
+            assert!(app.icons.item_icon(&source, drag_image_px(ppp)).is_some(), "the card at {ppp} waits for another job");
+        }
         drop(app);
         let _ = std::fs::remove_dir_all(&dir);
     }
