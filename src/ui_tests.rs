@@ -4270,6 +4270,41 @@ fn a_csv_shown_as_a_table_gains_rows_and_columns() {
 }
 
 #[test]
+fn a_table_measures_its_columns_again_at_another_scale_and_language() {
+    let mut h = Harness::new();
+    let cells = ["Proportional text in a column", "直接說話的人們這是一個", "x"];
+    let dir = file_in_inspector(&mut h, "w.csv", format!("{}\n1,2,3\n", cells.join(",")));
+    assert!(h.app.active().inspector.as_ref().unwrap().shows_table());
+    let font_px = h.app.opts.inspector_font_size * 96.0 / 72.0;
+    // The widths drawn, and those of the cells measured as the table does
+    // with the fonts of this frame.
+    let widths = |h: &Harness| h.app.active().inspector.as_ref().unwrap().table_widths().unwrap();
+    let measured = |h: &Harness| -> Vec<f32> {
+        cells
+            .iter()
+            .map(|c| {
+                let w = h.ctx.fonts(|f| f.layout_no_wrap(c.to_string(), egui::FontId::proportional(font_px), egui::Color32::WHITE).size().x);
+                (w + 16.0).clamp(40.0, 320.0)
+            })
+            .collect()
+    };
+    let mut seen = Vec::new();
+    for (ppp, lang) in [(1.0, "en"), (1.25, "en"), (1.25, "ja"), (1.0, "ja")] {
+        h.ctx.set_pixels_per_point(ppp);
+        crate::i18n::set_language(lang);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert_eq!(widths(&h), measured(&h), "at {ppp} pixels per point in {lang}");
+        seen.push(widths(&h));
+    }
+    seen.dedup();
+    assert!(seen.len() >= 2, "each scale measures its own: {seen:?}");
+    crate::i18n::set_language("en");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_file_read_slowly_and_changed_each_second_is_still_shown_as_it_changes() {
     let mut h = Harness::new();
     let name = "slow_read.txt";

@@ -9,7 +9,8 @@ impl Inspector {
         let scroll_by_keys = |ui: &Ui| scroll_with(ui, delta);
         let status = &mut f.status;
         let font = FontId::proportional(font_px);
-        if self.table_layout.as_ref().is_none_or(|l| l.font_px != font_px) {
+        let key = (font_px, bui.ctx().pixels_per_point(), crate::i18n::current());
+        if self.table_layout.as_ref().is_none_or(|l| l.key != key) {
             let painter = bui.painter();
             let mut widths = vec![0.0_f32; table.cols];
             for row in &table.rows {
@@ -35,7 +36,7 @@ impl Inspector {
                     text_h.ceil() + 8.0
                 })
                 .collect();
-            self.table_layout = Some(TableLayout { font_px, widths, heights });
+            self.table_layout = Some(TableLayout { key, widths, heights });
         }
         let TableLayout { widths, heights, .. } = self.table_layout.as_ref().unwrap();
         let q = self.filter.to_lowercase();
