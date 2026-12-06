@@ -64,6 +64,11 @@ impl Asked {
 /// sender is told it was taken anyway (the UI is busy, and handles it later).
 const HANDLED_WITHIN: Duration = Duration::from_secs(5);
 
+/// How long the running FileR waits for a request once connected to: one
+/// that does not send it in time is let go of (it would keep the pipe, which
+/// takes one at a time, from the FileRs started after it).
+const SENT_WITHIN: Duration = Duration::from_secs(2);
+
 /// The answer of the running FileR: handled (or taken), or not (its UI is
 /// gone: the FileR is closing).
 const TAKEN: u8 = 1;
@@ -141,6 +146,94 @@ fn pipe_name() -> String {
     format!(r"\\.\pipe\FileR-{session}-{user}")
 }
 
+/// A string Windows allocated with `LocalAlloc`, freed once read.
+unsafe fn local_string(s: *mut u16) -> String {
+    if s.is_null() {
+        return String::new();
+    }
+    let mut len = 0;
+    while *s.add(len) != 0 {
+        len += 1;
+    }
+    let text = String::from_utf16_lossy(std::slice::from_raw_parts(s, len));
+    windows_sys::Win32::Foundation::LocalFree(s as _);
+    text
+}
+
+/// A SID of a process's token (`TokenUser`: its user, `TokenIntegrityLevel`:
+/// its integrity level), as a string ("S-1-5-21-...").
+fn token_sid(process: windows_sys::Win32::Foundation::HANDLE, class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, SID_AND_ATTRIBUTES, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
+            return None;
+        }
+        // TOKEN_USER and TOKEN_MANDATORY_LABEL both are a SID_AND_ATTRIBUTES.
+        let mut buf = vec![0u64; 64];
+        let mut len = 0u32;
+        let ok = GetTokenInformation(token, class, buf.as_mut_ptr() as _, (buf.len() * 8) as u32, &mut len) != 0;
+        CloseHandle(token);
+        if !ok {
+            return None;
+        }
+        let sid = (*(buf.as_ptr() as *const SID_AND_ATTRIBUTES)).Sid;
+        let mut s = std::ptr::null_mut();
+        if ConvertSidToStringSidW(sid, &mut s) == 0 {
+            return None;
+        }
+        Some(local_string(s))
+    }
+}
+
+/// A SID of this process's token (see `token_sid`).
+fn own_sid(class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS) -> Option<String> {
+    token_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() }, class)
+}
+
+/// Whether process `pid` runs as this user: a pipe of the name taken by
+/// another user's program is not handed requests.
+fn same_user(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::Security::TokenUser;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return false;
+        }
+        let theirs = token_sid(h, TokenUser);
+        CloseHandle(h);
+        theirs.is_some() && theirs == own_sid(TokenUser)
+    }
+}
+
+/// The pipe's security: only this user may open it (by default everyone
+/// may read it, enough to connect and keep it busy), and only from programs
+/// of this one's integrity level or higher (as by default an elevated FileR
+/// takes no requests from one that is not).
+struct PipeSecurity(windows_sys::Win32::Security::PSECURITY_DESCRIPTOR);
+
+impl PipeSecurity {
+    fn new() -> Option<Self> {
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1};
+        use windows_sys::Win32::Security::{TokenIntegrityLevel, TokenUser};
+        let sddl = format!("D:P(A;;FA;;;{})S:(ML;;NW;;;{})", own_sid(TokenUser)?, own_sid(TokenIntegrityLevel)?);
+        let w = wide(&sddl);
+        let mut sd = std::ptr::null_mut();
+        (unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(w.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) } != 0).then_some(Self(sd))
+    }
+}
+
+impl Drop for PipeSecurity {
+    fn drop(&mut self) {
+        unsafe { windows_sys::Win32::Foundation::LocalFree(self.0) };
+    }
+}
+
 /// The pipe of the running FileR, which this one became.
 pub struct Server(isize);
 
@@ -153,7 +246,11 @@ fn claim_pipe(pipe: &str) -> Option<Server> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX};
     use windows_sys::Win32::System::Pipes::{CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT};
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     let name = wide(pipe);
+    // Without it (not expected), the default security.
+    let security = PipeSecurity::new();
+    let attributes = security.as_ref().map(|s| SECURITY_ATTRIBUTES { nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32, lpSecurityDescriptor: s.0, bInheritHandle: 0 });
     let h = unsafe {
         CreateNamedPipeW(
             name.as_ptr(),
@@ -163,7 +260,7 @@ fn claim_pipe(pipe: &str) -> Option<Server> {
             64,
             64 * 1024,
             0,
-            std::ptr::null(),
+            attributes.as_ref().map_or(std::ptr::null(), |a| a as *const _),
         )
     };
     (h != INVALID_HANDLE_VALUE).then_some(Server(h as isize))
@@ -178,7 +275,7 @@ impl Server {
     pub fn serve(self, tx: Sender<Asked>, wake: impl Fn() + Send + 'static) {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_PIPE_CONNECTED};
         use windows_sys::Win32::Storage::FileSystem::{FlushFileBuffers, ReadFile, WriteFile};
-        use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
+        use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe, PeekNamedPipe};
         let h = self.0;
         std::thread::spawn(move || loop {
             let pipe = h as windows_sys::Win32::Foundation::HANDLE;
@@ -187,9 +284,23 @@ impl Server {
             if connected {
                 let mut msg = Vec::new();
                 let mut buf = [0u8; 4096];
+                let since = std::time::Instant::now();
                 let req = loop {
                     if let Some(req) = unframe(&msg) {
                         break req;
+                    }
+                    // Read only what came: one that sends nothing (or not
+                    // all of it) is let go of after a while.
+                    let mut ready = 0u32;
+                    if unsafe { PeekNamedPipe(pipe, std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut ready, std::ptr::null_mut()) } == 0 {
+                        break None;
+                    }
+                    if ready == 0 {
+                        if since.elapsed() > SENT_WITHIN {
+                            break None;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
                     }
                     let mut n = 0u32;
                     let ok = unsafe { ReadFile(pipe, buf.as_mut_ptr(), buf.len() as u32, &mut n, std::ptr::null_mut()) } != 0;
@@ -250,10 +361,15 @@ fn forward_to(pipe: &str, req: &Request) -> bool {
             continue;
         }
         let mut pid = 0u32;
-        unsafe {
-            if GetNamedPipeServerProcessId(h, &mut pid) != 0 {
-                AllowSetForegroundWindow(pid);
+        // Another user's program holding the name gets nothing.
+        if unsafe { GetNamedPipeServerProcessId(h, &mut pid) } == 0 || !same_user(pid) {
+            unsafe {
+                CloseHandle(h);
             }
+            return false;
+        }
+        unsafe {
+            AllowSetForegroundWindow(pid);
         }
         let bytes = frame(req);
         let mut sent = 0usize;
@@ -298,7 +414,7 @@ pub fn wait_for_exit(pid: u32, ms: u32) {
 
 mod taskbar {
     use windows::core::{Interface, HSTRING, PROPVARIANT};
-    use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, CoTaskMemAlloc, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED};
+    use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemAlloc, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
     use windows::Win32::UI::Shell::PropertiesSystem::{IPropertyStore, PROPERTYKEY};
     use windows::Win32::UI::Shell::{DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, ShellLink};
@@ -324,8 +440,8 @@ mod taskbar {
     /// The task opening a new window in the taskbar button's menu, titled
     /// `title`.
     pub fn set_jump_list(title: String) {
-        std::thread::spawn(move || unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        // On a thread with COM that is kept (see `shell::on_sta`).
+        crate::shell::spawn_sta(std::time::Duration::ZERO, move || unsafe {
             let _ = (|| -> windows::core::Result<()> {
                 let exe = std::env::current_exe().map_err(|_| windows::core::Error::empty())?;
                 let list: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
@@ -389,6 +505,63 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert!(next.is_some(), "the pipe is let go of");
+    }
+
+    #[test]
+    fn only_this_user_may_open_the_pipe() {
+        use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+        use windows_sys::Win32::Security::Authorization::{ConvertSecurityDescriptorToStringSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_KERNEL_OBJECT};
+        use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, LABEL_SECURITY_INFORMATION};
+        let pipe = format!(r"\\.\pipe\FileR-test-acl-{}", std::process::id());
+        let server = claim_pipe(&pipe).unwrap();
+        let info = DACL_SECURITY_INFORMATION | LABEL_SECURITY_INFORMATION;
+        let sddl = unsafe {
+            let mut sd = std::ptr::null_mut();
+            use std::ptr::null_mut;
+            assert_eq!(GetSecurityInfo(server.0 as _, SE_KERNEL_OBJECT, info, null_mut(), null_mut(), null_mut(), null_mut(), &mut sd), 0);
+            let mut s = std::ptr::null_mut();
+            assert_ne!(ConvertSecurityDescriptorToStringSecurityDescriptorW(sd, SDDL_REVISION_1, info, &mut s, std::ptr::null_mut()), 0);
+            let text = local_string(s);
+            LocalFree(sd);
+            CloseHandle(server.0 as _);
+            text
+        };
+        let user = own_sid(windows_sys::Win32::Security::TokenUser).unwrap();
+        // The default lets everyone and anonymous users read it.
+        assert!(sddl.starts_with(&format!("D:P(A;;FA;;;{user})")), "{sddl}");
+        assert!(!sddl.contains(";;;WD)") && !sddl.contains(";;;AN)"), "{sddl}");
+        assert!(sddl.contains("(ML;;NW;;;"), "{sddl}");
+    }
+
+    #[test]
+    fn a_filer_that_connects_and_sends_nothing_does_not_keep_the_others_waiting() {
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, OPEN_EXISTING};
+        let pipe = format!(r"\\.\pipe\FileR-test-silent-{}", std::process::id());
+        let server = claim_pipe(&pipe).unwrap();
+        let (tx, rx) = channel();
+        server.serve(tx, || {});
+        let ui = std::thread::spawn(move || {
+            let a: Asked = rx.recv().unwrap();
+            let req = a.request.clone();
+            a.done();
+            req
+        });
+        // Connects, and sends nothing.
+        let name = wide(&pipe);
+        let silent = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, std::ptr::null(), OPEN_EXISTING, 0, std::ptr::null_mut()) };
+        assert_ne!(silent, INVALID_HANDLE_VALUE);
+        assert!(forward_to(&pipe, &Request::NewWindow), "taken once the silent one is let go of");
+        assert_eq!(ui.join().unwrap(), Request::NewWindow);
+        unsafe { CloseHandle(silent) };
+        // The UI is gone: the pipe closes.
+        assert!(!forward_to(&pipe, &Request::NewWindow));
+    }
+
+    #[test]
+    fn the_running_filer_is_of_this_user() {
+        assert!(same_user(std::process::id()));
+        assert!(!same_user(0), "no such process");
     }
 
     #[test]

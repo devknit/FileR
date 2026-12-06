@@ -114,12 +114,12 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     let font = FontId::proportional(cx.font_px);
     let n = tab.rows.len();
     let bg = ui.interact(body, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
-    background_interact(ui, cx, tab, &bg);
+    background_interact(cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("rows", tab.id));
     // show_rows puts the item spacing between rows: that is the pitch.
     let pitch = row_h + ui.spacing().item_spacing.y;
-    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor, tab.scroll_to_cursor, pitch, body.height())
+    let offset = scroll_offset(ui, area_id(ui, scroll_id), tab.cursor(), tab.scroll_to_cursor, pitch, body.height())
         .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, wheel_lines(pitch, body.height())));
     tab.scroll_to_cursor = false;
     let mut sui = ui.new_child(egui::UiBuilder::new().max_rect(body).id_salt(scroll_id));
@@ -144,11 +144,15 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
     shade_dead(ui, &dead, Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, body.top()), Pos2::new(right, body.bottom())), CornerRadius::ZERO, shade);
     let out = area.show_rows(&mut sui, row_h, shown, |ui, range| {
         for i in range.start..range.end.min(n) {
-            let (r, resp) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::click_and_drag());
+            // A press in the gap between two rows goes to the nearer one (as
+            // in Explorer), not to the empty part.
+            let (r, _) = ui.allocate_exact_size(Vec2::new(body.width(), row_h), Sense::hover());
+            let gap = ui.spacing().item_spacing.y / 2.0;
+            let resp = ui.interact(r.expand2(Vec2::new(0.0, gap)), ui.id().with(("row", i)), Sense::click_and_drag());
             let row = Rect::from_min_max(Pos2::new(body.left() + PAD - 4.0, r.top()), Pos2::new(right, r.bottom()));
             let e = tab.rows[i].e.clone();
             let depth = tab.rows[i].depth;
-            let selected = tab.selected.contains(&e.path);
+            let selected = tab.sel.set.contains(&e.path);
             let rad = widgets::radius(cx.opts.round_corners, 4);
             // Only the checkbox and name columns choose the item: the row is
             // lit only over them.
@@ -191,7 +195,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             if let (Some(cr), None) = (cols.check, busy) {
                 let crr = Rect::from_center_size(Pos2::new(cr.center().x, r.center().y), cr.size());
                 // A click anywhere in the column toggles it (see `Cols::pick`).
-                if resp.hovered() || (selected && tab.selected.len() > 1) {
+                if resp.hovered() || (selected && tab.sel.set.len() > 1) {
                     widgets::paint_check(ui, &p, crr, selected);
                 }
             }
@@ -213,7 +217,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let tex = cx.icons.entry_icon(&e, px);
             let ir = Rect::from_center_size(Pos2::new(x + icon / 2.0, r.center().y), Vec2::splat(icon));
             if let Some(t) = tex {
-                ui.painter().image(t, ir, UV, if faded { Color32::from_white_alpha(130) } else { Color32::WHITE });
+                ui.painter().image(t, ir, UV, icon_tint(faded));
             }
             item_overlay(ui, cx, &e, ir);
             x += icon + 8.0;
@@ -248,14 +252,14 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let outside_name = resp.drag_started()
                 && ui.input(|inp| inp.pointer.press_origin()).is_some_and(|o| o.x < cols.name().0 || o.x > cols.name().1);
             if outside_name {
-                tab.band_pending = ui.input(|inp| inp.pointer.press_origin());
+                cx.pointer.band_pending = ui.input(|inp| inp.pointer.press_origin());
                 if !cx.active {
                     cx.acts.push(Act::ActivatePanel(cx.panel));
                 }
             } else {
                 let name_col = Rect::from_min_max(Pos2::new(cols.name().0, r.top()), Pos2::new(cols.name().1, r.bottom()));
                 let pick = resp.interact_pointer_pos().map_or(Pick::Item, |q| cols.pick(q.x));
-                item_interact(ui, cx, tab, i, &resp, name_col, pick);
+                item_interact(ui, cx, tab, i, &resp, row, name_col, pick);
             }
         }
     });
@@ -268,11 +272,11 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
         let (top, bottom) = (i as f32 * pitch, i as f32 * pitch + row_h);
         live.iter().any(|&(a, b)| band.intersects(Rect::from_min_max(Pos2::new(a, top), Pos2::new(b, bottom))))
     });
-    if let Some(rr) = rename_rect {
+    if rename_rect.is_some() {
         // Dim everything else while renaming.
         ui.painter().rect_filled(body, 0.0, p.bg.gamma_multiply(150.0 / 255.0));
-        rename_field(ui, cx, tab, rr, &font);
     }
+    rename_field(ui, cx, tab, rename_rect, &font);
 }
 
 pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rect, icon: f32) -> usize {
@@ -285,7 +289,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
     let n = tab.rows.len();
     let ncols = n.div_ceil(rows_per_col);
     let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
-    background_interact(ui, cx, tab, &bg);
+    background_interact(cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("listcols", tab.id));
     let mut area_sc = egui::ScrollArea::horizontal().id_salt(scroll_id).auto_shrink([false, false])
@@ -293,7 +297,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
         // it does not scroll.
         .drag_to_scroll(false);
     if tab.scroll_to_cursor {
-        if let (Some(c), Some(state)) = (tab.cursor, egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
+        if let (Some(c), Some(state)) = (tab.cursor(), egui::scroll_area::State::load(ui.ctx(), area_id(ui, scroll_id))) {
             let x = (c / rows_per_col) as f32 * col_w;
             let off = state.offset.x;
             if x < off {
@@ -324,17 +328,18 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
                 let r = Rect::from_min_size(origin + Vec2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h));
                 let resp = ui.interact(r, ui.id().with(("li", i)), Sense::click_and_drag());
                 let e = tab.rows[i].e.clone();
-                let selected = tab.selected.contains(&e.path);
+                let selected = tab.sel.set.contains(&e.path);
                 let rad = widgets::radius(cx.opts.round_corners, 4);
                 item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
                 item_cursor(ui, cx, tab, i, r, rad, selected);
                 let px = (icon * cx.ppp).round() as u32;
                 let ir = Rect::from_center_size(Pos2::new(r.left() + 6.0 + icon / 2.0, r.center().y), Vec2::splat(icon));
+                let busy = crate::ops::busy_info(&e.path);
+                let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
                 if let Some(t) = cx.icons.entry_icon(&e, px) {
-                    ui.painter().image(t, ir, UV, Color32::WHITE);
+                    ui.painter().image(t, ir, UV, icon_tint(faded));
                 }
                 item_overlay(ui, cx, &e, ir);
-                let busy = crate::ops::busy_info(&e.path);
                 let room = match busy {
                     Some(info) => busy_bar(ui, cx, r.shrink2(Vec2::new(0.0, 2.0)), info, rad, &e.path, ui.rect_contains_pointer(r), font.clone()) + 8.0,
                     None => 4.0,
@@ -343,11 +348,11 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(nr);
                 } else {
-                    let color = name_color(&p, selected, busy.is_some());
+                    let color = name_color(&p, selected, faded);
                     let job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     widgets::paint_truncated(ui, nr, job, false);
                 }
-                item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
+                item_interact(ui, cx, tab, i, &resp, r, nr, Pick::Item);
             }
         }
     });
@@ -357,9 +362,7 @@ pub(super) fn draw_list_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Rec
         let (c, rr) = (i / rows_per_col, i % rows_per_col);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * col_w, rr as f32 * row_h), Vec2::new(col_w - 6.0, row_h)))
     });
-    if let Some(rr) = rename_rect {
-        rename_field(ui, cx, tab, rr, &font);
-    }
+    rename_field(ui, cx, tab, rename_rect, &font);
     rows_per_col
 }
 
@@ -378,10 +381,10 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
     let n = tab.rows.len();
     let nrows = n.div_ceil(per_row);
     let bg = ui.interact(area, ui.id().with(("listbg", tab.id)), Sense::click_and_drag());
-    background_interact(ui, cx, tab, &bg);
+    background_interact(cx, tab, &bg);
 
     let scroll_id = egui::Id::new(("tiles", tab.id));
-    let cursor_row = tab.cursor.map(|c| c / per_row);
+    let cursor_row = tab.cursor().map(|c| c / per_row);
     let pitch = tile_h + ui.spacing().item_spacing.y;
     let offset = scroll_offset(ui, area_id(ui, scroll_id), cursor_row, tab.scroll_to_cursor, pitch, body.height())
         .or_else(|| wheel_step(ui, cx.opts, area_id(ui, scroll_id), 1, body, pitch, 1.0));
@@ -409,23 +412,24 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                 let r = Rect::from_min_size(Pos2::new(rr.left() + c as f32 * tile_w, rr.top()), Vec2::new(tile_w - 6.0, tile_h - 6.0));
                 let resp = ui.interact(r, ui.id().with(("tile", i)), Sense::click_and_drag());
                 let e = tab.rows[i].e.clone();
-                let selected = tab.selected.contains(&e.path);
+                let selected = tab.sel.set.contains(&e.path);
                 let rad = widgets::radius(cx.opts.round_corners, 6);
                 item_fill(ui, &p, r, rad, selected, if resp.hovered() { Lit::Hover } else { Lit::None });
                 item_cursor(ui, cx, tab, i, r, rad, selected);
                 let ir = Rect::from_center_size(Pos2::new(r.center().x, r.top() + 8.0 + icon / 2.0), Vec2::splat(icon));
+                let busy = crate::ops::busy_info(&e.path);
+                let faded = cx.cut.contains(&e.path) || e.hidden || busy.is_some();
                 let tex = if icon > 40.0 { cx.icons.entry_thumb(&e, px) } else { None }.or_else(|| cx.icons.entry_icon(&e, px.min(256)));
                 if let Some(t) = tex {
                     if let Some(meta) = ui.ctx().tex_manager().read().meta(t) {
                         let [w, h] = meta.size;
                         let s = (icon / w.max(h) as f32).min(4.0);
                         let size = Vec2::new(w as f32 * s, h as f32 * s);
-                        ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, Color32::WHITE);
+                        ui.painter().image(t, Rect::from_center_size(ir.center(), size), UV, icon_tint(faded));
                     }
                 }
                 item_overlay(ui, cx, &e, ir);
                 let nr = Rect::from_min_max(Pos2::new(r.left() + 4.0, ir.bottom() + 6.0), Pos2::new(r.right() - 4.0, ir.bottom() + 6.0 + name_h));
-                let busy = crate::ops::busy_info(&e.path);
                 if let Some(info) = busy {
                     // A bar along the bottom of the tile.
                     let bar = Rect::from_min_max(Pos2::new(r.left() + 6.0, r.bottom() - 6.0 - cx.font_px - 6.0), Pos2::new(r.right() - 6.0, r.bottom() - 4.0));
@@ -434,7 +438,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                 if renaming.as_ref() == Some(&e.path) {
                     rename_rect = Some(Rect::from_min_size(nr.min, Vec2::new(nr.width(), cx.font_px + 8.0)));
                 } else {
-                    let color = name_color(&p, selected, busy.is_some());
+                    let color = name_color(&p, selected, faded);
                     let mut job = highlighted(&display_name(&e, cx.opts), &tab.rows[i].hl, font.clone(), color, if selected { Color32::WHITE } else { p.highlight });
                     job.wrap = egui::text::TextWrapping { max_width: nr.width(), max_rows: 2, break_anywhere: true, overflow_character: Some('…') };
                     job.halign = egui::Align::Center;
@@ -447,7 +451,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
                     };
                     ui.painter().text(Pos2::new(nr.center().x, nr.bottom() + 2.0), Align2::CENTER_TOP, sub, small.clone(), if selected { p.on_accent() } else { p.text_dim });
                 }
-                item_interact(ui, cx, tab, i, &resp, nr, Pick::Item);
+                item_interact(ui, cx, tab, i, &resp, r, nr, Pick::Item);
             }
         }
     });
@@ -457,9 +461,7 @@ pub(super) fn draw_icons_view(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, area: Re
         let (row, c) = (i / per_row, i % per_row);
         band.intersects(Rect::from_min_size(Pos2::new(c as f32 * tile_w, row as f32 * pitch), Vec2::new(tile_w - 6.0, tile_h - 6.0)))
     });
-    if let Some(rr) = rename_rect {
-        rename_field(ui, cx, tab, rr, &font);
-    }
+    rename_field(ui, cx, tab, rename_rect, &font);
     per_row
 }
 
@@ -575,7 +577,7 @@ fn item_fill(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius, selected: bool, l
 /// The outline of the keyboard's cursor, on item `i` in `r` (not on a
 /// chosen one, and only while the listing has the keys).
 fn item_cursor(ui: &Ui, cx: &Ctx, tab: &Tab, i: usize, r: Rect, rad: CornerRadius, selected: bool) {
-    if tab.cursor == Some(i) && !selected && cx.keys {
+    if tab.cursor() == Some(i) && !selected && cx.keys {
         ui.painter().rect_stroke(r, rad, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
     }
 }
@@ -593,6 +595,11 @@ fn item_overlay(ui: &Ui, cx: &mut Ctx, e: &Entry, ir: Rect) {
 fn name_color(p: &Palette, selected: bool, faded: bool) -> Color32 {
     let c = if selected { p.on_accent() } else { p.text };
     if faded { c.gamma_multiply(0.55) } else { c }
+}
+
+/// The tint of an item's icon: faded as its name is.
+fn icon_tint(faded: bool) -> Color32 {
+    if faded { Color32::from_white_alpha(130) } else { Color32::WHITE }
 }
 
 fn hover_row(ui: &Ui, p: &Palette, r: Rect, rad: CornerRadius) {

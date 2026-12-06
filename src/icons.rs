@@ -8,7 +8,7 @@ use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -31,7 +31,7 @@ pub enum IconKey {
 type Key = (IconKey, u32);
 
 enum Job {
-    Image { key: Key, source: String, thumb: bool, need_alpha: bool },
+    Image { key: Key, source: String, thumb: bool },
     OverlayIndex(PathBuf),
 }
 
@@ -44,7 +44,10 @@ enum Done {
 #[derive(Default)]
 struct Queue {
     items: Mutex<Vec<Job>>,
-    cv: Condvar,
+    /// Wakes the workers taking from the queue.
+    wake: shell::Wake,
+    /// Workers taking from the queue.
+    workers: std::sync::atomic::AtomicUsize,
     closed: std::sync::atomic::AtomicBool,
 }
 
@@ -56,28 +59,27 @@ impl Queue {
         let mut q = self.items.lock().unwrap();
         q.push(r);
         let dropped = if q.len() > 4000 { q.drain(..2000).collect() } else { Vec::new() };
-        self.cv.notify_one();
+        // Workers take jobs until the queue is empty: one woken for each
+        // job up to their number is enough.
+        if q.len() <= self.workers.load(std::sync::atomic::Ordering::SeqCst) {
+            self.wake.wake();
+        }
         dropped
     }
 
-    /// Next job; `None` once the cache is gone and the worker should end.
+    /// Next job, if any; `None` too once the cache is gone.
     fn pop(&self) -> Option<Job> {
-        let mut q = self.items.lock().unwrap();
-        loop {
-            if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
-                return None;
-            }
-            if let Some(r) = q.pop() {
-                return Some(r);
-            }
-            q = self.cv.wait(q).unwrap();
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return None;
         }
+        self.items.lock().unwrap().pop()
     }
 
     fn close(&self) {
-        let _q = self.items.lock().unwrap();
         self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.cv.notify_all();
+        for _ in 0..self.workers.load(std::sync::atomic::Ordering::SeqCst) {
+            self.wake.wake();
+        }
     }
 }
 
@@ -184,10 +186,6 @@ impl IconCache {
     }
 
     fn get(&mut self, key: IconKey, px: u32, source: &str) -> Option<TextureId> {
-        self.get_ex(key, px, source, false)
-    }
-
-    fn get_ex(&mut self, key: IconKey, px: u32, source: &str, need_alpha: bool) -> Option<TextureId> {
         let k = (key, px);
         if let Some(t) = self.textures.get(&k) {
             if let Some(u) = self.thumb_use.get_mut(&k) {
@@ -198,7 +196,7 @@ impl IconCache {
         let thumb = matches!(k.0, IconKey::Thumb(..));
         let overlay = matches!(k.0, IconKey::Overlay(_));
         self.textures.insert(k.clone(), None);
-        let job = Job::Image { key: k, source: source.to_string(), thumb, need_alpha };
+        let job = Job::Image { key: k, source: source.to_string(), thumb };
         let dropped = if thumb {
             self.thumbs.push(job)
         } else if overlay {
@@ -266,7 +264,7 @@ impl IconCache {
         }
         let source = e.path.to_string_lossy();
         let bucket = px.next_power_of_two().clamp(32, 256);
-        self.get_ex(IconKey::Thumb(source.to_string(), stamp(e)), bucket, &source, e.is_dir)
+        self.get(IconKey::Thumb(source.to_string(), stamp(e)), bucket, &source)
     }
 
     /// Icon of any shell item (path or `::{CLSID}` parsing name).
@@ -336,33 +334,52 @@ pub fn texture(ctx: &egui::Context, name: &str, img: &shell::Image) -> TextureHa
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 
+/// A worker taking from `queue`, on a thread of `shell::on_sta` (it never
+/// ends; once the cache is gone, it takes other work).
 fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
-    std::thread::spawn(move || {
-        shell::com_init();
+    queue.workers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    shell::on_sta(Some(queue.wake.clone()), move || {
         // Overlay handlers are COM objects bound to this thread; load lazily.
         let mut overlays: Option<shell::Overlays> = None;
-        while let Some(job) = queue.pop() {
-            let done = match job {
-                Job::Image { key, source, thumb, need_alpha } => {
-                    let img = match key.0 {
-                        IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
-                        _ => shell::item_image(&source, key.1, thumb, need_alpha),
-                    };
-                    Done::Image(key, img)
+        move || {
+            let mut gone = false;
+            while let Some(job) = queue.pop() {
+                // A job that panics (a thumbnail handler falling over a
+                // broken file) gives nothing, and the worker goes on.
+                let failed = match &job {
+                    Job::Image { key, .. } => Done::Image(key.clone(), None),
+                    Job::OverlayIndex(path) => Done::OverlayIndex(path.clone(), 0),
+                };
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                    Job::Image { key, source, thumb } => {
+                        let img = match key.0 {
+                            IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
+                            _ => shell::item_image(&source, key.1, thumb),
+                        };
+                        Done::Image(key, img)
+                    }
+                    Job::OverlayIndex(path) => {
+                        let i = overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy());
+                        Done::OverlayIndex(path, i)
+                    }
+                }))
+                .unwrap_or(failed);
+                if tx.send(done).is_err() {
+                    gone = true;
+                    break;
                 }
-                Job::OverlayIndex(path) => {
-                    let i = overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy());
-                    Done::OverlayIndex(path, i)
-                }
-            };
-            if tx.send(done).is_err() {
-                break;
+                ctx.request_repaint();
+                shell::pump_messages();
             }
-            ctx.request_repaint();
+            if gone || queue.closed.load(std::sync::atomic::Ordering::SeqCst) {
+                // Some overlay handlers (e.g. the PS4 SDK's OrbisNeighborhood)
+                // crash on their own thread once released, so they live until
+                // exit.
+                std::mem::forget(overlays.take());
+                return shell::Next::Done;
+            }
+            shell::Next::Wait(None)
         }
-        // Some overlay handlers (e.g. the PS4 SDK's OrbisNeighborhood) crash
-        // on their own thread once released, so they live until exit.
-        std::mem::forget(overlays);
     });
 }
 

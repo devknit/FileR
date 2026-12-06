@@ -587,8 +587,15 @@ pub fn expand_path(input: &str) -> PathBuf {
 /// A path inside `dir` named `name` that does not exist yet:
 /// `name`, `name (2)`, `name (3)`, ...
 pub fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
+    unique_target_but(dir, name, is_dir, |_| false)
+}
+
+/// `unique_target`, also passing over the paths `taken` says are to be
+/// used (by items not yet copied).
+pub fn unique_target_but(dir: &Path, name: &str, is_dir: bool, taken: impl Fn(&Path) -> bool) -> PathBuf {
+    let free = |p: &Path| std::fs::symlink_metadata(p).is_err() && !taken(p);
     let first = dir.join(name);
-    if std::fs::symlink_metadata(&first).is_err() {
+    if free(&first) {
         return first;
     }
     let p = Path::new(name);
@@ -605,7 +612,7 @@ pub fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
             None => format!("{stem} ({n})"),
         };
         let path = dir.join(candidate);
-        if std::fs::symlink_metadata(&path).is_err() {
+        if free(&path) {
             return path;
         }
     }

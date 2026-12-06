@@ -349,6 +349,9 @@ pub struct State {
     #[serde(skip)]
     pub store_recents: StoreRecents,
     pub pinned_commands: Vec<String>,
+    /// The quick commands were chosen (pinned or unpinned) at least once:
+    /// an empty `pinned_commands` then means none, not the defaults.
+    pub pinned_chosen: bool,
     pub session: Option<SavedNode>,
     /// Windows other than the main one, open at exit.
     pub windows: Vec<SavedWindow>,
@@ -381,6 +384,16 @@ pub struct State {
 }
 
 impl State {
+    /// The commands in the quick category: those pinned, or the defaults
+    /// until any is pinned or unpinned.
+    pub fn quick_commands(&self) -> Vec<String> {
+        if self.pinned_commands.is_empty() && !self.pinned_chosen {
+            crate::commands::DEFAULT_QUICK.iter().map(|s| s.to_string()).collect()
+        } else {
+            self.pinned_commands.clone()
+        }
+    }
+
     pub fn touch_recent(&mut self, p: &Path) {
         if p.as_os_str().is_empty() || self.store_recents == StoreRecents::Off {
             return;
@@ -545,13 +558,16 @@ impl Options {
 
 /// `disk` with what differs between `mine` and `base` taken from `mine`.
 /// Recents changed here go first, followed by those only in the file.
+/// Recents kept for the session only are not in the file: this one's stay
+/// (and are saved when they come to be kept across runs).
 pub fn merge_state(disk: &State, mine: &State, base: &State) -> State {
     let (Ok(mut disk_v), Ok(mine_v), Ok(base_v)) = (serde_json::to_value(disk), serde_json::to_value(mine), serde_json::to_value(base)) else {
         return mine.clone();
     };
     merge_value(&mut disk_v, &mine_v, &base_v);
     let mut merged: State = serde_json::from_value(disk_v).unwrap_or_else(|_| mine.clone());
-    if mine.recents != base.recents && !mine.recents.is_empty() {
+    let now_in_file = base.store_recents != StoreRecents::Persistent && mine.store_recents == StoreRecents::Persistent;
+    if (mine.recents != base.recents || now_in_file) && !mine.recents.is_empty() {
         let mut list = mine.recents.clone();
         for r in &disk.recents {
             if !list.contains(r) {
@@ -560,6 +576,8 @@ pub fn merge_state(disk: &State, mine: &State, base: &State) -> State {
         }
         list.truncate(RECENTS_MAX);
         merged.recents = list;
+    } else if mine.store_recents != StoreRecents::Persistent {
+        merged.recents = mine.recents.clone();
     }
     merged.store_recents = mine.store_recents;
     merged
@@ -671,6 +689,21 @@ mod tests {
     }
 
     #[test]
+    fn unpinning_every_quick_command_leaves_none() {
+        let mut state = State::default();
+        assert_eq!(state.quick_commands().len(), crate::commands::DEFAULT_QUICK.len(), "the defaults at first");
+        state.pinned_commands.clear();
+        state.pinned_chosen = true;
+        assert!(state.quick_commands().is_empty(), "none once all are unpinned");
+        // A file from before the flag (an empty list): the defaults.
+        let old: State = serde_json::from_str(r#"{"pinned_commands":[]}"#).unwrap();
+        assert_eq!(old.quick_commands().len(), crate::commands::DEFAULT_QUICK.len());
+        // Saved and read again, still none.
+        let again: State = serde_json::from_str(&serde_json::to_string(&state).unwrap()).unwrap();
+        assert!(again.quick_commands().is_empty());
+    }
+
+    #[test]
     fn only_the_state_changed_here_goes_over_the_file() {
         use crate::bookmarks::Bm;
         let p = |s: &str| PathBuf::from(s);
@@ -702,6 +735,30 @@ mod tests {
         let mut mine = merged.clone();
         mine.saved_views.remove("c:/x");
         assert_eq!(merge_state(&base, &mine, &base).saved_views.len(), 1);
+    }
+
+    #[test]
+    fn recents_kept_for_the_session_stay_after_saves_that_do_not_change_them() {
+        let p = |s: &str| PathBuf::from(s);
+        // The file never holds them (saved without the recents).
+        let disk = State { store_recents: StoreRecents::Session, ..State::default() };
+        let base = disk.clone();
+        let mut mine = base.clone();
+        mine.recents = vec![p("C:/a"), p("C:/b")];
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")]);
+        // Saved again with only a bookmark changed: the recents stay.
+        let base = merged.clone();
+        let mut mine = merged.clone();
+        mine.pinned_commands = vec!["x".into()];
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")], "the recents of this session stay");
+        assert_eq!(merged.pinned_commands, vec!["x".to_string()]);
+        // Turned to keep them across runs, without going anywhere: saved.
+        let base = merged.clone();
+        let mine = State { store_recents: StoreRecents::Persistent, ..merged.clone() };
+        let merged = merge_state(&disk, &mine, &base);
+        assert_eq!(merged.recents, vec![p("C:/a"), p("C:/b")], "the recents of this session are saved");
     }
 
     #[test]

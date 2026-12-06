@@ -197,31 +197,48 @@ mod tests {
     #[test]
     fn every_key_used_in_source_is_defined() {
         let reference = keys(include_str!("../locales/en.json"));
-        let sources = [
-            include_str!("app.rs"),
-            include_str!("fsutil.rs"),
-            include_str!("ops.rs"),
-            include_str!("inspector.rs"),
-            include_str!("palette.rs"),
-            include_str!("ui_chrome.rs"),
-            include_str!("ui_panel.rs"),
-            include_str!("ui_popups.rs"),
-            include_str!("settings.rs"),
-            include_str!("commands.rs"),
-        ];
-        let prefixes = [
-            "bottom.", "cat.", "cmd.", "col.", "common.", "confirm.", "drive.", "dropdown.", "error.",
-            "filter.", "format.", "hint.", "inspector.", "job.", "keys.", "newfolder.", "opt.", "order.", "palette.",
-            "place.", "scheme.", "sidebar.", "status.", "toolbar.", "type.", "view.", "weekday.", "update.", "gdrive.",
-        ];
+        let mut sources = Vec::new();
+        let mut dirs = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(dir) = dirs.pop() {
+            for entry in std::fs::read_dir(&dir).expect("read src") {
+                let path = entry.expect("dir entry").path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    sources.push(std::fs::read_to_string(&path).expect("read source"));
+                }
+            }
+        }
+        assert!(sources.len() > 40, "only {} source files found", sources.len());
+        let prefixes: BTreeSet<String> = reference
+            .iter()
+            .filter_map(|k| k.split_once('.').map(|(p, _)| format!("{p}.")))
+            .collect();
+        let not_keys = ["cmd.exe"];
         let mut missing = BTreeSet::new();
-        for src in sources {
-            for part in src.split('"').skip(1).step_by(2) {
-                let is_key = prefixes.iter().any(|p| part.starts_with(p))
+        for src in &sources {
+            for part in src.split('"') {
+                let is_key = prefixes.iter().any(|p| part.starts_with(p.as_str()))
+                    && !not_keys.contains(&part)
                     && part.len() > 4
                     && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_');
                 if is_key && !reference.contains(part) {
                     missing.insert(part.to_string());
+                }
+            }
+        }
+        for src in &sources {
+            for call in ["tr(\"", "trf(\""] {
+                for (at, _) in src.match_indices(call) {
+                    let before = src[..at].chars().next_back();
+                    if before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') {
+                        continue;
+                    }
+                    let rest = &src[at + call.len()..];
+                    let key = &rest[..rest.find('"').expect("closing quote")];
+                    if key != "no.such.key" && !reference.contains(key) {
+                        missing.insert(key.to_string());
+                    }
                 }
             }
         }

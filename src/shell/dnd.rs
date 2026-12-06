@@ -1,0 +1,361 @@
+use std::path::{Path, PathBuf};
+
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HWND, SIZE};
+use windows::Win32::Graphics::Gdi::DeleteObject;
+use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+
+use super::image::{image_to_hbitmap, Image};
+use super::{ui_object, Pidls};
+use crate::win::{open_key, wide, Owned};
+
+/// A data object carrying `paths` (what a drag holds), kept with their item
+/// IDs until it is released. Items of one folder get that folder's own;
+/// items of different folders (a tree, subfolders included) one of a shell
+/// item array, after their full item IDs, so that none is left out.
+unsafe fn data_object(hwnd: HWND, paths: &[PathBuf]) -> windows::core::Result<(Pidls, windows::Win32::System::Com::IDataObject)> {
+    use windows::Win32::UI::Shell::{SHCreateShellItemArrayFromIDLists, BHID_DataObject};
+    if paths.is_empty() || common_parent(paths).is_some() {
+        return ui_object(hwnd, &paths.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+    }
+    let pidls = Pidls::parse(paths.iter().map(PathBuf::as_path))?;
+    let absolute: Vec<*const ITEMIDLIST> = pidls.0.iter().map(|p| *p as *const _).collect();
+    let object = SHCreateShellItemArrayFromIDLists(&absolute)?.BindToHandler(None, &BHID_DataObject)?;
+    Ok((pidls, object))
+}
+
+/// Drags `paths` (items of one folder) out with Windows' own drag and drop,
+/// so other programs can take them; `image` becomes the drag image. Runs a
+/// modal loop until the drop (or Escape) and returns the effect (1 copy,
+/// 2 move, 4 link, 0 none).
+/// How a drag handed to Windows ended.
+pub struct DragOut {
+    /// What the drop target did (a `DROPEFFECT`; 0 when nothing).
+    pub effect: u32,
+    /// The pointer came back over our window: the drag goes on there.
+    pub returned: bool,
+}
+
+/// The folder all of `paths` are in, when they are in one (items listed
+/// with their subfolders' may not be).
+pub fn common_parent(paths: &[PathBuf]) -> Option<&Path> {
+    let first = paths.first()?.parent()?;
+    paths.iter().all(|p| p.parent() == Some(first)).then_some(first)
+}
+
+/// The texts shown under the drag image when the drop target does not
+/// describe the drop itself: copy, move, create link.
+pub type DragTexts = [String; 3];
+
+pub fn drag_out(hwnd: isize, paths: &[PathBuf], image: Option<&Image>, texts: &DragTexts) -> windows::core::Result<DragOut> {
+    use windows::Win32::Foundation::{COLORREF, POINT};
+    use windows::Win32::System::Ole::{IDropSource, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::UI::Shell::{CLSID_DragDropHelper, IDragSourceHelper, IDragSourceHelper2, SHDoDragDrop, DSH_ALLOWDROPDESCRIPTIONTEXT, SHDRAGIMAGE};
+    unsafe {
+        let (_pidls, data) = data_object(HWND(hwnd as *mut _), paths)?;
+        // The bitmap is made only once there is a helper to take it.
+        let helper = image.and_then(|img| CoCreateInstance::<_, IDragSourceHelper>(&CLSID_DragDropHelper, None, CLSCTX_INPROC_SERVER).ok().map(|h| (img, h)));
+        if let Some((img, helper)) = helper {
+            if let Some(hbmp) = image_to_hbitmap(img) {
+                // Lets the drop target show what the drop does ("Move to ...").
+                if let Ok(h2) = helper.cast::<IDragSourceHelper2>() {
+                    let _ = h2.SetFlags(DSH_ALLOWDROPDESCRIPTIONTEXT.0 as u32);
+                }
+                let shdi = SHDRAGIMAGE {
+                    sizeDragImage: SIZE { cx: img.width as i32, cy: img.height as i32 },
+                    ptOffset: POINT { x: img.width as i32 / 2, y: img.height as i32 / 2 },
+                    hbmpDragImage: hbmp,
+                    crColorKey: COLORREF(0xFFFF_FFFF),
+                };
+                // On success the helper owns the bitmap.
+                if helper.InitializeFromBitmap(&shdi, &data).is_err() {
+                    let _ = DeleteObject(hbmp);
+                }
+            }
+        }
+        let source = DragSource {
+            hwnd,
+            data: data.clone(),
+            texts: texts.clone(),
+            shown: std::cell::RefCell::new(None),
+        };
+        let returned = std::rc::Rc::new(std::cell::Cell::new(false));
+        let source: IDropSource = DragSourceRef { inner: source, flag: returned.clone() }.into();
+        let effect = SHDoDragDrop(HWND(hwnd as *mut _), &data, &source, DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK)?;
+        Ok(DragOut { effect: effect.0, returned: returned.get() })
+    }
+}
+
+struct DragSource {
+    hwnd: isize,
+    data: windows::Win32::System::Com::IDataObject,
+    texts: DragTexts,
+    /// The description we put on the data object last: (image type, text).
+    shown: std::cell::RefCell<Option<(i32, String)>>,
+}
+
+/// The drop source handed to `SHDoDragDrop`. Like Explorer's, it describes
+/// the drop when the target does not, shows the normal arrow over the drag
+/// image, and ends the drag when the pointer comes back over our window.
+#[windows::core::implement(windows::Win32::System::Ole::IDropSource)]
+struct DragSourceRef {
+    inner: DragSource,
+    flag: std::rc::Rc<std::cell::Cell<bool>>,
+}
+
+impl windows::Win32::System::Ole::IDropSource_Impl for DragSourceRef_Impl {
+    fn QueryContinueDrag(&self, escape: windows::Win32::Foundation::BOOL, keys: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS) -> windows::core::HRESULT {
+        use windows::Win32::Foundation::{DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, POINT, S_OK};
+        use windows::Win32::System::SystemServices::MK_LBUTTON;
+        use windows::Win32::UI::WindowsAndMessaging::{GetAncestor, GetCursorPos, WindowFromPoint, GA_ROOT};
+        if escape.as_bool() {
+            return DRAGDROP_S_CANCEL;
+        }
+        if keys.0 & MK_LBUTTON.0 == 0 {
+            return DRAGDROP_S_DROP;
+        }
+        let mut pt = POINT::default();
+        let over_us = unsafe { GetCursorPos(&mut pt).is_ok() && GetAncestor(WindowFromPoint(pt), GA_ROOT).0 as isize == self.inner.hwnd };
+        if over_us {
+            self.flag.set(true);
+            return DRAGDROP_S_CANCEL;
+        }
+        S_OK
+    }
+
+    fn GiveFeedback(&self, effect: windows::Win32::System::Ole::DROPEFFECT) -> windows::core::HRESULT {
+        use windows::Win32::Foundation::{DRAGDROP_S_USEDEFAULTCURSORS, S_OK};
+        use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+        use windows::Win32::UI::Shell::{DROPIMAGE_COPY, DROPIMAGE_INVALID, DROPIMAGE_LINK, DROPIMAGE_MOVE, DROPIMAGE_NONE};
+        use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, PostMessageW, SetCursor, IDC_ARROW, WM_USER};
+        let s = &self.inner;
+        let current = drop_description(&s.data);
+        let ours = s.shown.borrow().clone();
+        // A description the target set (one that is not ours) stays.
+        let target_set = current.as_ref().is_some_and(|c| c.0 != DROPIMAGE_INVALID.0 && Some(c) != ours.as_ref());
+        if !target_set {
+            let want = if effect.0 & DROPEFFECT_MOVE.0 != 0 {
+                (DROPIMAGE_MOVE.0, s.texts[1].clone())
+            } else if effect.0 & DROPEFFECT_COPY.0 != 0 {
+                (DROPIMAGE_COPY.0, s.texts[0].clone())
+            } else if effect.0 & DROPEFFECT_LINK.0 != 0 {
+                (DROPIMAGE_LINK.0, s.texts[2].clone())
+            } else {
+                (DROPIMAGE_NONE.0, String::new())
+            };
+            if current.as_ref() != Some(&want) {
+                set_drop_description(&s.data, want.0, &want.1);
+            }
+            *s.shown.borrow_mut() = Some(want);
+        } else {
+            *s.shown.borrow_mut() = None;
+        }
+        // Redraw the drag image each time: a description set by the target is
+        // otherwise often drawn half way (the icon without its text).
+        if let Some(w) = drag_window(&s.data) {
+            // DDWM_UPDATEWINDOW
+            unsafe {
+                let _ = PostMessageW(w, WM_USER + 3, None, None);
+            }
+        }
+        if data_flag(&s.data, "IsShowingLayered") {
+            unsafe {
+                if let Ok(c) = LoadCursorW(None, IDC_ARROW) {
+                    SetCursor(c);
+                }
+            }
+            S_OK
+        } else {
+            DRAGDROP_S_USEDEFAULTCURSORS
+        }
+    }
+}
+
+fn clip_format(name: &str) -> u16 {
+    let w = wide(name);
+    unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(PCWSTR(w.as_ptr())) as u16 }
+}
+
+fn hglobal_format(name: &str) -> windows::Win32::System::Com::FORMATETC {
+    use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+    FORMATETC { cfFormat: clip_format(name), ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 }
+}
+
+/// Reads an HGLOBAL format of the data object as bytes.
+fn data_bytes(data: &windows::Win32::System::Com::IDataObject, name: &str) -> Option<Vec<u8>> {
+    use windows::Win32::System::Ole::ReleaseStgMedium;
+    unsafe {
+        let fmt = hglobal_format(name);
+        let mut medium = data.GetData(&fmt).ok()?;
+        let out = crate::win::Locked::new(medium.u.hGlobal).map(|l| l.bytes().to_vec());
+        ReleaseStgMedium(&mut medium);
+        out
+    }
+}
+
+fn data_flag(data: &windows::Win32::System::Com::IDataObject, name: &str) -> bool {
+    data_bytes(data, name).is_some_and(|b| b.len() >= 4 && i32::from_ne_bytes([b[0], b[1], b[2], b[3]]) != 0)
+}
+
+fn drag_window(data: &windows::Win32::System::Com::IDataObject) -> Option<HWND> {
+    let b = data_bytes(data, "DragWindow")?;
+    (b.len() >= 4).then(|| HWND(u32::from_ne_bytes([b[0], b[1], b[2], b[3]]) as usize as *mut _))
+}
+
+/// The drop description on the data object: (image type, message).
+fn drop_description(data: &windows::Win32::System::Com::IDataObject) -> Option<(i32, String)> {
+    use windows::Win32::UI::Shell::DROPDESCRIPTION;
+    let b = data_bytes(data, "DropDescription")?;
+    if b.len() < std::mem::size_of::<DROPDESCRIPTION>() {
+        return None;
+    }
+    let d: DROPDESCRIPTION = unsafe { std::ptr::read_unaligned(b.as_ptr() as *const DROPDESCRIPTION) };
+    let m = d.szMessage;
+    Some((d.r#type.0, String::from_utf16_lossy(&m[..m.iter().position(|c| *c == 0).unwrap_or(m.len())])))
+}
+
+fn set_drop_description(data: &windows::Win32::System::Com::IDataObject, kind: i32, message: &str) {
+    use windows::Win32::System::Com::{STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL};
+    use windows::Win32::UI::Shell::{DROPDESCRIPTION, DROPIMAGETYPE};
+    let mut d = DROPDESCRIPTION { r#type: DROPIMAGETYPE(kind), szMessage: [0; 260], szInsert: [0; 260] };
+    for (i, c) in message.encode_utf16().take(259).enumerate() {
+        d.szMessage[i] = c;
+    }
+    unsafe {
+        let bytes = std::slice::from_raw_parts(&d as *const DROPDESCRIPTION as *const u8, std::mem::size_of::<DROPDESCRIPTION>());
+        let Some(h) = crate::win::global_from_bytes(bytes) else { return };
+        let fmt = hglobal_format("DropDescription");
+        let medium = STGMEDIUM { tymed: TYMED_HGLOBAL.0 as u32, u: STGMEDIUM_0 { hGlobal: *h }, pUnkForRelease: std::mem::ManuallyDrop::new(None) };
+        // With fRelease the data object takes the memory.
+        if data.SetData(&fmt, &medium, true).is_ok() {
+            crate::win::hand_over(h);
+        }
+    }
+}
+
+// ---------------------------------------------------------------- drop handlers
+
+/// Files of this kind take drops (a drop handler is registered for them, as
+/// for programs, scripts and shortcuts), as Explorer decides. By the kind's
+/// effective class (the user's choice of program included); remembered per
+/// extension.
+pub fn has_drop_handler(ext: &str) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+    use windows::Win32::System::Registry::{HKEY, HKEY_CLASSES_ROOT};
+    use windows::Win32::UI::Shell::{AssocQueryKeyW, ASSOCF_NONE, ASSOCKEY_CLASS};
+    static CACHE: OnceLock<Mutex<HashMap<String, bool>>> = OnceLock::new();
+    let ext = ext.to_lowercase();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Some(v) = cache.lock().ok().and_then(|c| c.get(&ext).copied()) {
+        return v;
+    }
+    let has = |root: HKEY| open_key(root, "shellex\\DropHandler").is_some();
+    let dotted = wide(format!(".{ext}"));
+    let v = !ext.is_empty()
+        && unsafe {
+            // The kind's class, then the extension's own key and the
+            // association shared by every program for it.
+            let class = AssocQueryKeyW(ASSOCF_NONE, ASSOCKEY_CLASS, PCWSTR(dotted.as_ptr()), PCWSTR::null()).ok().map(|k| Owned::new(k));
+            class.is_some_and(|k| has(*k))
+                || [format!(".{ext}"), format!("SystemFileAssociations\\.{ext}")]
+                    .into_iter()
+                    .any(|p| open_key(HKEY_CLASSES_ROOT, &p).is_some_and(|k| has(*k)))
+        };
+    if let Ok(mut c) = cache.lock() {
+        c.insert(ext, v);
+    }
+    v
+}
+
+/// Drops `paths` on the file `target` through its own drop handler (a
+/// program runs with them, a script gets them...), as Explorer does. The
+/// modifier keys pick copy (Ctrl), move (Shift) or link (Alt). Returns the
+/// effect the handler took (0: refused).
+pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<u32> {
+    use windows::Win32::Foundation::POINTL;
+    use windows::Win32::System::Ole::{IDropTarget, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_CONTROL, MK_LBUTTON, MK_SHIFT};
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    unsafe {
+        // What is dropped: all of them, from whatever folders.
+        let (_pidls, data) = data_object(HWND::default(), paths)?;
+        // Where it is dropped: the file's drop handler.
+        let (_tp, drop_target) = ui_object::<IDropTarget>(HWND::default(), &[target])?;
+        let mut keys = 0u32;
+        if ctrl {
+            keys |= MK_CONTROL.0;
+        }
+        if shift {
+            keys |= MK_SHIFT.0;
+        }
+        if alt {
+            keys |= 0x20;
+        }
+        let mut cur = windows::Win32::Foundation::POINT::default();
+        let _ = GetCursorPos(&mut cur);
+        let pt = POINTL { x: cur.x, y: cur.y };
+        let all = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let mut effect: DROPEFFECT = all;
+        drop_target.DragEnter(&data, MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
+        if effect.0 == 0 {
+            let _ = drop_target.DragLeave();
+            return Ok(0);
+        }
+        let mut effect = all;
+        drop_target.DragOver(MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0), pt, &mut effect)?;
+        let mut effect = all;
+        drop_target.Drop(&data, MODIFIERKEYS_FLAGS(keys), pt, &mut effect)?;
+        Ok(effect.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shell::com_init;
+
+    #[test]
+    fn a_drag_carries_items_of_different_folders() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::ReleaseStgMedium;
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        com_init();
+        struct Remove(PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = std::env::temp_dir().join(format!("filer-drag-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _remove = Remove(dir.clone());
+        std::fs::create_dir_all(dir.join("aaa")).unwrap();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "a").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "b").unwrap();
+        let carried = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            unsafe {
+                let (_pidls, data) = data_object(HWND::default(), paths).unwrap();
+                let fmt = FORMATETC { cfFormat: 15, ptd: std::ptr::null_mut(), dwAspect: DVASPECT_CONTENT.0, lindex: -1, tymed: TYMED_HGLOBAL.0 as u32 };
+                let mut medium = data.GetData(&fmt).unwrap();
+                let h = HDROP(medium.u.hGlobal.0);
+                let n = DragQueryFileW(h, u32::MAX, None);
+                let mut out = Vec::new();
+                for i in 0..n {
+                    let mut buf = vec![0u16; DragQueryFileW(h, i, None) as usize + 1];
+                    let len = DragQueryFileW(h, i, Some(&mut buf)) as usize;
+                    out.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+                }
+                ReleaseStgMedium(&mut medium);
+                out
+            }
+        };
+        let same = [dir.join("aaa"), dir.join("a.txt")];
+        assert_eq!(carried(&same), same);
+        let mixed = [dir.join("aaa"), dir.join("sub").join("b.txt"), dir.join("a.txt")];
+        assert_eq!(carried(&mixed), mixed);
+    }
+}

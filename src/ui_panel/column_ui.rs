@@ -169,7 +169,7 @@ pub(super) fn column_layout(ui: &Ui, cx: &mut Ctx, header: Rect, tab: u64) -> Co
 pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, cols: &Cols) {
     let p = cx.pal;
     if let Some(cr) = cols.check {
-        let all = !tab.rows.is_empty() && tab.selected.len() >= tab.rows.len();
+        let all = !tab.rows.is_empty() && tab.sel.set.len() >= tab.rows.len();
         let resp = ui.interact(cr.expand(4.0), ui.id().with(("checkall", tab.id)), Sense::click());
         widgets::paint_check(ui, &p, cr, all);
         if resp.clicked() {
@@ -251,15 +251,8 @@ pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, col
                 ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
             }
             if hresp.dragged() {
-                let d = hresp.drag_delta().x;
-                if *col != NAME {
-                    cx.col_w[*col] = (cx.col_w[*col] - d).clamp(36.0, 400.0);
-                } else {
-                    let left_col = items[v - 1].0;
-                    if left_col != NAME {
-                        cx.col_w[left_col] = (cx.col_w[left_col] + d).clamp(36.0, 400.0);
-                    }
-                }
+                let order: Vec<usize> = items.iter().map(|it| it.0).collect();
+                move_edge(&order, v, &mut cx.col_w[..], hresp.drag_delta().x);
             }
         }
     }
@@ -278,6 +271,18 @@ pub(super) fn draw_header(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, col
         lui.painter().rect_filled(hr.shrink2(Vec2::new(1.0, 3.0)), widgets::radius(cx.opts.round_corners, 4), p.accent);
         header_label(&mut lui, cx, tab, hr, col, true);
         ui.ctx().request_repaint();
+    }
+}
+
+/// Moves the left edge of the `v`-th column of `order` by `d`. The name
+/// column takes up the rest: left of it (and at its own edge) the column
+/// before the edge widens, right of it the column after the edge narrows,
+/// so that the edge follows the pointer either way.
+fn move_edge(order: &[usize], v: usize, w: &mut [f32], d: f32) {
+    let name_at = order.iter().position(|c| *c == NAME).unwrap_or(0);
+    let (c, sign) = if v <= name_at { (order[v - 1], 1.0) } else { (order[v], -1.0) };
+    if c != NAME {
+        w[c] = (w[c] + sign * d).clamp(36.0, 400.0);
     }
 }
 
@@ -340,6 +345,7 @@ pub(super) fn cell_text(stats: &mut FolderStats, e: &Entry, col: usize, folder_s
                     Some(st) => match col {
                         columns::FOLDERS => count(st.dirs),
                         columns::FILES => count(st.files),
+                        _ if st.sizing => String::new(),
                         _ => st.size.filter(|&b| b > 0).map(fsutil::format_size).unwrap_or_else(|| "--".into()),
                     },
                     None => String::new(),
@@ -437,6 +443,35 @@ mod tests {
         assert_eq!(cols(true, (600.0, 700.0), false).dead_spans(10.0, 500.0), vec![(30.0, 500.0)]);
         // The whole row chooses the item: nothing.
         assert!(cols(true, (30.0, 200.0), true).dead_spans(10.0, 500.0).is_empty());
+    }
+
+    /// Where the left edge of each column falls, the name taking up the
+    /// rest of `total`.
+    fn edges(order: &[usize], w: &[f32], total: f32) -> Vec<f32> {
+        let rest: f32 = order.iter().filter(|c| **c != NAME).map(|c| w[*c]).sum();
+        let mut x = 0.0;
+        order.iter().map(|c| {
+            let at = x;
+            x += if *c == NAME { total - rest } else { w[*c] };
+            at
+        }).collect()
+    }
+
+    #[test]
+    fn a_column_edge_follows_the_pointer_on_either_side_of_the_name() {
+        let order = [columns::TYPE, columns::MODIFIED, NAME, columns::SIZE, columns::FILES];
+        for v in 1..order.len() {
+            let mut w = [100.0; COUNT];
+            let before = edges(&order, &w, 800.0);
+            move_edge(&order, v, &mut w, 20.0);
+            let after = edges(&order, &w, 800.0);
+            assert_eq!(after[v], before[v] + 20.0, "the edge of column {v}");
+            // The columns on the far side from the name stay.
+            let far: Vec<usize> = if v <= 2 { (0..v).collect() } else { (v + 1..order.len()).collect() };
+            for k in far {
+                assert_eq!(after[k], before[k], "column {k} stays");
+            }
+        }
     }
 
     #[test]

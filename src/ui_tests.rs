@@ -13,6 +13,10 @@ struct Harness {
     time: f64,
     mods: Modifiers,
     pointer: Pos2,
+    /// The commands the main window was sent, in every frame stepped.
+    commands: Vec<egui::ViewportCommand>,
+    /// What the last frame stepped drew.
+    shapes: Vec<egui::epaint::ClippedShape>,
 }
 
 impl Harness {
@@ -56,7 +60,7 @@ impl Harness {
         let ctx = egui::Context::default();
         let dir = std::env::temp_dir();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new() };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -73,7 +77,11 @@ impl Harness {
             ..Default::default()
         };
         let app = &mut self.app;
-        let _ = self.ctx.run(raw, |ctx| app.frame(ctx));
+        let out = self.ctx.run(raw, |ctx| app.frame(ctx));
+        if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.commands.extend(v.commands.iter().cloned());
+        }
+        self.shapes = out.shapes;
     }
 
     fn move_to(&mut self, p: Pos2) {
@@ -229,6 +237,20 @@ fn guides_of_two_panels_split_the_window_or_slot_between() {
 }
 
 #[test]
+fn guides_of_a_window_with_one_panel_are_those_of_a_panel_alone() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    // Another window has panels of its own.
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    let mut zones: Vec<TabZone> = h.app.tab_guides_of(first).iter().map(|g| g.zone).collect();
+    zones.sort_by_key(|z| format!("{z:?}"));
+    assert_eq!(zones, vec![TabZone::Bottom, TabZone::Left, TabZone::Right, TabZone::Top]);
+}
+
+#[test]
 fn drag_tab_within_strip_reorders() {
     let mut h = Harness::new();
     h.app.exec(Cmd::NewTab);
@@ -319,14 +341,14 @@ fn rubber_band_in_a_scrolled_list_selects_what_is_under_it() {
     // What is under the pointer: click a row's name there.
     let y = top + 140.0;
     h.click(Pos2::new(r.left() + 120.0, y));
-    let under: Vec<String> = h.app.panel(id).unwrap().tab().selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let under: Vec<String> = h.app.panel(id).unwrap().tab().sel.set.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     assert_eq!(under.len(), 1, "one row clicked");
     // A band from the size column (outside the names) starting there, into
     // the name column (only there does it choose, by default).
     let x = r.right() - 40.0;
     h.drag(Pos2::new(x, y), Pos2::new(r.left() + 120.0, y + 3.0));
     let tab = h.app.panel(id).unwrap().tab();
-    let mut names: Vec<String> = tab.selected.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    let mut names: Vec<String> = tab.sel.set.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
     names.sort();
     assert_eq!(names, under, "the band picks the row under it");
     let _ = std::fs::remove_dir_all(&dir);
@@ -350,13 +372,13 @@ fn wheel_scrolls_the_details_by_whole_rows_unless_smooth() {
     // click with the last (which would open the file) or clicks the selected
     // item again (which would rename it).
     let selected = |h: &mut Harness| -> usize {
-        let tab = h.app.panel_mut(id).unwrap().tab_mut();
-        tab.last_click = None;
-        tab.clear_selection();
+        let panel = h.app.panel_mut(id).unwrap();
+        panel.pointer.last_click = None;
+        panel.tab_mut().clear_selection();
         h.click(at);
         let tab = h.app.panel(id).unwrap().tab();
-        assert_eq!(tab.selected.len(), 1, "one row clicked");
-        let name = tab.selected.iter().next().unwrap().file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(tab.sel.set.len(), 1, "one row clicked");
+        let name = tab.sel.set.iter().next().unwrap().file_name().unwrap().to_string_lossy().into_owned();
         name[1..3].parse().unwrap()
     };
     let notch = |h: &mut Harness| {
@@ -420,16 +442,16 @@ fn rubber_band_from_a_gap_between_icons_selects_and_does_not_scroll() {
     let left = r.left() + 8.0;
     let y = top + 6.0 + 150.0;
     h.click(Pos2::new(left + tile_w * 1.5, y));
-    let under: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().selected.iter().cloned().collect();
+    let under: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().sel.set.iter().cloned().collect();
     assert_eq!(under.len(), 1, "one icon clicked");
     // From the gap left of it, over it and the next one.
     h.drag(Pos2::new(left + tile_w - 3.0, y), Pos2::new(left + tile_w * 2.5, y + 3.0));
     let tab = h.app.panel(id).unwrap().tab();
-    assert!(tab.selected.contains(&under[0]), "the icon under the band is selected: {:?} vs {:?}", tab.selected, under);
-    assert_eq!(tab.selected.len(), 2, "the two icons under the band: {:?}", tab.selected);
+    assert!(tab.sel.set.contains(&under[0]), "the icon under the band is selected: {:?} vs {:?}", tab.sel.set, under);
+    assert_eq!(tab.sel.set.len(), 2, "the two icons under the band: {:?}", tab.sel.set);
     // And clicking the same place again still hits the same icon (no scroll).
     h.click(Pos2::new(left + tile_w * 1.5, y));
-    let again: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().selected.iter().cloned().collect();
+    let again: Vec<std::path::PathBuf> = h.app.panel(id).unwrap().tab().sel.set.iter().cloned().collect();
     assert_eq!(again, under, "the list did not scroll");
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -457,8 +479,8 @@ fn the_outlined_item_alone_is_not_a_target() {
     }
     h.click(Pos2::new(r.left() + 120.0, top + 300.0));
     let tab = h.app.tab();
-    assert!(tab.selected.is_empty(), "nothing selected");
-    assert!(tab.cursor.is_some(), "the outline stays");
+    assert!(tab.sel.set.is_empty(), "nothing selected");
+    assert!(tab.cursor().is_some(), "the outline stays");
     assert!(tab.targets().is_empty(), "the outlined item is no target");
     // Commands that work on items do nothing.
     h.app.exec(Cmd::Rename);
@@ -512,7 +534,7 @@ fn a_double_click_is_told_by_its_presses_as_in_windows() {
     h.move_to(Pos2::new(row.x + 40.0, row.y));
     h.button(true);
     h.button(false);
-    h.app.panel_mut(id).unwrap().tab_mut().pending_rename = None;
+    h.app.panel_mut(id).unwrap().pointer.pending_rename = None;
     pause(&mut h, limit + 0.1);
     let tab = h.app.panel(id).unwrap().tab();
     assert_eq!(tab.path, dir, "presses far apart are no double click");
@@ -559,7 +581,7 @@ fn quick_clicks_on_two_items_do_not_open_the_second() {
     }
     let tab = h.app.panel(id).unwrap().tab();
     assert_eq!(tab.path, dir, "nothing opened");
-    assert_eq!(tab.selected.len(), 1, "the second item is selected");
+    assert_eq!(tab.sel.set.len(), 1, "the second item is selected");
     // Two clicks on the same item open it.
     h.move_to(Pos2::new(second.x, second.y + 1.0));
     h.button(true);
@@ -632,6 +654,50 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
 }
 
 #[test]
+fn arrows_as_a_slow_click_rename_starts_do_not_move_to_another_item() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_slowclick_arrow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let second = Pos2::new(r.left() + 120.0, top + row_h * 1.5);
+    for key in [egui::Key::ArrowDown, egui::Key::ArrowUp] {
+        h.click(second);
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+        h.click(second);
+        for _ in 0..120 {
+            if h.app.tab().renaming.is_some() {
+                break;
+            }
+            h.step(Vec::new());
+        }
+        assert!(h.app.tab().renaming.is_some(), "{key:?}: renaming started");
+        // The key comes in the frame right after renaming started.
+        h.key(key, Modifiers::NONE);
+        let tab = h.app.panel(id).unwrap().tab();
+        assert_eq!(tab.renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("b")), "{key:?}: still renaming the clicked item");
+        assert_eq!(tab.cursor(), Some(1), "{key:?}: the cursor stays");
+        assert_eq!(tab.targets(), vec![dir.join("b")], "{key:?}: the selection stays");
+        let field = egui::Id::new(("rename", tab.id));
+        assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "{key:?}: the field has the keys");
+        h.app.tab_mut().renaming = None;
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn only_the_checkbox_and_name_columns_choose_items() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_pick_{}", std::process::id()));
@@ -661,14 +727,14 @@ fn only_the_checkbox_and_name_columns_choose_items() {
     wait(&mut h);
     h.click(Pos2::new(check_x, y(1.0)));
     wait(&mut h);
-    assert_eq!(h.app.tab().selected.len(), 2, "both chosen");
+    assert_eq!(h.app.tab().sel.set.len(), 2, "both chosen");
     h.click(Pos2::new(check_x, y(0.0)));
     wait(&mut h);
     assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "the first taken away");
     // Another column is the empty part: a click clears the selection...
     h.click(Pos2::new(other_x, y(1.0)));
     wait(&mut h);
-    assert!(h.app.tab().selected.is_empty(), "nothing chosen");
+    assert!(h.app.tab().sel.set.is_empty(), "nothing chosen");
     // ...and a double click there goes up instead of opening the item.
     h.move_to(Pos2::new(other_x, y(0.0)));
     h.button(true);
@@ -678,6 +744,118 @@ fn only_the_checkbox_and_name_columns_choose_items() {
     wait(&mut h);
     assert_eq!(h.app.panel(id).unwrap().tab().path.as_path(), dir.parent().unwrap(), "up");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_click_between_two_rows_chooses_the_nearer_one() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_row_gap_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let gap = h.ctx.style().spacing.item_spacing.y;
+    assert!(gap > 1.0, "the rows are apart");
+    let pitch = row_h + gap;
+    let name_x = r.left() + 120.0;
+    let wait = |h: &mut Harness| {
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+    };
+    // Just below the second row: still the second.
+    h.click(Pos2::new(name_x, top + pitch + row_h + gap * 0.25));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("b")], "the upper row");
+    // Just above the third row: the third.
+    h.click(Pos2::new(name_x, top + 2.0 * pitch - gap * 0.25));
+    wait(&mut h);
+    assert_eq!(h.app.tab().targets(), vec![dir.join("c")], "the lower row");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_double_click_in_the_gap_below_a_folder_opens_it() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_gap_open_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let gap = h.ctx.style().spacing.item_spacing.y;
+    // Both presses just below the first row, in the gap.
+    h.move_to(Pos2::new(r.left() + 120.0, top + row_h + gap * 0.25));
+    h.button(true);
+    h.button(false);
+    h.button(true);
+    h.button(false);
+    for _ in 0..30 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.panel(id).unwrap().tab().path, dir.join("a"), "into the folder");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_drop_tint_covers_the_row_as_drawn() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_drop_tint_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+    let name_x = r.left() + 120.0;
+    // "a.txt" (below the folder) dragged over "sub", the button held.
+    let from = Pos2::new(name_x, top + pitch + row_h / 2.0);
+    let over = Pos2::new(name_x + 20.0, top + row_h / 2.0);
+    h.move_to(from);
+    h.button(true);
+    for k in 1..=12 {
+        let t = k as f32 / 12.0;
+        h.move_to(from + (over - from) * t);
+    }
+    h.step(Vec::new());
+    let tint = h.app.pal.accent.gamma_multiply(0.35);
+    fn rects(s: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match s {
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for c in &h.shapes {
+        rects(&c.shape, &mut all);
+    }
+    let tints: Vec<Rect> = all.iter().filter(|s| s.fill == tint && s.rect.contains(over)).map(|s| s.rect).collect();
+    // Back over "a.txt" itself before letting go: nothing moves.
+    h.move_to(from);
+    h.button(false);
+    h.step(Vec::new());
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!tints.is_empty(), "the folder is tinted");
+    for t in tints {
+        assert!((t.height() - row_h).abs() < 0.01, "as high as the row: {t:?}");
+        assert!((t.top() - top).abs() < 0.01, "where the row starts: {t:?}");
+    }
 }
 
 #[test]
@@ -873,6 +1051,32 @@ fn closed_tabs_open_again_in_their_place_last_closed_first() {
 }
 
 #[test]
+fn closing_and_opening_again_tabs_stay_in_their_window() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_reopen_win_{}", std::process::id()));
+    let a = dir.join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    let ctx = h.ctx.clone();
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![crate::tab::Tab::new(&ctx, dir.clone(), crate::settings::ViewMode::Details)];
+    h.app.new_window(crate::tab::Tab::new(&ctx, a.clone(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.step(Vec::new());
+    let other = h.app.wins.list[1].st.active_panel;
+    h.app.closed_tabs.clear();
+    // The last tab of the other window's only panel closes as in a window
+    // alone: the home folder shows.
+    h.app.in_window(1, |s| s.exec(Cmd::CloseTab));
+    assert_eq!(h.app.closed_tabs.len(), 1, "the tab closed");
+    assert_eq!(tab_paths(&h, other), vec![dirs::home_dir().unwrap_or_default()]);
+    // Opened again in the main window, it comes there.
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(h.app.active_panel, main);
+    assert_eq!(tab_paths(&h, main), vec![dir.clone(), a.clone()]);
+    assert_eq!(tab_paths(&h, other).len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
     let mut h = Harness::new();
     let id = h.app.panels[0].id;
@@ -883,6 +1087,99 @@ fn a_right_click_on_the_empty_tab_strip_opens_its_menu() {
     }
     h.step(Vec::new());
     assert!(matches!(h.app.overlay.popup, Some(crate::app::Popup::StripMenu { panel, .. }) if panel == id));
+}
+
+#[test]
+fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
+    let mut h = Harness::new();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("filer_goto_up_{}", std::process::id()));
+    let _remove = Remove(dir.clone());
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let mut st = crate::palette::PaletteState::default();
+    st.query = format!("{}\\", dir.join("c").display());
+    h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+    h.step(Vec::new());
+    h.key(egui::Key::ArrowUp, Modifiers::ALT);
+    let goto = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::GoTo { st, nav, .. }) => (st.query.clone(), st.sel, nav.select.clone()),
+        _ => panic!("the palette is open"),
+    };
+    assert_eq!(goto(&h).0, format!("{}\\", dir.display()));
+    let start = std::time::Instant::now();
+    while goto(&h).2.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
+    assert_eq!(goto(&h).1, 2, "\"c\" is chosen once the listing is read");
+    // A folder the listing does not have is forgotten.
+    if let Some(crate::app::Popup::GoTo { nav, .. }) = &mut h.app.overlay.popup {
+        nav.select = Some(dir.join("gone"));
+    }
+    h.step(Vec::new());
+    assert_eq!(goto(&h).2, None);
+    assert_eq!(goto(&h).1, 2);
+    // Names are compared regardless of case, as Windows has them.
+    if let Some(crate::app::Popup::GoTo { nav, .. }) = &mut h.app.overlay.popup {
+        nav.select = Some(dir.join("B"));
+    }
+    h.step(Vec::new());
+    assert_eq!(goto(&h).1, 1);
+}
+
+#[test]
+fn tab_and_ctrl_enter_in_the_goto_palette_take_folders_only() {
+    let mut h = Harness::new();
+    struct Remove(PathBuf);
+    impl Drop for Remove {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("filer_goto_file_{}", std::process::id()));
+    let _remove = Remove(dir.clone());
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    std::fs::write(dir.join("b.txt"), "b").unwrap();
+    let query = format!("{}\\", dir.display());
+    let mut st = crate::palette::PaletteState::default();
+    st.query = query.clone();
+    h.app.overlay.popup = Some(crate::app::Popup::GoTo { st, collapsed: Default::default(), nav: Default::default() });
+    let start = std::time::Instant::now();
+    while h.app.goto_list.as_ref().is_none_or(|g| g.slot.lock().unwrap().is_none()) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    h.step(Vec::new());
+    let choose = |h: &mut Harness, i: usize| {
+        if let Some(crate::app::Popup::GoTo { st, .. }) = &mut h.app.overlay.popup {
+            st.select(i);
+        }
+        h.step(Vec::new());
+    };
+    let query_now = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::GoTo { st, .. }) => st.query.clone(),
+        _ => panic!("the palette is open"),
+    };
+    // The file (folders first): neither browses into it nor opens a panel.
+    let panels = h.app.panels.len();
+    choose(&mut h, 1);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), query, "Tab on a file");
+    h.key(egui::Key::Enter, Modifiers::COMMAND);
+    assert_eq!(query_now(&h), query, "Ctrl+Enter on a file");
+    assert_eq!(h.app.panels.len(), panels, "no panel for a file");
+    // The folder: Tab browses into it.
+    choose(&mut h, 0);
+    h.key(egui::Key::Tab, Modifiers::NONE);
+    assert_eq!(query_now(&h), format!("{}\\", dir.join("a").display()));
 }
 
 #[test]
@@ -1085,7 +1382,7 @@ fn the_inspector_text_is_chosen_with_the_pointer_and_the_keys() {
     h.app.tab_mut().clear_selection();
     h.key(Key::A, Modifiers::CTRL);
     assert_eq!(chosen(&h).as_deref(), Some("alpha beta\r\nsecond line\r\nthird"));
-    assert!(h.app.tab().selected.is_empty(), "Ctrl+A does not choose the files");
+    assert!(h.app.tab().sel.set.is_empty(), "Ctrl+A does not choose the files");
     h.key(Key::Escape, Modifiers::NONE);
     assert_eq!(chosen(&h), None);
     assert!(h.app.insp_focus);
@@ -1338,7 +1635,7 @@ fn the_sidebar_takes_the_keys_with_tab() {
 
     // Keys for the listing's items do nothing there meanwhile.
     h.key(Key::A, Modifiers::CTRL);
-    assert!(h.app.tab().selected.is_empty(), "Ctrl+A does not select in the listing");
+    assert!(h.app.tab().sel.set.is_empty(), "Ctrl+A does not select in the listing");
 
     // A click in the listing takes the keys back.
     let r = h.app.panel_rect(panel);
@@ -1500,6 +1797,417 @@ fn sidebar_headers_and_bookmark_folders_fold_as_the_sidebar_single_click_option_
 }
 
 #[test]
+fn arrows_as_a_bookmark_rename_starts_do_not_move_the_sidebar() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    for key in [egui::Key::ArrowDown, egui::Key::ArrowUp] {
+        h.app.side_focus = true;
+        h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+        h.step(Vec::new());
+        // As the menu's "Rename" does, at the end of a frame: the key comes
+        // in the next one.
+        h.app.bookmark_op(BmOp::StartRename(vec![1]));
+        h.key(key, Modifiers::NONE);
+        assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "{key:?}: the sidebar's cursor stays");
+        assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && !focus.pending()), "{key:?}: renaming f2, its field given the focus");
+        // The field itself has the keys: the name (all chosen) is replaced.
+        h.step(vec![Event::Text("z".into())]);
+        assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "{key:?}: typed in the field");
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.bm_renaming.is_none(), "{key:?}: Escape ends it");
+    }
+    assert!(matches!(h.app.bm_tree().get(1), Some(Bm::Folder { name, .. }) if name == "f2"), "the name is kept");
+}
+
+#[test]
+fn a_new_bookmark_folder_is_shown_to_be_named_and_a_rename_not_shown_ends() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    h.app.bm_tree_mut().insert(0, Bm::Folder { name: "f1".into(), items: Vec::new(), open: false });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let name_new = |h: &mut Harness, what: &str| {
+        h.app.bookmark_op(BmOp::NewFolder(None));
+        h.key(egui::Key::ArrowDown, Modifiers::NONE);
+        h.step(vec![Event::Text("z".into())]);
+        assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("z".to_string()), "{what}: the new folder's name is typed");
+        h.key(egui::Key::Enter, Modifiers::NONE);
+        assert!(h.app.bm_renaming.is_none(), "{what}: Enter ends it");
+        assert!(matches!(h.app.bm_tree().last(), Some(Bm::Folder { name, .. }) if name == "z"), "{what}: named");
+    };
+    // From the menu of the folded section's header: the section opens.
+    h.app.collapsed.insert("bookmarks".to_string());
+    h.step(Vec::new());
+    name_new(&mut h, "folded");
+    assert!(!h.app.collapsed.contains("bookmarks"), "the section is open");
+    // While filtering the sidebar (which shows no folders): the filter goes.
+    h.app.sidebar_filter = "f1".to_string();
+    h.step(Vec::new());
+    name_new(&mut h, "filtered");
+    assert!(h.app.sidebar_filter.is_empty(), "the filter is cleared");
+    // A rename whose field is not drawn (the sidebar hidden) ends, and the
+    // keys are not held for it.
+    h.app.sidebar_visible = false;
+    h.app.bookmark_op(BmOp::StartRename(vec![0]));
+    h.step(Vec::new());
+    assert!(h.app.bm_renaming.is_none(), "the rename ends");
+    assert!(matches!(h.app.bm_tree().first(), Some(Bm::Folder { name, .. }) if name == "f1"), "the name is kept");
+}
+
+#[test]
+fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    use crate::widgets::FieldFocus;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let open = |h: &mut Harness| h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    let text = |h: &Harness| h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone());
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    // Started in another window (egui gives each window a focus of its
+    // own): the rename is that window's, this one keeps its sidebar's keys.
+    // (Not drawn here: the test draws every window in one egui window.)
+    let vid = open(&mut h);
+    h.app.in_window(1, |a| a.bookmark_op(BmOp::StartRename(vec![1])));
+    assert!(h.app.bm_renaming.is_none(), "no rename in this window");
+    assert!(h.app.wins.list[1].st.bm_renaming.is_some(), "the rename goes on in its window");
+    assert!(h.app.side_focus && !h.app.wins.list[1].st.side_focus, "each window has its own keys");
+    // One at a time: a rename started here ends the other window's.
+    h.app.bookmark_op(BmOp::StartRename(vec![2]));
+    assert!(h.app.wins.list[1].st.bm_renaming.is_none(), "one rename at a time");
+    h.app.bm_renaming = None;
+    h.app.in_window(1, |a| a.bookmark_op(BmOp::StartRename(vec![1])));
+    // Its window gone, the rename goes on in the main one: the field is
+    // drawn there and has the keys.
+    h.app.close_window(&ctx, vid, false);
+    assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && *focus == FieldFocus::Again), "moved to the main window");
+    h.step(Vec::new());
+    assert!(h.app.bm_field_drawn, "the field in the main window");
+    // Given again, not chosen: the name is kept.
+    h.step(vec![Event::Text("z".into())]);
+    assert_eq!(text(&h), Some("f2z".to_string()), "typed in the field");
+    // The main window closing takes over the other one's rename, what was
+    // typed and the cursor kept.
+    open(&mut h);
+    h.app.wins.list[1].st.bm_renaming = h.app.bm_renaming.take();
+    h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+    assert_eq!(h.app.wins.list.len(), 1);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("y".into())]);
+    assert_eq!(text(&h), Some("f2zy".to_string()), "typed after what was typed");
+    // The main window's own rename goes on as it takes over another.
+    open(&mut h);
+    h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+    h.step(vec![Event::Text("x".into())]);
+    assert_eq!(text(&h), Some("f2zyx".to_string()), "kept in the main window");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(h.app.bm_renaming.is_none());
+}
+
+#[test]
+fn hiding_the_sidebar_takes_the_keys_from_it_in_every_window() {
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+    h.app.side_focus = true;
+    h.app.wins.list[1].st.side_focus = true;
+    h.app.exec(Cmd::ToggleQuickAccess);
+    assert!(!h.app.sidebar_visible);
+    assert!(!h.app.side_focus && !h.app.wins.list[1].st.side_focus, "the listing takes the keys in every window");
+    h.app.exec(Cmd::ToggleQuickAccess);
+    assert!(h.app.sidebar_visible);
+}
+
+#[test]
+fn the_main_window_taking_over_another_takes_where_its_keys_go() {
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    for (main, other) in [(false, true), (true, false)] {
+        h.app.new_window(crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details), Pos2::new(40.0, 40.0));
+        h.app.side_focus = main;
+        h.app.side_cursor = main.then(|| SideKey::Bm(vec![0]));
+        h.app.wins.list[1].st.side_focus = other;
+        h.app.wins.list[1].st.side_cursor = other.then(|| SideKey::Bm(vec![1]));
+        h.app.close_window(&ctx, egui::ViewportId::ROOT, false);
+        assert_eq!(h.app.wins.list.len(), 1);
+        assert_eq!(h.app.side_focus, other, "the sidebar has the keys as in the window taken over");
+        assert_eq!(h.app.side_cursor, other.then(|| SideKey::Bm(vec![1])), "its sidebar's cursor");
+    }
+}
+
+#[test]
+fn arrows_right_after_a_rename_field_takes_the_focus_do_not_take_it_away() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // egui moves the focus with an arrow in the frame after it is given
+    // too (to a widget beside the field).
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(Vec::new());
+    let field = h.ctx.memory(|m| m.focused());
+    assert!(field.is_some(), "the bookmark's field has the focus");
+    h.key(egui::Key::ArrowUp, Modifiers::NONE);
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the bookmark's field keeps the focus");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "the sidebar's cursor stays");
+    // The arrow moved the cursor in the field (to the start), the name no
+    // longer chosen.
+    h.step(vec![Event::Text("z".into())]);
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("zf2".to_string()), "typed in the bookmark's field");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // A letter and an arrow in that frame: the letter stays.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(Vec::new());
+    let right = |pressed| Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.step(vec![Event::Text("a".into()), right(true)]);
+    h.step(vec![right(false)]);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone()), Some("ab".to_string()), "the letter typed with the arrow stays");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // The same for an item of the listing.
+    let dir = std::env::temp_dir().join(format!("filer_rename_arrow_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for name in ["a", "b", "c"] {
+        std::fs::create_dir_all(dir.join(name)).unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    h.app.side_focus = false;
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    let field = Some(egui::Id::new(("rename", h.app.tab().id)));
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field has the focus");
+    h.key(egui::Key::ArrowDown, Modifiers::NONE);
+    assert_eq!(h.ctx.memory(|m| m.focused()), field, "the item's field keeps the focus");
+    assert_eq!(h.app.tab().cursor(), Some(1), "the cursor stays");
+    h.step(vec![Event::Text("z".into())]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("bz".to_string()), "typed in the item's field (at its end)");
+    h.app.tab_mut().renaming = None;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_rename_scrolled_out_of_view_is_kept_and_a_click_elsewhere_ends_it() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_rename_scrolled_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for i in 0..80 {
+        std::fs::write(dir.join(format!("f{i:02}.txt")), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 80);
+    h.app.side_focus = false;
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let field = egui::Id::new(("rename", h.app.tab().id));
+    let shown = |h: &Harness| h.ctx.read_response(field).is_some_and(|f| f.interact_rect.is_positive());
+    let away = |h: &mut Harness| {
+        h.move_to(Pos2::new(r.left() + 120.0, top + 60.0));
+        for _ in 0..20 {
+            h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: Vec2::new(0.0, -1.0), modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field has the focus");
+    assert!(shown(&h), "the field is shown");
+    // Scrolled out of view: the rename and the focus stay.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("f01.txt")), "still renaming");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    // A letter typed goes into it, and the item is scrolled back.
+    h.step(vec![Event::Text("z".into())]);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("z.txt".to_string()), "typed in the field");
+    assert!(shown(&h), "the item is scrolled back");
+    // Scrolled away again, a click elsewhere ends it with the name typed.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view again");
+    h.click(Pos2::new(r.left() + 120.0, top + 100.0));
+    assert!(h.app.tab().renaming.is_none(), "a click elsewhere ends it");
+    assert!(dir.join("z.txt").exists() && !dir.join("f01.txt").exists(), "renamed");
+    // Read again (in the background) with the renamed item chosen: waited
+    // for, as it would take the cursor from the item renamed next.
+    let start = std::time::Instant::now();
+    loop {
+        let t = h.app.tab();
+        if !t.is_loading() && t.cursor().and_then(|c| t.rows.get(c)).is_some_and(|r| r.e.path == dir.join("z.txt")) {
+            break;
+        }
+        assert!(start.elapsed() < std::time::Duration::from_secs(5), "the folder is read again with the renamed item chosen");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        h.step(Vec::new());
+    }
+    // Out of view, the IME stays on (egui turns it off for a field not
+    // seen) and what it gives goes into the field.
+    {
+        let t = h.app.tab_mut();
+        let first = t.rows[0].e.path.clone();
+        t.set_cursor(0);
+        t.sel.set = std::collections::HashSet::from([first]);
+        t.scroll_to_cursor = true;
+        t.start_rename();
+    }
+    for _ in 0..4 {
+        h.step(Vec::new());
+    }
+    assert!(shown(&h), "the field is shown");
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "the field keeps the focus");
+    h.time += 1.0 / 60.0;
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+    let app = &mut h.app;
+    let out = h.ctx.run(raw, |ctx| app.frame(ctx));
+    let ime = out.platform_output.ime.expect("the IME stays on");
+    assert!(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0)).contains_rect(ime.rect), "its window on the screen: {:?}", ime.rect);
+    h.step(vec![Event::Ime(egui::ImeEvent::Enabled)]);
+    h.step(vec![Event::Ime(egui::ImeEvent::Commit("あ".into()))]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.clone()), Some("あ.txt".to_string()), "the IME's letters go into it");
+    // The item gone from the listing (read again), the rename ends.
+    away(&mut h);
+    assert!(!shown(&h), "the item is scrolled out of view");
+    let gone = h.app.tab().renaming.as_ref().unwrap().path.clone();
+    std::fs::remove_file(&gone).unwrap();
+    h.app.tab_mut().reload();
+    h.wait_listed(id, 79);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.tab().renaming.is_none(), "the item gone, the rename ends");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn letters_typed_as_a_rename_field_is_shown_go_into_it() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::ui_chrome::SideKey;
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+    for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+        h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    }
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let right = |pressed| Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let f2 = |pressed| Event::Key { key: egui::Key::F2, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let key_a = |pressed| Event::Key { key: egui::Key::A, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let key_c = |pressed| Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    let bm_text = |h: &Harness| h.app.bm_renaming.as_ref().map(|(_, t, _)| t.clone());
+    h.app.side_focus = true;
+    h.app.side_cursor = Some(SideKey::Bm(vec![1]));
+    // In the frame the field is shown (before it has the focus): the name
+    // (all chosen) is replaced.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(vec![Event::Text("a".into())]);
+    assert_eq!(bm_text(&h), Some("a".to_string()), "the bookmark's letter shown with the field");
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(bm_text(&h), Some("ab".to_string()), "typed after it");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // With an arrow in that frame: the arrow is dropped, the letter kept.
+    h.app.bookmark_op(BmOp::StartRename(vec![1]));
+    h.step(vec![Event::Text("a".into()), right(true)]);
+    h.step(vec![right(false)]);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(bm_text(&h), Some("ab".to_string()), "the bookmark's letter shown with the field and an arrow");
+    assert_eq!(h.app.side_cursor.as_ref(), Some(&SideKey::Bm(vec![1])), "the sidebar's cursor stays");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    // In the frame of the key starting it.
+    h.step(vec![f2(true), key_a(true), Event::Text("a".into())]);
+    h.step(vec![f2(false), key_a(false)]);
+    h.step(vec![Event::Text("b".into())]);
+    assert_eq!(bm_text(&h), Some("ab".to_string()), "the bookmark's letter typed with F2");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(matches!(h.app.bm_tree().get(1), Some(Bm::Folder { name, .. }) if name == "f2"), "the name is kept");
+
+    // The same for an item of the listing: its name without the extension
+    // is replaced, and the letters do not choose an item.
+    let dir = std::env::temp_dir().join(format!("filer_rename_first_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in ["a.txt", "b.txt", "c.txt"] {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    h.app.side_focus = false;
+    h.app.opts.char_key_action = crate::settings::CharKeyAction::JumpToName;
+    let item_text = |h: &Harness| h.app.tab().renaming.as_ref().map(|r| r.text.clone());
+    h.app.tab_mut().move_cursor(1, false);
+    h.app.tab_mut().start_rename();
+    h.step(vec![Event::Text("c".into())]);
+    assert_eq!(item_text(&h), Some("c.txt".to_string()), "the item's letter shown with the field");
+    h.step(vec![Event::Text("d".into())]);
+    assert_eq!(item_text(&h), Some("cd.txt".to_string()), "typed after it");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.app.tab_mut().start_rename();
+    h.step(vec![Event::Text("c".into()), right(true)]);
+    h.step(vec![right(false)]);
+    h.step(Vec::new());
+    h.step(vec![Event::Text("d".into())]);
+    assert_eq!(item_text(&h), Some("cd.txt".to_string()), "the item's letter shown with the field and an arrow");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.step(vec![f2(true), key_c(true), Event::Text("c".into())]);
+    h.step(vec![f2(false), key_c(false)]);
+    h.step(vec![Event::Text("d".into())]);
+    assert_eq!(item_text(&h), Some("cd.txt".to_string()), "the item's letter typed with F2");
+    assert_eq!(h.app.tab().cursor(), Some(1), "no item chosen by the letters");
+    assert!(h.app.tab().filter.is_empty(), "nothing filtered");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(h.app.tab().renaming.is_none());
+    assert!(dir.join("b.txt").exists(), "the name is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};
     let mut h = Harness::new();
@@ -1548,6 +2256,37 @@ fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
 }
 
 #[test]
+fn several_paths_bookmarked_at_once_keep_their_order() {
+    use crate::app::BmOp;
+    use crate::bookmarks::{flatten, Bm, Place};
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_bm_order_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let files: Vec<PathBuf> = ["a.txt", "b.txt", "c.txt"].iter().map(|n| dir.join(n)).collect();
+    for f in &files {
+        std::fs::write(f, b"x").unwrap();
+    }
+    // A path given twice and one that is not there are left out.
+    let given = vec![files[0].clone(), files[1].clone(), files[0].clone(), dir.join("gone.txt"), files[2].clone()];
+
+    // At the end.
+    h.app.bm_tree_mut().clear();
+    h.app.bookmark_op(BmOp::AddPaths(given.clone(), None, Place::After));
+    assert_eq!(flatten(h.app.bm_tree()), files);
+
+    // Into a folder.
+    h.app.bm_tree_mut().clear();
+    h.app.bm_tree_mut().push(Bm::Folder { name: "F".into(), items: Vec::new(), open: false });
+    h.app.bookmark_op(BmOp::AddPaths(given, Some(vec![0]), Place::Into));
+    let Some(Bm::Folder { items, open, .. }) = h.app.bm_tree().first() else { panic!("the folder is gone") };
+    assert!(*open);
+    assert_eq!(flatten(items), files);
+    h.app.bm_tree_mut().clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn right_opens_folders_only_in_the_tree_view() {
     use crate::settings::ViewMode;
     use egui::Key;
@@ -1559,7 +2298,7 @@ fn right_opens_folders_only_in_the_tree_view() {
     h.wait_listed(id, 1);
     let folder = dir.join("a");
     h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Details);
-    h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
+    h.app.panel_mut(id).unwrap().tab_mut().set_cursor(0);
     h.step(Vec::new());
 
     // Details: Right and Shift+Right leave the view and the folder as they are.
@@ -1572,7 +2311,7 @@ fn right_opens_folders_only_in_the_tree_view() {
     // Tree: Right opens the folder, Left closes it.
     h.app.panel_mut(id).unwrap().tab_mut().set_view(ViewMode::Tree);
     h.step(Vec::new());
-    h.app.panel_mut(id).unwrap().tab_mut().cursor = Some(0);
+    h.app.panel_mut(id).unwrap().tab_mut().set_cursor(0);
     h.key(Key::ArrowRight, Modifiers::NONE);
     assert!(h.app.panel(id).unwrap().tab().is_expanded(&folder), "Right opens it in the tree");
     h.key(Key::ArrowLeft, Modifiers::NONE);
@@ -1614,7 +2353,7 @@ fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
     h.wait_listed(id, 5);
-    let name = |h: &Harness| h.app.tab().cursor.map(|c| h.app.tab().rows[c].e.name.clone());
+    let name = |h: &Harness| h.app.tab().cursor().map(|c| h.app.tab().rows[c].e.name.clone());
     // A letter moves the cursor and leaves the keys with the listing.
     h.step(vec![Event::Text("b".into())]);
     h.step(Vec::new());
@@ -1682,7 +2421,7 @@ fn home_end_and_page_keys_take_shift_and_ctrl_as_explorer_does() {
     let (id, dir) = files_in_panel(&mut h, "navkeys", 60);
     let tab = |h: &Harness| {
         let t = h.app.panel(id).unwrap().tab();
-        (t.cursor, t.selected.len())
+        (t.cursor(), t.sel.set.len())
     };
     h.app.panel_mut(id).unwrap().tab_mut().move_cursor(4, false);
 
@@ -1744,7 +2483,7 @@ fn the_sidebar_keeps_shift_and_ctrl_arrows() {
     h.key(Key::PageDown, Modifiers::NONE);
     assert!(rows(&h).unwrap() > 1, "PageDown moves a page");
     let t = h.app.panel(id).unwrap().tab();
-    assert_eq!((t.cursor, t.selected.len()), (Some(2), 1), "the listing did not move");
+    assert_eq!((t.cursor(), t.sel.set.len()), (Some(2), 1), "the listing did not move");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1795,7 +2534,7 @@ fn the_rubber_band_chooses_where_a_click_would() {
     let y = |k: f32| top + row_h * k;
     let other_x = r.right() - 40.0;
     let name_x = r.left() + 120.0;
-    let chosen = |h: &Harness| h.app.panel(id).unwrap().tab().selected.len();
+    let chosen = |h: &Harness| h.app.panel(id).unwrap().tab().sel.set.len();
 
     // The name column alone: a band over the other columns chooses nothing...
     assert_eq!(h.app.opts.click_select, crate::settings::ClickSelect::Name);
@@ -1815,6 +2554,27 @@ fn the_rubber_band_chooses_where_a_click_would() {
 }
 
 #[test]
+fn shift_goes_on_from_the_rubber_band_as_in_explorer() {
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "bandanchor", 10);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let y = |k: f32| top + row_h * k;
+    let name_x = r.left() + 120.0;
+    h.click(Pos2::new(name_x, y(5.5)));
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor(), Some(5), "the row clicked");
+    h.drag(Pos2::new(r.right() - 40.0, y(0.3)), Pos2::new(name_x, y(2.5)));
+    assert_eq!(h.app.panel(id).unwrap().tab().cursor(), Some(2));
+    // From the last row the band chose, not the row clicked before.
+    h.key(egui::Key::ArrowDown, Modifiers::SHIFT);
+    let mut names: Vec<String> = h.app.panel(id).unwrap().tab().sel.set.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+    names.sort();
+    assert_eq!(names, ["f02.txt", "f03.txt"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn escape_while_renaming_keeps_the_old_name() {
     let mut h = Harness::new();
     let dir = std::env::temp_dir().join(format!("filer_rename_esc_{}", std::process::id()));
@@ -1824,8 +2584,8 @@ fn escape_while_renaming_keeps_the_old_name() {
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
     h.wait_listed(id, 1);
     let tab = h.app.panel_mut(id).unwrap().tab_mut();
-    tab.cursor = Some(0);
-    tab.selected.insert(dir.join("file.txt"));
+    tab.set_cursor(0);
+    tab.sel.set.insert(dir.join("file.txt"));
     tab.start_rename();
     assert!(h.app.tab().renaming.is_some(), "renaming starts");
     for n in 0..3 {
@@ -1938,6 +2698,49 @@ fn the_panel_menu_only_shows_or_hides_the_inspector() {
 }
 
 #[test]
+fn space_chooses_the_item_of_a_menu_as_enter_does() {
+    use egui::Key;
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.overlay.popup = Some(crate::app::Popup::PanelMenu { panel: id, pos: Pos2::new(200.0, 60.0), sel: 6 });
+    h.step(Vec::new());
+    h.key(Key::Space, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "the menu closes");
+    assert_eq!(h.app.active().inspector.as_ref().map(|i| i.below), Some(false), "the inspector item was chosen");
+}
+
+#[test]
+fn space_on_a_channel_toggles_it_and_keeps_the_menu_open() {
+    use crate::app::Popup;
+    use egui::Key;
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_insp_channels_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 40])).save(dir.join("a.png")).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    h.app.tab_mut().move_cursor(0, false);
+    h.app.exec(Cmd::ToggleInspector);
+    let start = std::time::Instant::now();
+    while h.app.active().inspector.as_ref().and_then(|i| i.channels()).is_none() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        h.step(Vec::new());
+    }
+    let shown = |h: &Harness| h.app.active().inspector.as_ref().and_then(|i| i.channels()).map(|(_, s)| s);
+    assert_eq!(shown(&h), Some([true; 4]), "the image is shown with all its channels");
+    // The item of R (after the item of all channels and the separator).
+    h.app.overlay.popup = Some(Popup::InspectorChannels { panel: id, anchor: Pos2::new(300.0, 600.0), sel: 2 });
+    h.step(Vec::new());
+    h.key(Key::Space, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(matches!(h.app.overlay.popup, Some(Popup::InspectorChannels { sel: 2, .. })), "the menu stays open");
+    assert_eq!(shown(&h), Some([false, true, true, true]), "R is turned off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_inspector_keeps_how_it_shows_images_when_closed() {
     let mut h = Harness::new();
     h.app.exec(Cmd::ToggleInspector);
@@ -1982,4 +2785,288 @@ fn the_main_window_left_without_tabs_gets_one_before_anything_uses_it() {
     h.step(Vec::new());
     assert_eq!(h.app.panels[0].tabs.len(), 1);
     h.step(Vec::new());
+}
+
+#[test]
+fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
+    use crate::app::{Confirm, GdrivePrompt, Popup};
+    use egui::ViewportId;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    // A window closing, then the main one closing (it takes over the other).
+    for main_closes in [false, true] {
+        let tab = crate::tab::Tab::new(&ctx, std::env::temp_dir(), crate::settings::ViewMode::Details);
+        let vid = h.app.new_window(tab, Pos2::new(40.0, 40.0));
+        h.step(Vec::new());
+        // A context menu shown there, and another still being built for it
+        // (tokens the shell never gave out: closing them does nothing).
+        let menu = Popup::Context { st: Default::default(), token: 1_000_001, items: Vec::new(), stack: Vec::new(), paths: Vec::new(), anchor: Pos2::ZERO, icons: Default::default() };
+        h.app.overlay.open_popup(menu, vid);
+        h.app.pending_menu = Some((1_000_002, Pos2::ZERO, Vec::new(), std::time::Instant::now(), vid));
+        h.app.wins.last_focused = vid;
+        h.app.overlay.open_confirm(Confirm { paths: vec![PathBuf::from("x")], permanent: false, bookmark: None, not_trashed: None }, vid);
+        h.app.overlay.gdrive_prompt = Some((GdrivePrompt::NotInstalled, vid));
+        h.app.overlay.close_prompt = Some(vid);
+        h.app.close_window(&ctx, if main_closes { ViewportId::ROOT } else { vid }, false);
+        assert_eq!(h.app.wins.list.len(), 1);
+        assert!(h.app.overlay.popup.is_none(), "its popup closes");
+        assert!(h.app.pending_menu.is_none(), "a menu built for it is not shown");
+        assert_eq!(h.app.wins.last_focused, ViewportId::ROOT, "what comes from the background goes to the main window");
+        assert_eq!(h.app.overlay.confirm_vid, Some(ViewportId::ROOT));
+        assert_eq!(h.app.overlay.gdrive_prompt.as_ref().map(|(_, v)| *v), Some(ViewportId::ROOT));
+        assert!(h.app.overlay.close_prompt.is_none(), "nothing left to ask about closing it");
+        // Shown in the main window, they take its keys, and go.
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.overlay.confirm.is_none(), "the confirmation answered");
+        h.key(egui::Key::Escape, Modifiers::NONE);
+        assert!(h.app.overlay.gdrive_prompt.is_none(), "the Google Drive question answered");
+        assert!(!h.app.dialog_open(), "the keys reach the listing again");
+    }
+}
+
+#[test]
+fn only_the_dialog_in_front_takes_the_keys() {
+    use crate::app::GdrivePrompt;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::{Id, Key, LayerId, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let target = std::env::temp_dir().join("filer_dialog_front").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+    // Asked while the job waits (uninstalling: its focus starts on Cancel).
+    h.app.overlay.gdrive_prompt = Some((GdrivePrompt::Uninstall, egui::ViewportId::ROOT));
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
+    assert!(shown(&h, "clash"));
+    assert!(!shown(&h, "gdrive_prompt"), "one dialog at a time");
+    // The keys go to the one shown, its focus kept from frame to frame.
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
+    assert!(h.app.overlay.gdrive_prompt.is_some(), "the one waiting is not answered");
+    // Answered, the one waiting shows and takes them.
+    assert!(shown(&h, "gdrive_prompt"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.gdrive_prompt.is_none());
+    h.app.jobs.clear();
+}
+
+#[test]
+fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
+    use crate::app::Popup;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::{Id, Key, LayerId, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let ask = |h: &mut Harness| {
+        let target = std::env::temp_dir().join("filer_dialog_palette").join("a.txt");
+        let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+        progress
+    };
+    let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
+    h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(matches!(h.app.overlay.popup, Some(Popup::Commands { .. })), "the palette opens");
+    // A name already there, from the job in the background: the palette
+    // closes, and the question takes the keys.
+    let progress = ask(&mut h);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "the palette closes");
+    assert!(shown(&h, "clash"));
+    h.key(Key::ArrowRight, Modifiers::NONE);
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    // While it asks, neither the keys nor a click (a command run) open one.
+    let progress = ask(&mut h);
+    h.step(Vec::new());
+    h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+    assert!(h.app.overlay.popup.is_none(), "no palette over the question");
+    h.app.exec(Cmd::Commands);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "nor from a click");
+    assert!(shown(&h, "clash"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.jobs[0].cancel.load(std::sync::atomic::Ordering::Relaxed), "the question took Escape");
+    assert!(progress.lock().unwrap().answer.is_none());
+    h.app.jobs.clear();
+}
+
+#[test]
+fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    let ask = |h: &mut Harness| {
+        let target = std::env::temp_dir().join("filer_dialog_bm_edit").join("a.txt");
+        let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    };
+    let typed = |h: &mut Harness| {
+        h.app.bookmark_op(BmOp::Edit(vec![0]));
+        h.step(Vec::new());
+        let Some(Popup::BookmarkEdit { edit, .. }) = &mut h.app.overlay.popup else { panic!("the bookmark is edited") };
+        edit.name = "typed".into();
+        edit.args = "--typed".into();
+    };
+    typed(&mut h);
+    // A name already there: the editor closes, the question takes the keys.
+    ask(&mut h);
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none());
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.jobs[0].clash().is_none(), "the question answered");
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    let Some(Popup::BookmarkEdit { at, edit }) = &h.app.overlay.popup else { panic!("the editor comes back") };
+    assert_eq!((at.as_slice(), edit.name.as_str(), edit.args.as_str()), (&[0][..], "typed", "--typed"));
+    assert!(h.app.held_bm_edit.is_none());
+    // The bookmark gone meanwhile: not opened again.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.popup.is_none());
+    typed(&mut h);
+    ask(&mut h);
+    h.step(Vec::new());
+    assert!(h.app.held_bm_edit.is_some());
+    h.app.bm_tree_mut().remove(0);
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    assert!(h.app.overlay.popup.is_none(), "nothing to edit");
+    assert!(h.app.held_bm_edit.is_none());
+}
+
+#[test]
+fn no_menu_opens_behind_a_dialog_asking() {
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use crate::ui_chrome::SideKey;
+    use egui::{Key, Order};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.state.sidebar.hidden_sections = vec!["storage".to_string()];
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let menus = |h: &Harness| h.ctx.memory(|m| m.areas().visible_layer_ids().into_iter().filter(|l| l.order == Order::Foreground && l.id != egui::Id::new("clash")).count());
+    let right_click = |h: &mut Harness| {
+        let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).expect("the bookmark's row");
+        h.move_to(r.center());
+        for pressed in [true, false] {
+            h.step(vec![Event::PointerButton { pos: r.center(), button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE }]);
+        }
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+    };
+    // Its menu opens; a click away closes it.
+    right_click(&mut h);
+    assert!(menus(&h) > 0, "the bookmark's menu opens");
+    h.click(Pos2::new(700.0, 600.0));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert_eq!(menus(&h), 0);
+    // A name already there: the bookmark's menu does not open behind it.
+    let target = std::env::temp_dir().join("filer_dialog_menu").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress: progress.clone(), cancel: Default::default() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    right_click(&mut h);
+    assert_eq!(menus(&h), 0, "no menu behind the question");
+    // Nor a click on the row behind it chooses it.
+    h.app.side_cursor = None;
+    let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).unwrap();
+    h.click(r.center());
+    assert_eq!(h.app.side_cursor, None, "the click does not reach the sidebar");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(progress.lock().unwrap().answer.is_some(), "the question still takes the keys");
+    h.app.jobs.clear();
+}
+
+#[test]
+fn the_title_bar_takes_clicks_while_a_dialog_asks() {
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::ViewportCommand;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let target = std::env::temp_dir().join("filer_dialog_title").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    // The window buttons: the three on the right of the title bar.
+    let mut title = h.app.title_rects.clone();
+    title.sort_by(|a, b| a.left().total_cmp(&b.left()));
+    let buttons = &title[title.len() - 3..];
+    assert!(buttons.iter().all(|r| r.top() == 0.0 && (r.right() - 1100.0).abs() < 50.0 * 3.0), "{buttons:?}");
+    let (minimize, close) = (buttons[0], buttons[2]);
+    h.commands.clear();
+    h.click(minimize.center());
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::Minimized(true))), "minimized: {:?}", h.commands);
+    h.commands.clear();
+    h.click(close.center());
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::Close)), "closing: {:?}", h.commands);
+    // The empty space drags the window.
+    let drag = title.iter().find(|r| r.width() > 100.0).copied().expect("the space dragging the window");
+    h.commands.clear();
+    h.drag(drag.center(), drag.center() + Vec2::new(40.0, 20.0));
+    assert!(h.commands.iter().any(|c| matches!(c, ViewportCommand::StartDrag)), "dragged: {:?}", h.commands);
+    assert!(h.app.jobs[0].clash().is_some(), "the question still asks");
+    h.app.jobs.clear();
+}
+
+#[test]
+fn a_bookmark_edit_opened_again_takes_the_letters_where_it_left_off() {
+    use crate::app::{BmOp, Popup};
+    use crate::bookmarks::{Bm, Link};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.bm_tree_mut().insert(0, Bm::Path(Link::new(std::env::temp_dir())));
+    let name = |h: &Harness| match &h.app.overlay.popup {
+        Some(Popup::BookmarkEdit { edit, .. }) => Some(edit.name.clone()),
+        _ => None,
+    };
+    h.app.bookmark_op(BmOp::Edit(vec![0]));
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // The whole name chosen: the letters take its place.
+    h.step(vec![Event::Text("ab".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("ab"));
+    let target = std::env::temp_dir().join("filer_dialog_bm_focus").join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.step(Vec::new());
+    assert_eq!(name(&h), None, "closed for the question");
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.jobs.clear();
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    // Opened again, the name takes the letters typed, after those before.
+    h.step(vec![Event::Text("c".into())]);
+    h.step(Vec::new());
+    assert_eq!(name(&h).as_deref(), Some("abc"));
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(name(&h), None);
 }

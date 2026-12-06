@@ -7,8 +7,10 @@ use super::column_ui::Pick;
 /// Common interactions of an item (row or tile). Returns true when it was
 /// double-clicked (or single-clicked with "single-click to open").
 /// `name` is where the item's name is (its column in the details): a slow
-/// second click there starts renaming.
-pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, name: Rect, pick: Pick) {
+/// second click there starts renaming. `shown` is where the item is drawn
+/// (a row takes presses a little beyond it, in the gaps between rows).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, shown: Rect, name: Rect, pick: Pick) {
     let e = tab.rows[i].e.clone();
     // An item a copy or move is working on takes nothing: no click, menu,
     // drag or drop until the job is done.
@@ -19,7 +21,7 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
         }
         if resp.dnd_hover_payload::<DragPaths>().is_some() {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), None);
         }
         let _ = crate::tab::take_dropped_paths(resp);
@@ -27,20 +29,20 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
     }
     if pick == Pick::Empty {
         empty_clicks(cx, tab, resp);
-        item_drop(ui, cx, tab, &e, resp);
+        item_drop(ui, cx, tab, &e, resp, shown);
         return;
     }
-    let is_sel = tab.selected.contains(&e.path);
+    let is_sel = tab.sel.set.contains(&e.path);
     // The only item selected before this click (a slow second click on it
     // starts renaming, as in Explorer).
-    let only_selected = is_sel && tab.selected.len() == 1;
+    let only_selected = is_sel && tab.sel.set.len() == 1;
     if pick == Pick::Check && resp.clicked() {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
         }
         tab.toggle_check(i);
-        tab.last_click = None;
-        tab.pending_rename = None;
+        cx.pointer.last_click = None;
+        cx.pointer.pending_rename = None;
     } else if resp.clicked() || (resp.secondary_clicked() && !is_sel) {
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
@@ -51,12 +53,12 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
     // (see `widgets::double_clicked`).
     let mut double = false;
     if resp.clicked() && pick == Pick::Item {
-        double = tab.last_click.take().is_some_and(|p| p == e.path) && widgets::double_clicked(&resp);
-        tab.last_click = (!double).then(|| e.path.clone());
+        double = cx.pointer.last_click.take().is_some_and(|p| p == e.path) && widgets::double_clicked(&resp);
+        cx.pointer.last_click = (!double).then(|| e.path.clone());
     }
     let open = double || (cx.opts.single_click_open && pick == Pick::Item && resp.clicked() && !cx.mods.ctrl && !cx.mods.shift);
     if open {
-        cx.acts.push(Act::OpenEntryAt(cx.panel, i));
+        cx.acts.push(Act::OpenEntry(cx.panel, e.clone()));
     }
     let on_name = resp.interact_pointer_pos().is_some_and(|p| name.contains(p));
     slow_click_rename(ui, cx, tab, &e.path, resp.clicked() && pick == Pick::Item && only_selected && !double && on_name);
@@ -71,13 +73,14 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
         let paths = if is_sel { tab.targets() } else { vec![e.path.clone()] };
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
-    item_drop(ui, cx, tab, &e, resp);
+    item_drop(ui, cx, tab, &e, resp, shown);
 }
 
 /// As in Explorer: a folder takes a drop into it, a program (or a shortcut
 /// to one) opens the items, any other file passes the drop on to the
-/// listing's folder. An item being dragged takes nothing.
-fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Response) {
+/// listing's folder. An item being dragged takes nothing. The tint is drawn
+/// over `shown`, the item as drawn.
+fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Response, shown: Rect) {
     let hovering = resp.dnd_hover_payload::<DragPaths>();
     let dropped = crate::tab::take_dropped_paths(resp);
     let payload = hovering.clone().or_else(|| dropped.clone());
@@ -93,19 +96,19 @@ fn item_drop(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, e: &Entry, resp: &egui::Respo
     if hovering.is_some() {
         let rad = widgets::radius(cx.opts.round_corners, 4);
         if own {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), None);
             ui.ctx().set_cursor_icon(egui::CursorIcon::NotAllowed);
         } else if let Some(f) = &into {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_drop_hint(ui.ctx(), Some(f.clone()));
-            ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+            ui.painter().rect_filled(shown, rad, cx.pal.accent.gamma_multiply(0.35));
         } else if handler {
-            tab.drag_over_item = true;
+            cx.pointer.drag_over_item = true;
             crate::tab::set_launch_hint(ui.ctx(), e.path.clone());
-            ui.painter().rect_filled(resp.rect, rad, cx.pal.accent.gamma_multiply(0.35));
+            ui.painter().rect_filled(shown, rad, cx.pal.accent.gamma_multiply(0.35));
         } else {
-            tab.drag_over_file = true;
+            cx.pointer.drag_over_file = true;
         }
     }
     if let Some(payload) = dropped {
@@ -132,32 +135,31 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
     let now = ui.input(|i| i.time);
     let wait = crate::platform::double_click_time();
     if clicked_again && cx.active && cx.mods.is_none() && !cx.opts.single_click_open && tab.renaming.is_none() {
-        tab.pending_rename = Some((path.to_path_buf(), now + wait));
+        cx.pointer.pending_rename = Some((path.to_path_buf(), now + wait));
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
         return;
     }
-    let Some((p, due)) = &tab.pending_rename else { return };
+    let Some((p, due)) = &cx.pointer.pending_rename else { return };
     if p != path {
         return;
     }
     let interrupted = ui.input(|i| i.pointer.any_pressed() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. })));
-    let still_alone = tab.selected.len() == 1 && tab.selected.contains(path);
+    let still_alone = tab.sel.set.len() == 1 && tab.sel.set.contains(path);
     if interrupted || !still_alone || tab.renaming.is_some() || now > due + 1.0 {
-        tab.pending_rename = None;
+        cx.pointer.pending_rename = None;
     } else if now >= *due {
-        tab.pending_rename = None;
+        cx.pointer.pending_rename = None;
         tab.start_rename();
     } else {
         ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
     }
 }
 
-pub(super) fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
+pub(super) fn background_interact(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     empty_clicks(cx, tab, resp);
     // Drops on the empty part are taken after the items were drawn (see
     // `rubber_band`): the background contains the pointer under every item.
-    tab.drag_over_item = false;
-    let _ = ui;
+    cx.pointer.drag_over_item = false;
 }
 
 /// Clicks on the empty part of a listing (or on a column of a row other
@@ -165,7 +167,7 @@ pub(super) fn background_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, resp: &e
 /// click goes up (an option), a right click opens the folder's menu.
 fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
     if resp.clicked() {
-        tab.last_click = None;
+        cx.pointer.last_click = None;
         if !cx.active {
             cx.acts.push(Act::ActivatePanel(cx.panel));
         }
@@ -192,8 +194,8 @@ fn empty_clicks(cx: &mut Ctx, tab: &mut Tab, resp: &egui::Response) {
 pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Response, view: Rect, scroll_id: egui::Id, content: Vec2, hits: &dyn Fn(usize, Rect) -> bool) {
     let scroll = egui::scroll_area::State::load(ui.ctx(), scroll_id).map_or(Vec2::ZERO, |s| s.offset);
     let to_content = |p: Pos2| (p - view.min + scroll).to_pos2();
-    let over_file = std::mem::take(&mut tab.drag_over_file);
-    if !tab.drag_over_item {
+    let over_file = std::mem::take(&mut cx.pointer.drag_over_file);
+    if !cx.pointer.drag_over_item {
         if bg.dnd_hover_payload::<DragPaths>().is_some() || over_file {
             // Over the empty part of a listing: drop into its folder (File
             // Pilot tints the whole listing).
@@ -205,22 +207,22 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
             cx.acts.push(Act::Drop(payload.0.clone(), tab.path.clone(), cx.mods));
         }
     }
-    if let Some(p) = tab.band_pending.take() {
-        let base = if cx.mods.ctrl || cx.mods.command { tab.selected.clone() } else { HashSet::new() };
-        tab.band = Some(crate::tab::Band { origin: to_content(p), base });
+    if let Some(p) = cx.pointer.band_pending.take() {
+        let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
+        cx.pointer.band = Some(super::Band { origin: to_content(p), base });
     }
     if bg.drag_started() && tab.renaming.is_none() {
         if let Some(p) = bg.interact_pointer_pos() {
             if !cx.active {
                 cx.acts.push(Act::ActivatePanel(cx.panel));
             }
-            let base = if cx.mods.ctrl || cx.mods.command { tab.selected.clone() } else { HashSet::new() };
-            tab.band = Some(crate::tab::Band { origin: to_content(p), base });
+            let base = if cx.mods.ctrl || cx.mods.command { tab.sel.set.clone() } else { HashSet::new() };
+            cx.pointer.band = Some(super::Band { origin: to_content(p), base });
         }
     }
-    let Some(band) = &tab.band else { return };
+    let Some(band) = &cx.pointer.band else { return };
     if !ui.input(|i| i.pointer.primary_down()) {
-        tab.band = None;
+        cx.pointer.band = None;
         return;
     }
     let Some(pointer) = ui.input(|i| i.pointer.latest_pos()) else { return };
@@ -237,9 +239,11 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
             last = Some(i);
         }
     }
-    tab.selected = selected;
-    if last.is_some() {
-        tab.cursor = last;
+    tab.sel.set = selected;
+    if let Some(i) = last {
+        // As in Explorer, Shift then goes on from where the band left the
+        // cursor.
+        tab.move_cursor_and_anchor(i);
     }
     // Drawn over the listing, clipped to it.
     let screen = rect.translate(view.min.to_vec2() - scroll);
@@ -280,16 +284,43 @@ pub(super) fn rubber_band(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, bg: &egui::Respo
     }
 }
 
-pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, font: &FontId) {
+/// The field renaming an item, in `r` (the item's name). With `r` `None`
+/// (the item scrolled out of view) it is kept, unseen: it keeps the focus
+/// and the letters typed, a click elsewhere ends it, and a letter typed
+/// scrolls the item back into view (as in Explorer). With the item gone
+/// from the listing, the rename ends.
+pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<Rect>, font: &FontId) {
+    if r.is_none() && tab.settled() && tab.renaming.as_ref().is_some_and(|rn| tab.index_of(&rn.path).is_none()) {
+        tab.renaming = None;
+    }
     let Some(rn) = tab.renaming.as_mut() else { return };
     let id = egui::Id::new(("rename", tab.id));
-    ui.painter().rect(r, CornerRadius::same(3), cx.pal.bg, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
+    let hidden = r.is_none();
+    let r = r.unwrap_or_else(|| Rect::from_min_size(ui.max_rect().min, Vec2::new(200.0, font.size + 8.0)));
+    if !hidden {
+        ui.painter().rect(r, CornerRadius::same(3), cx.pal.bg, Stroke::new(1.0_f32, cx.pal.accent), StrokeKind::Inside);
+    }
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r.shrink2(Vec2::new(4.0, 1.0))));
+    if hidden {
+        // Drawn nowhere, and never under the pointer: any press ends it.
+        child.set_clip_rect(Rect::NOTHING);
+    }
     let resp = child.add(egui::TextEdit::singleline(&mut rn.text).id(id).frame(false).font(font.clone()).desired_width(r.width() - 8.0));
     widgets::edit_menu(&resp, &mut rn.text, true);
-    if rn.first {
-        rn.first = false;
-        resp.request_focus();
+    if hidden && resp.has_focus() {
+        // egui keeps the IME on only for a field seen: kept on, its window
+        // at the top left of the listing.
+        let to_global = ui.ctx().layer_transform_to_global(ui.layer_id()).unwrap_or_default();
+        let cursor = Rect::from_min_size(r.left_top(), Vec2::new(1.0, r.height()));
+        ui.ctx().output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * r, cursor_rect: to_global * cursor }));
+    }
+    // The focus is given in a frame without an arrow (see
+    // `widgets::give_focus`), the listing taking no keys meanwhile (see
+    // `handle_keys`).
+    let pending = rn.focus.pending();
+    // Drawn without the focus, the field took none of the letters typed.
+    let unfocused = !resp.has_focus();
+    if widgets::give_focus(&resp, &mut rn.focus) {
         let is_dir = rn.path.is_dir();
         let n = if is_dir {
             rn.text.chars().count()
@@ -300,6 +331,12 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
             state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
             state.store(ui.ctx(), id);
         }
+    }
+    let typed = (hidden && resp.changed()).then(|| rn.path.clone());
+    if pending {
+        if unfocused {
+            widgets::take_typed(&resp, &mut rn.text);
+        }
     } else if resp.lost_focus() && !widgets::edit_menu_open(ui.ctx()) {
         let cancel = ui.input(|i| i.key_pressed(egui::Key::Escape));
         let (path, text) = (rn.path.clone(), rn.text.clone());
@@ -307,5 +344,9 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Rect, fo
         if !cancel {
             cx.acts.push(Act::Rename(cx.panel, path, text));
         }
+    }
+    if let Some(i) = typed.and_then(|p| tab.index_of(&p)) {
+        tab.set_cursor(i);
+        tab.scroll_to_cursor = true;
     }
 }

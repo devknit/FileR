@@ -3,76 +3,330 @@
 
 use super::*;
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Opt {
+    Language,
+    FontSize,
+    InspectorFontSize,
+    Spacing,
+    Animations,
+    RoundCorners,
+    FollowSystem,
+    ColorScheme,
+    AlternatingRows,
+    InactiveDim,
+    ShowExtensions,
+    ShowHidden,
+    ShowSystem,
+    Breadcrumbs,
+    FolderSizes,
+    Thumbnails,
+    CacheSize,
+    StoreRecents,
+    SelectionBoxes,
+    SingleClick,
+    SidebarSingleClick,
+    DoubleClickParent,
+    ClickSelect,
+    ShowTooltips,
+    Overscroll,
+    ReverseScroll,
+    SmoothScroll,
+    SidebarSmoothScroll,
+    CharKey,
+    NewTab,
+    NewWindow,
+    ExplorerMenu,
+    Startup,
+    ConfirmDelete,
+    CheckUpdates,
+    KeyBindings,
+    IgnoredExtensions,
+    LocaleFolder,
+    ThemeFolder,
+}
+
+/// In File Pilot's order; Language, Check Updates and the last four are FileR's own.
+const OPTS: [Opt; 39] = [
+    Opt::Language,
+    Opt::FontSize,
+    Opt::InspectorFontSize,
+    Opt::Spacing,
+    Opt::Animations,
+    Opt::RoundCorners,
+    Opt::FollowSystem,
+    Opt::ColorScheme,
+    Opt::AlternatingRows,
+    Opt::InactiveDim,
+    Opt::ShowExtensions,
+    Opt::Breadcrumbs,
+    Opt::ShowHidden,
+    Opt::ShowSystem,
+    Opt::ShowTooltips,
+    Opt::FolderSizes,
+    Opt::Thumbnails,
+    Opt::CacheSize,
+    Opt::StoreRecents,
+    Opt::SelectionBoxes,
+    Opt::SingleClick,
+    Opt::SidebarSingleClick,
+    Opt::DoubleClickParent,
+    Opt::ClickSelect,
+    Opt::Overscroll,
+    Opt::ReverseScroll,
+    Opt::SmoothScroll,
+    Opt::SidebarSmoothScroll,
+    Opt::CharKey,
+    Opt::Startup,
+    Opt::NewTab,
+    Opt::NewWindow,
+    Opt::ExplorerMenu,
+    Opt::ConfirmDelete,
+    Opt::CheckUpdates,
+    Opt::KeyBindings,
+    Opt::IgnoredExtensions,
+    Opt::LocaleFolder,
+    Opt::ThemeFolder,
+];
+
+/// The values of each option chosen from a list, in the order shown, with
+/// the keys of their names.
+const CLICK_SELECT: [(ClickSelect, &str); 2] = [(ClickSelect::Name, "opt.click_select.name"), (ClickSelect::Row, "opt.click_select.row")];
+
+const THUMBS: [(crate::settings::Thumbnails, &str); 3] = [
+    (crate::settings::Thumbnails::Always, "opt.thumbnails.always"),
+    (crate::settings::Thumbnails::LocalDisk, "opt.thumbnails.local"),
+    (crate::settings::Thumbnails::Never, "opt.thumbnails.never"),
+];
+
+const RECENTS: [(crate::settings::StoreRecents, &str); 3] = [
+    (crate::settings::StoreRecents::Persistent, "opt.store_recents.persistent"),
+    (crate::settings::StoreRecents::Session, "opt.store_recents.session"),
+    (crate::settings::StoreRecents::Off, "opt.store_recents.off"),
+];
+
+const NEW_WINDOW: [(NewWindowShow, &str); 2] = [(NewWindowShow::ThisPc, "place.this_pc"), (NewWindowShow::Home, "opt.location.home")];
+
+const NEW_TAB: [(NewTabShow, &str); 3] = [
+    (NewTabShow::Current, "opt.location.current"),
+    (NewTabShow::Home, "opt.location.home"),
+    (NewTabShow::ThisPc, "place.this_pc"),
+];
+
+const STARTUP: [(Startup, &str); 3] = [
+    (Startup::LastSession, "opt.location.last_session"),
+    (Startup::Home, "opt.location.home"),
+    (Startup::ThisPc, "place.this_pc"),
+];
+
+const CHAR_KEY: [(CharKeyAction, &str); 3] = [
+    (CharKeyAction::TypeInFilter, "opt.char_key.filter"),
+    (CharKeyAction::JumpToName, "opt.char_key.jump"),
+    (CharKeyAction::Ignore, "opt.char_key.ignore"),
+];
+
+/// The options that are on or off, each with its field of `Options`: what
+/// the row shows, what changing and resetting it do, and whether it is at
+/// its default all come from here.
+macro_rules! flags {
+    ($($o:ident => $f:ident),* $(,)?) => {
+        /// Whether `o`, an option that is on or off, is on.
+        fn flag(o: Opt, opts: &crate::settings::Options) -> Option<bool> {
+            match o {
+                $(Opt::$o => Some(opts.$f),)*
+                _ => None,
+            }
+        }
+
+        fn flag_mut(o: Opt, opts: &mut crate::settings::Options) -> Option<&mut bool> {
+            match o {
+                $(Opt::$o => Some(&mut opts.$f),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+flags! {
+    Animations => animations,
+    ShowTooltips => show_tooltips,
+    Overscroll => overscroll,
+    ReverseScroll => reverse_scroll,
+    SmoothScroll => smooth_scroll,
+    SidebarSmoothScroll => sidebar_smooth_scroll,
+    RoundCorners => round_corners,
+    FollowSystem => follow_system_theme,
+    AlternatingRows => alternating_rows,
+    ShowExtensions => show_extensions,
+    ShowHidden => show_hidden,
+    ShowSystem => show_system,
+    Breadcrumbs => path_breadcrumbs,
+    FolderSizes => folder_sizes,
+    SelectionBoxes => show_selection_boxes,
+    SingleClick => single_click_open,
+    SidebarSingleClick => sidebar_single_click_open,
+    DoubleClickParent => double_click_parent,
+    ExplorerMenu => explorer_menu,
+    ConfirmDelete => confirm_delete,
+    CheckUpdates => check_updates,
+}
+
+/// The options chosen from a list, each with its field of `Options` and its
+/// list (above), as `flags!` does for those on or off.
+macro_rules! choices {
+    ($($o:ident => $f:ident : $list:ident),* $(,)?) => {
+        /// The key of the name of the value of `o`, an option chosen from a
+        /// list.
+        fn choice_name(o: Opt, opts: &crate::settings::Options) -> Option<&'static str> {
+            match o {
+                $(Opt::$o => $list.iter().find(|(v, _)| *v == opts.$f).map(|(_, k)| *k),)*
+                _ => None,
+            }
+        }
+
+        /// Every choice of `o`: the key of its name, and whether it is the
+        /// value.
+        fn choice_list(o: Opt, opts: &crate::settings::Options) -> Option<Vec<(&'static str, bool)>> {
+            match o {
+                $(Opt::$o => Some($list.iter().map(|(v, k)| (*k, *v == opts.$f)).collect()),)*
+                _ => None,
+            }
+        }
+
+        /// Moves `o` `d` choices on, going round.
+        fn step_choice_of(o: Opt, opts: &mut crate::settings::Options, d: i32) -> bool {
+            match o {
+                $(Opt::$o => {
+                    let values: Vec<_> = $list.iter().map(|(v, _)| *v).collect();
+                    opts.$f = next_choice(&values, opts.$f, d);
+                    true
+                })*
+                _ => false,
+            }
+        }
+
+        /// Gives `o` its choice at `i` (the last one past the end).
+        fn set_choice_of(o: Opt, opts: &mut crate::settings::Options, i: usize) -> bool {
+            match o {
+                $(Opt::$o => {
+                    opts.$f = $list[i.min($list.len() - 1)].0;
+                    true
+                })*
+                _ => false,
+            }
+        }
+
+        /// Whether `o` has the value it has in `d`.
+        fn choice_is(o: Opt, opts: &crate::settings::Options, d: &crate::settings::Options) -> Option<bool> {
+            match o {
+                $(Opt::$o => Some(opts.$f == d.$f),)*
+                _ => None,
+            }
+        }
+
+        /// Gives `o` the value it has in `d`.
+        fn reset_choice(o: Opt, opts: &mut crate::settings::Options, d: &crate::settings::Options) -> bool {
+            match o {
+                $(Opt::$o => {
+                    opts.$f = d.$f;
+                    true
+                })*
+                _ => false,
+            }
+        }
+    };
+}
+
+choices! {
+    Thumbnails => thumbnails: THUMBS,
+    StoreRecents => store_recents: RECENTS,
+    ClickSelect => click_select: CLICK_SELECT,
+    CharKey => char_key_action: CHAR_KEY,
+    NewTab => new_tab_show: NEW_TAB,
+    NewWindow => new_window_show: NEW_WINDOW,
+    Startup => startup: STARTUP,
+}
+
+fn opt_key(o: Opt) -> &'static str {
+    match o {
+        Opt::Language => "opt.language",
+        Opt::FontSize => "opt.font_size",
+        Opt::InspectorFontSize => "opt.inspector_font_size",
+        Opt::Spacing => "opt.spacing",
+        Opt::Animations => "opt.animations",
+        Opt::ShowTooltips => "opt.show_tooltips",
+        Opt::Overscroll => "opt.overscroll",
+        Opt::ReverseScroll => "opt.reverse_scroll",
+        Opt::SmoothScroll => "opt.smooth_scroll",
+        Opt::SidebarSmoothScroll => "opt.sidebar_smooth_scroll",
+        Opt::RoundCorners => "opt.round_corners",
+        Opt::FollowSystem => "opt.follow_system",
+        Opt::ColorScheme => "opt.color_scheme",
+        Opt::AlternatingRows => "opt.alternating_rows",
+        Opt::InactiveDim => "opt.inactive_dim",
+        Opt::ShowExtensions => "opt.show_extensions",
+        Opt::ShowHidden => "opt.show_hidden",
+        Opt::ShowSystem => "opt.show_system",
+        Opt::Breadcrumbs => "opt.breadcrumbs",
+        Opt::FolderSizes => "opt.folder_sizes",
+        Opt::Thumbnails => "opt.thumbnails",
+        Opt::CacheSize => "opt.cache_size",
+        Opt::StoreRecents => "opt.store_recents",
+        Opt::SelectionBoxes => "opt.selection_boxes",
+        Opt::SingleClick => "opt.single_click",
+        Opt::SidebarSingleClick => "opt.sidebar_single_click",
+        Opt::DoubleClickParent => "opt.double_click_parent",
+        Opt::ClickSelect => "opt.click_select",
+        Opt::CharKey => "opt.char_key",
+        Opt::NewTab => "opt.new_tab",
+        Opt::NewWindow => "opt.new_window",
+        Opt::ExplorerMenu => "opt.explorer_menu",
+        Opt::Startup => "opt.startup",
+        Opt::ConfirmDelete => "opt.confirm_delete",
+        Opt::CheckUpdates => "opt.check_updates",
+        Opt::KeyBindings => "opt.key_bindings",
+        Opt::IgnoredExtensions => "opt.ignored_extensions",
+        Opt::LocaleFolder => "opt.locale_folder",
+        Opt::ThemeFolder => "opt.theme_folder",
+    }
+}
+
 impl App {
     // ------------------------------------------------------------ options
 
     fn option_row(&self, o: Opt) -> PRow {
         let o_ = &self.opts;
-        let onoff = RowRight::Switch;
-        let right = match o {
-            Opt::Language => {
-                let name = if o_.language == "auto" {
-                    tr("opt.language_auto")
-                } else {
-                    i18n::languages().into_iter().find(|(c, _)| *c == o_.language).map(|(_, n)| n).unwrap_or_else(|| o_.language.clone())
-                };
-                RowRight::Choice(name)
+        let right = if let Some(on) = flag(o, o_) {
+            RowRight::Switch(on)
+        } else if let Some(k) = choice_name(o, o_) {
+            RowRight::Choice(tr(k))
+        } else {
+            match o {
+                Opt::Language => {
+                    let name = if o_.language == "auto" {
+                        tr("opt.language_auto")
+                    } else {
+                        i18n::languages().into_iter().find(|(c, _)| *c == o_.language).map(|(_, n)| n).unwrap_or_else(|| o_.language.clone())
+                    };
+                    RowRight::Choice(name)
+                }
+                Opt::FontSize => RowRight::Stepper(format!("{}", o_.font_size)),
+                Opt::InspectorFontSize => RowRight::Stepper(format!("{}", o_.inspector_font_size)),
+                Opt::Spacing => RowRight::Slider(o_.spacing),
+                Opt::ColorScheme => RowRight::Choice(crate::scheme::display_name(&o_.color_scheme)),
+                Opt::InactiveDim => RowRight::Slider(o_.inactive_dim),
+                Opt::CacheSize => RowRight::Stepper(format!("{} MiB", o_.cache_mb)),
+                Opt::KeyBindings => RowRight::Choice(match o_.key_bindings.len() {
+                    0 => tr("keys.default"),
+                    n => trf("keys.count", &[("count", &n)]),
+                }),
+                Opt::IgnoredExtensions => RowRight::Choice(match o_.ignored_shell_extensions.len() {
+                    0 => tr("ignored.none"),
+                    n => trf("ignored.count", &[("count", &n)]),
+                }),
+                Opt::LocaleFolder | Opt::ThemeFolder => RowRight::Choice(tr("opt.open")),
+                _ => RowRight::None,
             }
-            Opt::FontSize => RowRight::Stepper(format!("{}", o_.font_size)),
-            Opt::InspectorFontSize => RowRight::Stepper(format!("{}", o_.inspector_font_size)),
-            Opt::Spacing => RowRight::Slider(o_.spacing),
-            Opt::Animations => onoff(o_.animations),
-            Opt::ShowTooltips => onoff(o_.show_tooltips),
-            Opt::Overscroll => onoff(o_.overscroll),
-            Opt::ReverseScroll => onoff(o_.reverse_scroll),
-            Opt::SmoothScroll => onoff(o_.smooth_scroll),
-            Opt::SidebarSmoothScroll => onoff(o_.sidebar_smooth_scroll),
-            Opt::RoundCorners => onoff(o_.round_corners),
-            Opt::FollowSystem => onoff(o_.follow_system_theme),
-            Opt::ColorScheme => RowRight::Choice(crate::scheme::display_name(&o_.color_scheme)),
-            Opt::AlternatingRows => onoff(o_.alternating_rows),
-            Opt::InactiveDim => RowRight::Slider(o_.inactive_dim),
-            Opt::ShowExtensions => onoff(o_.show_extensions),
-            Opt::ShowHidden => onoff(o_.show_hidden),
-            Opt::ShowSystem => onoff(o_.show_system),
-            Opt::Breadcrumbs => onoff(o_.path_breadcrumbs),
-            Opt::FolderSizes => onoff(o_.folder_sizes),
-            Opt::Thumbnails => RowRight::Choice(tr(thumbs_key(o_.thumbnails))),
-            Opt::CacheSize => RowRight::Stepper(format!("{} MiB", o_.cache_mb)),
-            Opt::StoreRecents => RowRight::Choice(tr(recents_key(o_.store_recents))),
-            Opt::SelectionBoxes => onoff(o_.show_selection_boxes),
-            Opt::SingleClick => onoff(o_.single_click_open),
-            Opt::SidebarSingleClick => onoff(o_.sidebar_single_click_open),
-            Opt::DoubleClickParent => onoff(o_.double_click_parent),
-            Opt::ClickSelect => RowRight::Choice(tr(click_select_key(o_.click_select))),
-            Opt::CharKey => RowRight::Choice(tr(match o_.char_key_action {
-                CharKeyAction::TypeInFilter => "opt.char_key.filter",
-                CharKeyAction::JumpToName => "opt.char_key.jump",
-                CharKeyAction::Ignore => "opt.char_key.ignore",
-            })),
-            Opt::NewTab => RowRight::Choice(tr(match o_.new_tab_show {
-                NewTabShow::Current => "opt.location.current",
-                NewTabShow::Home => "opt.location.home",
-                NewTabShow::ThisPc => "place.this_pc",
-            })),
-            Opt::NewWindow => RowRight::Choice(tr(new_window_key(o_.new_window_show))),
-            Opt::Startup => RowRight::Choice(tr(match o_.startup {
-                Startup::LastSession => "opt.location.last_session",
-                Startup::Home => "opt.location.home",
-                Startup::ThisPc => "place.this_pc",
-            })),
-            Opt::ExplorerMenu => onoff(o_.explorer_menu),
-            Opt::ConfirmDelete => onoff(o_.confirm_delete),
-            Opt::CheckUpdates => onoff(o_.check_updates),
-            Opt::KeyBindings => RowRight::Choice(match o_.key_bindings.len() {
-                0 => tr("keys.default"),
-                n => trf("keys.count", &[("count", &n)]),
-            }),
-            Opt::IgnoredExtensions => RowRight::Choice(match o_.ignored_shell_extensions.len() {
-                0 => tr("ignored.none"),
-                n => trf("ignored.count", &[("count", &n)]),
-            }),
-            Opt::LocaleFolder | Opt::ThemeFolder => RowRight::Choice(tr("opt.open")),
         };
         PRow {
             title: tr(opt_key(o)),
@@ -85,6 +339,16 @@ impl App {
     fn change_option(&mut self, o: Opt, dir: i32, value: Option<f32>) {
         let d = if dir == 0 { 1 } else { dir };
         let o_ = &mut self.opts;
+        if let Some(on) = flag_mut(o, o_) {
+            *on = !*on;
+            if o == Opt::FolderSizes {
+                self.stats.clear();
+            }
+            return;
+        }
+        if step_choice_of(o, o_, d) {
+            return;
+        }
         match o {
             Opt::Language => {
                 let mut codes: Vec<String> = vec!["auto".into()];
@@ -97,57 +361,16 @@ impl App {
             Opt::InspectorFontSize => o_.inspector_font_size = (o_.inspector_font_size + d as f32).clamp(7.0, 24.0),
             Opt::Spacing => o_.spacing = value.unwrap_or((o_.spacing + 0.1 * d as f32).clamp(0.0, 1.0)),
             Opt::InactiveDim => o_.inactive_dim = value.unwrap_or((o_.inactive_dim + 0.1 * d as f32).clamp(0.0, 1.0)),
-            Opt::RoundCorners => o_.round_corners = !o_.round_corners,
-            Opt::Animations => o_.animations = !o_.animations,
-            Opt::ShowTooltips => o_.show_tooltips = !o_.show_tooltips,
-            Opt::Overscroll => o_.overscroll = !o_.overscroll,
-            Opt::ReverseScroll => o_.reverse_scroll = !o_.reverse_scroll,
-            Opt::SmoothScroll => o_.smooth_scroll = !o_.smooth_scroll,
-            Opt::SidebarSmoothScroll => o_.sidebar_smooth_scroll = !o_.sidebar_smooth_scroll,
-            Opt::FollowSystem => o_.follow_system_theme = !o_.follow_system_theme,
             Opt::ColorScheme => {
                 let all = crate::scheme::list();
                 let at = all.iter().position(|a| a.0.eq_ignore_ascii_case(&o_.color_scheme));
                 o_.color_scheme = all[step_choice(all.len(), at, d)].0.clone();
             }
-            Opt::AlternatingRows => o_.alternating_rows = !o_.alternating_rows,
-            Opt::ShowExtensions => o_.show_extensions = !o_.show_extensions,
-            Opt::ShowHidden => o_.show_hidden = !o_.show_hidden,
-            Opt::ShowSystem => o_.show_system = !o_.show_system,
-            Opt::Breadcrumbs => o_.path_breadcrumbs = !o_.path_breadcrumbs,
-            Opt::FolderSizes => {
-                o_.folder_sizes = !o_.folder_sizes;
-                self.stats.clear();
-            }
-            Opt::Thumbnails => o_.thumbnails = next_choice(&THUMBS, o_.thumbnails, d),
-            Opt::StoreRecents => o_.store_recents = next_choice(&RECENTS, o_.store_recents, d),
             Opt::CacheSize => {
                 // Doubling or halving, within the bounds.
                 let v = if d > 0 { o_.cache_mb.saturating_mul(2) } else { o_.cache_mb / 2 };
                 o_.cache_mb = v.clamp(crate::settings::CACHE_MB_MIN, crate::settings::CACHE_MB_MAX);
             }
-            Opt::SelectionBoxes => o_.show_selection_boxes = !o_.show_selection_boxes,
-            Opt::SingleClick => o_.single_click_open = !o_.single_click_open,
-            Opt::SidebarSingleClick => o_.sidebar_single_click_open = !o_.sidebar_single_click_open,
-            Opt::DoubleClickParent => o_.double_click_parent = !o_.double_click_parent,
-            Opt::ClickSelect => o_.click_select = next_choice(&CLICK_SELECT, o_.click_select, d),
-            Opt::CharKey => {
-                let all = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore];
-                o_.char_key_action = next_choice(&all, o_.char_key_action, d);
-            }
-            Opt::NewTab => {
-                let all = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc];
-                o_.new_tab_show = next_choice(&all, o_.new_tab_show, d);
-            }
-            Opt::NewWindow => o_.new_window_show = next_choice(&NEW_WINDOW, o_.new_window_show, d),
-            Opt::Startup => {
-                let all = [Startup::LastSession, Startup::Home, Startup::ThisPc];
-                o_.startup = next_choice(&all, o_.startup, d);
-            }
-            Opt::ExplorerMenu => o_.explorer_menu = !o_.explorer_menu,
-            Opt::ConfirmDelete => o_.confirm_delete = !o_.confirm_delete,
-            Opt::CheckUpdates => o_.check_updates = !o_.check_updates,
-            Opt::KeyBindings | Opt::IgnoredExtensions => {}
             Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
             Opt::ThemeFolder => {
                 if let Some(d) = crate::settings::config_dir() {
@@ -156,12 +379,16 @@ impl App {
                     crate::platform::open_in_explorer(&dir);
                 }
             }
+            _ => {}
         }
     }
 
     /// Choices of an option shown as a dropdown: (label, selected, color sample).
     fn opt_choices(&self, o: Opt) -> Option<Vec<(String, bool, Option<Color32>)>> {
         let o_ = &self.opts;
+        if let Some(list) = choice_list(o, o_) {
+            return Some(list.into_iter().map(|(k, on)| (tr(k), on, None)).collect());
+        }
         Some(match o {
             Opt::Language => {
                 let mut v = vec![(tr("opt.language_auto"), o_.language == "auto", None)];
@@ -172,40 +399,15 @@ impl App {
                 .into_iter()
                 .map(|(id, name, bg)| (name, id.eq_ignore_ascii_case(&o_.color_scheme), Some(bg)))
                 .collect(),
-            Opt::CharKey => [
-                (CharKeyAction::TypeInFilter, "opt.char_key.filter"),
-                (CharKeyAction::JumpToName, "opt.char_key.jump"),
-                (CharKeyAction::Ignore, "opt.char_key.ignore"),
-            ]
-            .into_iter()
-            .map(|(a, k)| (tr(k), a == o_.char_key_action, None))
-            .collect(),
-            Opt::Thumbnails => THUMBS.iter().map(|a| (tr(thumbs_key(*a)), *a == o_.thumbnails, None)).collect(),
-            Opt::ClickSelect => CLICK_SELECT.iter().map(|a| (tr(click_select_key(*a)), *a == o_.click_select, None)).collect(),
-            Opt::StoreRecents => RECENTS.iter().map(|a| (tr(recents_key(*a)), *a == o_.store_recents, None)).collect(),
-            Opt::NewTab => [
-                (NewTabShow::Current, "opt.location.current"),
-                (NewTabShow::Home, "opt.location.home"),
-                (NewTabShow::ThisPc, "place.this_pc"),
-            ]
-            .into_iter()
-            .map(|(a, k)| (tr(k), a == o_.new_tab_show, None))
-            .collect(),
-            Opt::NewWindow => NEW_WINDOW.iter().map(|a| (tr(new_window_key(*a)), *a == o_.new_window_show, None)).collect(),
-            Opt::Startup => [
-                (Startup::LastSession, "opt.location.last_session"),
-                (Startup::Home, "opt.location.home"),
-                (Startup::ThisPc, "place.this_pc"),
-            ]
-            .into_iter()
-            .map(|(a, k)| (tr(k), a == o_.startup, None))
-            .collect(),
             _ => return None,
         })
     }
 
     fn set_choice(&mut self, o: Opt, i: usize) {
         let o_ = &mut self.opts;
+        if set_choice_of(o, o_, i) {
+            return;
+        }
         match o {
             Opt::Language => {
                 let mut codes: Vec<String> = vec!["auto".into()];
@@ -220,15 +422,6 @@ impl App {
                     o_.color_scheme = id;
                 }
             }
-            Opt::CharKey => {
-                o_.char_key_action = [CharKeyAction::TypeInFilter, CharKeyAction::JumpToName, CharKeyAction::Ignore][i.min(2)]
-            }
-            Opt::NewTab => o_.new_tab_show = [NewTabShow::Current, NewTabShow::Home, NewTabShow::ThisPc][i.min(2)],
-            Opt::Thumbnails => o_.thumbnails = THUMBS[i.min(2)],
-            Opt::ClickSelect => o_.click_select = CLICK_SELECT[i.min(CLICK_SELECT.len() - 1)],
-            Opt::StoreRecents => o_.store_recents = RECENTS[i.min(2)],
-            Opt::NewWindow => o_.new_window_show = NEW_WINDOW[i.min(NEW_WINDOW.len() - 1)],
-            Opt::Startup => o_.startup = [Startup::LastSession, Startup::Home, Startup::ThisPc][i.min(2)],
             _ => {}
         }
     }
@@ -237,51 +430,39 @@ impl App {
         let d = crate::settings::Options::default();
         let o_ = &self.opts;
         let near = |a: f32, b: f32| (a - b).abs() < 0.005;
+        if let Some(on) = flag(o, o_) {
+            return Some(on) == flag(o, &d);
+        }
+        if let Some(same) = choice_is(o, o_, &d) {
+            return same;
+        }
         match o {
             Opt::Language => o_.language == d.language,
             Opt::FontSize => near(o_.font_size, d.font_size),
             Opt::InspectorFontSize => near(o_.inspector_font_size, d.inspector_font_size),
             Opt::Spacing => near(o_.spacing, d.spacing),
-            Opt::Animations => o_.animations == d.animations,
-            Opt::RoundCorners => o_.round_corners == d.round_corners,
-            Opt::FollowSystem => o_.follow_system_theme == d.follow_system_theme,
             Opt::ColorScheme => o_.color_scheme == d.color_scheme,
-            Opt::AlternatingRows => o_.alternating_rows == d.alternating_rows,
             Opt::InactiveDim => near(o_.inactive_dim, d.inactive_dim),
-            Opt::ShowExtensions => o_.show_extensions == d.show_extensions,
-            Opt::ShowHidden => o_.show_hidden == d.show_hidden,
-            Opt::ShowSystem => o_.show_system == d.show_system,
-            Opt::Breadcrumbs => o_.path_breadcrumbs == d.path_breadcrumbs,
-            Opt::ShowTooltips => o_.show_tooltips == d.show_tooltips,
-            Opt::FolderSizes => o_.folder_sizes == d.folder_sizes,
-            Opt::Thumbnails => o_.thumbnails == d.thumbnails,
             Opt::CacheSize => o_.cache_mb == d.cache_mb,
-            Opt::StoreRecents => o_.store_recents == d.store_recents,
-            Opt::SelectionBoxes => o_.show_selection_boxes == d.show_selection_boxes,
-            Opt::SingleClick => o_.single_click_open == d.single_click_open,
-            Opt::SidebarSingleClick => o_.sidebar_single_click_open == d.sidebar_single_click_open,
-            Opt::DoubleClickParent => o_.double_click_parent == d.double_click_parent,
-            Opt::ClickSelect => o_.click_select == d.click_select,
-            Opt::Overscroll => o_.overscroll == d.overscroll,
-            Opt::ReverseScroll => o_.reverse_scroll == d.reverse_scroll,
-            Opt::SmoothScroll => o_.smooth_scroll == d.smooth_scroll,
-            Opt::SidebarSmoothScroll => o_.sidebar_smooth_scroll == d.sidebar_smooth_scroll,
-            Opt::CharKey => o_.char_key_action == d.char_key_action,
-            Opt::NewTab => o_.new_tab_show == d.new_tab_show,
-            Opt::NewWindow => o_.new_window_show == d.new_window_show,
-            Opt::Startup => o_.startup == d.startup,
-            Opt::ExplorerMenu => o_.explorer_menu == d.explorer_menu,
-            Opt::ConfirmDelete => o_.confirm_delete == d.confirm_delete,
-            Opt::CheckUpdates => o_.check_updates == d.check_updates,
             Opt::KeyBindings => o_.key_bindings.is_empty(),
             Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty(),
-            Opt::LocaleFolder | Opt::ThemeFolder => true,
+            _ => true,
         }
     }
 
     fn reset_opt(&mut self, o: Opt) {
         let d = crate::settings::Options::default();
         let o_ = &mut self.opts;
+        if let (Some(on), Some(default)) = (flag_mut(o, o_), flag(o, &d)) {
+            *on = default;
+            if o == Opt::FolderSizes {
+                self.stats.clear();
+            }
+            return;
+        }
+        if reset_choice(o, o_, &d) {
+            return;
+        }
         match o {
             Opt::Language => {
                 o_.language = d.language;
@@ -290,48 +471,15 @@ impl App {
             Opt::FontSize => o_.font_size = d.font_size,
             Opt::InspectorFontSize => o_.inspector_font_size = d.inspector_font_size,
             Opt::Spacing => o_.spacing = d.spacing,
-            Opt::Animations => o_.animations = d.animations,
-            Opt::RoundCorners => o_.round_corners = d.round_corners,
-            Opt::FollowSystem => o_.follow_system_theme = d.follow_system_theme,
             Opt::ColorScheme => o_.color_scheme = d.color_scheme.clone(),
-            Opt::AlternatingRows => o_.alternating_rows = d.alternating_rows,
             Opt::InactiveDim => o_.inactive_dim = d.inactive_dim,
-            Opt::ShowExtensions => o_.show_extensions = d.show_extensions,
-            Opt::ShowHidden => o_.show_hidden = d.show_hidden,
-            Opt::ShowSystem => o_.show_system = d.show_system,
-            Opt::Breadcrumbs => o_.path_breadcrumbs = d.path_breadcrumbs,
-            Opt::ShowTooltips => o_.show_tooltips = d.show_tooltips,
-            Opt::FolderSizes => {
-                o_.folder_sizes = d.folder_sizes;
-                self.stats.clear();
-            }
-            Opt::Thumbnails => o_.thumbnails = d.thumbnails,
             Opt::CacheSize => o_.cache_mb = d.cache_mb,
-            Opt::StoreRecents => o_.store_recents = d.store_recents,
-            Opt::SelectionBoxes => o_.show_selection_boxes = d.show_selection_boxes,
-            Opt::SingleClick => o_.single_click_open = d.single_click_open,
-            Opt::SidebarSingleClick => o_.sidebar_single_click_open = d.sidebar_single_click_open,
-            Opt::DoubleClickParent => o_.double_click_parent = d.double_click_parent,
-            Opt::ClickSelect => o_.click_select = d.click_select,
-            Opt::Overscroll => o_.overscroll = d.overscroll,
-            Opt::ReverseScroll => o_.reverse_scroll = d.reverse_scroll,
-            Opt::SmoothScroll => o_.smooth_scroll = d.smooth_scroll,
-            Opt::SidebarSmoothScroll => o_.sidebar_smooth_scroll = d.sidebar_smooth_scroll,
-            Opt::CharKey => o_.char_key_action = d.char_key_action,
-            Opt::NewTab => o_.new_tab_show = d.new_tab_show,
-            Opt::NewWindow => o_.new_window_show = d.new_window_show,
-            Opt::Startup => o_.startup = d.startup,
-            Opt::ExplorerMenu => o_.explorer_menu = d.explorer_menu,
-            Opt::ConfirmDelete => o_.confirm_delete = d.confirm_delete,
-            Opt::CheckUpdates => o_.check_updates = d.check_updates,
             Opt::KeyBindings => o_.key_bindings.clear(),
-            Opt::IgnoredExtensions => {
-                if !o_.ignored_shell_extensions.is_empty() {
-                    o_.ignored_shell_extensions.clear();
-                    self.toast(tr("ignored.restart"), false);
-                }
+            Opt::IgnoredExtensions if !o_.ignored_shell_extensions.is_empty() => {
+                o_.ignored_shell_extensions.clear();
+                self.toast(tr("ignored.restart"), false);
             }
-            Opt::LocaleFolder | Opt::ThemeFolder => {}
+            _ => {}
         }
     }
 
@@ -405,6 +553,8 @@ impl App {
                     _ => self.change_option(o, 0, None),
                 }
             }
+            // The folder rows open on Enter alone (the arrows change values).
+            PEvent::Left(i) | PEvent::Right(i) if matches!(rows[i], Opt::LocaleFolder | Opt::ThemeFolder) => {}
             PEvent::Left(i) => self.change_option(rows[i], -1, None),
             PEvent::Right(i) => self.change_option(rows[i], 1, None),
             PEvent::SetValue(i, v) => self.change_option(rows[i], 0, Some(v)),
@@ -824,5 +974,151 @@ impl App {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         Some(Popup::IgnoreItem { st, label, target, probing, found })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Kind {
+        /// In `flags!`.
+        Flag,
+        /// In `choices!`.
+        Choice,
+        /// Neither: the six functions' own arms.
+        Other,
+    }
+
+    /// Every option and its kind, in a match with no `_`: an option added to
+    /// `Opt` and not here does not compile.
+    macro_rules! every_opt {
+        ($($o:ident: $k:ident),* $(,)?) => {
+            fn kind(o: Opt) -> Kind {
+                match o {
+                    $(Opt::$o => Kind::$k,)*
+                }
+            }
+
+            const EVERY_OPT: &[Opt] = &[$(Opt::$o),*];
+        };
+    }
+
+    every_opt! {
+        Language: Other,
+        FontSize: Other,
+        InspectorFontSize: Other,
+        Spacing: Other,
+        Animations: Flag,
+        RoundCorners: Flag,
+        FollowSystem: Flag,
+        ColorScheme: Other,
+        AlternatingRows: Flag,
+        InactiveDim: Other,
+        ShowExtensions: Flag,
+        ShowHidden: Flag,
+        ShowSystem: Flag,
+        Breadcrumbs: Flag,
+        FolderSizes: Flag,
+        Thumbnails: Choice,
+        CacheSize: Other,
+        StoreRecents: Choice,
+        SelectionBoxes: Flag,
+        SingleClick: Flag,
+        SidebarSingleClick: Flag,
+        DoubleClickParent: Flag,
+        ClickSelect: Choice,
+        ShowTooltips: Flag,
+        Overscroll: Flag,
+        ReverseScroll: Flag,
+        SmoothScroll: Flag,
+        SidebarSmoothScroll: Flag,
+        CharKey: Choice,
+        NewTab: Choice,
+        NewWindow: Choice,
+        ExplorerMenu: Flag,
+        Startup: Choice,
+        ConfirmDelete: Flag,
+        CheckUpdates: Flag,
+        KeyBindings: Other,
+        IgnoredExtensions: Other,
+        LocaleFolder: Other,
+        ThemeFolder: Other,
+    }
+
+    /// Every value of an enum, from a match with no `_`: a value added to the
+    /// enum and not here does not compile.
+    macro_rules! every_value {
+        ($t:ty { $($v:ident),* $(,)? }) => {{
+            fn known(v: $t) {
+                match v {
+                    $(<$t>::$v => (),)*
+                }
+            }
+            let _ = known;
+            [$(<$t>::$v),*]
+        }};
+    }
+
+    /// Every option is in the palette once, and is in `flags!`, in
+    /// `choices!` or in neither, as `every_opt!` says.
+    #[test]
+    fn every_option_is_defined_in_one_place() {
+        let d = crate::settings::Options::default();
+        assert_eq!(OPTS.len(), EVERY_OPT.len());
+        for o in EVERY_OPT {
+            assert_eq!(OPTS.iter().filter(|p| *p == o).count(), 1, "{o:?}");
+            assert_eq!(flag(*o, &d).is_some(), kind(*o) == Kind::Flag, "{o:?}");
+            assert_eq!(choice_list(*o, &d).is_some(), kind(*o) == Kind::Choice, "{o:?}");
+        }
+    }
+
+    /// The list of each option chosen from a list has every value of its
+    /// enum, once.
+    #[test]
+    fn every_value_is_in_its_list() {
+        fn same<T: PartialEq + std::fmt::Debug>(list: &[(T, &str)], every: &[T]) {
+            assert_eq!(list.len(), every.len(), "{every:?}");
+            for v in every {
+                assert_eq!(list.iter().filter(|(l, _)| l == v).count(), 1, "{v:?}");
+            }
+        }
+        same(&CLICK_SELECT, &every_value!(ClickSelect { Name, Row }));
+        same(&THUMBS, &every_value!(crate::settings::Thumbnails { Always, LocalDisk, Never }));
+        same(&RECENTS, &every_value!(crate::settings::StoreRecents { Persistent, Session, Off }));
+        same(&NEW_WINDOW, &every_value!(NewWindowShow { ThisPc, Home }));
+        same(&NEW_TAB, &every_value!(NewTabShow { Current, Home, ThisPc }));
+        same(&STARTUP, &every_value!(Startup { LastSession, Home, ThisPc }));
+        same(&CHAR_KEY, &every_value!(CharKeyAction { TypeInFilter, JumpToName, Ignore }));
+    }
+
+    /// Changing an option (on or off, or chosen from a list) changes one
+    /// field of the options, and resetting it gives the default back.
+    #[test]
+    fn an_option_changes_one_field_and_resets() {
+        let d = crate::settings::Options::default();
+        let fields = |o: &crate::settings::Options| match serde_json::to_value(o).unwrap() {
+            serde_json::Value::Object(m) => m,
+            _ => unreachable!(),
+        };
+        for o in OPTS {
+            let mut changed = d.clone();
+            if let Some(on) = flag_mut(o, &mut changed) {
+                *on = !*on;
+            } else if !step_choice_of(o, &mut changed, 1) {
+                continue;
+            }
+            let (before, after) = (fields(&d), fields(&changed));
+            let diff = before.iter().filter(|(k, v)| after.get(k.as_str()) != Some(v)).count();
+            assert_eq!(diff, 1, "{o:?}");
+            assert_eq!(choice_is(o, &changed, &d), choice_name(o, &d).map(|_| false), "{o:?}");
+            let mut back = changed.clone();
+            match (flag_mut(o, &mut back), flag(o, &d)) {
+                (Some(on), Some(default)) => *on = default,
+                _ => assert!(reset_choice(o, &mut back, &d), "{o:?}"),
+            }
+            assert_eq!(back, d, "{o:?}");
+        }
     }
 }

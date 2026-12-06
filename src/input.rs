@@ -30,10 +30,6 @@ impl Keys {
 }
 
 impl App {
-    pub(crate) fn dialog_open(&self) -> bool {
-        self.overlay.popup.is_some() || self.overlay.confirm.is_some() || self.overlay.clash_vid.is_some() || self.updater.offer.is_some() || self.gdrive_prompt.is_some() || self.close_prompt.is_some()
-    }
-
     pub(crate) fn handle_keys(&mut self, ctx: &Context) {
         let focused = ctx.input(|i| i.focused);
         let v = platform::key_down(VK_V);
@@ -87,10 +83,14 @@ impl App {
         let side = self.side_focus && self.sidebar_visible;
         self.insp_focus &= !side && self.active().inspector.is_some();
         let insp = self.insp_focus;
-        if apps_edge && focused && !side && !ctx.wants_keyboard_input() {
+        // A rename just started takes the keys before its field is drawn
+        // and focused (in this frame, after the keys): an arrow would move
+        // the listing (or the sidebar) off the item being renamed.
+        let typing = ctx.wants_keyboard_input() || self.rename_coming();
+        if apps_edge && focused && !side && !typing {
             self.exec(Cmd::ContextMenu);
         }
-        if ctx.wants_keyboard_input() {
+        if typing {
             return;
         }
         if side {
@@ -159,6 +159,12 @@ impl App {
             self.exec(c);
         }
         let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+        // A rename started by a key takes the letters typed with it: its
+        // field is drawn in this frame, after the keys.
+        if !typed.is_empty() && self.rename_coming() {
+            ctx.input_mut(|i| i.events.push(Event::Text(typed)));
+            return;
+        }
         if !typed.is_empty() && !side && !insp {
             match self.opts.char_key_action {
                 crate::settings::CharKeyAction::TypeInFilter => {
@@ -176,13 +182,19 @@ impl App {
                     let q = self.keys.jump.0.clone();
                     let t = self.tab_mut();
                     let names: Vec<String> = t.rows.iter().map(|r| r.e.name.to_lowercase()).collect();
-                    if let Some(i) = jump_target(&names, t.cursor, &q) {
+                    if let Some(i) = jump_target(&names, t.cursor(), &q) {
                         t.move_cursor(i as isize, false);
                     }
                 }
                 crate::settings::CharKeyAction::Ignore => {}
             }
         }
+    }
+
+    /// Whether a rename has started whose field is not yet given the focus
+    /// (in this window).
+    fn rename_coming(&self) -> bool {
+        self.panels.iter().any(|p| p.tab().renaming.as_ref().is_some_and(|r| r.focus.pending())) || self.bm_renaming.as_ref().is_some_and(|(_, _, focus)| focus.pending())
     }
 
     /// Where Tab goes, in order: the sidebar (when shown), then each panel's
@@ -261,7 +273,7 @@ impl App {
         let view = self.tab().view;
         let plain = !m.ctrl && !m.alt && !m.command;
         let (rows_per_col, cols_per_row) = self.active().grid;
-        let cur = self.tab().cursor.map(|c| c as isize).unwrap_or(-1);
+        let cur = self.tab().cursor().map(|c| c as isize).unwrap_or(-1);
         let step: Option<isize> = match (key, view) {
             (Key::ArrowDown, v) if v.is_icons() => Some(cols_per_row as isize),
             (Key::ArrowUp, v) if v.is_icons() => Some(-(cols_per_row as isize)),
@@ -280,7 +292,7 @@ impl App {
                 if m.ctrl || m.command {
                     let n = t.rows.len() as isize;
                     if n > 0 {
-                        t.cursor = Some(target.clamp(0, n - 1) as usize);
+                        t.set_cursor(target.clamp(0, n - 1) as usize);
                         t.scroll_to_cursor = true;
                     }
                 } else {
@@ -310,7 +322,7 @@ impl App {
                 return None;
             }
             if ctrl {
-                t.cursor = Some(target.clamp(0, n - 1) as usize);
+                t.set_cursor(target.clamp(0, n - 1) as usize);
                 t.scroll_to_cursor = true;
                 return None;
             }
@@ -376,7 +388,7 @@ impl App {
         }
         for m in moves {
             let t = self.tab_mut();
-            let cur = t.cursor.map(|c| c as isize).unwrap_or(-1);
+            let cur = t.cursor().map(|c| c as isize).unwrap_or(-1);
             t.move_cursor((cur + m).max(0), false);
         }
         if ctrl_enter {

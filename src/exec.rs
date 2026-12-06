@@ -51,9 +51,11 @@ impl App {
                 let paths = self.tab().targets();
                 self.set_clipboard(paths, cmd == Cmd::Cut);
             }
+            // With the subfolders included, into the folder shown (as a drop
+            // on the listing does).
             Cmd::Paste => {
                 let dir = self.tab().path.clone();
-                if !fsutil::is_this_pc(&dir) && !self.tab().subfolders {
+                if !fsutil::is_this_pc(&dir) {
                     self.paste(dir);
                 }
             }
@@ -206,7 +208,7 @@ impl App {
             Cmd::ScrollSelectUp | Cmd::ScrollSelectDown => {
                 let page = self.active().page_rows.max(1) as isize;
                 let t = self.tab_mut();
-                let cur = t.cursor.map(|c| c as isize).unwrap_or(0);
+                let cur = t.cursor().map(|c| c as isize).unwrap_or(0);
                 let d = if cmd == Cmd::ScrollSelectDown { page } else { -page };
                 t.move_cursor((cur + d).max(0), false);
             }
@@ -433,7 +435,12 @@ impl App {
             }
             Cmd::ToggleQuickAccess => {
                 self.sidebar_visible = !self.sidebar_visible;
-                self.side_focus &= self.sidebar_visible;
+                if !self.sidebar_visible {
+                    self.side_focus = false;
+                    for w in &mut self.wins.list {
+                        w.st.side_focus = false;
+                    }
+                }
             }
             _ => {}
         }
@@ -463,7 +470,7 @@ impl App {
             Cmd::QuitGoogleDrive => self.quit_google_drive(),
             Cmd::UninstallGoogleDrive => {
                 if self.gdrive_status_now().exe.is_some() {
-                    self.gdrive_prompt = Some((GdrivePrompt::Uninstall, self.ctx.viewport_id()));
+                    self.overlay.gdrive_prompt = Some((GdrivePrompt::Uninstall, self.ctx.viewport_id()));
                 } else {
                     self.toast(tr("gdrive.not_installed_short"), false);
                 }

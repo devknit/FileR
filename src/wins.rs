@@ -5,14 +5,17 @@
 //! `active_panel`, ...), so the rest of the code works on "the current
 //! window" as before. Panels of all windows live together in `App::panels`.
 
-use crate::app::{Act, App, Panel};
+use crate::app::{Act, App, Panel, Popup};
+use crate::bookmarks::BmPath;
 use crate::layout::Node;
 use crate::tab::{Tab, TabDrag};
+use crate::ui_chrome::{SideKey, SideRow};
+use crate::widgets::FieldFocus;
 use egui::{Context, Pos2, Rect, Vec2, ViewportBuilder, ViewportCommand, ViewportId};
 use std::collections::HashMap;
 
-/// What a window keeps for itself.
-#[derive(Default)]
+/// What a window keeps for itself (see the fields of the same names in
+/// `App`).
 pub struct WinState {
     pub root: Node,
     pub active_panel: u64,
@@ -21,6 +24,38 @@ pub struct WinState {
     pub hwnd: isize,
     pub applied_corners: Option<bool>,
     pub fullscreen: bool,
+    pub side_focus: bool,
+    pub insp_focus: bool,
+    pub filter_focus: bool,
+    pub side_cursor: Option<SideKey>,
+    pub side_rows: Vec<SideRow>,
+    pub side_scroll: bool,
+    pub side_page: usize,
+    pub side_origin: f32,
+    pub bm_renaming: Option<(BmPath, String, FieldFocus)>,
+}
+
+impl Default for WinState {
+    fn default() -> Self {
+        Self {
+            root: Node::default(),
+            active_panel: 0,
+            panel_rects: Vec::new(),
+            strips: HashMap::new(),
+            hwnd: 0,
+            applied_corners: None,
+            fullscreen: false,
+            side_focus: false,
+            insp_focus: false,
+            filter_focus: false,
+            side_cursor: None,
+            side_rows: Vec::new(),
+            side_scroll: false,
+            side_page: 10,
+            side_origin: 0.0,
+            bm_renaming: None,
+        }
+    }
 }
 
 pub struct Win {
@@ -155,6 +190,15 @@ impl App {
         std::mem::swap(&mut self.hwnd, &mut w.hwnd);
         std::mem::swap(&mut self.applied_corners, &mut w.applied_corners);
         std::mem::swap(&mut self.fullscreen, &mut w.fullscreen);
+        std::mem::swap(&mut self.side_focus, &mut w.side_focus);
+        std::mem::swap(&mut self.insp_focus, &mut w.insp_focus);
+        std::mem::swap(&mut self.filter_focus, &mut w.filter_focus);
+        std::mem::swap(&mut self.side_cursor, &mut w.side_cursor);
+        std::mem::swap(&mut self.side_rows, &mut w.side_rows);
+        std::mem::swap(&mut self.side_scroll, &mut w.side_scroll);
+        std::mem::swap(&mut self.side_page, &mut w.side_page);
+        std::mem::swap(&mut self.side_origin, &mut w.side_origin);
+        std::mem::swap(&mut self.bm_renaming, &mut w.bm_renaming);
     }
 
     /// Makes window `i` the current one.
@@ -167,12 +211,48 @@ impl App {
         }
     }
 
+    /// Starts renaming bookmark `at` in the current window, ending a rename
+    /// going on in another (one at a time).
+    pub fn start_bm_rename(&mut self, at: BmPath, text: String) {
+        for w in &mut self.wins.list {
+            w.st.bm_renaming = None;
+        }
+        self.bm_renaming = Some((at, text, FieldFocus::Give));
+    }
+
+    /// The bookmarks moved: no window's sidebar cursor stays on one (it
+    /// would be on another now).
+    pub fn forget_side_cursors(&mut self) {
+        self.side_cursor = None;
+        for w in &mut self.wins.list {
+            w.st.side_cursor = None;
+        }
+    }
+
+    /// A bookmark's rename whose window is gone (closed, or the main one
+    /// closed and this one's tabs moved into it) goes on in the main window
+    /// (the current one), its field given the focus there: the bookmarks
+    /// are the same in every window.
+    fn keep_bm_rename(&mut self, gone: Option<(BmPath, String, FieldFocus)>) {
+        if let Some((at, text, _)) = gone {
+            if self.bm_renaming.is_none() {
+                self.bm_renaming = Some((at, text, FieldFocus::Again));
+            }
+        }
+    }
+
     fn root_of(&self, i: usize) -> &Node {
         if i == self.wins.cur {
             &self.root
         } else {
             &self.wins.list[i].st.root
         }
+    }
+
+    /// Physical pixels per point in window `i`: each window has its own
+    /// monitor's (what egui turns its positions and sizes into pixels by).
+    pub fn ppp_of(&self, ctx: &Context, i: usize) -> f32 {
+        ctx.input_for(self.wins.list[i].vid, |inp| inp.pixels_per_point)
     }
 
     pub fn hwnd_of(&self, i: usize) -> isize {
@@ -307,15 +387,36 @@ impl App {
         if self.wins.tab_drag.is_some_and(|d| d.floating == Some(self.wins.list[i].vid)) {
             self.wins.tab_drag = None;
         }
-        self.wins.list.remove(i);
+        self.window_gone(self.wins.list[i].vid);
+        let st = self.wins.list.remove(i).st;
+        self.keep_bm_rename(st.bm_renaming);
     }
 
-    /// The main window takes over window `k` (its panels, place and size),
-    /// which closes: used when the main window closes or empties while
-    /// other windows are open.
+    /// Window `vid` goes: the dialogs shown in it move to the main window
+    /// (drawn only in their own window, they would wait unseen, keeping the
+    /// keys from every window). A popup closes, and so does the question
+    /// about closing that window; a context menu still being built for it
+    /// is not shown (built for its handle, gone too).
+    fn window_gone(&mut self, vid: ViewportId) {
+        if let Some(Popup::Context { token, .. }) = self.overlay.window_gone(vid) {
+            self.menus.close(token);
+        }
+        if let Some((token, ..)) = self.pending_menu.take_if(|m| m.4 == vid) {
+            self.menus.close(token);
+        }
+        if self.wins.last_focused == vid {
+            self.wins.last_focused = ViewportId::ROOT;
+        }
+    }
+
+    /// The main window takes over window `k` (its panels, place and size,
+    /// and which part has the keys), which closes: used when the main
+    /// window closes or empties while other windows are open. A bookmark's
+    /// rename goes on in the main window.
     pub fn adopt_window(&mut self, ctx: &Context, k: usize) {
         self.activate(0);
-        let ppp = ctx.pixels_per_point();
+        // In the main window's points: it takes the place.
+        let ppp = self.ppp_of(ctx, 0);
         let outer = crate::platform::window_rect(self.hwnd_of(k)).map(|(l, t, r, b)| Rect::from_min_max(Pos2::new(l as f32 / ppp, t as f32 / ppp), Pos2::new(r as f32 / ppp, b as f32 / ppp)));
         let mut ids = Vec::new();
         self.root.leaves(&mut ids);
@@ -325,11 +426,21 @@ impl App {
         self.active_panel = st.active_panel;
         self.panel_rects.clear();
         self.strips.clear();
+        self.side_focus = st.side_focus;
+        self.insp_focus = st.insp_focus;
+        self.filter_focus = st.filter_focus;
+        self.side_cursor = st.side_cursor;
+        self.side_rows = st.side_rows;
+        self.side_scroll = st.side_scroll;
+        self.side_page = st.side_page;
+        self.side_origin = st.side_origin;
+        self.keep_bm_rename(st.bm_renaming);
         if let Some(d) = &mut self.wins.tab_drag {
             if d.floating == Some(self.wins.list[k].vid) {
                 d.floating = Some(ViewportId::ROOT);
             }
         }
+        self.window_gone(self.wins.list[k].vid);
         self.wins.list.remove(k);
         if let Some(r) = outer {
             ctx.send_viewport_cmd_to(ViewportId::ROOT, ViewportCommand::OuterPosition(r.min));
@@ -415,7 +526,7 @@ impl App {
     }
 
     /// The window under the pointer (ignoring the one following it).
-    pub fn window_under(&self, _ctx: &Context, floating: Option<ViewportId>) -> Option<usize> {
+    pub fn window_under(&self, floating: Option<ViewportId>) -> Option<usize> {
         #[cfg(test)]
         {
             let _ = floating;
@@ -472,7 +583,7 @@ impl App {
                     }
                 }
             }
-            self.wins.tab_target = self.window_under(ctx, td.floating);
+            self.wins.tab_target = self.window_under(td.floating);
             if self.wins.tab_target.is_none() && td.floating.is_none() && !cfg!(test) {
                 // Left every window: the tab becomes a window of its own,
                 // following the pointer.
@@ -490,6 +601,11 @@ impl App {
                 }
             }
             if let Some(v) = td.floating {
+                // In that window's points: egui puts it in pixels by its own
+                // (not known before it is first drawn: as it is).
+                let ppp = ctx.pixels_per_point();
+                let theirs = ctx.input_for(v, |i| i.viewport().native_pixels_per_point.map(|_| i.pixels_per_point)).unwrap_or(ppp);
+                let at = at * (ppp / theirs);
                 ctx.send_viewport_cmd_to(v, ViewportCommand::OuterPosition(at - td.grab));
                 // Over another window the tab is shown there as a tab, as
                 // in a browser; the window following the pointer turns
@@ -548,9 +664,9 @@ impl App {
         }
         let Some(fc) = self.wins.file_cross.take() else { return };
         egui::DragAndDrop::clear_payload(ctx);
-        let Some(w) = self.window_under(ctx, None) else { return };
+        let Some(w) = self.window_under(None) else { return };
         let vid = self.wins.list[w].vid;
-        let ppp = ctx.pixels_per_point();
+        let ppp = self.ppp_of(ctx, w);
         let (x, y) = crate::platform::cursor_pos();
         self.in_window(w, |s| {
             let (cx, cy) = crate::platform::screen_to_client(s.hwnd, x, y);
@@ -570,7 +686,7 @@ impl App {
     /// they would go into, tinted, and what dropping does, by the pointer.
     pub fn draw_file_cross(&mut self, ctx: &Context) {
         let Some(fc) = &self.wins.file_cross else { return };
-        if cfg!(test) || self.window_under(ctx, None) != Some(self.wins.cur) {
+        if cfg!(test) || self.window_under(None) != Some(self.wins.cur) {
             return;
         }
         let (x, y) = crate::platform::cursor_pos();

@@ -268,6 +268,99 @@ pub fn paint_more(ui: &Ui, center: egui::Pos2, color: Color32) {
 
 const EDIT_MENU_PASS: &str = "edit_menu_pass";
 
+/// Whether an arrow key was pressed in this frame.
+pub fn arrow_pressed(ctx: &egui::Context) -> bool {
+    use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: ArrowUp | ArrowDown | ArrowLeft | ArrowRight, pressed: true, .. })))
+}
+
+/// The focus of a field renaming an item (see `give_focus`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum FieldFocus {
+    /// Given.
+    Held,
+    /// To be given, the name chosen (the field just shown).
+    Give,
+    /// To be given again, the text and its cursor kept.
+    Again,
+}
+
+impl FieldFocus {
+    /// Whether the focus is still to be given (the field taking the keys).
+    pub fn pending(self) -> bool {
+        self != FieldFocus::Held
+    }
+}
+
+/// Gives the focus to the field of `resp` while `focus` says so, in a frame
+/// without an arrow (an arrow pressed as the field is shown is dropped).
+/// egui moves the focus with an arrow (to a widget beside the field) in the
+/// frame it is given and in the next, before the field keeps the arrows to
+/// itself: an arrow in the next frame has it given again. Returns whether it
+/// was given for the first time, or letters came with the arrow before it
+/// was (the caller chooses the name, then `take_typed`).
+pub fn give_focus(resp: &egui::Response, focus: &mut FieldFocus) -> bool {
+    let ctx = &resp.ctx;
+    let given = resp.id.with("focus_given");
+    // Each window counts its own passes.
+    let pass = (ctx.viewport_id(), ctx.cumulative_pass_nr());
+    if *focus == FieldFocus::Held {
+        if arrow_pressed(ctx) && resp.has_focus() && ctx.data(|d| d.get_temp::<(egui::ViewportId, u64)>(given)) == Some((pass.0, pass.1.wrapping_sub(1))) {
+            *focus = FieldFocus::Again;
+        }
+        return false;
+    }
+    if arrow_pressed(ctx) {
+        // The letters typed with it replace the name chosen (`take_typed`),
+        // kept when the focus is given.
+        if *focus == FieldFocus::Give && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Text(_)))) {
+            *focus = FieldFocus::Again;
+            return true;
+        }
+        return false;
+    }
+    let first = *focus == FieldFocus::Give;
+    *focus = FieldFocus::Held;
+    resp.request_focus();
+    ctx.data_mut(|d| d.insert_temp(given, pass));
+    first
+}
+
+/// Puts the letters typed in this frame into the field of `resp` (`text`,
+/// its text) at its cursor, in place of what is chosen, for a field drawn
+/// before it had the focus (it took none of them). Returns whether any came.
+pub fn take_typed(resp: &egui::Response, text: &mut String) -> bool {
+    use egui::text::{CCursor, CCursorRange};
+    let ctx = &resp.ctx;
+    let typed: String = ctx.input_mut(|i| {
+        let mut typed = String::new();
+        i.events.retain(|e| match e {
+            egui::Event::Text(t) => {
+                typed.push_str(t);
+                false
+            }
+            _ => true,
+        });
+        typed
+    });
+    let typed: String = typed.chars().filter(|c| !c.is_control()).collect();
+    if typed.is_empty() {
+        return false;
+    }
+    let mut state = egui::TextEdit::load_state(ctx, resp.id).unwrap_or_default();
+    let n = text.chars().count();
+    let (a, b) = state.cursor.char_range().map_or((n, n), |r| {
+        let (p, s) = (r.primary.index.min(n), r.secondary.index.min(n));
+        (p.min(s), p.max(s))
+    });
+    let byte = |k: usize| text.char_indices().nth(k).map_or(text.len(), |(at, _)| at);
+    let (start, end) = (byte(a), byte(b));
+    text.replace_range(start..end, &typed);
+    state.cursor.set_char_range(Some(CCursorRange::one(CCursor::new(a + typed.chars().count()))));
+    state.store(ctx, resp.id);
+    true
+}
+
 /// Whether the menu of a text field was open in this frame (an item may have
 /// closed it already): a press in it is not one outside the field.
 pub fn edit_menu_open(ctx: &egui::Context) -> bool {

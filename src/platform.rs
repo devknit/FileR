@@ -286,7 +286,7 @@ pub fn wsl_installed() -> bool {
 
 /// The volume a path is on (its mount point: `C:\`, a folder a drive is
 /// mounted in, `\\server\share\`), lower-case without the last `\`.
-fn volume_of(path: &Path) -> String {
+pub fn volume_of(path: &Path) -> String {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
     let w = wide(path);
     let mut buf = [0u16; 1024];
@@ -298,11 +298,6 @@ fn volume_of(path: &Path) -> String {
         path.components().take(2).collect::<PathBuf>().to_string_lossy().into_owned()
     };
     s.trim_end_matches(['\\', '/']).to_lowercase()
-}
-
-/// Both paths are on the same volume (a move there only renames).
-pub fn same_volume(a: &Path, b: &Path) -> bool {
-    volume_of(a) == volume_of(b)
 }
 
 /// The drive a path is on is a disk of this PC (not a network share).
@@ -661,17 +656,24 @@ pub fn clipboard_get_text() -> Option<String> {
             return None;
         }
         let h = GetClipboardData(CF_UNICODETEXT);
-        let text = Locked::new(windows::Win32::Foundation::HGLOBAL(h)).map(|l| {
-            let p = l.ptr() as *const u16;
-            let mut len = 0;
-            while *p.add(len) != 0 {
-                len += 1;
-            }
-            String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
-        });
+        let text = Locked::new(windows::Win32::Foundation::HGLOBAL(h)).map(|l| text_of(l.bytes()));
         CloseClipboard();
         text
     }
+}
+
+/// The text in clipboard memory: up to its nul, or its end when another
+/// program put it there without one.
+fn text_of(bytes: &[u8]) -> String {
+    let units: Vec<u16> = (0..bytes.len() / 2).map(|i| u16::from_le_bytes([bytes[2 * i], bytes[2 * i + 1]])).take_while(|c| *c != 0).collect();
+    String::from_utf16_lossy(&units)
+}
+
+/// Whether a "Preferred DropEffect" marks the files as cut (moved, not
+/// copied); not when it is too short to hold one.
+fn cut_of(bytes: &[u8]) -> bool {
+    let Some(v) = bytes.get(..4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])) else { return false };
+    v & 2 != 0 && v & 1 == 0
 }
 
 /// Files currently on the system clipboard and whether they were cut.
@@ -699,10 +701,26 @@ pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
         let mut cut = false;
         let he = GetClipboardData(drop_effect_format());
         if let Some(l) = Locked::new(windows::Win32::Foundation::HGLOBAL(he)) {
-            let v = std::ptr::read_unaligned(l.ptr() as *const u32);
-            cut = v & 2 != 0 && v & 1 == 0;
+            cut = cut_of(l.bytes());
         }
         CloseClipboard();
         Some((paths, cut))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_memory_is_read_no_further_than_it_goes() {
+        let bytes = |s: &[u16]| -> Vec<u8> { s.iter().flat_map(|c| c.to_le_bytes()).collect() };
+        assert_eq!(text_of(&bytes(&[b'a' as u16, b'b' as u16, 0, b'c' as u16])), "ab");
+        // Put there without a nul (or with an odd byte): its end.
+        assert_eq!(text_of(&bytes(&[b'a' as u16, b'b' as u16])), "ab");
+        assert_eq!(text_of(&[b'a', 0, b'b']), "a");
+        assert!(cut_of(&2u32.to_le_bytes()));
+        assert!(!cut_of(&5u32.to_le_bytes()));
+        assert!(!cut_of(&[2, 0]), "too short to hold a drop effect");
     }
 }

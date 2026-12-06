@@ -215,6 +215,31 @@ pub fn move_node(tree: &mut Vec<Bm>, from: &[usize], to: &[usize], place: Place)
     false
 }
 
+/// Adds `nodes` in their order next to (or into) the node at `to`, or at
+/// the end without `to` or when `to` is not there.
+pub fn insert(tree: &mut Vec<Bm>, nodes: Vec<Bm>, to: Option<&[usize]>, place: Place) {
+    if let Some(to) = to.filter(|to| !to.is_empty()) {
+        match place {
+            Place::Into => {
+                if let Some(Bm::Folder { items, open, .. }) = get_mut(tree, to) {
+                    items.extend(nodes);
+                    *open = true;
+                    return;
+                }
+            }
+            Place::Before | Place::After => {
+                let i = *to.last().unwrap() + usize::from(place == Place::After);
+                if let Some(list) = parent_list(tree, to) {
+                    let i = i.min(list.len());
+                    list.splice(i..i, nodes);
+                    return;
+                }
+            }
+        }
+    }
+    tree.extend(nodes);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,6 +271,31 @@ mod tests {
         assert!(!move_node(&mut t, &[0], &[0, 0], Place::Into));
         assert!(!move_node(&mut t, &[0], &[0], Place::Into));
         assert_eq!(t, vec![f("F", vec![f("G", vec![])])]);
+    }
+
+    #[test]
+    fn several_added_at_once_keep_their_order() {
+        let new = || vec![p("x"), p("y"), p("z")];
+        let base = || vec![p("a"), f("F", vec![p("b")]), p("c")];
+        let mut t = base();
+        insert(&mut t, new(), None, Place::After);
+        assert_eq!(t, vec![p("a"), f("F", vec![p("b")]), p("c"), p("x"), p("y"), p("z")]);
+        let mut t = base();
+        insert(&mut t, new(), Some(&[1]), Place::Into);
+        assert_eq!(t, vec![p("a"), f("F", vec![p("b"), p("x"), p("y"), p("z")]), p("c")]);
+        let mut t = base();
+        insert(&mut t, new(), Some(&[1, 0]), Place::Before);
+        assert_eq!(t, vec![p("a"), f("F", vec![p("x"), p("y"), p("z"), p("b")]), p("c")]);
+        let mut t = base();
+        insert(&mut t, new(), Some(&[0]), Place::After);
+        assert_eq!(t, vec![p("a"), p("x"), p("y"), p("z"), f("F", vec![p("b")]), p("c")]);
+        // Into something that is not a folder, or a folder that is gone: at the end.
+        let mut t = base();
+        insert(&mut t, new(), Some(&[0]), Place::Into);
+        assert_eq!(t, vec![p("a"), f("F", vec![p("b")]), p("c"), p("x"), p("y"), p("z")]);
+        let mut t = base();
+        insert(&mut t, new(), Some(&[5, 0]), Place::Before);
+        assert_eq!(t, vec![p("a"), f("F", vec![p("b")]), p("c"), p("x"), p("y"), p("z")]);
     }
 
     #[test]

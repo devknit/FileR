@@ -156,7 +156,7 @@ impl App {
     /// The drop guides of a panel (see `tab_guides`).
     pub(crate) fn tab_guides_of(&self, panel: u64) -> Vec<Guide> {
         let r = self.panel_rect(panel);
-        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), self.panels.len() == 1)
+        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), matches!(self.root, crate::layout::Node::Leaf(_)))
     }
 
     /// The drop guides while a tab is dragged; the hovered one is lit.
@@ -356,8 +356,7 @@ impl App {
                 self.acts.push(Act::ActivateTab(id, i));
                 self.acts.push(Act::Popup(Popup::TabMenu { panel: id, tab: i, pos, sel: 0 }));
             }
-            if let Some(payload) = resp.dnd_hover_payload::<DragPaths>() {
-                let _ = payload;
+            if resp.dnd_hover_payload::<DragPaths>().is_some() {
                 crate::tab::set_drop_hint(ui.ctx(), Some(path.clone()));
                 ui.painter().rect_filled(tr_rect, widgets::radius(round, 6), p.accent.gamma_multiply(0.35));
                 if !active {
@@ -399,6 +398,7 @@ impl App {
         let drag = Rect::from_min_max(Pos2::new(plus.right() + 4.0, rect.top()), Pos2::new(list_btn.left() - 4.0, rect.bottom()));
         if drag.width() > 4.0 {
             let dr = ui.interact(drag, ui.id().with(("drag", id)), Sense::click_and_drag());
+            self.title_rects.push(drag);
             if dr.drag_started() {
                 self.acts.push(Act::StartDrag);
             }
@@ -444,6 +444,7 @@ impl App {
         for (g, k) in items {
             let r = Rect::from_min_size(Pos2::new(rect.left() + CONTROL_W * k as f32, rect.top()), Vec2::new(CONTROL_W, rect.height()));
             let resp = ui.interact(r, ui.id().with(("wc", k)), Sense::click());
+            self.title_rects.push(r);
             if resp.hovered() {
                 let fill = if k == 2 { Color32::from_rgb(0xC4, 0x2B, 0x1C) } else { p.hover };
                 ui.painter().rect_filled(r, 0.0, fill);
@@ -531,6 +532,7 @@ impl App {
         self.chrome_buttons(ui, side.min, false);
         let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + TITLE_H));
         let dr = ui.interact(drag, ui.id().with("side_drag"), Sense::click_and_drag());
+        self.title_rects.push(drag);
         if dr.drag_started() {
             self.acts.push(Act::StartDrag);
         }
@@ -606,7 +608,6 @@ impl App {
         });
         crate::ui_panel::remember_wheel_max(&bui, &out, 1);
         self.side_scroll = false;
-        let _ = round;
     }
 
     /// The wheel over the sidebar by whole rows, as in the listing, with its
@@ -881,6 +882,11 @@ impl App {
         if resp.dnd_hover_payload::<DragPaths>().is_some() && self.probe.kind(p) == Some(crate::probe::Kind::Folder) {
             self.place_drop(&resp, p, mods);
         }
+        // Not while a dialog asks (it takes the keys; what is chosen here
+        // would act behind it).
+        if self.dialog_open() {
+            return;
+        }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {
             if ui.button(tr("bookmarks.rename")).clicked() {
@@ -940,6 +946,11 @@ impl App {
         } else if resp.dnd_hover_payload::<DragPaths>().is_some() {
             ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
         }
+        // Not while a dialog asks (it takes the keys; what is chosen here
+        // would act behind it).
+        if self.dialog_open() {
+            return;
+        }
         let (acts, at) = (&mut self.acts, at.to_vec());
         resp.context_menu(|ui| {
             if ui.button(tr("bookmarks.new_folder")).clicked() {
@@ -966,19 +977,28 @@ impl App {
     /// keeps the name, Escape drops it).
     fn bm_rename_field(&mut self, ui: &mut Ui, at: &[usize], text_r: Rect) {
         use crate::app::BmOp;
-        let Some((mut text, focus)) = self.bm_renaming.as_ref().map(|(_, t, f)| (t.clone(), *f)) else { return };
+        let Some((mut text, mut focus)) = self.bm_renaming.as_ref().map(|(_, t, f)| (t.clone(), *f)) else { return };
+        self.bm_field_drawn = true;
         let id = ui.id().with(("bm_rename", at));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(text_r));
         let te = child.add(egui::TextEdit::singleline(&mut text).id(id).desired_width(text_r.width()));
         widgets::edit_menu(&te, &mut text, true);
-        if focus {
+        // The focus is given in a frame without an arrow (see
+        // `widgets::give_focus`), the sidebar taking no keys meanwhile (see
+        // `handle_keys`).
+        let pending = focus.pending();
+        // Drawn without the focus, the field took none of the letters typed.
+        let unfocused = !te.has_focus();
+        if widgets::give_focus(&te, &mut focus) {
             // The whole name is chosen, as when renaming a file.
-            te.request_focus();
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
                 let n = text.chars().count();
                 state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(n))));
                 state.store(ui.ctx(), id);
             }
+        }
+        if pending && unfocused {
+            widgets::take_typed(&te, &mut text);
         }
         let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let esc = ui.input(|i| i.key_pressed(egui::Key::Escape));
@@ -988,7 +1008,7 @@ impl App {
             self.bm_renaming = None;
             self.acts.push(Act::Bookmarks(BmOp::Rename(at.to_vec(), text)));
         } else {
-            self.bm_renaming = Some((at.to_vec(), text, false));
+            self.bm_renaming = Some((at.to_vec(), text, focus));
         }
     }
 

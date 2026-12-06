@@ -11,6 +11,9 @@ use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
+mod selection;
+pub use selection::Selection;
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 pub fn next_id() -> u64 {
@@ -122,23 +125,41 @@ pub enum DropOp {
 
 /// What dropping `paths` into `dest` does, as in Explorer: Ctrl copies,
 /// Shift moves, Alt or Ctrl+Shift creates shortcuts; otherwise it moves
-/// within a volume and copies to another one. Into the folder the items are
-/// already in, only a copy (Ctrl) or a shortcut does something.
+/// within a volume and copies to another one (all of them, when some are on
+/// another one). Into the folder the items are all already in, only a copy
+/// (Ctrl) or a shortcut does something; items from several folders (as the
+/// tree selects them) move but for those already there.
 pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
     let ctrl = mods.ctrl || mods.command;
     if mods.alt || (ctrl && mods.shift) {
         DropOp::Link
     } else if ctrl {
         DropOp::Copy
-    } else if paths.first().is_some_and(|p| p.parent().is_some_and(|d| crate::fsutil::same_spelling(d, dest))) {
+    } else if !paths.is_empty() && paths.iter().all(|p| p.parent().is_some_and(|d| crate::fsutil::same_spelling(d, dest))) {
         DropOp::Nothing
     } else if mods.shift {
         DropOp::Move
-    } else if paths.first().is_some_and(|p| !crate::platform::same_volume(p, dest)) {
+    } else if on_another_volume(paths, dest) {
         DropOp::Copy
     } else {
         DropOp::Move
     }
+}
+
+/// Some of `paths` are on another volume than `dest`. The volume is asked
+/// for one item of each folder only: this runs every frame of a drag.
+fn on_another_volume(paths: &[PathBuf], dest: &Path) -> bool {
+    let dest_volume = crate::platform::volume_of(dest);
+    let mut folders = HashSet::new();
+    paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && crate::platform::volume_of(p) != dest_volume)
+}
+
+/// The items a drop into `dest` (not of shortcuts) copies or moves: those
+/// already in `dest` are left out, but for a copy asked for with Ctrl, which
+/// makes a duplicate there as in Explorer.
+pub fn drop_sources(paths: Vec<PathBuf>, dest: &Path, mods: egui::Modifiers) -> Vec<PathBuf> {
+    let duplicate = mods.ctrl || mods.command;
+    paths.into_iter().filter(|p| duplicate || !p.parent().is_some_and(|d| crate::fsutil::same_place(d, dest))).collect()
 }
 
 /// Takes dropped paths if (and only if) the payload being released is a
@@ -172,7 +193,7 @@ pub struct Counts {
 pub struct Rename {
     pub path: PathBuf,
     pub text: String,
-    pub first: bool,
+    pub focus: crate::widgets::FieldFocus,
 }
 
 struct LoadResult {
@@ -238,6 +259,11 @@ pub struct Tab {
     dirty: bool,
     /// The walk found more since the rows were asked for.
     grown: bool,
+    /// Rows were asked for that may leave out items chosen (filtered,
+    /// folded, hidden or read again): what is chosen is checked against
+    /// them once they come. Rows asked for only as the walk found more
+    /// keep all the rows before, so they leave nothing out.
+    check_shown: bool,
     /// Builds the rows (see `listing`).
     worker: crate::listing::Worker,
     /// The rows asked for last, and whether they are still being built.
@@ -247,11 +273,14 @@ pub struct Tab {
     data_gen: u64,
     /// The cursor when the rows were asked for.
     asked_cursor: Option<PathBuf>,
+    /// The anchor when the rows were asked for.
+    asked_anchor: Option<PathBuf>,
     after_load: Option<AfterLoad>,
     last_list_opts: (bool, bool),
-    pub selected: HashSet<PathBuf>,
-    pub cursor: Option<usize>,
-    anchor: Option<usize>,
+    /// The items chosen, the cursor and where Shift chooses from (the
+    /// anchor). The anchor is kept by its item when the rows are built
+    /// again; with the item gone, Shift chooses from the cursor.
+    pub sel: Selection,
     pub sort: SortKey,
     pub ascending: bool,
     pub folder_order: FolderOrder,
@@ -269,6 +298,14 @@ pub struct Tab {
     pub remembered: Option<crate::views::View>,
     pub subfolders: bool,
     walk: Option<Walk>,
+    /// The walk made again when the folder is read again: `walk` stays in
+    /// sight until it is done.
+    next_walk: Option<Walk>,
+    /// The folder was read again while a walk was under way.
+    walk_again: bool,
+    /// Items below chosen when the folder was read again with the walk
+    /// started over: chosen again once the walk finds them.
+    reselect: Option<Reselect>,
     pub error: Option<String>,
     loading: Option<Receiver<LoadResult>>,
     load_gen: u64,
@@ -285,23 +322,6 @@ pub struct Tab {
     select_after_load: Option<PathBuf>,
     rename_after_load: Option<PathBuf>,
     pub renaming: Option<Rename>,
-    /// Rubber-band selection in progress (see `ui_panel::rubber_band`).
-    pub band: Option<Band>,
-    /// This frame, dragged files are over one of the items (so the empty
-    /// part of the listing must not take the drop).
-    pub drag_over_item: bool,
-    /// Items are dragged over a file that takes no drop: they go into the
-    /// listing's folder, as over its empty part (as in Explorer).
-    pub drag_over_file: bool,
-    /// A rubber band asked for by a row (a drag outside the name column):
-    /// the screen position where the drag started.
-    pub band_pending: Option<egui::Pos2>,
-    /// The item clicked last: a double click opens only when both clicks
-    /// were on the same item.
-    pub last_click: Option<PathBuf>,
-    /// A slow second click on the selected item: renaming it starts at this
-    /// time (egui time) unless something else happens first.
-    pub pending_rename: Option<(PathBuf, f64)>,
     /// Locked: the tab neither closes nor leaves its folder.
     pub locked: bool,
     /// Moves asked of the tab while locked, to make in a new tab.
@@ -310,6 +330,18 @@ pub struct Tab {
 
 /// Listings up to this many items are built while the frame waits.
 const SMALL_LISTING: usize = 20_000;
+
+/// What was chosen below when the walk started over (see `reselect`).
+struct Reselect {
+    items: HashSet<PathBuf>,
+    cursor: Option<PathBuf>,
+    anchor: Option<PathBuf>,
+    /// The selection (its size and `choice_sum`), cursor and anchor left
+    /// last: changed by the user, the items are not chosen again.
+    seen: (usize, u64, Option<PathBuf>, Option<PathBuf>),
+    /// Once walked: the first rows where the cursor and anchor go back.
+    gen: Option<u64>,
+}
 
 /// What to do once the rows include the items just loaded.
 struct AfterLoad {
@@ -320,13 +352,6 @@ struct AfterLoad {
     select: bool,
     /// The item to rename.
     rename: Option<PathBuf>,
-}
-
-/// A rubber-band selection: where it started (in the listing's content
-/// coordinates) and the selection to add to (Ctrl).
-pub struct Band {
-    pub origin: egui::Pos2,
-    pub base: HashSet<PathBuf>,
 }
 
 impl Tab {
@@ -344,16 +369,16 @@ impl Tab {
             counts: Counts::default(),
             dirty: true,
             grown: false,
+            check_shown: false,
             worker: crate::listing::Worker::new(ctx.clone()),
             gen: 0,
             building: false,
             data_gen: 0,
             asked_cursor: None,
+            asked_anchor: None,
             after_load: None,
             last_list_opts: (false, false),
-            selected: HashSet::new(),
-            cursor: None,
-            anchor: None,
+            sel: Selection::default(),
             sort: SortKey::Name,
             ascending: true,
             folder_order: FolderOrder::FoldersFirst,
@@ -365,6 +390,9 @@ impl Tab {
             zoom: view.default_zoom(),
             subfolders: false,
             walk: None,
+            next_walk: None,
+            walk_again: false,
+            reselect: None,
             error: None,
             loading: None,
             load_gen: 0,
@@ -380,12 +408,6 @@ impl Tab {
             select_after_load: None,
             rename_after_load: None,
             renaming: None,
-            band: None,
-            drag_over_item: false,
-            drag_over_file: false,
-            band_pending: None,
-            last_click: None,
-            pending_rename: None,
             locked: false,
             redirect: Vec::new(),
             columns: crate::columns::FACTORY.to_vec(),
@@ -416,10 +438,29 @@ impl Tab {
     }
 
     pub fn is_loading(&self) -> bool {
-        self.loading.is_some() || self.building || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
+        self.loading.is_some() || self.building || self.renewing() || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed))
+    }
+
+    /// Whether the rows have all that was read: nothing being read, walked
+    /// or built, nor found by the walk and not taken yet (it is done once
+    /// its last items are put by, before they are taken).
+    pub fn settled(&self) -> bool {
+        !self.is_loading() && !self.dirty && !self.grown && self.walk.as_ref().is_none_or(|w| w.done.load(Ordering::Acquire) && w.results.lock().unwrap().is_empty())
+    }
+
+    /// The walk is being made again behind the items found before.
+    fn renewing(&self) -> bool {
+        self.next_walk.is_some() || self.walk_again
     }
 
     pub fn reload(&mut self) {
+        self.read_again(false);
+    }
+
+    /// With `keep_walk` (the folder changed, seen by the watch), the items
+    /// found below stay in sight until walked again; otherwise (F5, after
+    /// an operation) the walk starts over, so nothing gone stays listed.
+    fn read_again(&mut self, keep_walk: bool) {
         self.load_gen += 1;
         let gen = self.load_gen;
         let path = self.path.clone();
@@ -467,7 +508,17 @@ impl Tab {
             ctx.request_repaint();
         });
         if self.subfolders {
-            self.start_walk();
+            if keep_walk && self.walk.is_some() {
+                self.renew_walk();
+            } else {
+                if self.select_after_load.is_some() || self.rename_after_load.is_some() {
+                    // Another item is chosen once read.
+                    self.reselect = None;
+                } else if self.walk.is_some() {
+                    self.keep_below();
+                }
+                self.start_walk();
+            }
         }
     }
 
@@ -496,9 +547,7 @@ impl Tab {
         self.hide_dirs = false;
         self.hide_files = false;
         self.filter.clear();
-        self.selected.clear();
-        self.cursor = None;
-        self.anchor = None;
+        self.sel.reset();
         self.entries = Chunk::default();
         self.data_gen += 1;
         self.rows.clear();
@@ -509,6 +558,9 @@ impl Tab {
         self.children.clear();
         self.hidden_types.clear();
         self.walk = None;
+        self.next_walk = None;
+        self.walk_again = false;
+        self.reselect = None;
         self.select_after_load = select;
         self.rename_after_load = None;
         self.dir_mtime = None;
@@ -561,11 +613,8 @@ impl Tab {
         if self.held(Nav::To(path.clone())) {
             return;
         }
-        let old = std::mem::replace(&mut self.path, path.clone());
-        self.back.push(old.clone());
         self.forward.clear();
-        self.update_tail(&old);
-        self.change_path(path, None);
+        self.go(path, false, None);
     }
 
     /// Goes to `path` (as `navigate` does) and selects `item` in it.
@@ -577,11 +626,8 @@ impl Tab {
         if self.held(Nav::To(path.clone())) {
             return;
         }
-        let old = std::mem::replace(&mut self.path, path.clone());
-        self.back.push(old.clone());
         self.forward.clear();
-        self.update_tail(&old);
-        self.change_path(path, Some(item));
+        self.go(path, false, Some(item));
     }
 
     pub fn go_back(&mut self) {
@@ -589,10 +635,8 @@ impl Tab {
             return;
         }
         if let Some(p) = self.back.pop() {
-            let old = std::mem::replace(&mut self.path, p.clone());
-            self.forward.push(old.clone());
-            self.update_tail(&old);
-            self.change_path(p, Some(old));
+            let left = self.path.clone();
+            self.go(p, true, Some(left));
         }
     }
 
@@ -601,24 +645,32 @@ impl Tab {
             return;
         }
         if let Some(p) = self.forward.pop() {
-            let old = std::mem::replace(&mut self.path, p.clone());
-            self.back.push(old.clone());
-            self.update_tail(&old);
-            self.change_path(p, Some(old));
+            let left = self.path.clone();
+            self.go(p, false, Some(left));
         }
     }
 
     pub fn go_up(&mut self) {
-        let parent = if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
+        if fsutil::is_this_pc(&self.path) || self.held(Nav::Up) {
             return;
-        } else {
-            fsutil::parent_dir(&self.path)
-        };
-        let old = std::mem::replace(&mut self.path, parent.clone());
-        self.back.push(old.clone());
+        }
+        let parent = fsutil::parent_dir(&self.path);
         self.forward.clear();
+        let left = self.path.clone();
+        self.go(parent, false, Some(left));
+    }
+
+    /// Goes to `path`, the folder left put on `forward` (going back) or on
+    /// `back`, and selects `select` there once read.
+    fn go(&mut self, path: PathBuf, onto_forward: bool, select: Option<PathBuf>) {
+        let old = std::mem::replace(&mut self.path, path.clone());
+        if onto_forward {
+            self.forward.push(old.clone());
+        } else {
+            self.back.push(old.clone());
+        }
         self.update_tail(&old);
-        self.change_path(parent, Some(old));
+        self.change_path(path, select);
     }
 
     pub fn set_view(&mut self, view: ViewMode) {
@@ -720,16 +772,74 @@ impl Tab {
 
     pub fn toggle_subfolders(&mut self) {
         self.subfolders = !self.subfolders;
+        self.reselect = None;
         if self.subfolders {
             self.start_walk();
         } else {
             self.walk = None;
+            self.next_walk = None;
+            self.walk_again = false;
             self.data_gen += 1;
         }
         self.dirty = true;
     }
 
     fn start_walk(&mut self) {
+        self.walk = Some(self.spawn_walk());
+        self.next_walk = None;
+        self.walk_again = false;
+        self.data_gen += 1;
+    }
+
+    /// Takes the items chosen below (and the cursor and anchor on one) out
+    /// of the listing's choice until the walk started over finds them.
+    fn keep_below(&mut self) {
+        let path = self.path.clone();
+        let below = |p: &Option<PathBuf>| p.clone().filter(|p| p.parent() != Some(path.as_path()));
+        let (cursor, anchor) = (below(&self.cursor_path()), below(&self.anchor_path()));
+        let items: HashSet<PathBuf> = self.sel.set.iter().filter(|p| p.parent() != Some(path.as_path())).cloned().collect();
+        self.sel.set.retain(|p| !items.contains(p));
+        if items.is_empty() && cursor.is_none() && anchor.is_none() {
+            return;
+        }
+        let r = self.reselect.get_or_insert_with(|| Reselect { items: HashSet::new(), cursor: None, anchor: None, seen: Default::default(), gen: None });
+        r.items.extend(items);
+        r.cursor = cursor.or(r.cursor.take());
+        r.anchor = anchor.or(r.anchor.take());
+        r.gen = None;
+        self.note_choice();
+    }
+
+    /// Tells selections apart without copying them (the order of a set
+    /// does not count).
+    fn choice_sum(&self) -> u64 {
+        use std::hash::BuildHasher;
+        let h = std::hash::BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default();
+        self.sel.set.iter().fold(0u64, |s, p| s.wrapping_add(h.hash_one(p)))
+    }
+
+    /// Remembers the choice left, to notice the user changing it.
+    fn note_choice(&mut self) {
+        if self.reselect.is_some() {
+            let seen = (self.sel.set.len(), self.choice_sum(), self.cursor_path(), self.anchor_path());
+            if let Some(r) = &mut self.reselect {
+                r.seen = seen;
+            }
+        }
+    }
+
+    /// Walks again, the items found before staying in sight until done (a
+    /// folder that keeps changing would otherwise never be listed whole).
+    fn renew_walk(&mut self) {
+        let busy = self.next_walk.is_some() || self.walk.as_ref().is_some_and(|w| !w.done.load(Ordering::Relaxed));
+        if busy {
+            self.walk_again = true;
+        } else {
+            self.next_walk = Some(self.spawn_walk());
+        }
+    }
+
+    fn spawn_walk(&self) -> Walk {
         let results = Arc::new(Mutex::new(Vec::new()));
         let done = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
@@ -753,23 +863,48 @@ impl Tab {
                 }
             }
             r.lock().unwrap().append(&mut batch);
-            d.store(true, Ordering::Relaxed);
+            d.store(true, Ordering::Release);
             ctx.request_repaint();
         });
-        self.walk = Some(Walk {
+        Walk {
             results,
             done,
             cancel,
             found: Vec::new(),
-        });
-        self.data_gen += 1;
+        }
+    }
+
+    /// The walk made again replaces the one in sight once done.
+    fn take_next_walk(&mut self) {
+        if self.next_walk.as_ref().is_some_and(|n| n.done.load(Ordering::Acquire)) {
+            let mut n = self.next_walk.take().unwrap();
+            let batch = std::mem::take(&mut *n.results.lock().unwrap());
+            n.found = vec![Arc::new(batch)];
+            if !self.sel.set.is_empty() {
+                let found: HashSet<&PathBuf> = n.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
+                let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
+                let children_paths: HashSet<&PathBuf> = self.children.values().flatten().map(|e| &e.path).collect();
+                self.sel.set.retain(|p| existing.contains(p) || found.contains(p) || children_paths.contains(p));
+            }
+            self.walk = Some(n);
+            self.data_gen += 1;
+            self.dirty = true;
+        }
+        if self.walk_again && self.next_walk.is_none() && self.walk.as_ref().is_some_and(|w| w.done.load(Ordering::Relaxed)) {
+            self.walk_again = false;
+            self.next_walk = Some(self.spawn_walk());
+        }
     }
 
     /// Integrates background results; `watch` enables change detection.
     pub fn poll(&mut self, opts: &ListOptions, watch: bool) {
+        // Chosen otherwise meanwhile: what was chosen below is not again.
+        if self.reselect.as_ref().is_some_and(|r| r.seen.0 != self.sel.set.len() || r.seen.2 != self.cursor_path() || r.seen.3 != self.anchor_path() || r.seen.1 != self.choice_sum()) {
+            self.reselect = None;
+        }
         // Items a copy or move works on cannot stay chosen.
-        if !self.selected.is_empty() {
-            self.selected.retain(|p| crate::ops::busy_of(p).is_none());
+        if !self.sel.set.is_empty() {
+            self.sel.set.retain(|p| crate::ops::busy_of(p).is_none());
         }
         while let Some(rx) = &self.loading {
             match rx.try_recv() {
@@ -787,12 +922,29 @@ impl Tab {
         }
         // What the walk found so far joins the listing.
         if let Some(w) = &mut self.walk {
+            let done = w.done.load(Ordering::Acquire);
             let batch = std::mem::take(&mut *w.results.lock().unwrap());
             if !batch.is_empty() {
                 w.found.push(Arc::new(batch));
                 self.grown = true;
             }
+            if let Some(r) = self.reselect.as_mut().filter(|r| done && r.gen.is_none()) {
+                let found: HashSet<&PathBuf> = w.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
+                let before = self.sel.set.len();
+                self.sel.set.extend(r.items.drain().filter(|p| found.contains(p)));
+                // Those filtered out or hidden meanwhile are let go again.
+                if self.sel.set.len() != before {
+                    self.dirty = true;
+                }
+                if r.cursor.is_some() || r.anchor.is_some() {
+                    r.gen = Some(self.gen + 1);
+                    self.dirty = true;
+                } else {
+                    self.reselect = None;
+                }
+            }
         }
+        self.take_next_walk();
         // Asked off the UI thread (a drive that does not answer would stall
         // it), and again only once answered.
         if let Some(rx) = &self.mtime_rx {
@@ -800,7 +952,7 @@ impl Tab {
                 Ok((path, m)) => {
                     self.mtime_rx = None;
                     if path == self.path && self.loading.is_none() && self.renaming.is_none() && m != self.dir_mtime {
-                        self.reload();
+                        self.read_again(true);
                     }
                 }
                 Err(TryRecvError::Empty) => {}
@@ -844,6 +996,7 @@ impl Tab {
         } else {
             self.take_built(Duration::ZERO);
         }
+        self.note_choice();
     }
 
     fn apply_load(&mut self, res: LoadResult, opts: &ListOptions) {
@@ -873,10 +1026,13 @@ impl Tab {
         let existing: HashSet<&PathBuf> = self.entries.iter().map(|e| &e.path).collect();
         let children_paths: HashSet<&PathBuf> =
             self.children.values().flatten().map(|e| &e.path).collect();
-        self.selected
-            .retain(|p| existing.contains(p) || children_paths.contains(p));
+        // Items below are known from the walk made again (`take_next_walk`).
+        let below = self.renewing();
+        self.sel.set
+            .retain(|p| existing.contains(p) || children_paths.contains(p) || (below && p.parent() != Some(self.path.as_path())));
         // Taken care of by the first rows built with the items loaded.
         self.after_load = Some(AfterLoad { gen: self.gen + 1, keep, select, rename: self.rename_after_load.take() });
+        self.check_shown = true;
         self.rebuild(opts);
     }
 
@@ -894,6 +1050,7 @@ impl Tab {
             children: self.children.iter().map(|(k, v)| (k.clone(), v.iter().cloned().map(Arc::new).collect())).collect(),
         });
         self.asked_cursor = self.cursor_path();
+        self.asked_anchor = self.anchor_path();
         let after = self.after_load.as_ref();
         self.worker.send(crate::listing::Request {
             gen: self.gen,
@@ -909,9 +1066,15 @@ impl Tab {
                 hide_files: self.hide_files,
             },
             tree,
-            find: vec![self.asked_cursor.clone(), after.and_then(|a| a.keep.clone()), after.and_then(|a| a.rename.clone())],
+            find: vec![
+                self.asked_cursor.clone(),
+                after.and_then(|a| a.keep.clone()),
+                after.and_then(|a| a.rename.clone()),
+                self.asked_anchor.clone(),
+            ],
         });
         self.building = true;
+        self.check_shown |= self.dirty;
         self.dirty = false;
         self.grown = false;
         let wait = if size < SMALL_LISTING { Duration::from_millis(500) } else { Duration::ZERO };
@@ -929,44 +1092,68 @@ impl Tab {
         }
         self.building = false;
         let cur = self.cursor_path();
+        let anchor = self.anchor_path();
         let old = std::mem::replace(&mut self.rows, b.rows);
         // Freeing millions of rows takes a while too.
         if old.len() > SMALL_LISTING {
             std::thread::spawn(move || drop(old));
         }
         self.counts = b.counts;
-        self.cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
+        // The rows of the cursor and the anchor, found once for the rows.
+        let cursor = if cur == self.asked_cursor { b.found[0] } else { cur.and_then(|p| self.index_of(&p)) };
+        let anchor = if anchor == self.asked_anchor { b.found[3] } else { anchor.and_then(|p| self.index_of(&p)) };
+        self.sel.set_cursor(&self.rows, cursor);
+        self.sel.set_anchor(&self.rows, anchor);
         let query = !self.filter.trim().is_empty();
-        if self.cursor.is_none() && !query && !self.rows.is_empty() {
-            self.cursor = Some(0);
+        if self.cursor().is_none() && !query && !self.rows.is_empty() {
+            self.sel.set_cursor(&self.rows, Some(0));
         }
-        if query && !self.rows.is_empty() && self.cursor.is_none() {
-            self.cursor = Some(0);
-            self.anchor = Some(0);
-            self.selected = HashSet::from([self.rows[0].e.path.clone()]);
+        if query && !self.rows.is_empty() && self.cursor().is_none() {
+            self.move_cursor_and_anchor(0);
+            self.sel.set = HashSet::from([self.rows[0].e.path.clone()]);
             self.scroll_to_cursor = true;
+            // The first match chosen instead.
+            self.reselect = None;
         }
         if self.after_load.as_ref().is_some_and(|a| b.gen >= a.gen) {
             let a = self.after_load.take().unwrap();
+            if a.select || a.rename.is_some() {
+                self.reselect = None;
+            }
             if let (Some(k), Some(i)) = (a.keep, b.found[1]) {
-                self.cursor = Some(i);
-                self.anchor = Some(i);
+                self.move_cursor_and_anchor(i);
                 if a.select {
-                    self.selected = HashSet::from([k]);
+                    self.sel.set = HashSet::from([k]);
                     self.scroll_to_cursor = true;
                 }
             }
             if let (Some(r), Some(i)) = (a.rename, b.found[2]) {
-                self.cursor = Some(i);
-                self.anchor = Some(i);
-                self.selected = HashSet::from([r.clone()]);
+                self.move_cursor_and_anchor(i);
+                self.sel.set = HashSet::from([r.clone()]);
                 self.scroll_to_cursor = true;
                 self.renaming = Some(Rename {
                     text: fsutil::display_name(&r),
                     path: r,
-                    first: true,
+                    focus: crate::widgets::FieldFocus::Give,
                 });
             }
+        }
+        // Walked again: the cursor and anchor go back on their items.
+        if self.reselect.as_ref().is_some_and(|r| r.gen.is_some_and(|g| b.gen >= g)) {
+            let r = self.reselect.take().unwrap();
+            if let Some(i) = r.cursor.and_then(|p| self.index_of(&p)) {
+                self.move_cursor_and_anchor(i);
+                self.scroll_to_cursor = true;
+            }
+            if let Some(i) = r.anchor.and_then(|p| self.index_of(&p)) {
+                self.sel.set_anchor(&self.rows, Some(i));
+            }
+        }
+        // Out of sight, out of the choice; not while the rows wait for
+        // more (found by the walk, or changed since they were asked for).
+        if self.check_shown && !self.dirty && !self.grown {
+            self.check_shown = false;
+            self.sel.keep_shown(&self.rows);
         }
     }
 
@@ -974,12 +1161,26 @@ impl Tab {
         self.rows.iter().position(|r| r.e.path == p)
     }
 
+    /// The cursor's row.
+    pub fn cursor(&self) -> Option<usize> {
+        self.sel.cursor_row()
+    }
+
+    /// Puts the cursor on row `i`, leaving the selection and the anchor.
+    pub fn set_cursor(&mut self, i: usize) {
+        self.sel.set_cursor(&self.rows, Some(i));
+    }
+
+    fn anchor_path(&self) -> Option<PathBuf> {
+        self.sel.anchor_path().map(Path::to_path_buf)
+    }
+
     pub fn cursor_path(&self) -> Option<PathBuf> {
-        self.cursor_entry().map(|e| e.path.clone())
+        self.sel.cursor_path().filter(|p| crate::ops::busy_of(p).is_none()).map(Path::to_path_buf)
     }
 
     pub fn cursor_entry(&self) -> Option<&Entry> {
-        self.cursor.and_then(|c| self.rows.get(c)).map(|r| &*r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
+        self.cursor().and_then(|c| self.rows.get(c)).map(|r| &*r.e).filter(|e| crate::ops::busy_of(&e.path).is_none())
     }
 
     pub fn selected_entries(&self) -> Vec<&Entry> {
@@ -987,7 +1188,7 @@ impl Tab {
         self.rows
             .iter()
             .map(|r| &*r.e)
-            .filter(|e| self.selected.contains(&e.path) && crate::ops::busy_of(&e.path).is_none())
+            .filter(|e| self.sel.set.contains(&e.path) && crate::ops::busy_of(&e.path).is_none())
             .collect()
     }
 
@@ -1003,17 +1204,17 @@ impl Tab {
     }
 
     pub fn select_all(&mut self) {
-        self.selected = self.rows.iter().map(|r| r.e.path.clone()).filter(|p| crate::ops::busy_of(p).is_none()).collect();
+        self.sel.set = self.rows.iter().map(|r| r.e.path.clone()).filter(|p| crate::ops::busy_of(p).is_none()).collect();
     }
 
     pub fn clear_selection(&mut self) {
-        self.selected.clear();
+        self.sel.set.clear();
     }
 
     pub fn toggle_cursor_selection(&mut self) {
         if let Some(p) = self.cursor_path() {
-            if !self.selected.remove(&p) {
-                self.selected.insert(p);
+            if !self.sel.set.remove(&p) {
+                self.sel.set.insert(p);
             }
         }
     }
@@ -1022,28 +1223,38 @@ impl Tab {
         let Some(row) = self.rows.get(i) else { return };
         let path = row.e.path.clone();
         if ctrl {
-            if !self.selected.remove(&path) {
-                self.selected.insert(path);
+            if !self.sel.set.remove(&path) {
+                self.sel.set.insert(path);
             }
-            self.anchor = Some(i);
+            self.sel.set_anchor(&self.rows, Some(i));
         } else if shift {
-            let a = self.anchor.or(self.cursor).unwrap_or(i);
-            self.select_range(a, i);
+            let a = self.shift_from().unwrap_or(i);
+            self.sel.select_range(&self.rows, a, i);
         } else {
-            self.selected = HashSet::from([path]);
-            self.anchor = Some(i);
+            self.sel.set = HashSet::from([path]);
+            self.sel.set_anchor(&self.rows, Some(i));
         }
-        self.cursor = Some(i);
+        self.set_cursor(i);
     }
 
     pub fn toggle_check(&mut self, i: usize) {
         let Some(row) = self.rows.get(i) else { return };
         let path = row.e.path.clone();
-        if !self.selected.remove(&path) {
-            self.selected.insert(path);
+        if !self.sel.set.remove(&path) {
+            self.sel.set.insert(path);
         }
-        self.cursor = Some(i);
-        self.anchor = Some(i);
+        self.move_cursor_and_anchor(i);
+    }
+
+    /// Moves the cursor to row `i` and makes it where Shift chooses from.
+    pub fn move_cursor_and_anchor(&mut self, i: usize) {
+        self.sel.set_cursor(&self.rows, Some(i));
+        self.sel.set_anchor(&self.rows, Some(i));
+    }
+
+    /// The row Shift chooses from: the anchor, else the cursor.
+    fn shift_from(&self) -> Option<usize> {
+        self.sel.anchor_row().or(self.cursor())
     }
 
     pub fn move_cursor(&mut self, target: isize, extend: bool) {
@@ -1053,20 +1264,15 @@ impl Tab {
         }
         let new = target.clamp(0, n as isize - 1) as usize;
         if extend {
-            let a = self.anchor.or(self.cursor).unwrap_or(new);
-            self.anchor = Some(a);
-            self.select_range(a, new);
+            let a = self.shift_from().unwrap_or(new);
+            self.sel.set_anchor(&self.rows, Some(a));
+            self.sel.select_range(&self.rows, a, new);
         } else {
-            self.selected = HashSet::from([self.rows[new].e.path.clone()]);
-            self.anchor = Some(new);
+            self.sel.set = HashSet::from([self.rows[new].e.path.clone()]);
+            self.sel.set_anchor(&self.rows, Some(new));
         }
-        self.cursor = Some(new);
+        self.set_cursor(new);
         self.scroll_to_cursor = true;
-    }
-
-    fn select_range(&mut self, a: usize, b: usize) {
-        let (lo, hi) = (a.min(b), a.max(b).min(self.rows.len().saturating_sub(1)));
-        self.selected = self.rows[lo..=hi].iter().map(|r| r.e.path.clone()).collect();
     }
 
     pub fn start_rename(&mut self) {
@@ -1075,13 +1281,13 @@ impl Tab {
             return;
         }
         if let Some(i) = self.index_of(&p) {
-            self.cursor = Some(i);
+            self.set_cursor(i);
             self.scroll_to_cursor = true;
         }
         self.renaming = Some(Rename {
             text: fsutil::display_name(&p),
             path: p,
-            first: true,
+            focus: crate::widgets::FieldFocus::Give,
         });
     }
 
@@ -1220,6 +1426,25 @@ mod tests {
     }
 
     #[test]
+    fn drops_of_items_from_several_folders_look_at_all_of_them() {
+        let none = egui::Modifiers::NONE;
+        let mixed = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\x\sub\b.txt")];
+        assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), none), DropOp::Move, "b.txt is not there yet");
+        assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&mixed, Path::new(r"C:\x\sub"), none), DropOp::Move);
+        let together = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\X\b.txt")];
+        assert_eq!(drop_op(&together, Path::new(r"C:\x"), none), DropOp::Nothing, "all already there");
+        let drives = [PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"E:\y\b.txt")];
+        assert_eq!(drop_op(&drives, Path::new(r"C:\z"), none), DropOp::Copy, "b.txt is on another drive");
+        assert_eq!(drop_op(&drives, Path::new(r"C:\z"), egui::Modifiers::SHIFT), DropOp::Move);
+        let into_one = vec![PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"E:\y\b.txt")];
+        assert_eq!(drop_op(&into_one, Path::new(r"C:\x"), none), DropOp::Copy);
+        assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), none), [PathBuf::from(r"E:\y\b.txt")], "aaa is not duplicated");
+        assert_eq!(drop_sources(mixed.to_vec(), Path::new(r"C:\x"), none), [PathBuf::from(r"C:\x\sub\b.txt")]);
+        assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), egui::Modifiers::CTRL), into_one, "Ctrl duplicates");
+    }
+
+    #[test]
     fn each_folder_keeps_how_it_was_last_shown() {
         let _guard = crate::views_test_lock();
         crate::views::clear();
@@ -1285,6 +1510,282 @@ mod tests {
         std::thread::sleep(Duration::from_millis(200));
         t.poll(&opts, false);
         assert!(!t.is_expanded(&inner));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn shift_chooses_from_the_same_item_after_the_rows_are_built_again() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_anchor_{}", std::process::id()));
+        std::fs::create_dir_all(&base).unwrap();
+        for n in 0..50 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.set_sort(SortKey::Name, true);
+        let start = Instant::now();
+        while t.rows.len() < 50 && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let names = |t: &Tab| {
+            let mut v: Vec<String> = t.sel.set.iter().map(|p| fsutil::display_name(p)).collect();
+            v.sort();
+            v
+        };
+        // Reversed: Shift+Down goes on from the item clicked, now at 47.
+        t.click(2, false, false);
+        t.set_sort(SortKey::Name, false);
+        t.poll(&opts, false);
+        assert_eq!(t.cursor(), Some(47));
+        t.move_cursor(48, true);
+        assert_eq!(names(&t), ["f01.txt", "f02.txt"]);
+        // Shift+click left the anchor elsewhere than the cursor.
+        t.click(47, false, false);
+        t.click(44, false, true);
+        t.set_sort(SortKey::Name, true);
+        t.poll(&opts, false);
+        t.move_cursor(4, true);
+        assert_eq!(names(&t), ["f02.txt", "f03.txt", "f04.txt"]);
+        // The anchor filtered out: Shift chooses from the cursor.
+        t.click(2, false, false);
+        t.click(5, false, true);
+        t.set_filter("*5.txt".into());
+        t.poll(&opts, false);
+        assert_eq!(t.cursor_path(), Some(base.join("f05.txt")));
+        t.move_cursor(1, true);
+        assert_eq!(names(&t), ["f05.txt", "f15.txt"]);
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn items_out_of_sight_are_not_chosen() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_unseen_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("in.txt"), "x").unwrap();
+        for n in 0..10 {
+            std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
+        }
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        t.set_sort(SortKey::Name, true);
+        t.set_view(ViewMode::Tree);
+        settle(&mut t, &|t| t.rows.len() == 11);
+        t.expand(&sub, false);
+        settle(&mut t, &|t| t.rows.len() == 12);
+        let all = |t: &Tab| t.rows.iter().map(|r| r.e.path.clone()).collect::<HashSet<_>>();
+        // Filtered with the cursor on a match: the others are let go.
+        t.click(t.index_of(&base.join("f03.txt")).unwrap(), false, false);
+        t.select_all();
+        assert_eq!(t.sel.set.len(), 12);
+        t.set_filter("*3.txt".into());
+        settle(&mut t, &|t| t.rows.len() == 1);
+        assert_eq!(t.sel.set, HashSet::from([base.join("f03.txt")]));
+        // Not chosen again when the filter goes.
+        t.set_filter(String::new());
+        settle(&mut t, &|t| t.rows.len() == 12);
+        assert_eq!(t.sel.set, HashSet::from([base.join("f03.txt")]));
+        // Folded away in the tree.
+        t.select_all();
+        t.collapse(&sub);
+        settle(&mut t, &|t| t.rows.len() == 11);
+        assert!(!t.sel.set.contains(&sub.join("in.txt")));
+        assert_eq!(t.sel.set, all(&t));
+        // Files hidden from the bottom bar.
+        t.select_all();
+        t.toggle_hide_files();
+        settle(&mut t, &|t| t.rows.len() == 1);
+        assert_eq!(t.sel.set, HashSet::from([sub.clone()]));
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn settled_only_once_the_rows_have_what_the_walk_found() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_settled_{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "x").unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.toggle_subfolders();
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&sub.join("a.txt")).is_some());
+        // Being read: not settled.
+        t.read_again(false);
+        assert!(!t.settled(), "being read");
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&sub.join("a.txt")).is_some());
+        // The walk done with its last items not taken yet: not loading, but
+        // not settled until they are in the rows.
+        let late = Arc::new(Entry::from_metadata(sub.join("late.txt"), &std::fs::metadata(sub.join("a.txt")).unwrap()));
+        t.walk.as_ref().unwrap().results.lock().unwrap().push(late);
+        assert!(!t.is_loading());
+        assert!(!t.settled(), "found and not taken");
+        t.poll(&opts, false);
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&sub.join("late.txt")).is_some(), "in the rows once settled");
+        // Being walked: not settled.
+        t.walk = Some(Walk { results: Arc::new(Mutex::new(Vec::new())), done: Arc::new(AtomicBool::new(false)), cancel: Arc::new(AtomicBool::new(false)), found: Vec::new() });
+        assert!(!t.settled(), "being walked");
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn reading_the_folder_again_keeps_what_the_walk_found_until_it_is_found_again() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_walk_{}", std::process::id()));
+        let sub = base.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        for n in 0..20 {
+            std::fs::write(sub.join(format!("d{n:02}.txt")), "x").unwrap();
+        }
+        let deep = sub.join("d10.txt");
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let opts = ListOptions { show_hidden: false, show_system: false };
+        t.toggle_subfolders();
+        let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
+            let start = Instant::now();
+            while !(until(t) && !t.is_loading() && t.reselect.is_none()) && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, false);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        settle(&mut t, &|t| t.index_of(&deep).is_some());
+        let i = t.index_of(&deep).unwrap();
+        t.click(i, false, false);
+        // Read again as the folder changed: the items below stay, with the
+        // cursor and the selection on them.
+        std::fs::write(base.join("new.txt"), "x").unwrap();
+        std::fs::remove_file(sub.join("d00.txt")).unwrap();
+        t.read_again(true);
+        assert!(t.is_loading(), "walked again behind");
+        let start = Instant::now();
+        while (t.loading.is_some() || t.next_walk.is_some()) && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            assert!(t.index_of(&deep).is_some(), "the walk does not start over in sight");
+            assert_eq!(t.cursor_path(), Some(deep.clone()));
+            assert_eq!(t.sel.set, HashSet::from([deep.clone()]));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        settle(&mut t, &|t| t.index_of(&base.join("new.txt")).is_some());
+        assert!(t.index_of(&sub.join("d00.txt")).is_none(), "what is gone below goes once found again");
+        assert_eq!(t.cursor_path(), Some(deep.clone()));
+        assert_eq!(t.sel.set, HashSet::from([deep.clone()]));
+        // Read again while walked again: walked once more after that.
+        t.read_again(true);
+        std::fs::write(sub.join("late.txt"), "x").unwrap();
+        t.read_again(true);
+        assert!(t.walk_again);
+        settle(&mut t, &|t| t.index_of(&sub.join("late.txt")).is_some());
+        assert!(t.index_of(&sub.join("late.txt")).is_some());
+        assert!(!t.walk_again && t.next_walk.is_none());
+        // F5 (or the end of an operation): what is gone below goes at once;
+        // what is still there is chosen again once found.
+        t.sel.set = HashSet::from([deep.clone(), sub.join("d01.txt"), base.join("new.txt")]);
+        std::fs::remove_file(sub.join("d01.txt")).unwrap();
+        t.reload();
+        let start = Instant::now();
+        while t.loading.is_some() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        while t.is_loading() && start.elapsed() < Duration::from_secs(5) {
+            assert!(t.index_of(&sub.join("d01.txt")).is_none());
+            assert!(t.sel.set.iter().all(|p| p.exists()), "{:?}", t.sel.set);
+            t.poll(&opts, false);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(t.index_of(&sub.join("d01.txt")).is_none());
+        settle(&mut t, &|_| true);
+        assert_eq!(t.sel.set, HashSet::from([deep.clone(), base.join("new.txt")]));
+        // Left while walked again: that walk is called off.
+        let other = base.join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        t.read_again(true);
+        let cancel = t.next_walk.as_ref().map(|n| n.cancel.clone()).unwrap();
+        t.navigate(other.clone());
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(t.next_walk.is_none() && !t.walk_again);
+        settle(&mut t, &|_| true);
+        assert!(t.rows.iter().all(|r| r.e.path.starts_with(&other)), "nothing of the folder left");
+        t.go_back();
+        settle(&mut t, &|t| t.index_of(&deep).is_some());
+        // F5: the cursor and the anchor go back on the items below too.
+        let far = sub.join("d12.txt");
+        t.click(t.index_of(&deep).unwrap(), false, false);
+        t.click(t.index_of(&far).unwrap(), false, true);
+        t.reload();
+        settle(&mut t, &|_| true);
+        assert_eq!(t.cursor_path(), Some(far.clone()));
+        assert_eq!(t.anchor_path(), Some(deep.clone()));
+        assert_eq!(t.sel.set.len(), 3);
+        // Chosen otherwise before walked again: the user's choice stays.
+        t.reload();
+        let first = t.rows[0].e.path.clone();
+        t.click(0, false, false);
+        settle(&mut t, &|_| true);
+        assert_eq!(t.sel.set, HashSet::from([first.clone()]));
+        assert_eq!(t.cursor_path(), Some(first.clone()));
+        // Read again to choose another item (a folder made, a rename): that
+        // item alone is chosen.
+        for (name, rename) in [("made", false), ("named.txt", true)] {
+            t.click(t.index_of(&deep).unwrap(), false, false);
+            let made = base.join(name);
+            std::fs::write(&made, "x").unwrap();
+            t.reload_and_select(made.clone(), rename);
+            settle(&mut t, &|t| t.index_of(&made).is_some());
+            assert_eq!(t.sel.set, HashSet::from([made.clone()]));
+            assert_eq!(t.cursor_path(), Some(made.clone()));
+            assert_eq!(t.renaming.is_some(), rename);
+            t.renaming = None;
+        }
+        // Filtered: the first match is chosen, and nothing else after.
+        t.set_filter("d1".into());
+        settle(&mut t, &|t| t.index_of(&far).is_some());
+        t.click(t.index_of(&far).unwrap(), false, false);
+        t.click(t.index_of(&sub.join("d13.txt")).unwrap(), true, false);
+        t.reload();
+        settle(&mut t, &|_| true);
+        assert_eq!(t.sel.set.len(), 1, "{:?}", t.sel.set);
+        assert_eq!(t.cursor_path().as_ref(), t.sel.set.iter().next());
+        t.set_filter(String::new());
+        settle(&mut t, &|_| true);
+        // Left after F5: what was chosen below is not chosen again.
+        t.sel.set = HashSet::from([deep.clone()]);
+        t.reload();
+        assert!(t.reselect.as_ref().is_some_and(|r| r.items.contains(&deep)));
+        t.navigate(other.clone());
+        assert!(t.reselect.is_none());
+        settle(&mut t, &|_| true);
+        assert!(t.sel.set.is_empty());
         std::fs::remove_dir_all(&base).unwrap();
     }
 
