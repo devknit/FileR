@@ -8,8 +8,9 @@ use crate::layout::Node;
 use crate::settings::{Options, SavedNode, SavedTab, State, ViewMode};
 use crate::tab::Tab;
 use egui::Context;
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 /// Options changed are saved as they are made, not more often than this.
@@ -64,12 +65,64 @@ impl Persist {
     }
 }
 
-/// The panels of a saved session, added to `panels`; its tree.
+/// How long the folders opened on start are waited on to tell whether they
+/// are there: a share that does not answer (about 20 s) does not hold back
+/// the window.
+pub const CHECK_WITHIN: Duration = Duration::from_millis(300);
+
+/// `check` of each of `paths`, asked on threads of its own: None for one
+/// not answered within `within` (left to answer, unheard).
+pub fn checked_within(paths: &[PathBuf], within: Duration, check: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Vec<Option<bool>> {
+    let check = Arc::new(check);
+    let (tx, rx) = std::sync::mpsc::channel();
+    for (i, p) in paths.iter().enumerate() {
+        let (tx, check, p) = (tx.clone(), check.clone(), p.clone());
+        let _ = std::thread::Builder::new().name("check-folder".into()).spawn(move || {
+            let _ = tx.send((i, check(&p)));
+        });
+    }
+    drop(tx);
+    let mut out = vec![None; paths.len()];
+    let until = Instant::now() + within;
+    while let Ok((i, found)) = rx.recv_timeout(until.saturating_duration_since(Instant::now())) {
+        out[i] = Some(found);
+    }
+    out
+}
+
+/// The panels of a saved session, added to `panels`; its tree. Tabs whose
+/// folder is gone are left out; one not told in time (a share that does
+/// not answer) is kept, its listing (read off the UI thread) telling.
 pub fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node {
+    restore_with(ctx, node, panels, CHECK_WITHIN, fsutil::is_folder)
+}
+
+fn restore_with(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>, within: Duration, is_folder: impl Fn(&Path) -> bool + Send + Sync + 'static) -> Node {
+    let mut paths = Vec::new();
+    saved_paths(node, &mut paths);
+    paths.sort();
+    paths.dedup();
+    let found = checked_within(&paths, within, is_folder);
+    let gone: HashSet<PathBuf> = paths.into_iter().zip(found).filter(|(_, f)| *f == Some(false)).map(|(p, _)| p).collect();
+    build(ctx, node, panels, &gone)
+}
+
+/// The folders of the tabs of `node`.
+fn saved_paths(node: &SavedNode, out: &mut Vec<PathBuf>) {
+    match node {
+        SavedNode::Panel { tabs, .. } => out.extend(tabs.iter().map(|t| t.path.clone())),
+        SavedNode::Split { a, b, .. } => {
+            saved_paths(a, out);
+            saved_paths(b, out);
+        }
+    }
+}
+
+/// The panels of `node`, without the tabs of the folders `gone`.
+fn build(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>, gone: &HashSet<PathBuf>) -> Node {
     match node {
         SavedNode::Panel { tabs, active } => {
-            let kept: Vec<(usize, &SavedTab)> =
-                tabs.iter().enumerate().filter(|(_, t)| fsutil::is_this_pc(&t.path) || t.path.is_dir()).collect();
+            let kept: Vec<(usize, &SavedTab)> = tabs.iter().enumerate().filter(|(_, t)| !gone.contains(&t.path)).collect();
             // The active tab, where it is among those kept; gone, the next
             // one kept (the last, past the end) takes its place.
             let active = kept.iter().filter(|(i, _)| *i < *active).count();
@@ -99,8 +152,8 @@ pub fn restore(ctx: &Context, node: &SavedNode, panels: &mut Vec<Panel>) -> Node
         SavedNode::Split { vertical, ratio, a, b } => Node::Split {
             vertical: *vertical,
             ratio: ratio.clamp(0.1, 0.9),
-            a: Box::new(restore(ctx, a, panels)),
-            b: Box::new(restore(ctx, b, panels)),
+            a: Box::new(build(ctx, a, panels, gone)),
+            b: Box::new(build(ctx, b, panels, gone)),
         },
     }
 }
@@ -168,5 +221,56 @@ mod tests {
         // ... or the last, when it was the last.
         assert_eq!(active_of(vec![tab(&b), tab(&c), tab(&a)], 2), c);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_folder_that_does_not_answer_does_not_hold_back_the_session() {
+        let _guard = crate::views_test_lock();
+        let ctx = egui::Context::default();
+        let tab = |p: &str| SavedTab { path: std::path::PathBuf::from(p), view: ViewMode::Details, zoom: 0, locked: false };
+        // Like a share that does not answer: told after 3 s, gone.
+        let is_folder = |p: &std::path::Path| match p.to_str() {
+            Some(r"\\server\slow") => {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                false
+            }
+            Some(r"C:\here") => true,
+            _ => false,
+        };
+        let node = SavedNode::Split {
+            vertical: true,
+            ratio: 0.5,
+            a: Box::new(SavedNode::Panel { tabs: vec![tab(r"\\server\slow"), tab(r"C:\gone")], active: 0 }),
+            b: Box::new(SavedNode::Panel { tabs: vec![tab(r"C:\here"), tab(r"\\server\slow")], active: 1 }),
+        };
+        let mut panels = Vec::new();
+        let started = std::time::Instant::now();
+        super::restore_with(&ctx, &node, &mut panels, super::CHECK_WITHIN, is_folder);
+        let took = started.elapsed();
+        assert!(took < std::time::Duration::from_millis(1500), "waited {took:?} on the share");
+        let paths = |i: usize| panels[i].tabs.iter().map(|t| t.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        // Not told in time: kept. Told gone: left out.
+        assert_eq!(paths(0), vec![r"\\server\slow"]);
+        assert_eq!(paths(1), vec![r"C:\here", r"\\server\slow"]);
+        assert_eq!(panels[1].active, 1);
+    }
+
+    #[test]
+    fn checks_not_answered_in_time_are_left_untold() {
+        let paths: Vec<std::path::PathBuf> = ["fast", "slow", "no"].iter().map(std::path::PathBuf::from).collect();
+        let started = std::time::Instant::now();
+        let found = super::checked_within(&paths, std::time::Duration::from_millis(300), |p: &std::path::Path| {
+            if p.as_os_str() == "slow" {
+                std::thread::sleep(std::time::Duration::from_secs(3));
+            }
+            p.as_os_str() != "no"
+        });
+        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+        assert_eq!(found, vec![Some(true), None, Some(false)]);
+        // All answered: back as soon as they are, not at the end of the wait.
+        let started = std::time::Instant::now();
+        let found = super::checked_within(&paths, std::time::Duration::from_secs(5), |p: &std::path::Path| p.as_os_str() != "no");
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        assert_eq!(found, vec![Some(true), Some(true), Some(false)]);
     }
 }

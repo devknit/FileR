@@ -343,7 +343,7 @@ pub(super) fn rename_field(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, r: Option<R
     // Drawn without the focus, the field took none of the letters typed.
     let unfocused = !resp.has_focus();
     if widgets::give_focus(&resp, &mut rn.focus) {
-        let is_dir = rn.path.is_dir();
+        let is_dir = tab.rows.iter().find(|row| row.e.path == rn.path).is_some_and(|row| row.e.is_dir);
         let n = if is_dir {
             rn.text.chars().count()
         } else {
