@@ -27,6 +27,9 @@ struct Harness {
     /// The empty folder of this test the main window starts in (removed
     /// after the app is gone).
     dir: TestDir,
+    /// The home folder of this test, with the places in it: what a window
+    /// left without tabs shows, the sidebar's places.
+    home: TestHome,
 }
 
 /// A folder of a test, removed when dropped.
@@ -50,6 +53,33 @@ impl TestDir {
 impl Drop for TestDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The home folder of a test (on its thread) in place of the user's, with
+/// the sidebar's places in it, all there (a place missing leaves the
+/// sidebar once checked, moving the rows below it); the user's again when
+/// dropped.
+struct TestHome(TestDir);
+
+impl TestHome {
+    fn new() -> Self {
+        let home = TestDir::new();
+        for place in ["Desktop", "Downloads", "Documents", "Music", "Pictures", "Videos", "Favorites"] {
+            std::fs::create_dir_all(home.0.join(place)).unwrap();
+        }
+        crate::fsutil::test_dirs::set_home(Some(home.0.clone()));
+        Self(home)
+    }
+
+    fn path(&self) -> &std::path::Path {
+        &self.0 .0
+    }
+}
+
+impl Drop for TestHome {
+    fn drop(&mut self) {
+        crate::fsutil::test_dirs::set_home(None);
     }
 }
 
@@ -100,8 +130,9 @@ impl Harness {
         crate::views::reset_default();
         let ctx = egui::Context::default();
         let dir = TestDir::new();
+        let home = TestHome::new();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir.0.clone()));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true, dir };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true, dir, home };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -348,8 +379,9 @@ fn drag_tab_within_strip_reorders() {
     h.step(Vec::new());
     let id = h.app.panels[0].id;
     // Give the tabs different paths to tell them apart.
-    let sys = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()));
-    h.app.panel_mut(id).unwrap().tabs[1].navigate(sys.clone());
+    let a = h.dir.0.join("a");
+    std::fs::create_dir_all(&a).unwrap();
+    h.app.panel_mut(id).unwrap().tabs[1].navigate(a.clone());
     h.step(Vec::new());
     let before = tab_paths(&h, id);
     let from = h.tab_center(id, 1);
@@ -1049,9 +1081,10 @@ fn a_harness_starts_with_no_view_an_earlier_test_left() {
     let left = h.dir.0.clone();
     // The next test, without letting go of the lock meanwhile (a tab test
     // would open its folder with the default view left).
-    let Harness { _guard: guard, app, dir, .. } = h;
+    let Harness { _guard: guard, app, dir, home, .. } = h;
     drop(app);
     drop(dir);
+    drop(home);
     let h = Harness::locked(guard);
     assert_eq!(crate::views::snapshot().0.len(), 0, "the views remembered before");
     assert!(!crate::views::has_own_default(), "the default view set before");
@@ -1135,9 +1168,10 @@ fn dragged_tab_leaves_its_strip_until_dropped() {
     h.app.exec(Cmd::NewTab);
     h.step(Vec::new());
     let id = h.app.panels[0].id;
-    let sys = PathBuf::from(std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".into()));
-    h.app.panel_mut(id).unwrap().tabs[1].navigate(sys.clone());
-    h.app.panel_mut(id).unwrap().tabs[2].navigate(sys.join("System32"));
+    let a = h.dir.0.join("a");
+    std::fs::create_dir_all(a.join("b")).unwrap();
+    h.app.panel_mut(id).unwrap().tabs[1].navigate(a.clone());
+    h.app.panel_mut(id).unwrap().tabs[2].navigate(a.join("b"));
     h.step(Vec::new());
     let before = tab_paths(&h, id);
     let from = h.tab_center(id, 0);
@@ -1750,7 +1784,7 @@ fn arrows_as_a_slow_click_rename_starts_do_not_move_to_another_item() {
 #[test]
 fn only_the_checkbox_and_name_columns_choose_items() {
     let mut h = Harness::new();
-    let dir = std::env::temp_dir().join(format!("filer_pick_{}", std::process::id()));
+    let dir = h.dir.0.join("pick");
     let _ = std::fs::remove_dir_all(&dir);
     for name in ["a", "b"] {
         std::fs::create_dir_all(dir.join(name)).unwrap();
@@ -2371,7 +2405,7 @@ fn the_drop_tint_covers_the_row_as_drawn() {
 #[test]
 fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
     let mut h = Harness::new();
-    let dir = std::env::temp_dir().join(format!("filer_dbl_area_{}", std::process::id()));
+    let dir = h.dir.0.join("dbl_area");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(dir.join("a")).unwrap();
     // An empty sidebar: its every point is empty space.
@@ -2627,10 +2661,10 @@ fn closing_and_opening_again_tabs_stay_in_their_window() {
     let other = h.app.wins.list[1].st.active_panel;
     h.app.closed_tabs.clear();
     // The last tab of the other window's only panel closes as in a window
-    // alone: the home folder shows.
+    // alone: the home folder (this test's) shows.
     h.app.in_window(1, |s| s.exec(Cmd::CloseTab));
     assert_eq!(h.app.closed_tabs.len(), 1, "the tab closed");
-    assert_eq!(tab_paths(&h, other), vec![dirs::home_dir().unwrap_or_default()]);
+    assert_eq!(tab_paths(&h, other), vec![h.home.path().to_path_buf()]);
     // Opened again in the main window, it comes there.
     h.app.exec(Cmd::ReopenClosedTab);
     assert_eq!(h.app.active_panel, main);
@@ -2908,6 +2942,7 @@ fn a_window_restored_where_no_monitor_is_goes_where_a_new_one_would() {
     let far = [-100_000, -100_000];
     let state = State { windows: vec![saved(Some([200, 150]), None), saved(Some(far), None), saved(None, Some([-90_000.0, 5.0]))], ..Default::default() };
     let mut app = App::with_context(h.ctx.clone(), 0, Options::default(), state, None);
+    assert_eq!(app.tab().path, h.home.path(), "the home folder (this test's)");
     assert_eq!(app.wins.list.len(), 4);
     assert_eq!(app.wins.list[1].place, Some(crate::wins::Place::at([200, 150])), "on a monitor: where it was");
     for i in [2, 3] {
@@ -5385,8 +5420,9 @@ fn the_sidebar_takes_the_keys_with_tab() {
     h.key(Key::End, Modifiers::NONE);
     assert_eq!(h.app.side_cursor.as_ref(), Some(&h.app.side_rows.last().unwrap().key));
 
-    // A folder of the places section: Enter shows it, Ctrl+Enter in a new tab.
-    let row = h.app.side_rows.iter().find(|r| matches!(&r.act, SideAct::Place(p) if p.is_dir() && *p != h.app.tab().path)).cloned().expect("a place");
+    // A folder of the places section (in this test's home: no user's folder
+    // nor drive is listed): Enter shows it, Ctrl+Enter in a new tab.
+    let row = h.app.side_rows.iter().find(|r| matches!(&r.act, SideAct::Place(p) if p.is_dir() && p.starts_with(h.home.path()) && *p != h.app.tab().path)).cloned().expect("a place");
     let SideAct::Place(dir) = row.act.clone() else { unreachable!() };
     let before = h.app.tab().path.clone();
     h.app.side_cursor = Some(row.key.clone());
@@ -5437,7 +5473,8 @@ fn sidebar_items_open_as_the_sidebar_single_click_option_says() {
         h.step(Vec::new());
     }
     let start = h.app.tab().path.clone();
-    let places: Vec<_> = h.app.side_rows.iter().filter(|r| matches!(&r.act, SideAct::Place(p) if p.is_dir() && *p != start)).cloned().collect();
+    // In this test's home: no user's folder is listed.
+    let places: Vec<_> = h.app.side_rows.iter().filter(|r| matches!(&r.act, SideAct::Place(p) if p.is_dir() && p.starts_with(h.home.path()) && *p != start)).cloned().collect();
     assert!(places.len() >= 2, "two places to click");
     let (row, other) = (places[0].key.clone(), places[1].key.clone());
     let SideAct::Place(dir) = places[0].act.clone() else { unreachable!() };
@@ -6712,6 +6749,7 @@ fn the_main_window_left_without_tabs_gets_one_before_anything_uses_it() {
     h.app.wins.main_empty = true;
     h.step(Vec::new());
     assert_eq!(h.app.panels[0].tabs.len(), 1);
+    assert_eq!(h.app.panels[0].tabs[0].path, h.home.path(), "the home folder (this test's)");
     h.step(Vec::new());
 }
 

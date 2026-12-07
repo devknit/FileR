@@ -1,4 +1,6 @@
 use crate::i18n::{tr, trf};
+#[cfg(test)]
+use test_dirs as dirs;
 use std::cmp::Ordering;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -811,6 +813,66 @@ pub fn known_folders() -> Vec<(Option<&'static str>, PathBuf)> {
         .into_iter()
         .filter_map(|(k, p)| p.map(|p| (k, p)))
         .collect()
+}
+
+/// `dirs` for the app in tests: while the test on this thread has set a
+/// home folder of its own (an empty one), that folder and the places in it
+/// in place of the user's, so that a tab closed, a window left without tabs
+/// or a place of the sidebar does not list the user's folders, nor size
+/// them or make their files' thumbnails; the user's when none is set.
+#[cfg(test)]
+pub mod test_dirs {
+    use std::cell::RefCell;
+    use std::path::PathBuf;
+
+    thread_local! {
+        static HOME: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    }
+
+    /// Sets (with `None`, clears) the home folder of this thread's test.
+    pub fn set_home(home: Option<PathBuf>) {
+        HOME.with(|h| *h.borrow_mut() = home);
+    }
+
+    fn home() -> Option<PathBuf> {
+        HOME.with(|h| h.borrow().clone())
+    }
+
+    /// `name` in this test's home folder, or the user's folder.
+    fn place(name: &str, real: fn() -> Option<PathBuf>) -> Option<PathBuf> {
+        match home() {
+            Some(h) => Some(h.join(name)),
+            None => real(),
+        }
+    }
+
+    pub fn home_dir() -> Option<PathBuf> {
+        home().or_else(::dirs::home_dir)
+    }
+
+    pub fn desktop_dir() -> Option<PathBuf> {
+        place("Desktop", ::dirs::desktop_dir)
+    }
+
+    pub fn download_dir() -> Option<PathBuf> {
+        place("Downloads", ::dirs::download_dir)
+    }
+
+    pub fn document_dir() -> Option<PathBuf> {
+        place("Documents", ::dirs::document_dir)
+    }
+
+    pub fn audio_dir() -> Option<PathBuf> {
+        place("Music", ::dirs::audio_dir)
+    }
+
+    pub fn picture_dir() -> Option<PathBuf> {
+        place("Pictures", ::dirs::picture_dir)
+    }
+
+    pub fn video_dir() -> Option<PathBuf> {
+        place("Videos", ::dirs::video_dir)
+    }
 }
 
 /// Makes `link` a junction to `target`, for tests. `mklink` runs without a

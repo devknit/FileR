@@ -6,6 +6,8 @@
 use crate::commands::{self, Cmd};
 use crate::folder_stats::FolderStats;
 use crate::fsutil;
+#[cfg(test)]
+use crate::fsutil::test_dirs as dirs;
 use crate::i18n::{self, tr, trf};
 use crate::icons::IconCache;
 use crate::inspector::Inspector;

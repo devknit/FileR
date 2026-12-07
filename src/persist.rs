@@ -4,6 +4,8 @@
 
 use crate::app::Panel;
 use crate::fsutil;
+#[cfg(test)]
+use crate::fsutil::test_dirs as dirs;
 use crate::layout::Node;
 use crate::settings::{Options, SavedNode, SavedTab, State, ViewMode};
 use crate::tab::Tab;
