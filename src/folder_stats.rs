@@ -543,6 +543,38 @@ mod tests {
         serve(job, &stats.generation, &stats.tx, task).unwrap();
     }
 
+    /// A folder of a test, removed when dropped: what is counted or sized
+    /// is known, not the user's temp folder (whose contents and size vary).
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        /// A new empty folder.
+        fn new(name: &str) -> Self {
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!("filer_stats_{name}_{}_{n}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+
+        /// A new folder holding a folder and a file, of 8 bytes in all
+        /// (`a.txt` of 5, `sub\b.txt` of 3).
+        fn filled(name: &str) -> Self {
+            let dir = Self::new(name);
+            std::fs::create_dir_all(dir.0.join("sub")).unwrap();
+            std::fs::write(dir.0.join("a.txt"), "12345").unwrap();
+            std::fs::write(dir.0.join("sub").join("b.txt"), "123").unwrap();
+            dir
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     #[test]
     fn folders_let_go_of_from_a_long_queue_are_asked_for_again() {
         // No workers: the queue only grows.
@@ -562,15 +594,17 @@ mod tests {
     #[test]
     fn counts_do_not_wait_for_the_size() {
         let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
-        let dir = std::env::temp_dir();
-        assert!(stats.get(&dir, true).is_none());
+        let folder = TestDir::filled("counts_first");
+        let dir = &folder.0;
+        assert!(stats.get(dir, true).is_none());
         assert_eq!(stats.counts.items.lock().unwrap().len(), 1);
         assert_eq!(stats.sizes.items.lock().unwrap().len(), 1, "the size is a job of its own");
         // Only the count is done (the size workers are all busy).
         let job = take(&stats.counts);
         run(&stats, job, count);
         stats.poll();
-        let st = stats.get(&dir, true).expect("counted");
+        let st = stats.get(dir, true).expect("counted");
+        assert_eq!((st.dirs, st.files), (1, 1));
         assert!(st.sizing);
         assert_eq!(st.size, None);
         assert_eq!(stats.sizes.items.lock().unwrap().len(), 1, "not asked for twice");
@@ -579,16 +613,13 @@ mod tests {
     #[test]
     fn the_folders_counted_or_sized_since_are_told_until_forgotten() {
         let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
-        let dir = std::env::temp_dir().join(format!("filer_found_since_{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.txt"), "12345").unwrap();
-        std::fs::write(dir.join("sub").join("b.txt"), "123").unwrap();
+        let folder = TestDir::filled("found_since");
+        let dir = folder.0.clone();
         let from = stats.found();
         assert_eq!(stats.found_since(from).map(|n| n.len()), Some(0));
         // The size asked for alone: not counted with it.
-        let other = std::env::temp_dir();
-        assert!(stats.ask(&other, Measure::Size));
+        let other = TestDir::filled("found_since_other");
+        assert!(stats.ask(&other.0, Measure::Size));
         assert_eq!((stats.waiting(Measure::Counts), stats.waiting(Measure::Size)), (0, 1), "the size only");
         take(&stats.sizes);
         assert!(stats.ask(&dir, Measure::Counts));
@@ -610,7 +641,7 @@ mod tests {
         assert_eq!(stats.known_as(&dir, Measure::Size), Some(Found::Size(Some(8))));
         assert_eq!(stats.known(&dir), Some((1, 1)));
         assert_eq!(stats.found_since(stats.found()).map(|n| n.len()), Some(0));
-        std::fs::remove_dir_all(&dir).unwrap();
+        drop(folder);
         // Many more: the first are let go of, and those behind are told so.
         for i in 0..LOG_KEEP {
             stats.tx.send(Done { path: PathBuf::from(format!("C:/n/{i}")), generation: stats.generation.now(), dropped: Arc::default(), found: Found::Counts(0, 0) }).unwrap();
@@ -625,12 +656,13 @@ mod tests {
     #[test]
     fn work_from_before_clear_is_dropped() {
         let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
-        let dir = std::env::temp_dir();
-        stats.get(&dir, true);
+        let folder = TestDir::filled("before_clear");
+        let dir = &folder.0;
+        stats.get(dir, true);
         // A worker has taken the jobs when the folder sizes are switched.
         let counting = take(&stats.counts);
         let sizing = take(&stats.sizes);
-        stats.get(&std::env::temp_dir().join("filer_stats_queued"), true);
+        stats.get(&dir.join("sub"), true);
         // One result is already on its way, the other comes after.
         run(&stats, counting, count);
         stats.clear();
@@ -640,11 +672,12 @@ mod tests {
         stats.poll();
         assert!(stats.map.is_empty(), "results from before are not taken");
         // Asked for anew (sizes off now): counted afresh, no size.
-        assert!(stats.get(&dir, false).is_none());
+        assert!(stats.get(dir, false).is_none());
         let job = take(&stats.counts);
         run(&stats, job, count);
         stats.poll();
-        let st = stats.get(&dir, false).expect("counted");
+        let st = stats.get(dir, false).expect("counted");
+        assert_eq!((st.dirs, st.files), (1, 1));
         assert!(!st.sizing);
         assert!(stats.sizes.items.lock().unwrap().is_empty());
     }
@@ -801,8 +834,9 @@ mod tests {
     #[test]
     fn what_was_found_before_a_change_is_not_taken_after_it() {
         let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
-        let dir = std::env::temp_dir();
-        stats.get(&dir, true);
+        let folder = TestDir::filled("before_change");
+        let dir = &folder.0;
+        stats.get(dir, true);
         // The workers have taken the jobs; the operation ends meanwhile.
         let counting = take(&stats.counts);
         let sizing = take(&stats.sizes);
@@ -812,7 +846,7 @@ mod tests {
         stats.poll();
         assert!(stats.map.is_empty(), "neither taken");
         assert!(stats.sizing.is_empty());
-        assert!(stats.get(&dir, true).is_none());
+        assert!(stats.get(dir, true).is_none());
         assert_eq!((stats.counts.items.lock().unwrap().len(), stats.sizes.items.lock().unwrap().len()), (1, 1), "asked for again");
     }
 
@@ -863,16 +897,13 @@ mod tests {
 
     #[test]
     fn a_walk_stops_once_its_generation_has_passed() {
-        let dir = std::env::temp_dir().join(format!("filer_stats_{}", std::process::id()));
-        std::fs::create_dir_all(dir.join("sub")).unwrap();
-        std::fs::write(dir.join("a.bin"), [0u8; 10]).unwrap();
-        std::fs::write(dir.join("sub").join("b.bin"), [0u8; 5]).unwrap();
-        let whole = size(&dir, &|| false);
-        let stopped = size(&dir, &|| true);
-        let counts = count(&dir, &|| false);
-        std::fs::remove_dir_all(&dir).unwrap();
-        if local_fixed(&dir) {
-            assert!(matches!(whole, Some(Found::Size(Some(15)))), "{whole:?}");
+        let folder = TestDir::filled("generation");
+        let dir = &folder.0;
+        let whole = size(dir, &|| false);
+        let stopped = size(dir, &|| true);
+        let counts = count(dir, &|| false);
+        if local_fixed(dir) {
+            assert!(matches!(whole, Some(Found::Size(Some(8)))), "{whole:?}");
             assert!(stopped.is_none());
         }
         assert!(matches!(counts, Some(Found::Counts(1, 1))), "{counts:?}");
