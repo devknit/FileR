@@ -2366,6 +2366,149 @@ fn a_recent_folder_or_one_gone_to_on_a_share_that_does_not_answer_opens_once_it_
     }
 }
 
+/// Paths asked about as on a share that does not answer (see
+/// `fsutil::HELD_PATHS`) until let go of (or dropped).
+struct HeldUntil(Vec<PathBuf>);
+
+impl HeldUntil {
+    fn new(paths: &[&std::path::Path]) -> Self {
+        let paths: Vec<PathBuf> = paths.iter().map(|p| p.to_path_buf()).collect();
+        crate::fsutil::HELD_PATHS.lock().unwrap().extend(paths.iter().cloned());
+        Self(paths)
+    }
+
+    fn release(&self) {
+        crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| !self.0.contains(p));
+    }
+}
+
+impl Drop for HeldUntil {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+/// What is told as being checked (the message held, see `Overlay`).
+fn checking_told(h: &Harness) -> Option<String> {
+    h.app.overlay.toast.as_ref().filter(|_| h.app.overlay.toast_held).map(|t| t.0.clone())
+}
+
+/// Steps the frames (about 60 a second) until `done` holds, for `secs` at
+/// most, failing if what is told as being checked shows meanwhile.
+fn step_untold_until(h: &mut Harness, secs: f64, done: impl Fn(&Harness) -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs_f64() < secs {
+        h.step(Vec::new());
+        assert_eq!(checking_told(h), None, "told after {:?}", start.elapsed());
+        if done(h) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    false
+}
+
+#[test]
+fn a_place_slow_to_answer_is_told_as_being_checked_until_it_answers() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Link;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_told");
+    let dest = d.dir.join("dest");
+    let held = HeldUntil::new(&[&dest]);
+    let start = std::time::Instant::now();
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    // Nothing told at first (a quick answer shows nothing)…
+    let early = crate::app::CHECKING_AFTER.mul_f32(0.6);
+    while start.elapsed() < early {
+        h.step(Vec::new());
+        assert_eq!(checking_told(&h), None, "told after {:?}", start.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    // …then told, until it answers.
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h).is_some()), "told while it does not answer");
+    assert!(start.elapsed() >= crate::app::CHECKING_AFTER, "told after {:?}", start.elapsed());
+    let place = match dest.components().next() {
+        Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().into_owned(),
+        _ => unreachable!(),
+    };
+    assert_eq!(checking_told(&h), Some(crate::i18n::trf("status.checking", &[("place", &place)])));
+    // Shown for longer than a message (it stays while it does not answer).
+    h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap();
+    h.step(Vec::new());
+    assert!(checking_told(&h).is_some(), "it stays");
+    assert_eq!(d.shows(&h), d.dir, "not gone to before it answers");
+    held.release();
+    assert!(step_for(&mut h, 5.0, |h| d.shows(h) == dest), "gone to once it answers");
+    assert_eq!(h.app.overlay.toast, None, "nothing told once it answers");
+}
+
+#[test]
+fn a_place_quick_to_answer_is_not_told_as_being_checked() {
+    let mut h = Harness::new();
+    // A shortcut is read off the UI thread (slow), answering at once.
+    let d = LinkDirs::new(&mut h, "checking_quick");
+    h.app.open_file(&d.lnk);
+    assert!(step_untold_until(&mut h, 5.0, |h| d.shows(h, "dest")), "gone to");
+    LinkDirs::wait(&mut h, crate::app::CHECKING_AFTER.as_secs_f64() * 1.5);
+    assert_eq!(h.app.overlay.toast, None, "nothing told");
+}
+
+#[test]
+fn escape_calls_off_a_place_told_as_being_checked() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Link;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_escape");
+    let dest = d.dir.join("dest");
+    // Filtered, an item chosen: Escape calls off what is being checked
+    // first, then (next) clears the filter as it does.
+    h.app.panel_mut(d.panel).unwrap().tab_mut().set_filter("e".into());
+    h.app.filter_focus = false;
+    let held = HeldUntil::new(&[&dest]);
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h).is_some()), "told while it does not answer");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.overlay.toast, None, "what is told goes");
+    assert_eq!(h.app.tab().filter, "e", "the filter stays");
+    // The answer that comes then does nothing (nor is told of).
+    held.release();
+    assert!(!step_untold_until(&mut h, 1.0, |h| d.shows(h) != d.dir), "not gone to");
+    assert_eq!(h.app.overlay.toast, None);
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.tab().filter, "", "Escape then clears the filter");
+}
+
+#[test]
+fn going_elsewhere_calls_off_a_place_being_checked() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Link;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_elsewhere");
+    let (dest, other) = (d.dir.join("dest"), d.dir.join("other"));
+    let held = HeldUntil::new(&[&dest, &other]);
+    // Another place slow too: told of at once in its place (no flicker).
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h).is_some()));
+    h.app.bookmark_op(BmOp::Open(Link::new(other.clone()), false));
+    assert!(checking_told(&h).is_some(), "still told");
+    // Gone to another folder meanwhile (not asked): called off.
+    h.app.panel_mut(d.panel).unwrap().tab_mut().navigate(dest.clone());
+    h.step(Vec::new());
+    assert_eq!(h.app.overlay.toast, None, "what is told goes");
+    held.release();
+    assert!(!step_untold_until(&mut h, 1.0, |h| d.shows(h) != dest), "the tab stays where it went");
+    // A place not on the network asked for meanwhile ends it too.
+    let held = HeldUntil::new(&[&other]);
+    h.app.bookmark_op(BmOp::Open(Link::new(other.clone()), false));
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h).is_some()));
+    held.release();
+    h.app.bookmark_op(BmOp::Open(Link::new(d.dir.clone()), false));
+    assert_eq!(h.app.overlay.toast, None, "what is told goes");
+    assert!(!step_untold_until(&mut h, 1.0, |h| d.shows(h) == other), "only the last place is gone to");
+    assert_eq!(d.shows(&h), d.dir);
+}
+
 /// A drop on a file through its drop handler (#429): one the file refused
 /// (not dropped on) is told, and the file goes into the recents once dropped
 /// on, whatever effect it told.

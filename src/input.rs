@@ -97,6 +97,13 @@ impl App {
         if typing {
             return;
         }
+        // Escape calls off a place told as being checked (#508): after a
+        // dialog, a menu or palette, a drag, a rename and a field typed in
+        // (each takes it first), before the sidebar, the inspector and the
+        // listing (the filter, the selection).
+        if self.checking_told_in(ctx.viewport_id()) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            self.call_off_asked();
+        }
         if side {
             self.side_keys(ctx);
         }
