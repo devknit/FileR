@@ -105,11 +105,11 @@ impl App {
     /// Asks which folders of `c`'s tabs are still there (see
     /// `ClosedTab::there`), then does `then` with them in this window: on a
     /// thread of its own when some are on the network (a share that does
-    /// not answer would freeze the window, #474), as `ask_then` does.
+    /// not answer would freeze the window, #474), as `ask_telling` does.
     fn when_there(&mut self, c: Closed, then: impl FnOnce(&mut App, Closed, HashSet<PathBuf>) + Send + 'static) {
         let paths = c.paths();
-        let slow = fsutil::any_on_network(paths.iter().map(PathBuf::as_path));
-        self.ask_then(slow, move || paths.into_iter().filter(|p| ClosedTab::there(p)).collect(), move |s, there| then(s, c, there));
+        let told = super::file_ops::checking(fsutil::first_on_network(paths.iter().map(PathBuf::as_path)));
+        self.ask_telling(told, move || paths.into_iter().filter(|p| ClosedTab::there(p)).collect(), move |s, there| then(s, c, there));
     }
 
     /// Opens closed tab `c` in this window: at its place in its panel when

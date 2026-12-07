@@ -15,13 +15,40 @@ pub struct Asked {
     /// The place asked for off the UI thread while it has not answered:
     /// told as being checked once it takes `CHECKING_AFTER` (#508).
     waiting: Option<Waiting>,
+    /// What else was asked off the UI thread with something to tell while
+    /// it has not answered (see `App::ask_telling`, #517), and the number
+    /// of the last one.
+    pending: Vec<Pending>,
+    last_pending: u64,
+    /// Which of those is told (the message held), while it is.
+    telling: Option<Teller>,
 }
 
 impl Default for Asked {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, last: 0, waiting: None }
+        Self { tx, rx, last: 0, waiting: None, pending: Vec::new(), last_pending: 0, telling: None }
     }
+}
+
+/// What is told as being checked: the place (`Asked::waiting`, by its
+/// number), or one of `Asked::pending`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Teller {
+    Place(u64),
+    Pending(u64),
+}
+
+/// Something asked that has not answered, told meanwhile but not called off
+/// (see `App::ask_telling`).
+struct Pending {
+    id: u64,
+    told: String,
+    /// When it was asked and when it is told, and the window asked in (it
+    /// is told there while that window is open).
+    asked: Instant,
+    at: Instant,
+    window: egui::ViewportId,
 }
 
 /// A place is told as being checked once it has not answered this long: a
@@ -34,7 +61,8 @@ struct Waiting {
     seq: u64,
     /// What is told meanwhile.
     told: String,
-    /// When it is told; whether it is.
+    /// When it was asked and when it is told; whether it has been.
+    asked: Instant,
     at: Instant,
     shown: bool,
     /// The window asked in, and its active panel, tab and the tab's folder
@@ -55,6 +83,12 @@ fn checked_place(path: &Path) -> String {
     }
 }
 
+/// What is told while `path` (on the network) is asked about, if any (see
+/// `App::ask_telling`).
+pub(crate) fn checking(path: Option<&Path>) -> Option<String> {
+    path.map(|p| trf("status.checking_wait", &[("place", &checked_place(p))]))
+}
+
 /// What is done with the answer, on the UI thread.
 type Finish = Box<dyn FnOnce(&mut App) + Send>;
 
@@ -64,6 +98,8 @@ type Finish = Box<dyn FnOnce(&mut App) + Send>;
 struct Asking {
     window: egui::ViewportId,
     place: Option<(u64, u64, u64, PathBuf)>,
+    /// What is told meanwhile (see `Asked::pending`).
+    pending: Option<u64>,
 }
 
 /// What a drop does, found out (see `drop_asked`).
@@ -169,7 +205,26 @@ impl App {
     /// the current one: what was asked for, a drop or a tab opened again,
     /// is still done).
     pub(crate) fn ask_then<T: Send + 'static>(&mut self, slow: bool, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
-        self.ask_in(slow, None, ask, finish);
+        self.ask_in(slow, None, None, ask, finish);
+    }
+
+    /// As `ask_then`, slow when there is something to tell (`told`) while it
+    /// has not answered: told once that takes `CHECKING_AFTER`, in this
+    /// window while it is open, until it answers (#517). Not called off: it
+    /// may already be done (a rename), or what was asked for would be lost
+    /// (a tab closed, a drop).
+    pub(crate) fn ask_telling<T: Send + 'static>(&mut self, told: Option<String>, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
+        let Some(told) = told else {
+            self.ask_in(false, None, None, ask, finish);
+            return;
+        };
+        self.asked.last_pending += 1;
+        let id = self.asked.last_pending;
+        let window = self.wins.list[self.wins.cur].vid;
+        let asked = Instant::now();
+        self.asked.pending.push(Pending { id, told, asked, at: asked + CHECKING_AFTER, window });
+        self.ask_in(true, None, Some(id), ask, finish);
+        self.show_told();
     }
 
     /// As `ask_then`, for going to a place (a folder, a file opened), slow
@@ -187,18 +242,14 @@ impl App {
         // not taken away for a moment); one not slow ends it.
         let was_shown = self.asked.waiting.take().is_some_and(|w| w.shown);
         let slow = told.is_some();
-        match told {
-            Some(told) => {
-                let now = Instant::now();
-                let at = if was_shown { now } else { now + CHECKING_AFTER };
-                let window = self.wins.list[self.wins.cur].vid;
-                self.asked.waiting = Some(Waiting { seq: place.0, told, at, shown: false, window, place: (place.1, place.2, place.3.clone()) });
-                self.tell_waiting();
-            }
-            None if was_shown => self.overlay.drop_held_toast(),
-            None => {}
+        if let Some(told) = told {
+            let now = Instant::now();
+            let at = if was_shown { now } else { now + CHECKING_AFTER };
+            let window = self.wins.list[self.wins.cur].vid;
+            self.asked.waiting = Some(Waiting { seq: place.0, told, asked: now, at, shown: false, window, place: (place.1, place.2, place.3.clone()) });
         }
-        self.ask_in(slow, Some(place), ask, finish);
+        self.tell_waiting();
+        self.ask_in(slow, Some(place), None, ask, finish);
     }
 
     /// Calls off the place being checked (see `ask_then_go`): its answer is
@@ -212,59 +263,100 @@ impl App {
     /// A place is told as being checked in window `vid` (see
     /// `ask_then_go`): Escape there calls it off.
     pub(crate) fn checking_told_in(&self, vid: egui::ViewportId) -> bool {
-        self.asked.waiting.as_ref().is_some_and(|w| w.shown && w.window == vid) && self.overlay.holds_toast()
+        let told = matches!(self.asked.telling, Some(Teller::Place(_)));
+        told && self.asked.waiting.as_ref().is_some_and(|w| w.window == vid) && self.overlay.holds_toast()
     }
 
-    /// Tells of the place being checked once it has waited `CHECKING_AFTER`
-    /// (a repaint asked for then); calls it off once its window closed or
-    /// went elsewhere (another active panel, tab or folder).
+    /// Calls off the place being checked once its window closed or went
+    /// elsewhere (another active panel, tab or folder), then tells what is
+    /// being checked (see `show_told`).
     fn tell_waiting(&mut self) {
-        let Some(w) = &self.asked.waiting else { return };
-        let (window, place) = (w.window, w.place.clone());
-        let Some(i) = self.wins.list.iter().position(|x| x.vid == window && !x.closing) else {
-            self.drop_waiting();
-            return;
-        };
-        let cur = self.wins.cur;
-        self.activate(i);
-        let t = self.tab();
-        let there = (self.active_panel, t.id) == (place.0, place.1) && t.path == place.2;
-        self.activate(cur);
-        if !there {
-            self.drop_waiting();
-            return;
+        if let Some(w) = &self.asked.waiting {
+            let (window, place) = (w.window, w.place.clone());
+            let there = match self.wins.list.iter().position(|x| x.vid == window && !x.closing) {
+                Some(i) => {
+                    let cur = self.wins.cur;
+                    self.activate(i);
+                    let t = self.tab();
+                    let there = (self.active_panel, t.id) == (place.0, place.1) && t.path == place.2;
+                    self.activate(cur);
+                    there
+                }
+                None => false,
+            };
+            if !there {
+                self.drop_waiting();
+                return;
+            }
         }
-        let Some(w) = &mut self.asked.waiting else { return };
-        if w.shown {
-            return;
-        }
-        let now = Instant::now();
-        if now < w.at {
-            self.ctx.request_repaint_after_for(w.at - now, egui::ViewportId::ROOT);
-            return;
-        }
-        w.shown = true;
-        let told = w.told.clone();
-        self.overlay.hold_toast(told, window);
-        self.ctx.request_repaint_of(window);
+        self.show_told();
     }
 
     /// The place being checked is no longer waited for: its answer is not
     /// gone to, and what is told goes.
     fn drop_waiting(&mut self) {
         self.asked.last += 1;
-        if self.asked.waiting.take().is_some_and(|w| w.shown) {
-            self.overlay.drop_held_toast();
+        self.asked.waiting = None;
+        self.show_told();
+    }
+
+    /// Tells (the message held) what has waited `CHECKING_AFTER` and not
+    /// answered (a repaint asked for then): the place being checked, else
+    /// the last of the rest asked in a window still open; takes it away once
+    /// nothing is. Another message (an error an answer told, say) is not
+    /// covered by what was asked before it came: that is told once it goes.
+    fn show_told(&mut self) {
+        if self.asked.telling.is_some() && !self.overlay.holds_toast() {
+            self.asked.telling = None;
+        }
+        let open: Vec<egui::ViewportId> = self.wins.list.iter().filter(|w| !w.closing).map(|w| w.vid).collect();
+        let a = &mut self.asked;
+        a.pending.retain(|p| open.contains(&p.window));
+        let now = Instant::now();
+        let other = self.overlay.toast.as_ref().filter(|_| !self.overlay.toast_held).map(|t| t.2);
+        let mut next: Option<Instant> = None;
+        let mut due = |asked: Instant, at: Instant| {
+            let until = match other {
+                Some(came) if asked <= came => at.max(came + crate::overlay::TOAST_FOR),
+                _ => at,
+            };
+            if until > now {
+                next = Some(next.map_or(until, |n| n.min(until)));
+            }
+            until <= now
+        };
+        let place = a.waiting.as_ref().filter(|w| due(w.asked, w.at)).map(|w| (Teller::Place(w.seq), w.told.clone(), w.window));
+        let mut rest = a.pending.iter().filter(|p| due(p.asked, p.at)).map(|p| (Teller::Pending(p.id), p.told.clone(), p.window)).collect::<Vec<_>>();
+        let want = place.or_else(|| rest.pop());
+        if let Some(at) = next {
+            self.ctx.request_repaint_after_for(at - now, egui::ViewportId::ROOT);
+        }
+        let a = &mut self.asked;
+        if want.as_ref().map(|w| w.0) == a.telling {
+            return;
+        }
+        a.telling = want.as_ref().map(|w| w.0);
+        match want {
+            Some((teller, told, window)) => {
+                if let Teller::Place(_) = teller {
+                    if let Some(w) = &mut a.waiting {
+                        w.shown = true;
+                    }
+                }
+                self.overlay.hold_toast(told, window);
+                self.ctx.request_repaint_of(window);
+            }
+            None => self.overlay.drop_held_toast(),
         }
     }
 
-    fn ask_in<T: Send + 'static>(&mut self, slow: bool, place: Option<(u64, u64, u64, PathBuf)>, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
+    fn ask_in<T: Send + 'static>(&mut self, slow: bool, place: Option<(u64, u64, u64, PathBuf)>, pending: Option<u64>, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
         if !slow {
             let v = ask();
             finish(self, v);
             return;
         }
-        let asking = Asking { window: self.wins.list[self.wins.cur].vid, place };
+        let asking = Asking { window: self.wins.list[self.wins.cur].vid, place, pending };
         let (tx, ctx) = (self.asked.tx.clone(), self.ctx.clone());
         crate::shell::spawn_sta(Duration::ZERO, move || {
             let v = ask();
@@ -280,11 +372,14 @@ impl App {
         while let Ok((asking, finish)) = self.asked.rx.try_recv() {
             let window = self.wins.list.iter().position(|w| w.vid == asking.window && !w.closing);
             let cur = self.wins.cur;
+            // Answered: what is told while waiting goes (see `show_told`).
+            if let Some(id) = asking.pending {
+                self.asked.pending.retain(|p| p.id != id);
+            }
             match asking.place {
                 Some((seq, panel, tab, path)) => {
-                    // Answered: what is told while waiting goes.
-                    if self.asked.waiting.as_ref().is_some_and(|w| w.seq == seq) && self.asked.waiting.take().is_some_and(|w| w.shown) {
-                        self.overlay.drop_held_toast();
+                    if self.asked.waiting.as_ref().is_some_and(|w| w.seq == seq) {
+                        self.asked.waiting = None;
                     }
                     let Some(i) = window.filter(|_| seq == self.asked.last) else { continue };
                     self.activate(i);
@@ -367,13 +462,14 @@ impl App {
     }
 
     /// Drops `paths` into `dest` (see `tab::drop_op`): asked of the file
-    /// system as `ask_then` does, on a thread of its own when on the network.
+    /// system as `ask_telling` does, on a thread of its own when on the
+    /// network.
     pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) {
         if paths.is_empty() {
             return;
         }
-        let slow = fsutil::any_on_network(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path)));
-        self.ask_then(slow, move || drop_asked(paths, dest, mods), |s, dropped| s.dropped(dropped));
+        let told = checking(fsutil::first_on_network(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path))));
+        self.ask_telling(told, move || drop_asked(paths, dest, mods), |s, dropped| s.dropped(dropped));
     }
 
     fn dropped(&mut self, dropped: Dropped) {
@@ -403,16 +499,16 @@ impl App {
         }
         // Not replacing: whether a name is taken (by another item, or by
         // this one in another case) is the file system's to say. Asked as
-        // `ask_then` does: on the network, off the UI thread (#474).
+        // `ask_telling` does: on the network, off the UI thread (#474).
         let target = old.with_file_name(&name);
-        let (slow, to) = (fsutil::on_network(&old), target.clone());
+        let (told, to) = (checking(Some(old.as_path()).filter(|p| fsutil::on_network(p))), target.clone());
         let shown = self.panel(panel).map(|p| (p.tab().id, p.tab().path.clone()));
         let rename = move || {
             #[cfg(test)]
             fsutil::wait_while_held(&old);
             fsutil::rename_no_replace(&old, &to)
         };
-        self.ask_then(slow, rename, move |s, renamed| match renamed {
+        self.ask_telling(told, rename, move |s, renamed| match renamed {
             Ok(()) => {
                 if let Some(p) = s.panel_mut(panel) {
                     if shown == Some((p.tab().id, p.tab().path.clone())) {

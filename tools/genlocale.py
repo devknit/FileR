@@ -144,6 +144,7 @@ t("status.clipboard_empty", "There are no files on the clipboard", "クリップ
 t("status.clipboard_failed", "Could not put the files on the clipboard (another app may be using it)", "クリップボードに書き込めませんでした（ほかのアプリが使用中の可能性があります）")
 t("status.checking", "Checking {place}… (Esc to cancel)", "{place} を確認しています…（Esc で取り消し）")
 t("status.checking_link", "Checking where {name} leads… (Esc to cancel)", "{name} のリンク先を確認しています…（Esc で取り消し）")
+t("status.checking_wait", "Checking {place}…", "{place} を確認しています…")
 t("status.path_copied", "Copied {count} paths", "{count} 件のパスをコピーしました")
 t("palette.commands", "Select a command...", "コマンドを選択...")
 t("palette.goto", "Open or expand a folder...", "フォルダーを開くか展開...")
