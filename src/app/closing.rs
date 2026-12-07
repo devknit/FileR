@@ -6,7 +6,14 @@ use super::*;
 impl App {
     /// Closes the windows asked to close: all of them at once quits, saving
     /// every window for the next start; otherwise each closes on its own.
+    /// The session ending, every window is saved first.
     pub(super) fn take_close_requests(&mut self, ctx: &Context) {
+        // Windows shutting down or signing out (Restart Manager closing
+        // FileR too): saved as at exit, on the frame drawn for it as the
+        // window is told; Windows ends FileR itself (#540).
+        if crate::event_target::take_session_end() {
+            self.save_all();
+        }
         // The question shown answered: the next window waiting is asked
         // about (as a request of its own, gathered as any other), one at a
         // time: not while others are being gathered.
