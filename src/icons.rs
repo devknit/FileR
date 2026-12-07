@@ -38,7 +38,56 @@ enum Job {
 
 enum Done {
     Image(Key, Option<shell::Image>, bool),
-    OverlayIndex(PathBuf, u8),
+}
+
+/// The overlay state of each path drawn: the overlay (0 for none), when it
+/// was asked, whether it is being asked, and the frame it was last drawn in
+/// (see `trim_overlays`). Shared with the overlay worker, which asks again
+/// those on screen once `OVERLAY_TTL` has passed, drawn or not, and asks
+/// for a frame only when an overlay changed (#533).
+struct OverlayBook {
+    states: HashMap<PathBuf, (u8, Instant, bool, u64)>,
+    /// The frame drawn last (`IconCache::frame`): those drawn in it are on
+    /// screen until another is drawn.
+    frame: u64,
+    /// `OVERLAY_TTL`, shorter in tests.
+    ttl: Duration,
+}
+
+impl OverlayBook {
+    /// Takes the overlay of `path` asked; whether it changed (one let go
+    /// of meanwhile is not kept: asked again once drawn).
+    fn answer(&mut self, path: &Path, i: u8) -> bool {
+        match self.states.get_mut(path) {
+            Some(s) => {
+                let changed = s.0 != i;
+                *s = (i, Instant::now(), false, s.3);
+                changed
+            }
+            None => false,
+        }
+    }
+
+    /// A path on screen (drawn in the last frame) whose overlay is
+    /// `OVERLAY_TTL` old, taken for asked; or how long until one is (at
+    /// most `OVERLAY_TTL`: one drawn again later is then seen).
+    fn take_due(&mut self) -> Result<PathBuf, Duration> {
+        let now = Instant::now();
+        let mut wait = self.ttl;
+        let frame = self.frame;
+        for (p, s) in self.states.iter_mut() {
+            if s.2 || s.3 + 1 < frame {
+                continue;
+            }
+            let due = s.1 + self.ttl;
+            if due <= now {
+                s.2 = true;
+                return Ok(p.clone());
+            }
+            wait = wait.min(due - now);
+        }
+        Err(wait)
+    }
 }
 
 /// LIFO queue: the most recently requested (= currently visible) items first.
@@ -103,6 +152,12 @@ const RETRY_WAIT: Duration = Duration::from_secs(8);
 /// good) is asked for 5 times more in about 4 minutes, then no longer.
 const RETRY_TRIES: u32 = 6;
 
+/// How much later than the time an image is to be asked again its frame is
+/// asked for: egui draws a frame asked for in a while a frame's time
+/// (`predicted_dt`) early, when it is not time yet, and so again and again
+/// until it is.
+const RETRY_FRAME_LATE: Duration = Duration::from_millis(50);
+
 pub struct IconCache {
     textures: HashMap<Key, Option<TextureHandle>>,
     icons: Arc<Queue>,
@@ -118,18 +173,22 @@ pub struct IconCache {
     limit: usize,
     mode: Thumbnails,
     local: HashMap<String, bool>,
-    /// Overlay state of each path drawn: the overlay (0 for none), when it
-    /// was asked, whether it is being asked, and the frame it was last drawn
-    /// in (see `trim_overlays`).
-    overlay_index: HashMap<PathBuf, (u8, Instant, bool, u64)>,
+    /// Overlay state of each path drawn, shared with the overlay worker.
+    overlay_index: Arc<Mutex<OverlayBook>>,
     /// Pixels of the icons asked for with `item_pixels` (`None` until made,
     /// or when there is none).
     pixels: HashMap<Key, Option<Arc<shell::Image>>>,
-    /// The images the workers gave none for: how many times in a row, and
-    /// when to ask again (`None` while asked again, or once given up).
-    failed: HashMap<Key, (u32, Option<Instant>)>,
+    /// The images the workers gave none for: how many times in a row, when
+    /// to ask again (`None` while asked again, or once given up), and the
+    /// frame it was last drawn in (a frame is asked for one on screen to be
+    /// asked again, #533).
+    failed: HashMap<Key, (u32, Option<Instant>, u64)>,
     /// `RETRY_WAIT`, shorter in tests.
     retry_wait: Duration,
+    /// Frames are asked for the images given none to be asked again (not in
+    /// the UI tests that see what frames are asked for).
+    #[cfg(test)]
+    retry_frames: bool,
     /// The images asked to be made since `clear`, in order.
     #[cfg(test)]
     asked: Vec<Key>,
@@ -151,10 +210,11 @@ impl IconCache {
         let icons = Arc::new(Queue::default());
         let thumbs = Arc::new(Queue::default());
         let overlays = Arc::new(Queue::default());
-        spawn_worker(icons.clone(), tx.clone(), ctx.clone());
-        spawn_worker(overlays.clone(), tx.clone(), ctx.clone());
+        let overlay_index = Arc::new(Mutex::new(OverlayBook { states: HashMap::new(), frame: 0, ttl: OVERLAY_TTL }));
+        spawn_worker(icons.clone(), tx.clone(), ctx.clone(), None);
+        spawn_worker(overlays.clone(), tx.clone(), ctx.clone(), Some(overlay_index.clone()));
         for _ in 0..2 {
-            spawn_worker(thumbs.clone(), tx.clone(), ctx.clone());
+            spawn_worker(thumbs.clone(), tx.clone(), ctx.clone(), None);
         }
         Self {
             textures: HashMap::new(),
@@ -168,10 +228,12 @@ impl IconCache {
             limit: 1024 << 20,
             mode: Thumbnails::LocalDisk,
             local: HashMap::new(),
-            overlay_index: HashMap::new(),
+            overlay_index,
             pixels: HashMap::new(),
             failed: HashMap::new(),
             retry_wait: RETRY_WAIT,
+            #[cfg(test)]
+            retry_frames: true,
             #[cfg(test)]
             asked: Vec::new(),
             #[cfg(test)]
@@ -188,13 +250,14 @@ impl IconCache {
     /// Moves finished work into the caches. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
+        self.overlay_index.lock().unwrap().frame = self.frame;
         while let Ok(done) = self.rx.try_recv() {
             match done {
                 Done::Image(key, img, let_go) => {
                     if img.is_some() {
                         self.failed.remove(&key);
                     } else {
-                        let f = self.failed.entry(key.clone()).or_insert((0, None));
+                        let f = self.failed.entry(key.clone()).or_insert((0, None, self.frame));
                         f.0 += 1;
                         f.1 = (f.0 < RETRY_TRIES).then(|| Instant::now() + self.retry_wait * (1 << (f.0 - 1).min(16)));
                     }
@@ -218,30 +281,45 @@ impl IconCache {
                     }
                     self.textures.insert(key, tex);
                 }
-                Done::OverlayIndex(path, i) => {
-                    // Not for one let go of meanwhile: asked again once drawn.
-                    if let Some(s) = self.overlay_index.get_mut(&path) {
-                        *s = (i, Instant::now(), false, s.3);
-                    }
-                }
             }
         }
         self.trim();
         self.trim_overlays();
+        // One given none is asked again as it is drawn once it is time: a
+        // frame then for one on screen (drawn in the last frame), as the app
+        // draws nothing while nothing changes (#533).
+        #[cfg(test)]
+        if !self.retry_frames {
+            return;
+        }
+        let now = Instant::now();
+        let frame = self.frame;
+        if let Some(at) = self.failed.values().filter(|f| f.2 + 1 >= frame).filter_map(|f| f.1).filter(|&at| at > now).min() {
+            ctx.request_repaint_after(at - now + RETRY_FRAME_LATE);
+        }
+    }
+
+    /// Asks no frame for the images given none to be asked again: for the
+    /// UI tests that see what frames are asked for, as an icon the machine
+    /// has none for (a drive with no medium in it) asks for one now and then.
+    #[cfg(test)]
+    pub(crate) fn ask_no_frame_to_retry(&mut self) {
+        self.retry_frames = false;
     }
 
     /// Lets go of the overlay states of the paths drawn longest ago once
     /// there are more than `OVERLAYS_KEPT` (with some room, so this does not
     /// run every frame). Those on screen now are kept.
     fn trim_overlays(&mut self) {
-        if self.overlay_index.len() <= OVERLAYS_KEPT {
+        let mut book = self.overlay_index.lock().unwrap();
+        if book.states.len() <= OVERLAYS_KEPT {
             return;
         }
-        let mut by_age: Vec<(u64, PathBuf)> = self.overlay_index.iter().filter(|(_, s)| s.3 + 1 < self.frame).map(|(p, s)| (s.3, p.clone())).collect();
+        let mut by_age: Vec<(u64, PathBuf)> = book.states.iter().filter(|(_, s)| s.3 + 1 < self.frame).map(|(p, s)| (s.3, p.clone())).collect();
         by_age.sort_by_key(|(f, _)| *f);
-        let over = self.overlay_index.len() - OVERLAYS_KEPT / 10 * 9;
+        let over = book.states.len() - OVERLAYS_KEPT / 10 * 9;
         for (_, p) in by_age.into_iter().take(over) {
-            self.overlay_index.remove(&p);
+            book.states.remove(&p);
         }
     }
 
@@ -277,7 +355,13 @@ impl IconCache {
         let let_go = let_go || matches!(k.0, IconKey::Item(..));
         // One the workers gave none for is asked again once it is time,
         // from the item drawn now (for a kind's icon, maybe another file).
-        let retry = self.textures.get(&k).is_some_and(|t| t.is_none()) && self.retry_due(&k, source);
+        let unmade = self.textures.get(&k).is_some_and(|t| t.is_none());
+        if unmade {
+            if let Some(f) = self.failed.get_mut(&k) {
+                f.2 = self.frame;
+            }
+        }
+        let retry = unmade && self.retry_due(&k, source);
         if let Some(t) = self.textures.get(&k).filter(|_| !retry) {
             if let_go || thumb {
                 if let Some(u) = self.thumb_use.get_mut(&k) {
@@ -309,7 +393,7 @@ impl IconCache {
     /// asked for again now; then taken for asked.
     fn retry_due(&mut self, k: &Key, source: &str) -> bool {
         match self.failed.get_mut(k) {
-            Some((tries, at)) if at.is_some_and(|at| Instant::now() >= at) => {
+            Some((tries, at, _)) if at.is_some_and(|at| Instant::now() >= at) => {
                 *at = None;
                 // An item's own on the network is not asked again: a share
                 // that does not answer would hold the one icon worker up
@@ -337,17 +421,20 @@ impl IconCache {
                         self.pixels.remove(&key);
                     }
                 }
-                Job::OverlayIndex(path) => match self.overlay_index.get(&path) {
-                    Some((0, _, true, _)) => {
-                        self.overlay_index.remove(&path);
-                    }
-                    Some(_) => {
-                        if let Some(e) = self.overlay_index.get_mut(&path) {
-                            e.2 = false;
+                Job::OverlayIndex(path) => {
+                    let mut book = self.overlay_index.lock().unwrap();
+                    match book.states.get(&path) {
+                        Some((0, _, true, _)) => {
+                            book.states.remove(&path);
                         }
+                        Some(_) => {
+                            if let Some(e) = book.states.get_mut(&path) {
+                                e.2 = false;
+                            }
+                        }
+                        None => {}
                     }
-                    None => {}
-                },
+                }
             }
         }
     }
@@ -436,24 +523,25 @@ impl IconCache {
         if e.drive.is_some() {
             return None;
         }
-        let index = match self.overlay_index.get_mut(&e.path) {
+        let mut book = self.overlay_index.lock().unwrap();
+        let ttl = book.ttl;
+        let (index, ask) = match book.states.get_mut(&e.path) {
             Some((i, at, pending, drawn)) => {
-                let i = *i;
                 *drawn = self.frame;
-                if !*pending && at.elapsed() > OVERLAY_TTL {
-                    *pending = true;
-                    let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
-                    self.forget(dropped);
-                }
-                i
+                let ask = !*pending && at.elapsed() > ttl;
+                *pending |= ask;
+                (*i, ask)
             }
             None => {
-                self.overlay_index.insert(e.path.clone(), (0, Instant::now(), true, self.frame));
-                let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
-                self.forget(dropped);
-                0
+                book.states.insert(e.path.clone(), (0, Instant::now(), true, self.frame));
+                (0, true)
             }
         };
+        drop(book);
+        if ask {
+            let dropped = self.overlays.push(Job::OverlayIndex(e.path.clone()));
+            self.forget(dropped);
+        }
         if index == 0 {
             return None;
         }
@@ -480,7 +568,7 @@ impl IconCache {
     /// being asked.
     #[cfg(test)]
     pub(crate) fn overlay_state(&self, path: &std::path::Path) -> Option<(u8, bool)> {
-        self.overlay_index.get(path).map(|s| (s.0, s.2))
+        self.overlay_index.lock().unwrap().states.get(path).map(|s| (s.0, s.2))
     }
 
     /// How many images are asked for and not made yet.
@@ -491,7 +579,7 @@ impl IconCache {
 
     pub fn clear(&mut self) {
         self.textures.clear();
-        self.overlay_index.clear();
+        self.overlay_index.lock().unwrap().states.clear();
         self.thumb_use.clear();
         self.thumb_bytes = 0;
         self.local.clear();
@@ -537,41 +625,76 @@ pub fn texture(ctx: &egui::Context, name: &str, img: &shell::Image) -> TextureHa
     ctx.load_texture(name, color, TextureOptions::LINEAR)
 }
 
+/// The overlays the tests give paths in place of the overlay handlers, and
+/// how many times each was asked.
+#[cfg(test)]
+static TOLD_OVERLAYS: Mutex<Vec<(PathBuf, u8, usize)>> = Mutex::new(Vec::new());
+
+/// The overlay a test gives `path` (`TOLD_OVERLAYS`), counted as asked.
+#[cfg(test)]
+fn told_overlay(path: &Path) -> Option<u8> {
+    TOLD_OVERLAYS.lock().unwrap().iter_mut().find(|t| t.0 == path).map(|t| {
+        t.2 += 1;
+        t.1
+    })
+}
+
+#[cfg(not(test))]
+fn told_overlay(_: &Path) -> Option<u8> {
+    None
+}
+
 /// A worker taking from `queue`, on a thread of `shell::on_sta` (it never
-/// ends; once the cache is gone, it takes other work).
-fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
+/// ends; once the cache is gone, it takes other work). The overlay worker
+/// (given `book`) takes the overlays it asks into it, asking for a frame
+/// only for one that changed, and with no job waiting asks again those on
+/// screen once they are `OVERLAY_TTL` old (#533).
+fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, book: Option<Arc<Mutex<OverlayBook>>>) {
     queue.workers.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     shell::on_sta(Some(queue.wake.clone()), move || {
         // Overlay handlers are COM objects bound to this thread; load lazily.
         let mut overlays: Option<shell::Overlays> = None;
         move || {
             let mut gone = false;
-            while let Some(job) = queue.pop() {
-                // A job that panics (a thumbnail handler falling over a
-                // broken file) gives nothing, and the worker goes on.
-                let failed = match &job {
-                    Job::Image { key, let_go, .. } => Done::Image(key.clone(), None, *let_go),
-                    Job::OverlayIndex(path) => Done::OverlayIndex(path.clone(), 0),
+            let mut wait = None;
+            loop {
+                let job = match queue.pop() {
+                    Some(job) => job,
+                    None if queue.closed.load(std::sync::atomic::Ordering::SeqCst) => break,
+                    None => match book.as_ref().map(|b| b.lock().unwrap().take_due()) {
+                        Some(Ok(path)) => Job::OverlayIndex(path),
+                        Some(Err(w)) => {
+                            wait = Some(w);
+                            break;
+                        }
+                        None => break,
+                    },
                 };
-                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match job {
+                match job {
                     Job::Image { key, source, thumb, let_go } => {
-                        let img = match key.0 {
+                        // A job that panics (a thumbnail handler falling over
+                        // a broken file) gives nothing, and the worker goes on.
+                        let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match key.0 {
                             IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
                             _ => shell::item_image(&source, key.1, thumb),
-                        };
-                        Done::Image(key, img, let_go)
+                        }))
+                        .unwrap_or(None);
+                        if tx.send(Done::Image(key, img, let_go)).is_err() {
+                            gone = true;
+                            break;
+                        }
+                        ctx.request_repaint();
                     }
                     Job::OverlayIndex(path) => {
-                        let i = overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy());
-                        Done::OverlayIndex(path, i)
+                        let i = match told_overlay(&path) {
+                            Some(i) => i,
+                            None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy()))).unwrap_or(0),
+                        };
+                        if book.as_ref().is_some_and(|b| b.lock().unwrap().answer(&path, i)) {
+                            ctx.request_repaint();
+                        }
                     }
-                }))
-                .unwrap_or(failed);
-                if tx.send(done).is_err() {
-                    gone = true;
-                    break;
                 }
-                ctx.request_repaint();
                 shell::pump_messages();
             }
             if gone || queue.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -581,7 +704,7 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context) {
                 std::mem::forget(overlays.take());
                 return shell::Next::Done;
             }
-            shell::Next::Wait(None)
+            shell::Next::Wait(wait)
         }
     });
 }
@@ -707,14 +830,14 @@ mod tests {
         crate::fsutil::HELD_PATHS.lock().unwrap().push(PathBuf::from(share));
         let past = Some(Instant::now() - Duration::from_secs(1));
         let item = |p: &str| (IconKey::Item(p.to_string(), 0), 32);
-        cache.failed.insert(item(share), (1, past));
-        cache.failed.insert(item(local), (1, past));
-        cache.failed.insert((IconKey::Ext("exe".into()), 32), (1, past));
+        cache.failed.insert(item(share), (1, past, 0));
+        cache.failed.insert(item(local), (1, past, 0));
+        cache.failed.insert((IconKey::Ext("exe".into()), 32), (1, past, 0));
         let on_share = cache.retry_due(&item(share), share);
         let ext = cache.retry_due(&(IconKey::Ext("exe".into()), 32), share);
         crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| *p != PathBuf::from(share));
         assert!(!on_share, "an item's own on the network asked again");
-        assert_eq!(cache.failed[&item(share)], (RETRY_TRIES, None), "given up on");
+        assert_eq!(cache.failed[&item(share)], (RETRY_TRIES, None, 0), "given up on");
         assert!(cache.retry_due(&item(local), local), "a local one not asked again");
         assert!(ext, "a kind's icon not asked again");
     }
@@ -1001,7 +1124,9 @@ mod tests {
         let mut cache = IconCache::new(&ctx);
         // The test answers in place of the overlay handlers.
         cache.overlays.close();
-        let answer = |cache: &IconCache, path: &std::path::Path, i: u8| cache.answers.send(Done::OverlayIndex(path.to_path_buf(), i)).unwrap();
+        let answer = |cache: &IconCache, path: &std::path::Path, i: u8| {
+            cache.overlay_index.lock().unwrap().answer(path, i);
+        };
         // The paths asked since last taken, as a worker takes them.
         let take = |cache: &IconCache| -> Vec<PathBuf> {
             let jobs: Vec<Job> = cache.overlays.items.lock().unwrap().drain(..).collect();
@@ -1030,7 +1155,8 @@ mod tests {
                     answer(&cache, path, 3);
                 }
             }
-            assert!(cache.overlay_index.len() <= OVERLAYS_KEPT + 2 * rows, "after {} paths: {} overlay states are kept", (page + 1) * rows, cache.overlay_index.len());
+            let kept_states = cache.overlay_index.lock().unwrap().states.len();
+            assert!(kept_states <= OVERLAYS_KEPT + 2 * rows, "after {} paths: {} overlay states are kept", (page + 1) * rows, kept_states);
             assert_eq!(cache.overlay_state(&kept.path), Some((2, false)), "the state of the one drawn is let go of");
         }
         // One let go of is asked again once drawn, and its overlay drawn.
@@ -1050,6 +1176,123 @@ mod tests {
         answer(&cache, &late.path, 3);
         cache.poll(&ctx);
         assert_eq!(cache.overlay_state(&late.path), None, "an answer for one let go of is kept");
+    }
+
+    #[test]
+    fn overlays_on_screen_are_asked_again_undrawn_and_a_frame_asked_for_only_as_one_changes() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let ttl = Duration::from_millis(200);
+        cache.overlay_index.lock().unwrap().ttl = ttl;
+        let row = Entry::share(PathBuf::from(format!(r"C:\nowhere\overlay_{}", std::process::id())));
+        // The overlay the handlers give the row, and how many times they
+        // were asked.
+        let tell = |i: u8| {
+            let mut told = TOLD_OVERLAYS.lock().unwrap();
+            match told.iter_mut().find(|t| t.0 == row.path) {
+                Some(t) => t.1 = i,
+                None => told.push((row.path.clone(), i, 0)),
+            }
+        };
+        let asked = || TOLD_OVERLAYS.lock().unwrap().iter().find(|t| t.0 == row.path).map_or(0, |t| t.2);
+        let draw_asked = || {
+            for _ in 0..4 {
+                if ctx.has_requested_repaint() {
+                    let _ = ctx.run(egui::RawInput::default(), |_| {});
+                }
+            }
+        };
+        // The first frames of the window (a new one asks for two).
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        draw_asked();
+        tell(0);
+        // Drawn by the listing, and answered.
+        cache.poll(&ctx);
+        assert!(cache.overlay(&row, 32).is_none());
+        let start = Instant::now();
+        while cache.overlay_state(&row.path) != Some((0, false)) {
+            assert!(start.elapsed() < Duration::from_secs(5), "never answered");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        draw_asked();
+        // Left alone (nothing drawn): asked again all the while, the same
+        // overlay asking for no frame.
+        let before = asked();
+        std::thread::sleep(ttl * 5);
+        let alone = asked() - before;
+        assert!(alone >= 2, "asked {alone} times in {:?} undrawn", ttl * 5);
+        assert!(!ctx.has_requested_repaint(), "the same overlay asks for a frame");
+        // Another overlay (the file changed in the repository): a frame is
+        // asked for undrawn, and the overlay taken.
+        tell(3);
+        let start = Instant::now();
+        while !ctx.has_requested_repaint() {
+            assert!(start.elapsed() < ttl * 10, "no frame asked for the overlay changed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(cache.overlay_state(&row.path), Some((3, false)));
+        draw_asked();
+        // No longer drawn (two frames without it): no longer asked.
+        cache.poll(&ctx);
+        cache.poll(&ctx);
+        std::thread::sleep(ttl * 2);
+        let before = asked();
+        std::thread::sleep(ttl * 5);
+        assert_eq!(asked(), before, "asked though no longer drawn");
+        TOLD_OVERLAYS.lock().unwrap().retain(|t| t.0 != row.path);
+    }
+
+    #[test]
+    fn an_image_given_none_asks_for_a_frame_as_it_is_to_be_asked_again() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let wait = Duration::from_millis(400);
+        cache.retry_wait = wait;
+        // The test answers in place of the icon worker.
+        cache.icons.close();
+        let item = r"C:\nowhere\gone_again.exe";
+        let answer_none = |cache: &IconCache| {
+            let jobs: Vec<Job> = cache.icons.items.lock().unwrap().drain(..).collect();
+            assert_eq!(jobs.len(), 1, "asked {} times", jobs.len());
+            if let Some(Job::Image { key, let_go, .. }) = jobs.into_iter().next() {
+                cache.answers.send(Done::Image(key, None, let_go)).unwrap();
+            }
+        };
+        // A frame of the window, drawing the icon or not: the delay it asks
+        // for the next.
+        let frame = |cache: &mut IconCache, drawn: bool| {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                cache.poll(ctx);
+                if drawn {
+                    let _ = cache.item_icon(item, 32);
+                }
+            })
+            .viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+        };
+        frame(&mut cache, true);
+        answer_none(&cache);
+        // Given none: a frame asked for as it is to be asked again (nothing
+        // else draws meanwhile), not before, and asked again in it.
+        let delay = frame(&mut cache, true);
+        assert!(delay > wait / 2 && delay <= wait + RETRY_FRAME_LATE, "the next frame is asked for in {delay:?}");
+        std::thread::sleep(delay);
+        frame(&mut cache, true);
+        answer_none(&cache);
+        // Given none again and no longer drawn (two frames without it): no
+        // frame asked for it.
+        frame(&mut cache, false);
+        assert_eq!(frame(&mut cache, false), Duration::MAX, "a frame asked for one no longer drawn");
+        // Drawn again once it is time: asked again.
+        std::thread::sleep(wait * 2 + RETRY_FRAME_LATE);
+        assert_eq!(cache.asked().len(), 2);
+        frame(&mut cache, true);
+        answer_none(&cache);
+        assert_eq!(cache.asked().len(), 3);
     }
 
     #[test]
