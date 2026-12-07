@@ -183,6 +183,9 @@ pub struct Options {
     pub sidebar_smooth_scroll: bool,
     /// Shell extension DLLs (file names) never loaded into FileR.
     pub ignored_shell_extensions: Vec<String>,
+    /// Load Windows' Work Folders extension even where Work Folders is not
+    /// set up; off, FileR keeps it out there (`shell_block::WORK_FOLDERS`).
+    pub load_work_folders_extension: bool,
     /// Id of the theme of the Markdown preview (`markdown::THEMES`).
     pub markdown_theme: String,
     /// Keys set by the user, by command id, in place of the command's own
@@ -249,6 +252,7 @@ impl Default for Options {
             smooth_scroll: false,
             sidebar_smooth_scroll: true,
             ignored_shell_extensions: Vec::new(),
+            load_work_folders_extension: false,
             markdown_theme: "auto".into(),
             key_bindings: std::collections::BTreeMap::new(),
         }

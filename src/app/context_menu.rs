@@ -135,11 +135,23 @@ impl App {
         self.ext_scan_rx = Some(rx);
     }
 
+    /// The DLL kept out with the current options without being listed.
+    pub fn ignored_automatically(&self) -> Option<&'static str> {
+        crate::shell_block::automatic(&self.opts.ignored_shell_extensions, self.opts.load_work_folders_extension, self.work_folders_unused)
+    }
+
+    /// The DLLs kept out with the current options (lowercase): those listed,
+    /// and the one kept out without being listed.
+    pub fn ignored_dlls(&self) -> Vec<String> {
+        let listed = &self.opts.ignored_shell_extensions;
+        listed.iter().map(String::as_str).chain(self.ignored_automatically()).map(str::to_lowercase).collect()
+    }
+
     /// Looks up which items each (not ignored) context menu handler adds to
     /// the menu of `target`.
     pub fn probe_target(&mut self, target: Target) {
         let Some(scan) = self.ext_scan.clone() else { return };
-        let ignored: Vec<String> = self.opts.ignored_shell_extensions.iter().map(|d| d.to_lowercase()).collect();
+        let ignored = self.ignored_dlls();
         let clsids: Vec<String> = scan
             .iter()
             .filter(|d| !ignored.contains(&d.file.to_lowercase()))
@@ -162,7 +174,7 @@ impl App {
     /// the menu of the selected item, the first file, or the folder itself.
     pub fn probe_extensions(&mut self) {
         let Some(scan) = self.ext_scan.clone() else { return };
-        let ignored: Vec<String> = self.opts.ignored_shell_extensions.iter().map(|d| d.to_lowercase()).collect();
+        let ignored = self.ignored_dlls();
         let clsids: Vec<String> = scan
             .iter()
             .filter(|d| !ignored.contains(&d.file.to_lowercase()))
