@@ -2948,6 +2948,65 @@ fn the_drop_tint_covers_the_row_as_drawn() {
 }
 
 #[test]
+fn the_text_of_a_panels_bars_is_not_cut_at_any_font_size() {
+    use crate::app::{BOTTOM_H, HEADER_H, TITLE_H, TOOLBAR_H};
+    let mut h = Harness::new();
+    // Letters below the line and CJK in the crumbs.
+    let dir = h.dir.0.join("Hgjpqy 国語 们话 한국");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "a").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    assert_eq!((h.app.toolbar_h(), h.app.header_h(), h.app.bottom_h()), (TOOLBAR_H, HEADER_H, BOTTOM_H), "as they were at the default size");
+    // Each text drawn: (text, its line, its glyphs, where it is cut).
+    fn texts(s: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect, Rect)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), t.galley.mesh_bounds.translate(t.pos.to_vec2()), clip)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, clip, out)),
+            _ => {}
+        }
+    }
+    let mut cut = Vec::new();
+    for (ppp, lang) in [(1.0, "en"), (1.25, "en"), (1.25, "ja"), (1.0, "ja")] {
+        h.ctx.set_pixels_per_point(ppp);
+        crate::i18n::set_language(lang);
+        for size in 7..=20 {
+            h.app.opts.font_size = size as f32;
+            for _ in 0..3 {
+                h.step(Vec::new());
+            }
+            let r = h.app.panel_rect(id);
+            let toolbar = Rect::from_min_size(Pos2::new(r.left(), r.top() + TITLE_H), Vec2::new(r.width(), h.app.toolbar_h()));
+            let header = Rect::from_min_size(toolbar.left_bottom(), Vec2::new(r.width(), h.app.header_h()));
+            let bottom = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - h.app.bottom_h()), r.max);
+            let bars = [("toolbar", toolbar), ("header", header), ("bottom bar", bottom)];
+            let mut all = Vec::new();
+            for c in &h.shapes {
+                texts(&c.shape, c.clip_rect, &mut all);
+            }
+            let mut seen = [0; 3];
+            for (text, line, ink, clip) in all {
+                let Some(k) = bars.iter().position(|(_, b)| b.contains(line.center())) else { continue };
+                seen[k] += 1;
+                let room = bars[k].1.intersect(clip);
+                let at = format!("{lang} at {ppp}, {size} pt, {} {text:?}", bars[k].0);
+                if line.top() < room.top() - 0.01 || line.bottom() > room.bottom() + 0.01 {
+                    cut.push(format!("{at}: its line {line:?} is cut to {room:?}"));
+                }
+                // The glyphs' images may reach a pixel further.
+                let px = 1.0 / ppp + 0.01;
+                if ink.is_positive() && (ink.top() < room.top() - px || ink.bottom() > room.bottom() + px) {
+                    cut.push(format!("{at}: its glyphs {ink:?} are cut to {room:?}"));
+                }
+            }
+            assert!(seen.iter().all(|n| *n > 0), "{lang} at {ppp}, {size} pt: texts in the toolbar, the header and the bottom bar {seen:?}");
+        }
+    }
+    assert!(cut.is_empty(), "{} cut:\n{}", cut.len(), cut.join("\n"));
+}
+
+#[test]
 fn a_click_elsewhere_then_one_on_the_listing_is_no_double_click() {
     let mut h = Harness::new();
     let dir = h.dir.0.join("dbl_area");

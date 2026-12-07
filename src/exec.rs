@@ -1,6 +1,6 @@
 //! Running a command (from a key, the palette or a menu), by its kind.
 
-use crate::app::{App, BmOp, Confirm, GdrivePrompt, GoNav, Popup, HEADER_H, TITLE_H, TOOLBAR_H};
+use crate::app::{App, BmOp, Confirm, GdrivePrompt, GoNav, Popup, TITLE_H};
 use crate::commands::{self, Cmd};
 use crate::fsutil;
 use crate::i18n::{tr, trf};
@@ -178,12 +178,12 @@ impl App {
             Cmd::FolderDropdown => {
                 let dir = self.tab().path.clone();
                 let rect = self.panel_rect(self.active_panel);
-                let pos = rect.left_top() + egui::vec2(160.0, TITLE_H + TOOLBAR_H);
+                let pos = rect.left_top() + egui::vec2(160.0, TITLE_H + self.toolbar_h());
                 self.open_folder_dropdown(self.active_panel, dir, pos);
             }
             Cmd::TypesDropdown => {
                 let rect = self.panel_rect(self.active_panel);
-                let pos = Pos2::new(rect.center().x, rect.top() + TITLE_H + TOOLBAR_H + HEADER_H);
+                let pos = Pos2::new(rect.center().x, rect.top() + TITLE_H + self.toolbar_h() + self.header_h());
                 self.open_popup(Popup::Types { panel: self.active_panel, pos, sel: 0 });
             }
             Cmd::Back => self.tab_mut().go_back(),

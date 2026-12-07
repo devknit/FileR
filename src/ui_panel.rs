@@ -1,7 +1,7 @@
 //! A panel: tab strip, toolbar with breadcrumbs, the listing (details, tree,
 //! list, icons), the bottom bar and the inspector.
 
-use crate::app::{Act, App, Panel, Popup, BOTTOM_H, HEADER_H, TITLE_H, TOOLBAR_H};
+use crate::app::{Act, App, Panel, Popup, TITLE_H};
 use crate::columns::{self, COUNT, NAME};
 use crate::commands::Cmd;
 use crate::folder_stats::FolderStats;
@@ -141,8 +141,8 @@ impl App {
             self.insp_focus = press.zip(insp_rect).is_some_and(|(p, r)| r.contains(p));
         }
 
-        let toolbar = Rect::from_min_size(main.min, Vec2::new(main.width(), TOOLBAR_H));
-        let bottom_h = if active { BOTTOM_H } else { 0.0 };
+        let toolbar = Rect::from_min_size(main.min, Vec2::new(main.width(), self.toolbar_h()));
+        let bottom_h = if active { self.bottom_h() } else { 0.0 };
         let list = Rect::from_min_max(Pos2::new(main.left(), toolbar.bottom()), Pos2::new(main.right(), main.bottom() - bottom_h));
         let bottom = Rect::from_min_max(Pos2::new(main.left(), list.bottom()), main.max);
 
@@ -260,6 +260,7 @@ impl App {
 
     fn draw_listing(&mut self, ui: &mut Ui, pi: usize, area: Rect) {
         let font_px = self.font_px();
+        let header_h = self.header_h();
         let view = self.panels[pi].tab().view;
         let zoom = self.panels[pi].tab().zoom;
         // Rows keep small icons; only the icon views scale with the zoom.
@@ -322,7 +323,7 @@ impl App {
         }
         match view {
             ViewMode::Details | ViewMode::Tree => {
-                let header = Rect::from_min_size(area.min, Vec2::new(area.width(), HEADER_H));
+                let header = Rect::from_min_size(area.min, Vec2::new(area.width(), header_h));
                 let cols = column_layout(&lui, &mut cx, header, tab.id);
                 draw_header(&mut lui, &mut cx, tab, header, &cols);
                 let body = Rect::from_min_max(Pos2::new(area.left(), header.bottom()), area.max);
