@@ -8,7 +8,7 @@ use egui::ViewportId;
 use std::time::{Duration, Instant};
 
 /// A message shows this long.
-const TOAST_FOR: Duration = Duration::from_secs(6);
+pub(crate) const TOAST_FOR: Duration = Duration::from_secs(6);
 
 #[derive(Default)]
 pub struct Overlay {

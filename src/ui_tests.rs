@@ -2509,6 +2509,202 @@ fn going_elsewhere_calls_off_a_place_being_checked() {
     assert_eq!(d.shows(&h), d.dir);
 }
 
+/// What is told while `path` (on the network) is asked about by a rename, a
+/// drop or a tab opened again (#517): with no Escape to call it off.
+fn checking_wait(path: &std::path::Path) -> String {
+    let place = match path.components().next() {
+        Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().into_owned(),
+        _ => unreachable!(),
+    };
+    crate::i18n::trf("status.checking_wait", &[("place", &place)])
+}
+
+/// Steps the frames until `CHECKING_AFTER` has passed since `start` (about
+/// 60 a second), failing if something is told as being checked before 0.6
+/// of it; then until it is (3 seconds at most).
+fn told_after_a_while(h: &mut Harness, start: std::time::Instant) -> bool {
+    let early = crate::app::CHECKING_AFTER.mul_f32(0.6);
+    while start.elapsed() < early {
+        h.step(Vec::new());
+        assert_eq!(checking_told(h), None, "told after {:?}", start.elapsed());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    step_for(h, 3.0, |h| checking_told(h).is_some()) && start.elapsed() >= crate::app::CHECKING_AFTER
+}
+
+#[test]
+fn a_rename_a_drop_or_a_tab_opened_again_slow_to_answer_is_told_until_it_answers() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_wait");
+    let (a, b, dest) = (d.dir.join("a.txt"), d.dir.join("b.txt"), d.dir.join("dest"));
+    // A rename: told, Escape not calling it off (it may be done already).
+    let held = HeldUntil::new(&[&a]);
+    let start = std::time::Instant::now();
+    h.app.acts.push(crate::app::Act::Rename(d.panel, a.clone(), "b.txt".into()));
+    assert!(told_after_a_while(&mut h, start), "a rename: told while it does not answer");
+    assert_eq!(checking_told(&h), Some(checking_wait(&a)));
+    assert!(!h.app.checking_told_in(egui::ViewportId::ROOT), "not to be called off");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert!(checking_told(&h).is_some(), "Escape leaves it");
+    h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap();
+    h.step(Vec::new());
+    assert!(checking_told(&h).is_some(), "it stays while it does not answer");
+    held.release();
+    assert!(step_for(&mut h, 5.0, |h| b.exists() && !a.exists() && h.app.overlay.toast.is_none()), "renamed once it answers, nothing told");
+    // A drop.
+    let held = HeldUntil::new(&[&dest]);
+    let start = std::time::Instant::now();
+    h.app.drop_paths(vec![b.clone()], dest.clone(), Modifiers::NONE);
+    assert!(told_after_a_while(&mut h, start), "a drop: told while it does not answer");
+    assert_eq!(checking_told(&h), Some(checking_wait(&dest)));
+    held.release();
+    assert!(step_for(&mut h, 5.0, |h| dest.join("b.txt").exists() && checking_told(h).is_none()), "moved once it answers, nothing told as being checked");
+    // A tab opened again.
+    h.app.open_tab_in(d.panel, dest.clone());
+    h.step(Vec::new());
+    h.app.closed_tabs.clear();
+    h.app.exec(Cmd::CloseTab);
+    let held = HeldUntil::new(&[&dest]);
+    let start = std::time::Instant::now();
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert!(told_after_a_while(&mut h, start), "a tab opened again: told while it does not answer");
+    assert_eq!(tab_paths(&h, d.panel), std::slice::from_ref(&d.dir), "not opened before it answers");
+    held.release();
+    assert!(step_for(&mut h, 5.0, |h| tab_paths(h, d.panel).len() == 2 && checking_told(h).is_none()), "opened once it answers, nothing told as being checked");
+    // One quick to answer (not on the network): nothing told.
+    h.app.exec(Cmd::CloseTab);
+    h.app.exec(Cmd::ReopenClosedTab);
+    assert_eq!(tab_paths(&h, d.panel).len(), 2);
+    assert!(!step_untold_until(&mut h, crate::app::CHECKING_AFTER.as_secs_f64() * 1.5, |_| false));
+}
+
+#[test]
+fn what_is_told_while_asked_goes_with_its_window_or_another_message() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_wait_gone");
+    let ctx = h.ctx.clone();
+    let (a, b, dest) = (d.dir.join("a.txt"), d.dir.join("b.txt"), d.dir.join("dest"));
+    // Another message in its place: that one stays, this one not told
+    // while it shows (see `a_message_told_by_one_answer_is_not_covered_by_another_still_asked`).
+    let held = HeldUntil::new(&[&a]);
+    h.app.acts.push(crate::app::Act::Rename(d.panel, a.clone(), "b.txt".into()));
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h).is_some()));
+    h.app.toast("other".into(), true);
+    assert!(!step_untold_until(&mut h, 0.3, |_| false));
+    held.release();
+    // Answered once the item renamed is chosen (renamed on its thread
+    // before that).
+    let cursor = |h: &Harness| h.app.panel(d.panel).unwrap().tab().cursor_path();
+    assert!(step_untold_until(&mut h, 5.0, |h| b.exists() && cursor(h).as_ref() == Some(&b)), "renamed once it answers");
+    assert_eq!(h.app.overlay.toast.as_ref().map(|t| t.0.as_str()), Some("other"), "the other message stays");
+    h.app.overlay.toast = None;
+    assert!(!step_untold_until(&mut h, 0.3, |_| false), "answered: nothing told once the other message goes");
+    // Asked in a window that closes: what is told goes with it; it is
+    // still done once it answers.
+    let vid = h.app.new_window(crate::tab::Tab::new(&ctx, d.dir.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+    h.step(Vec::new());
+    let held = HeldUntil::new(&[&dest]);
+    h.app.activate(1);
+    h.app.drop_paths(vec![b.clone()], dest.clone(), Modifiers::NONE);
+    h.app.activate(0);
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h).is_some()), "told while it does not answer");
+    assert_eq!(h.app.overlay.toast_vid, Some(vid), "in the window asked in");
+    h.app.close_window(&ctx, vid, false);
+    h.step(Vec::new());
+    assert_eq!(h.app.overlay.toast, None, "what is told goes with its window");
+    held.release();
+    assert!(step_untold_until(&mut h, 5.0, |_| dest.join("b.txt").exists()), "moved once it answers");
+}
+
+#[test]
+fn a_message_told_by_one_answer_is_not_covered_by_another_still_asked() {
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_wait_two");
+    let (a, b, c) = (d.dir.join("a.txt"), d.dir.join("b.txt"), d.dir.join("c.txt"));
+    std::fs::write(&b, "b").unwrap();
+    std::fs::write(&c, "c").unwrap();
+    let taken = crate::i18n::trf("error.exists", &[("name", &"c.txt")]);
+    let shows = |h: &Harness| h.app.overlay.toast.as_ref().map(|t| (t.0.clone(), h.app.overlay.toast_held));
+    let gone_by = |h: &mut Harness| {
+        h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(60)).unwrap();
+    };
+    for later_fails in [true, false] {
+        // Two renames waiting, the second asked once the first is told;
+        // the one failing ("c.txt" taken) answers while the other waits.
+        let (first, second) = if later_fails { ((&a, "x.txt"), (&b, "c.txt")) } else { ((&b, "c.txt"), (&a, "x.txt")) };
+        let held_first = HeldUntil::new(&[first.0]);
+        let held_second = HeldUntil::new(&[second.0]);
+        h.app.acts.push(crate::app::Act::Rename(d.panel, first.0.clone(), first.1.into()));
+        assert!(step_for(&mut h, 3.0, |h| checking_told(h) == Some(checking_wait(first.0))), "later_fails {later_fails}: the first told");
+        h.app.acts.push(crate::app::Act::Rename(d.panel, second.0.clone(), second.1.into()));
+        LinkDirs::wait(&mut h, crate::app::CHECKING_AFTER.as_secs_f64() * 1.5);
+        let (failing, waiting) = if later_fails { (&held_second, first.0) } else { (&held_first, second.0) };
+        failing.release();
+        assert!(step_for(&mut h, 3.0, |h| shows(h) == Some((taken.clone(), false))), "later_fails {later_fails}: the error told");
+        // The error stays while it shows; what still waits is told again
+        // once it has gone.
+        LinkDirs::wait(&mut h, 0.5);
+        assert_eq!(shows(&h), Some((taken.clone(), false)), "later_fails {later_fails}: the error stays");
+        gone_by(&mut h);
+        assert!(step_for(&mut h, 3.0, |h| checking_told(h) == Some(checking_wait(waiting))), "later_fails {later_fails}: told again once the error goes");
+        drop(held_first);
+        drop(held_second);
+        assert!(step_for(&mut h, 5.0, |h| h.app.overlay.toast.is_none()), "later_fails {later_fails}: nothing told once both answered");
+        // Back as it was: a.txt, b.txt and c.txt.
+        if d.dir.join("x.txt").exists() {
+            std::fs::rename(d.dir.join("x.txt"), &a).unwrap();
+        }
+        h.step(Vec::new());
+    }
+}
+
+#[test]
+fn what_is_told_while_asked_gives_way_to_a_place_being_checked() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Link;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_wait_place");
+    let (a, b, dest) = (d.dir.join("a.txt"), d.dir.join("b.txt"), d.dir.join("dest"));
+    let renaming = |p: &std::path::Path| Some(checking_wait(p));
+    let place_told = |h: &Harness| h.app.checking_told_in(egui::ViewportId::ROOT);
+    // A rename told, then a place: the place told (Escape calling it off),
+    // then the rename again while it has not answered.
+    let held_a = HeldUntil::new(&[&a]);
+    let held_dest = HeldUntil::new(&[&dest]);
+    h.app.acts.push(crate::app::Act::Rename(d.panel, a.clone(), "b.txt".into()));
+    assert!(step_for(&mut h, 3.0, |h| checking_told(h) == renaming(&a)), "the rename told");
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    assert!(step_for(&mut h, 3.0, place_told), "the place told");
+    assert_ne!(checking_told(&h), renaming(&a));
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(checking_told(&h), renaming(&a), "called off: the rename told again");
+    // A place told, the rename answering meanwhile: the place stays told,
+    // and goes once it answers.
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    assert!(step_for(&mut h, 3.0, place_told), "the place told");
+    held_a.release();
+    assert!(step_for(&mut h, 5.0, |_| b.exists()), "renamed once it answers");
+    h.step(Vec::new());
+    assert!(place_told(&h), "the place still told");
+    held_dest.release();
+    assert!(step_for(&mut h, 5.0, |h| d.shows(h) == dest), "gone to once it answers");
+    assert_eq!(h.app.overlay.toast, None, "nothing told once both answered");
+    // The place answering first: the rename told again until it does.
+    h.app.panel_mut(d.panel).unwrap().tab_mut().navigate(d.dir.clone());
+    h.wait_listed(d.panel, 3);
+    let held_b = HeldUntil::new(&[&b]);
+    let held_dest = HeldUntil::new(&[&dest]);
+    h.app.acts.push(crate::app::Act::Rename(d.panel, b.clone(), "a.txt".into()));
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    assert!(step_for(&mut h, 3.0, place_told), "the place told first");
+    held_dest.release();
+    assert!(step_for(&mut h, 5.0, |h| d.shows(h) == dest), "gone to once it answers");
+    assert_eq!(checking_told(&h), renaming(&b), "the rename told again");
+    held_b.release();
+    // Renamed on its thread, then answered (a frame or so later).
+    assert!(step_for(&mut h, 5.0, |h| a.exists() && h.app.overlay.toast.is_none()), "renamed once it answers, nothing told once both answered");
+}
+
 /// A drop on a file through its drop handler (#429): one the file refused
 /// (not dropped on) is told, and the file goes into the recents once dropped
 /// on, whatever effect it told.

@@ -139,6 +139,7 @@
   "status.clipboard_failed": "クリップボードに書き込めませんでした（ほかのアプリが使用中の可能性があります）",
   "status.checking": "{place} を確認しています…（Esc で取り消し）",
   "status.checking_link": "{name} のリンク先を確認しています…（Esc で取り消し）",
+  "status.checking_wait": "{place} を確認しています…",
   "status.path_copied": "{count} 件のパスをコピーしました",
   "palette.commands": "コマンドを選択...",
   "palette.goto": "フォルダーを開くか展開...",

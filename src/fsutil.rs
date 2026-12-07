@@ -276,11 +276,11 @@ pub fn on_network(path: &Path) -> bool {
     is_unc(path) || !crate::platform::on_local_disk(path)
 }
 
-/// Whether some of `paths` are on the network (see `on_network`): each
+/// The first of `paths` on the network (see `on_network`), if any: each
 /// drive or server asked once.
-pub fn any_on_network<'a>(paths: impl IntoIterator<Item = &'a Path>) -> bool {
+pub fn first_on_network<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Option<&'a Path> {
     let mut roots = std::collections::HashSet::new();
-    paths.into_iter().any(|p| {
+    paths.into_iter().find(|p| {
         #[cfg(test)]
         if held(p) {
             return true;
