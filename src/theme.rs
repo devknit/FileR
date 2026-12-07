@@ -4,8 +4,10 @@
 //! Windows 11, Segoe MDL2 Assets on Windows 10); no icon assets are bundled.
 
 use egui::{Color32, FontFamily, FontId};
-use std::path::PathBuf;
-use std::sync::Arc;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
@@ -200,14 +202,102 @@ fn load(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index: u32) -
 /// `y_offset` (fraction of the font size) aligns fallback fonts whose
 /// vertical metrics differ from Segoe UI.
 fn load_tweaked(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index: u32, y_offset: f32) -> bool {
-    let Ok(bytes) = std::fs::read(fonts_dir().join(file)) else {
+    let Some(mut data) = font_data(&fonts_dir().join(file)) else {
         return false;
     };
-    let mut data = egui::FontData::from_owned(bytes);
     data.index = index;
     data.tweak.y_offset_factor = y_offset;
     fonts.font_data.insert(name.to_string(), Arc::new(data));
     true
+}
+
+/// The font file at `path` for egui, lent from a read-only mapping of the
+/// file: egui copies the bytes of a font it owns for each pixels_per_point
+/// in use (the 49 MB of fonts twice over with one), while it reads lent
+/// ones in place, loading only the parts it reads (#527). Read into memory
+/// as before when the file cannot be mapped.
+fn font_data(path: &Path) -> Option<egui::FontData> {
+    Some(match font_bytes(path)? {
+        Cow::Borrowed(bytes) => egui::FontData::from_static(bytes),
+        Cow::Owned(bytes) => egui::FontData::from_owned(bytes),
+    })
+}
+
+/// The font files mapped so far. Each is mapped once and stays so: the
+/// fonts are installed again (the serif ones, another language) and egui
+/// keeps the bytes wherever its font definitions go.
+static MAPPED_FONTS: Mutex<BTreeMap<PathBuf, &'static [u8]>> = Mutex::new(BTreeMap::new());
+
+fn font_bytes(path: &Path) -> Option<Cow<'static, [u8]>> {
+    let mut mapped = MAPPED_FONTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(&bytes) = mapped.get(path) {
+        return Some(Cow::Borrowed(bytes));
+    }
+    if let Some(file) = MappedFile::open(path) {
+        // Never unmapped or closed, for the bytes to last as long as the process.
+        let bytes = Box::leak(Box::new(file)).bytes();
+        mapped.insert(path.to_path_buf(), bytes);
+        return Some(Cow::Borrowed(bytes));
+    }
+    drop(mapped);
+    std::fs::read(path).ok().map(Cow::Owned)
+}
+
+/// A file mapped read-only. The file stays open without sharing write
+/// access, so nothing can write to it or cut it short while it is mapped
+/// and the bytes stay as they were; it can still be renamed or deleted.
+/// A file someone has open for writing is not mapped.
+struct MappedFile {
+    file: windows_sys::Win32::Foundation::HANDLE,
+    view: windows_sys::Win32::System::Memory::MEMORY_MAPPED_VIEW_ADDRESS,
+    len: usize,
+}
+
+impl MappedFile {
+    fn open(path: &Path) -> Option<Self> {
+        use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::Storage::FileSystem::{CreateFileW, GetFileSizeEx, FILE_ATTRIBUTE_NORMAL, FILE_SHARE_DELETE, FILE_SHARE_READ, OPEN_EXISTING};
+        use windows_sys::Win32::System::Memory::{CreateFileMappingW, MapViewOfFile, FILE_MAP_READ, MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READONLY};
+        let name = crate::win::wide(path);
+        let file = unsafe { CreateFileW(name.as_ptr(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, std::ptr::null(), OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, std::ptr::null_mut()) };
+        if file == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        let mut size = 0i64;
+        let len = if unsafe { GetFileSizeEx(file, &mut size) } != 0 { usize::try_from(size).unwrap_or(0) } else { 0 };
+        // An empty file cannot be mapped.
+        let mapping = if len > 0 { unsafe { CreateFileMappingW(file, std::ptr::null(), PAGE_READONLY, 0, 0, std::ptr::null()) } } else { std::ptr::null_mut() };
+        let view = if mapping.is_null() {
+            MEMORY_MAPPED_VIEW_ADDRESS { Value: std::ptr::null_mut() }
+        } else {
+            // The view keeps the mapping.
+            let view = unsafe { MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0) };
+            unsafe { CloseHandle(mapping) };
+            view
+        };
+        if view.Value.is_null() {
+            unsafe { CloseHandle(file) };
+            return None;
+        }
+        Some(Self { file, view, len })
+    }
+
+    fn bytes(&self) -> &[u8] {
+        // The view spans the whole file, `len` bytes, until `self` is
+        // dropped, and nothing can change them meanwhile.
+        unsafe { std::slice::from_raw_parts(self.view.Value as *const u8, self.len) }
+    }
+}
+
+impl Drop for MappedFile {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Memory::UnmapViewOfFile;
+        unsafe {
+            UnmapViewOfFile(self.view);
+            CloseHandle(self.file);
+        }
+    }
 }
 
 /// The family of the Markdown themes set in serif (`install_fonts`).
@@ -383,5 +473,161 @@ mod tests {
         for font in [FontId::proportional(12.0), mono_font(12.0)] {
             assert!(ctx.fonts(|f| f.has_glyphs(&font, name)), "{font:?}");
         }
+    }
+
+    /// The fonts egui uses now, by name: borrowed or not, and where.
+    fn installed(ctx: &egui::Context) -> BTreeMap<String, (bool, usize)> {
+        let _ = ctx.run(Default::default(), |_| {});
+        let defs = ctx.fonts(|f| f.lock().fonts.definitions().clone());
+        defs.font_data.iter().map(|(name, data)| (name.clone(), (matches!(data.font, Cow::Borrowed(_)), data.font.as_ptr() as usize))).collect()
+    }
+
+    /// Whether one of `files` is in the fonts folder. Said when none is, as
+    /// the checks of that font are then skipped: the fonts of a Windows
+    /// install vary (the release build is tested on another edition).
+    fn font_present(files: &[&str]) -> bool {
+        let present = files.iter().any(|f| fonts_dir().join(f).exists());
+        if !present {
+            eprintln!("skipped: none of {files:?} in {}", fonts_dir().display());
+        }
+        present
+    }
+
+    #[test]
+    fn the_fonts_are_lent_to_egui_not_copied_for_each_scale() {
+        // egui copies the bytes of an owned font for each pixels_per_point
+        // (#527): 2 copies of the 49 MB of fonts with one scale.
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "ja", false);
+        let first = installed(&ctx);
+        for (name, files) in [("segoe", &["segoeui.ttf"][..]), ("icons", &["SegoeIcons.ttf", "segmdl2.ttf"])] {
+            if font_present(files) {
+                assert!(first.contains_key(name), "{name}: {first:?}");
+            }
+        }
+        for (name, (borrowed, _)) in &first {
+            assert!(borrowed, "{name} is owned, copied by egui");
+        }
+        // The serif fonts loaded for Markdown, and the fonts again for other
+        // languages: the same bytes, without more files mapped.
+        install_fonts(&ctx, "ja", true);
+        let serif = installed(&ctx);
+        let mapped = MAPPED_FONTS.lock().unwrap().len();
+        for lang in ["zh", "ko", "ja"] {
+            install_fonts(&ctx, lang, true);
+            assert_eq!(installed(&ctx), serif, "{lang}");
+        }
+        assert_eq!(MAPPED_FONTS.lock().unwrap().len(), mapped);
+        if font_present(&["georgia.ttf"]) {
+            assert!(serif.contains_key("georgia"), "{serif:?}");
+        }
+        for (name, (borrowed, at)) in &serif {
+            assert!(borrowed, "{name} is owned, copied by egui");
+            if let Some((_, before)) = first.get(name) {
+                assert_eq!(at, before, "{name} mapped again");
+            }
+        }
+    }
+
+    #[test]
+    fn the_mapped_fonts_are_the_files_and_draw_every_script() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, "ja", true);
+        let _ = ctx.run(Default::default(), |_| {});
+        let files = ["segoeui.ttf", "consola.ttf", "YuGothM.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf", "SegoeIcons.ttf", "georgia.ttf", "yumin.ttf"];
+        for file in files {
+            if !font_present(&[file]) {
+                continue;
+            }
+            let path = fonts_dir().join(file);
+            let read = std::fs::read(&path).unwrap();
+            let mapped = font_bytes(&path).unwrap();
+            assert!(matches!(mapped, Cow::Borrowed(_)), "{file}");
+            assert!(*mapped == read[..], "{file}");
+        }
+        // Each sample, where its font is there: in Korean, Simplified
+        // Chinese (not in Japanese fonts), Japanese, symbols and icons.
+        let samples = [
+            ("malgun.ttf", FontId::proportional(12.0), "한글 파일 이름"),
+            ("msyh.ttc", FontId::proportional(12.0), "简体中文们这个说话"),
+            ("YuGothM.ttc", mono_font(12.0), "日本語のファイル名"),
+            ("seguisym.ttf", FontId::proportional(12.0), "⧸★♪✓⇒∞"),
+            ("SegoeIcons.ttf", icon_font(16.0), "\u{E713}\u{E8B7}\u{E721}"),
+            ("yumin.ttf", serif_font(14.0), "吾輩は猫である"),
+            ("georgia.ttf", serif_font(14.0), "The quick brown fox"),
+        ];
+        for (file, font, text) in samples {
+            if font_present(&[file]) {
+                assert!(ctx.fonts(|f| f.has_glyphs(&font, text)), "{text} in {font:?}");
+            }
+        }
+    }
+
+    /// A new, empty folder of the test's own, removed when dropped.
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("filer_font_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_font_that_cannot_be_mapped_is_read_as_before() {
+        let dir = TestDir::new("held");
+        let path = dir.0.join("held.ttf");
+        // Segoe UI, to be drawn with; other bytes where it is not there.
+        let segoe = font_present(&["segoeui.ttf"]);
+        let font = if segoe { std::fs::read(fonts_dir().join("segoeui.ttf")).unwrap() } else { b"not a font".to_vec() };
+        std::fs::write(&path, &font).unwrap();
+        // Open for writing elsewhere, so that its bytes could change.
+        let writer = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        assert!(MappedFile::open(&path).is_none());
+        let data = font_data(&path).unwrap();
+        assert!(matches!(data.font, Cow::Owned(_)));
+        assert!(*data.font == font[..]);
+        assert!(!MAPPED_FONTS.lock().unwrap().contains_key(&path));
+        if segoe {
+            let ctx = egui::Context::default();
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert("held".into(), Arc::new(data));
+            fonts.families.insert(FontFamily::Name("held".into()), vec!["held".into()]);
+            ctx.set_fonts(fonts);
+            let _ = ctx.run(Default::default(), |_| {});
+            assert!(ctx.fonts(|f| f.has_glyphs(&FontId::new(12.0, FontFamily::Name("held".into())), "Segoe UI")));
+        }
+        drop(writer);
+        // An empty file cannot be mapped either.
+        let empty = dir.0.join("empty.ttf");
+        std::fs::write(&empty, b"").unwrap();
+        assert!(matches!(font_bytes(&empty), Some(Cow::Owned(v)) if v.is_empty()));
+        assert!(font_bytes(&dir.0.join("missing.ttf")).is_none());
+    }
+
+    #[test]
+    fn a_mapped_file_cannot_be_written_until_unmapped() {
+        let dir = TestDir::new("mapped");
+        let path = dir.0.join("a.bin");
+        std::fs::write(&path, [1u8, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let mapped = MappedFile::open(&path).unwrap();
+        assert_eq!(mapped.bytes(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let refused = std::fs::OpenOptions::new().write(true).open(&path).unwrap_err();
+        assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION));
+        // Still free to be renamed.
+        let moved = dir.0.join("b.bin");
+        std::fs::rename(&path, &moved).unwrap();
+        assert_eq!(mapped.bytes(), [1, 2, 3, 4, 5, 6, 7, 8]);
+        drop(mapped);
+        std::fs::OpenOptions::new().write(true).open(&moved).unwrap();
     }
 }
