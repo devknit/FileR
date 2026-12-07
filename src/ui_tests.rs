@@ -4428,6 +4428,26 @@ fn quit_saves_the_session_as_closing_all_windows_does() {
     assert!(h.app.state.session.is_some(), "the windows are saved for the next start");
 }
 
+/// Windows shutting down or signing out: the frame drawn as a window is
+/// told saves every window, as at exit, once for the end, and asks nothing
+/// to close (Windows ends FileR itself) (#540).
+#[test]
+fn the_session_ending_saves_the_session_on_the_frame_drawn_for_it() {
+    let mut h = Harness::new();
+    h.step(Vec::new());
+    h.app.state.session = None;
+    h.commands.clear();
+    crate::event_target::end_session();
+    h.step(Vec::new());
+    assert!(h.app.state.session.is_some(), "the windows are saved for the next start");
+    let saved = crate::settings::State::load();
+    assert!(saved.session.is_some(), "the state file holds the windows");
+    h.app.state.session = None;
+    h.step(Vec::new());
+    assert!(h.app.state.session.is_none(), "saved again for the same end");
+    assert!(!h.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "asked to close: {:?}", h.commands);
+}
+
 #[test]
 fn drag_inspector_edge_resizes_and_double_click_resets() {
     use crate::app::{inspector_extent, INSPECTOR_H, INSPECTOR_MIN_H, INSPECTOR_MIN_W, INSPECTOR_W, TITLE_H};

@@ -16,10 +16,31 @@
 //! Asked to close, it closes FileR's windows instead (each is asked as by
 //! its close button: all of them at once quit, every window saved for the
 //! next start), and stays.
+//!
+//! The session's end (#540): as Windows shuts down or signs out, each
+//! top-level window is sent `WM_QUERYENDSESSION`, then `WM_ENDSESSION`, and
+//! no `WM_CLOSE`; once the latter is answered, FileR may be ended at any
+//! moment. winit leaves both to `DefWindowProcW` (which lets the session
+//! end): FileR ended without saving. Restart Manager sends them too,
+//! before its `WM_CLOSE`. So what is sent to any window of the UI thread is
+//! watched (FileR's windows, above this one, are told first), and the
+//! first `WM_ENDSESSION` (ending) has FileR save as at exit before it is
+//! answered: FileR's windows are drawn there and then (`RDW_UPDATENOW`,
+//! minimized ones too), winit running the frame inside the message as it
+//! does while a window is resized, and the main window's frame saves
+//! (`take_session_end`). Told in the middle of a frame (a loop of its own,
+//! as dragging files out of FileR), winit runs none within it: FileR saves
+//! on the next frame it draws, if it is not ended before.
 
-use windows_sys::Win32::Foundation::HWND;
+use std::cell::Cell;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{RedrawWindow, RDW_INTERNALPAINT, RDW_UPDATENOW};
+use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
-use windows_sys::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE, WM_NCDESTROY};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CallNextHookEx, PostMessageW, SetWindowsHookExW, CWPSTRUCT, HC_ACTION, WH_CALLWNDPROC, WM_CLOSE, WM_ENDSESSION, WM_NCDESTROY, WM_QUERYENDSESSION,
+};
 
 /// The class winit gives the window.
 const CLASS: &str = "Winit Thread Event Target";
@@ -27,18 +48,103 @@ const CLASS: &str = "Winit Thread Event Target";
 /// The id of `close_windows_instead` among the window's subclasses.
 const CLOSE_WINDOWS_INSTEAD: usize = 0x4652_4554;
 
-/// The windows to close in the window's stead.
+/// The windows to close in the window's stead, and to draw as the session
+/// ends.
 type Windows = fn() -> Vec<isize>;
 
 /// FileR's windows: those of this thread made by winit, hidden ones too
 /// (one not shown yet still closes).
 static APP_WINDOWS: Windows = || crate::platform::thread_windows(true);
 
+/// Where the session's end is, for the thread (see the module).
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    /// Not ending, or asked whether it may end, a new end to come.
+    None,
+    /// Ending: FileR is to save.
+    Asked,
+    /// Ending, FileR saved for it.
+    Saved,
+}
+
+thread_local! {
+    static END: Cell<End> = const { Cell::new(End::None) };
+    /// The windows drawn for FileR to save as the session ends, once
+    /// watched (`watch_session_end`).
+    static DRAWN: Cell<Option<Windows>> = const { Cell::new(None) };
+}
+
 /// Guards the calling thread's event target window (see the module), once
-/// winit has made it: on the UI thread, as the app is made. Whether there
-/// was one.
+/// winit has made it: on the UI thread, as the app is made. Has FileR save
+/// as the session ends, too. Whether there was one.
 pub fn guard() -> bool {
+    watch_session_end(APP_WINDOWS);
     thread_window(CLASS).is_some_and(|hwnd| guard_window(hwnd, &APP_WINDOWS))
+}
+
+/// Whether FileR is to save now, as at exit, the session ending (see the
+/// module): true once for each end, on the thread told.
+pub fn take_session_end() -> bool {
+    END.with(|e| {
+        let asked = e.get() == End::Asked;
+        if asked {
+            e.set(End::Saved);
+        }
+        asked
+    })
+}
+
+/// The session ends, as on `WM_ENDSESSION` (ending) to a window of the
+/// calling thread.
+#[cfg(test)]
+pub fn end_session() {
+    save_for_end();
+}
+
+/// Has the windows `windows` gives drawn for FileR to save as the session
+/// ends (see the module): sees what is sent to each window of the calling
+/// thread, before the window does. Once for a thread. Whether it sees.
+fn watch_session_end(windows: Windows) -> bool {
+    if DRAWN.with(|d| d.get()).is_some() {
+        return true;
+    }
+    let watching = unsafe { !SetWindowsHookExW(WH_CALLWNDPROC, Some(on_sent), null_mut(), GetCurrentThreadId()).is_null() };
+    if watching {
+        DRAWN.with(|d| d.set(Some(windows)));
+    }
+    watching
+}
+
+unsafe extern "system" fn on_sent(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code == HC_ACTION as i32 {
+        let sent = &*(lparam as *const CWPSTRUCT);
+        match sent.message {
+            // Asked whether it may end (the window answers TRUE): an end to
+            // come, to be saved for, even if FileR saved for one before.
+            WM_QUERYENDSESSION => END.with(|e| e.set(End::None)),
+            WM_ENDSESSION if sent.wParam != 0 => save_for_end(),
+            _ => {}
+        }
+    }
+    CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+/// The session ends: the windows watched are drawn at once, until a frame
+/// takes the save (`take_session_end`). Once for each end.
+fn save_for_end() {
+    if END.with(|e| e.get()) == End::Saved {
+        return;
+    }
+    END.with(|e| e.set(End::Asked));
+    let Some(windows) = DRAWN.with(|d| d.get()) else { return };
+    for w in windows() {
+        if END.with(|e| e.get()) != End::Asked {
+            break;
+        }
+        unsafe {
+            RedrawWindow(w as HWND, null(), null_mut(), RDW_INTERNALPAINT | RDW_UPDATENOW);
+        }
+    }
 }
 
 /// Has window `hwnd` (of the calling thread) close the windows `windows`
@@ -76,10 +182,13 @@ fn thread_window(class: &str) -> Option<isize> {
 mod tests {
     use super::*;
     use std::cell::RefCell;
-    use std::ptr::{null, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, IsWindow, PeekMessageW, SendMessageW, TranslateMessage, MSG, PM_REMOVE, SC_CLOSE, WM_SYSCOMMAND,
-        WS_OVERLAPPEDWINDOW,
+        CreateWindowExW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow, PeekMessageW, PostThreadMessageW, SendMessageTimeoutW, SendMessageW, TranslateMessage, ENDSESSION_CLOSEAPP,
+        MSG, PM_REMOVE, SC_CLOSE, SMTO_NORMAL, WM_PAINT, WM_QUIT, WM_SYSCOMMAND, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPEDWINDOW, WS_POPUP,
+        WS_VISIBLE,
     };
 
     thread_local! {
@@ -172,6 +281,94 @@ mod tests {
         .unwrap();
     }
 
+    /// The frames that took the save for the session's end (`frame_saves`),
+    /// of the test below alone.
+    static SAVES: AtomicUsize = AtomicUsize::new(0);
+
+    /// A window standing in for FileR's main one: visible, to be drawn
+    /// (layered as winit's event target, it is never shown), its frame
+    /// saving as the session ends.
+    fn main_window() -> isize {
+        let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+        let ex = WS_EX_NOACTIVATE | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW;
+        let hwnd = unsafe { CreateWindowExW(ex, class.as_ptr(), null(), WS_POPUP | WS_VISIBLE, 0, 0, 100, 100, null_mut(), null_mut(), null_mut(), null()) } as isize;
+        assert_ne!(hwnd, 0);
+        unsafe {
+            SetWindowSubclass(hwnd as HWND, Some(frame_saves), 1, 0);
+        }
+        hwnd
+    }
+
+    unsafe extern "system" fn frame_saves(hwnd: HWND, msg: u32, wparam: usize, lparam: isize, _: usize, _: usize) -> isize {
+        match msg {
+            WM_PAINT if take_session_end() => {
+                SAVES.fetch_add(1, Ordering::SeqCst);
+            }
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(frame_saves), 1);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    /// Told by another thread, as by Windows, that the session ends
+    /// (`WM_ENDSESSION`), any window of the UI thread has FileR's windows
+    /// drawn before it answers, the main one's frame saving: once for each
+    /// end, the next one asked about first (`WM_QUERYENDSESSION`, answered
+    /// TRUE: it may end). Not ending after all, nothing is saved (#540).
+    #[test]
+    fn the_session_ending_has_the_app_save_before_it_is_answered() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let target = window();
+            let (hidden, main) = (window(), main_window());
+            APP.with(|w| *w.borrow_mut() = vec![hidden, main]);
+            let watching = watch_session_end(TEST_WINDOWS);
+            tx.send((target, hidden, main, unsafe { GetCurrentThreadId() })).unwrap();
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            for h in [target, hidden, main] {
+                unsafe {
+                    DestroyWindow(h as HWND);
+                }
+            }
+            watching
+        });
+        let (target, hidden, main, thread) = rx.recv().unwrap();
+        let send = |hwnd: isize, msg: u32, wparam: usize, lparam: u32| unsafe { SendMessageW(hwnd as HWND, msg, wparam, lparam as isize) };
+        let saves = || SAVES.load(Ordering::SeqCst);
+        let mut told = Vec::new();
+        let windows = [main, hidden, target];
+        let may_end = |lparam: u32| windows.map(|w| send(w, WM_QUERYENDSESSION, 0, lparam));
+        told.push(("asked whether it may end", may_end(0).to_vec(), saves()));
+        // Another app refused: not ending.
+        send(main, WM_ENDSESSION, 0, 0);
+        told.push(("not ending after all", Vec::new(), saves()));
+        // Windows shutting down, FileR's windows told first.
+        may_end(0);
+        send(main, WM_ENDSESSION, 1, 0);
+        told.push(("the first window told answered", Vec::new(), saves()));
+        send(hidden, WM_ENDSESSION, 1, 0);
+        send(target, WM_ENDSESSION, 1, 0);
+        told.push(("each window told", Vec::new(), saves()));
+        // Restart Manager closing FileR: another end.
+        may_end(ENDSESSION_CLOSEAPP);
+        send(target, WM_ENDSESSION, 1, ENDSESSION_CLOSEAPP);
+        told.push(("closed by Restart Manager", Vec::new(), saves()));
+        unsafe {
+            PostThreadMessageW(thread, WM_QUIT, 0, 0);
+        }
+        assert!(ui.join().unwrap(), "not watching");
+        let expected = [("asked whether it may end", vec![1, 1, 1], 0), ("not ending after all", vec![], 0), ("the first window told answered", vec![], 1), ("each window told", vec![], 1), ("closed by Restart Manager", vec![], 2)];
+        assert_eq!(told, expected, "(what was told, the answers, the saves so far)");
+    }
+
     /// Only the window of the class asked for, of the calling thread, is
     /// found; with none (no winit on the thread), nothing is guarded.
     #[test]
@@ -205,31 +402,157 @@ mod tests {
         other.join().unwrap();
     }
 
+    /// What the frames of a winit window tell the test, across threads.
+    #[derive(Default)]
+    struct Frames {
+        /// The window, once made.
+        hwnd: AtomicIsize,
+        /// The frames run, and those of them that took the save.
+        drawn: AtomicUsize,
+        saved: AtomicUsize,
+        /// While set, a frame runs a loop of its own (`looping`), as one
+        /// dragging files out of FileR.
+        busy: AtomicBool,
+        looping: AtomicBool,
+        /// The event loop is to end.
+        done: AtomicBool,
+    }
+
+    /// An app of winit's with one window, whose frames take the save as
+    /// FileR's main window's do.
+    struct OneWindow {
+        window: Option<winit::window::Window>,
+        frames: Arc<Frames>,
+    }
+
+    impl winit::application::ApplicationHandler for OneWindow {
+        fn resumed(&mut self, event_loop: &winit::event_loop::ActiveEventLoop) {
+            use winit::platform::windows::WindowAttributesExtWindows;
+            if self.window.is_some() {
+                return;
+            }
+            // Visible, to be drawn, but off the screens and never active.
+            let attributes = winit::window::Window::default_attributes()
+                .with_position(winit::dpi::PhysicalPosition::new(-32000, -32000))
+                .with_inner_size(winit::dpi::PhysicalSize::new(100, 100))
+                .with_decorations(false)
+                .with_active(false)
+                .with_skip_taskbar(true);
+            let window = event_loop.create_window(attributes).unwrap();
+            self.frames.hwnd.store(u64::from(window.id()) as isize, Ordering::SeqCst);
+            self.window = Some(window);
+        }
+
+        fn window_event(&mut self, _: &winit::event_loop::ActiveEventLoop, _: winit::window::WindowId, event: winit::event::WindowEvent) {
+            if !matches!(event, winit::event::WindowEvent::RedrawRequested) {
+                return;
+            }
+            if take_session_end() {
+                self.frames.saved.fetch_add(1, Ordering::SeqCst);
+            }
+            self.frames.drawn.fetch_add(1, Ordering::SeqCst);
+            if self.frames.busy.load(Ordering::SeqCst) {
+                self.frames.looping.store(true, Ordering::SeqCst);
+                // A message at a time: winit asks again for each frame it
+                // leaves for later, so there is always one to draw.
+                let mut msg: MSG = unsafe { std::mem::zeroed() };
+                while self.frames.busy.load(Ordering::SeqCst) {
+                    unsafe {
+                        if PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                            TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // Asks for the next frame, as eframe does for FileR's: the
+                // one winit left for later is not drawn (measured: none
+                // came within a second).
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                self.frames.looping.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Waits for `done`, at most a few seconds: whether it came.
+    fn wait_for(done: impl Fn() -> bool) -> bool {
+        let start = Instant::now();
+        while !done() {
+            if start.elapsed() > Duration::from_secs(5) {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        true
+    }
+
     /// winit's own event target window (of the winit eframe uses): found by
     /// its class, guarded, still there once asked to close, and destroyed
-    /// with its event loop. winit makes one event loop a process (on
-    /// Windows, the flag it keeps is never put back): no other test makes
-    /// one.
+    /// with its event loop. As the session ends (#540), told by another
+    /// thread (as by Windows) while winit waits for messages, winit runs a
+    /// frame of its window inside the message: the save is taken before it
+    /// is answered. Told in the middle of a frame (a loop of its own), it
+    /// runs none within that one, and the save is taken on the next. winit
+    /// makes one event loop a process (on Windows, the flag it keeps is
+    /// never put back): no other test makes one.
     #[test]
     fn guards_the_event_target_window_of_winit() {
+        use winit::platform::pump_events::EventLoopExtPumpEvents;
         use winit::platform::windows::EventLoopBuilderExtWindows;
-        std::thread::spawn(|| {
-            let event_loop = winit::event_loop::EventLoop::builder().with_any_thread(true).with_dpi_aware(false).build().unwrap();
-            let target = thread_window(CLASS).expect("no window of winit's class");
-            assert!(guard());
+        let frames = Arc::new(Frames::default());
+        let ui = {
+            let frames = frames.clone();
+            std::thread::spawn(move || {
+                let mut event_loop = winit::event_loop::EventLoop::builder().with_any_thread(true).with_dpi_aware(false).build().unwrap();
+                let target = thread_window(CLASS).expect("no window of winit's class");
+                assert!(guard());
+                unsafe {
+                    PostMessageW(target as HWND, WM_CLOSE, 0, 0);
+                }
+                pump();
+                assert!(alive(target), "posted: the window was destroyed");
+                unsafe {
+                    SendMessageW(target as HWND, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+                }
+                assert!(alive(target), "system menu: the window was destroyed");
+                let mut app = OneWindow { window: None, frames };
+                while !app.frames.done.load(Ordering::SeqCst) {
+                    event_loop.pump_app_events(Some(Duration::from_millis(5)), &mut app);
+                }
+                drop(app);
+                drop(event_loop);
+                assert!(!alive(target), "left after its event loop");
+            })
+        };
+        let told = |hwnd: isize, msg: u32, wparam: usize| {
+            let mut answer = 0;
+            let sent = unsafe { SendMessageTimeoutW(hwnd as HWND, msg, wparam, 0, SMTO_NORMAL, 5000, &mut answer) };
+            (sent != 0).then_some(answer)
+        };
+        let saved = || frames.saved.load(Ordering::SeqCst);
+        let mut seen = Vec::new();
+        if wait_for(|| frames.drawn.load(Ordering::SeqCst) > 0) {
+            let hwnd = frames.hwnd.load(Ordering::SeqCst);
+            // winit waiting for messages.
+            seen.push(("may end", told(hwnd, WM_QUERYENDSESSION, 0), saved()));
+            seen.push(("ends, waiting", told(hwnd, WM_ENDSESSION, 1), saved()));
+            // In the middle of a frame.
+            frames.busy.store(true, Ordering::SeqCst);
             unsafe {
-                PostMessageW(target as HWND, WM_CLOSE, 0, 0);
+                RedrawWindow(hwnd as HWND, null(), null_mut(), RDW_INTERNALPAINT);
             }
-            pump();
-            assert!(alive(target), "posted: the window was destroyed");
-            unsafe {
-                SendMessageW(target as HWND, WM_SYSCOMMAND, SC_CLOSE as usize, 0);
+            if wait_for(|| frames.looping.load(Ordering::SeqCst)) {
+                told(hwnd, WM_QUERYENDSESSION, 0);
+                seen.push(("ends, in a frame", told(hwnd, WM_ENDSESSION, 1), saved()));
             }
-            assert!(alive(target), "system menu: the window was destroyed");
-            drop(event_loop);
-            assert!(!alive(target), "left after its event loop");
-        })
-        .join()
-        .unwrap();
+            frames.busy.store(false, Ordering::SeqCst);
+            wait_for(|| saved() == 2);
+            seen.push(("the frame after", None, saved()));
+        }
+        frames.done.store(true, Ordering::SeqCst);
+        ui.join().unwrap();
+        assert_eq!(seen, [("may end", Some(1), 0), ("ends, waiting", Some(0), 1), ("ends, in a frame", Some(0), 1), ("the frame after", None, 2)], "(told, answered, saves so far)");
     }
 }
