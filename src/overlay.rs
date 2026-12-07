@@ -20,6 +20,9 @@ pub struct Overlay {
     pub confirm: Option<Confirm>,
     /// A message: its text, whether it tells of an error, and when it came.
     pub toast: Option<(String, bool, Instant)>,
+    /// The message tells of something still under way: it stays until
+    /// taken away (`drop_held_toast`), or another message takes its place.
+    pub toast_held: bool,
     /// The window a popup, confirmation or toast belongs to.
     pub popup_vid: Option<ViewportId>,
     pub confirm_vid: Option<ViewportId>,
@@ -55,11 +58,31 @@ impl Overlay {
     pub fn toast(&mut self, msg: String, error: bool, at: ViewportId) {
         self.toast = Some((msg, error, Instant::now()));
         self.toast_vid = Some(at);
+        self.toast_held = false;
     }
 
-    /// The message goes once it has shown long enough.
+    /// Shows `msg` in window `at` until taken away (`drop_held_toast`).
+    pub fn hold_toast(&mut self, msg: String, at: ViewportId) {
+        self.toast(msg, false, at);
+        self.toast_held = true;
+    }
+
+    /// Takes away the message held (not another that took its place).
+    pub fn drop_held_toast(&mut self) {
+        if self.toast_held {
+            self.toast = None;
+            self.toast_held = false;
+        }
+    }
+
+    /// The message held shows.
+    pub fn holds_toast(&self) -> bool {
+        self.toast_held && self.toast.is_some()
+    }
+
+    /// The message goes once it has shown long enough (one held stays).
     pub fn expire_toast(&mut self) {
-        if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > TOAST_FOR) {
+        if !self.toast_held && self.toast.as_ref().is_some_and(|t| t.2.elapsed() > TOAST_FOR) {
             self.toast = None;
         }
     }
@@ -158,6 +181,23 @@ mod tests {
         o.toast = None;
         o.stay_in(b);
         assert!(o.toast_vid.is_none(), "gone: in no window");
+    }
+
+    #[test]
+    fn a_message_held_stays_until_taken_away_and_takes_away_no_other() {
+        let a = ViewportId::from_hash_of("a");
+        let mut o = Overlay::default();
+        o.hold_toast("checking".into(), a);
+        o.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(super::TOAST_FOR * 2).unwrap();
+        o.expire_toast();
+        assert!(o.holds_toast(), "held: it stays");
+        o.drop_held_toast();
+        assert!(o.toast.is_none() && !o.holds_toast(), "taken away");
+        o.hold_toast("checking".into(), a);
+        o.toast("error".into(), true, a);
+        assert!(!o.holds_toast());
+        o.drop_held_toast();
+        assert_eq!(o.toast.as_ref().map(|t| t.0.as_str()), Some("error"), "another message in its place stays");
     }
 
     #[test]

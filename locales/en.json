@@ -137,6 +137,8 @@
   "status.cut": "Cut {count} items",
   "status.clipboard_empty": "There are no files on the clipboard",
   "status.clipboard_failed": "Could not put the files on the clipboard (another app may be using it)",
+  "status.checking": "Checking {place}… (Esc to cancel)",
+  "status.checking_link": "Checking where {name} leads… (Esc to cancel)",
   "status.path_copied": "Copied {count} paths",
   "palette.commands": "Select a command...",
   "palette.goto": "Open or expand a folder...",

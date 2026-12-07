@@ -33,6 +33,9 @@ mod drag;
 mod file_ops;
 mod tabs;
 
+#[cfg(test)]
+pub(crate) use file_ops::CHECKING_AFTER;
+
 pub const TITLE_H: f32 = 36.0;
 pub const TOOLBAR_H: f32 = 30.0;
 pub const HEADER_H: f32 = 28.0;

@@ -12,12 +12,46 @@ pub struct Asked {
     /// The last place asked for (see `App::ask_then_go`): an earlier one is
     /// not gone to.
     last: u64,
+    /// The place asked for off the UI thread while it has not answered:
+    /// told as being checked once it takes `CHECKING_AFTER` (#508).
+    waiting: Option<Waiting>,
 }
 
 impl Default for Asked {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, last: 0 }
+        Self { tx, rx, last: 0, waiting: None }
+    }
+}
+
+/// A place is told as being checked once it has not answered this long: a
+/// quick answer shows nothing (#508).
+pub(crate) const CHECKING_AFTER: Duration = Duration::from_millis(500);
+
+/// A place asked for that has not answered (see `Asked::waiting`).
+struct Waiting {
+    /// Which one (see `Asked::last`).
+    seq: u64,
+    /// What is told meanwhile.
+    told: String,
+    /// When it is told; whether it is.
+    at: Instant,
+    shown: bool,
+    /// The window asked in, and its active panel, tab and the tab's folder
+    /// then: gone elsewhere, it is called off.
+    window: egui::ViewportId,
+    place: (u64, u64, PathBuf),
+}
+
+/// The place told as being checked for `path`: its shared folder
+/// (`\\server\share`) or drive.
+fn checked_place(path: &Path) -> String {
+    if let Some(server) = fsutil::unc_server(path) {
+        return server;
+    }
+    match path.components().next() {
+        Some(std::path::Component::Prefix(p)) => p.as_os_str().to_string_lossy().into_owned(),
+        _ => path.display().to_string(),
     }
 }
 
@@ -88,9 +122,10 @@ impl App {
     /// a thread of its own (a share that does not answer would freeze the
     /// window, #384), the items opened once it is, as `ask_then_go` says.
     pub(crate) fn open_targets(&mut self, targets: Vec<(PathBuf, bool)>) {
-        let links = targets.iter().any(|(p, dir)| !dir && fsutil::is_shortcut(p));
+        let link = targets.iter().find(|(p, dir)| !dir && fsutil::is_shortcut(p));
+        let told = link.map(|(p, _)| trf("status.checking_link", &[("name", &fsutil::display_name(p))]));
         self.ask_then_go(
-            links,
+            told,
             move || {
                 targets
                     .into_iter()
@@ -124,7 +159,8 @@ impl App {
     /// on a thread of its own when on the network.
     pub(crate) fn when_folder(&mut self, path: PathBuf, folder: impl FnOnce(&mut App, PathBuf) + Send + 'static, other: impl FnOnce(&mut App, PathBuf) + Send + 'static) {
         let p = path.clone();
-        self.ask_then_go(fsutil::on_network(&path), move || fsutil::is_folder(&p), move |s, dir| if dir { folder(s, path) } else { other(s, path) });
+        let told = fsutil::on_network(&path).then(|| trf("status.checking", &[("place", &checked_place(&path))]));
+        self.ask_then_go(told, move || fsutil::is_folder(&p), move |s, dir| if dir { folder(s, path) } else { other(s, path) });
     }
 
     /// Asks `ask` (of the file system), then does `finish` with the answer
@@ -136,15 +172,90 @@ impl App {
         self.ask_in(slow, None, ask, finish);
     }
 
-    /// As `ask_then`, for going to a place (a folder, a file opened): once
-    /// it answers, not done when another place was asked for meanwhile, or
-    /// the window closed (or the main window took it over), or its active
+    /// As `ask_then`, for going to a place (a folder, a file opened), slow
+    /// when there is something to tell (`told`) while it has not answered:
+    /// told once that takes `CHECKING_AFTER`, until it answers or is called
+    /// off (see `call_off_asked`, #508). Once it answers, not done when
+    /// another place was asked for meanwhile, or it was called off, or the
+    /// window closed (or the main window took it over), or its active
     /// panel, tab or the tab's folder changed.
-    pub(crate) fn ask_then_go<T: Send + 'static>(&mut self, slow: bool, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
+    pub(crate) fn ask_then_go<T: Send + 'static>(&mut self, told: Option<String>, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
         self.asked.last += 1;
         let t = self.tab();
         let place = (self.asked.last, self.active_panel, t.id, t.path.clone());
+        // One told of before is followed at once by this one (the message
+        // not taken away for a moment); one not slow ends it.
+        let was_shown = self.asked.waiting.take().is_some_and(|w| w.shown);
+        let slow = told.is_some();
+        match told {
+            Some(told) => {
+                let now = Instant::now();
+                let at = if was_shown { now } else { now + CHECKING_AFTER };
+                let window = self.wins.list[self.wins.cur].vid;
+                self.asked.waiting = Some(Waiting { seq: place.0, told, at, shown: false, window, place: (place.1, place.2, place.3.clone()) });
+                self.tell_waiting();
+            }
+            None if was_shown => self.overlay.drop_held_toast(),
+            None => {}
+        }
         self.ask_in(slow, Some(place), ask, finish);
+    }
+
+    /// Calls off the place being checked (see `ask_then_go`): its answer is
+    /// not waited for (nor gone to once it comes), and what is told goes.
+    pub(crate) fn call_off_asked(&mut self) {
+        if self.asked.waiting.is_some() {
+            self.drop_waiting();
+        }
+    }
+
+    /// A place is told as being checked in window `vid` (see
+    /// `ask_then_go`): Escape there calls it off.
+    pub(crate) fn checking_told_in(&self, vid: egui::ViewportId) -> bool {
+        self.asked.waiting.as_ref().is_some_and(|w| w.shown && w.window == vid) && self.overlay.holds_toast()
+    }
+
+    /// Tells of the place being checked once it has waited `CHECKING_AFTER`
+    /// (a repaint asked for then); calls it off once its window closed or
+    /// went elsewhere (another active panel, tab or folder).
+    fn tell_waiting(&mut self) {
+        let Some(w) = &self.asked.waiting else { return };
+        let (window, place) = (w.window, w.place.clone());
+        let Some(i) = self.wins.list.iter().position(|x| x.vid == window && !x.closing) else {
+            self.drop_waiting();
+            return;
+        };
+        let cur = self.wins.cur;
+        self.activate(i);
+        let t = self.tab();
+        let there = (self.active_panel, t.id) == (place.0, place.1) && t.path == place.2;
+        self.activate(cur);
+        if !there {
+            self.drop_waiting();
+            return;
+        }
+        let Some(w) = &mut self.asked.waiting else { return };
+        if w.shown {
+            return;
+        }
+        let now = Instant::now();
+        if now < w.at {
+            self.ctx.request_repaint_after_for(w.at - now, egui::ViewportId::ROOT);
+            return;
+        }
+        w.shown = true;
+        let told = w.told.clone();
+        self.overlay.hold_toast(told, window);
+        self.ctx.request_repaint_of(window);
+    }
+
+    /// The place being checked is no longer waited for: its answer is not
+    /// gone to, and what is told goes.
+    fn drop_waiting(&mut self) {
+        self.asked.last += 1;
+        if self.asked.waiting.take().is_some_and(|w| w.shown) {
+            self.overlay.drop_held_toast();
+        }
     }
 
     fn ask_in<T: Send + 'static>(&mut self, slow: bool, place: Option<(u64, u64, u64, PathBuf)>, ask: impl FnOnce() -> T + Send + 'static, finish: impl FnOnce(&mut App, T) + Send + 'static) {
@@ -171,6 +282,10 @@ impl App {
             let cur = self.wins.cur;
             match asking.place {
                 Some((seq, panel, tab, path)) => {
+                    // Answered: what is told while waiting goes.
+                    if self.asked.waiting.as_ref().is_some_and(|w| w.seq == seq) && self.asked.waiting.take().is_some_and(|w| w.shown) {
+                        self.overlay.drop_held_toast();
+                    }
                     let Some(i) = window.filter(|_| seq == self.asked.last) else { continue };
                     self.activate(i);
                     let t = self.tab();
@@ -187,6 +302,7 @@ impl App {
             }
             self.activate(cur);
         }
+        self.tell_waiting();
     }
 
     /// Opens a file as `open_file` does, with command-line arguments.
