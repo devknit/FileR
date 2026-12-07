@@ -80,9 +80,7 @@ pub fn item_image(path: &str, size: u32, thumbnail: bool) -> Option<Image> {
         } else {
             SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK
         };
-        let hbmp = factory
-            .GetImage(SIZE { cx: size as i32, cy: size as i32 }, flags)
-            .ok()?;
+        let hbmp = when_ready(PENDING_TRIES, PENDING_WAIT, || factory.GetImage(SIZE { cx: size as i32, cy: size as i32 }, flags)).ok()?;
         let img = bitmap_to_image(hbmp);
         let _ = DeleteObject(hbmp);
         // A thumbnail may come larger than asked for (the next size Windows
@@ -91,6 +89,32 @@ pub fn item_image(path: &str, size: u32, thumbnail: bool) -> Option<Image> {
             img.map(|img| fit_within(img, size))
         } else {
             img
+        }
+    }
+}
+
+/// How many times an image the shell is still making (`E_PENDING`) is
+/// asked for, and how long apart.
+const PENDING_TRIES: u32 = 40;
+const PENDING_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+const E_PENDING: windows::core::HRESULT = windows::core::HRESULT(0x8000000Au32 as i32);
+
+/// What `ask` gives once it no longer answers `E_PENDING` ("the data is not
+/// yet available"): the shell now and then gives that for an icon it is
+/// still making, and gives it a moment later (#509). Asked again `tries`
+/// times in all, `wait` apart, with this thread's messages dispatched in
+/// between (the shell may finish through them); the image would be taken
+/// for none otherwise, and the icon cache would never ask for it again.
+fn when_ready<T>(tries: u32, wait: std::time::Duration, mut ask: impl FnMut() -> windows::core::Result<T>) -> windows::core::Result<T> {
+    let mut left = tries;
+    loop {
+        match ask() {
+            Err(e) if e.code() == E_PENDING && left > 1 => {
+                left -= 1;
+                super::pump_messages();
+                std::thread::sleep(wait);
+            }
+            r => return r,
         }
     }
 }
@@ -183,6 +207,34 @@ mod tests {
         assert_eq!((s.width, s.height), (384, 512));
         let s = fit_within(img(200, 100), 256);
         assert_eq!((s.width, s.height), (200, 100), "not made larger");
+    }
+
+    #[test]
+    fn an_image_the_shell_is_still_making_is_asked_for_again() {
+        let wait = std::time::Duration::from_millis(1);
+        let fail = windows::core::Error::from(windows::Win32::Foundation::E_FAIL);
+        // Not yet available twice, then made: the image, not none (#509).
+        let mut calls = 0;
+        let r = when_ready(PENDING_TRIES, wait, || {
+            calls += 1;
+            if calls < 3 { Err(windows::core::Error::from(E_PENDING)) } else { Ok(7) }
+        });
+        assert_eq!((r.ok(), calls), (Some(7), 3));
+        // Never available: given up after the tries.
+        let mut calls = 0;
+        let r: windows::core::Result<()> = when_ready(5, wait, || {
+            calls += 1;
+            Err(windows::core::Error::from(E_PENDING))
+        });
+        assert_eq!((r.err().map(|e| e.code()), calls), (Some(E_PENDING), 5));
+        // Another failure is not asked again.
+        let mut calls = 0;
+        let r: windows::core::Result<()> = when_ready(5, wait, || {
+            calls += 1;
+            Err(fail.clone())
+        });
+        assert!(r.is_err());
+        assert_eq!(calls, 1);
     }
 
     #[test]
