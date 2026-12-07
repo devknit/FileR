@@ -609,6 +609,9 @@ pub struct App {
     /// The main window, maximized while hidden: kept from showing until it
     /// has been drawn (see `platform::maximize_hidden`).
     pub held_hidden: isize,
+    /// A window drawn in this frame was not minimized (see
+    /// `ask_next_frame`).
+    window_shown: bool,
     /// The popup, the confirmation, the question about a name already
     /// there and the message shown, and the window each belongs to.
     pub overlay: crate::overlay::Overlay,
@@ -831,13 +834,27 @@ impl App {
             let drives = Arc::downgrade(&drives);
             let gdrive_status = gdrive_status.clone();
             let ctx = ctx.clone();
+            // Drawn again only for what shows otherwise: a drive's free
+            // space changes all the time.
             std::thread::spawn(move || {
                 while let Some(drives) = drives.upgrade() {
                     let list = platform::list_drives();
-                    *gdrive_status.lock().unwrap() = crate::gdrive_desktop::status(&list);
-                    *drives.lock().unwrap() = list;
+                    let status = crate::gdrive_desktop::status(&list);
+                    let mut changed = {
+                        let mut kept = gdrive_status.lock().unwrap();
+                        let changed = *kept != status;
+                        *kept = status;
+                        changed
+                    };
+                    {
+                        let mut kept = drives.lock().unwrap();
+                        changed |= !drives_shown_alike(&kept, &list);
+                        *kept = list;
+                    }
                     drop(drives);
-                    ctx.request_repaint();
+                    if changed {
+                        ctx.request_repaint();
+                    }
                     std::thread::sleep(Duration::from_secs(5));
                 }
             });
@@ -921,6 +938,7 @@ impl App {
             goto_list: None,
             job_list: None,
             held_hidden: 0,
+            window_shown: true,
             overlay: crate::overlay::Overlay::default(),
             updater: crate::update::Updater::default(),
             gdrive_status,
@@ -973,6 +991,8 @@ impl App {
     pub fn toast(&mut self, msg: String, error: bool) {
         let here = self.here();
         self.overlay.toast(msg, error, here);
+        // Shown even when told after its window was drawn.
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     /// The window a popup, a dialog or a message opened now belongs in: the
@@ -1394,6 +1414,9 @@ impl App {
         if self.persist.save_options(&mut self.opts) {
             commands::set_user_keys(&self.opts.key_bindings);
         }
+        // What changes before the next save is due (or what could not be
+        // saved) is saved on a frame a moment later.
+        self.ctx.request_repaint_after_for(BUSY_FRAME_EVERY, egui::ViewportId::ROOT);
     }
 
     /// Saves what changed in this FileR's state (the folder views
@@ -1683,8 +1706,7 @@ impl eframe::App for App {
         }
         // Shown by eframe once this first frame is drawn.
         platform::let_show(std::mem::take(&mut self.held_hidden));
-        self.frame(ctx);
-        self.show_windows(ctx);
+        self.frame_with_windows(ctx);
     }
 }
 
@@ -1806,6 +1828,14 @@ impl App {
         platform::set_left_drag(elsewhere || self.left_drags(ctx, left), ours);
     }
 
+    /// One frame of all windows: the main one, the others, then the next
+    /// frame asked for as they are all shown now (`ask_next_frame`).
+    pub fn frame_with_windows(&mut self, ctx: &Context) {
+        self.frame(ctx);
+        self.show_windows(ctx);
+        self.ask_next_frame(ctx);
+    }
+
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
         self.activate(0);
@@ -1835,7 +1865,6 @@ impl App {
         self.poll();
         self.take_instance_requests();
         self.apply_explorer_menu();
-        ctx.request_repaint_after(Duration::from_millis(1000));
         self.tab_drag_tick(ctx);
         self.file_cross_tick(ctx);
         // How each folder was last shown is remembered for it.
@@ -1848,9 +1877,40 @@ impl App {
         self.window_ui(ctx);
     }
 
+    /// Asks for a frame only for what needs one with nothing else asking
+    /// (what works in the background asks as it finds something): for the
+    /// message shown to go; every `BUSY_FRAME_EVERY` while a job runs or an
+    /// inspector is shown; every `READING_FRAME_EVERY` while a folder shown
+    /// is read with nothing listed yet (the listing says so once that takes
+    /// a while); and every `IDLE_FRAME_EVERY` while a window is not
+    /// minimized. Nothing changing, the app draws nothing in between.
+    fn ask_next_frame(&mut self, ctx: &Context) {
+        let shown = std::mem::take(&mut self.window_shown);
+        let mut wait: Option<Duration> = None;
+        let mut within = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
+        if let Some((_, _, at)) = self.overlay.toast.as_ref().filter(|_| !self.overlay.toast_held) {
+            within(crate::overlay::TOAST_FOR.saturating_sub(at.elapsed()) + Duration::from_millis(50));
+        }
+        let inspected = self.panels.iter().any(|p| p.inspector.is_some());
+        let reading = self.panels.iter().filter_map(|p| p.tabs.get(p.active)).any(|t| t.rows.is_empty() && t.is_loading());
+        if !self.jobs.is_empty() || (shown && inspected) {
+            within(BUSY_FRAME_EVERY);
+        }
+        if shown && reading {
+            within(READING_FRAME_EVERY);
+        }
+        if shown {
+            within(IDLE_FRAME_EVERY);
+        }
+        if let Some(w) = wait {
+            ctx.request_repaint_after_for(w, egui::ViewportId::ROOT);
+        }
+    }
+
     pub fn window_ui(&mut self, ctx: &Context) {
         let vid = ctx.viewport_id();
         self.wins.drawing = Some(vid);
+        self.window_shown |= ctx.input(|i| i.viewport().minimized) != Some(true);
         // Cancelled from this window (`platform::cancel_drags_by_buttons`):
         // its egui drag (a column's edge, a scroll bar, text) is stopped
         // here, by its own context, not by the main window's.
@@ -1939,6 +1999,11 @@ impl App {
             }
             self.pending_since.get_or_insert_with(Instant::now);
             ctx.request_repaint_after_for(CLOSE_GATHER, egui::ViewportId::ROOT);
+        }
+        // Options changed in this window are saved on the next frame (at
+        // its start, see `frame`), not once something else is drawn.
+        if self.persist.options_due(&self.opts) {
+            ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
         self.tell_left_drag(ctx);
         self.wins.drawing = None;
@@ -2510,7 +2575,53 @@ pub fn give_growth(root: &mut Node, rects: &[(u64, Rect)], id: u64, across: bool
 /// How long close requests sent together are gathered.
 const CLOSE_GATHER: Duration = Duration::from_millis(200);
 
+/// How often the app draws while a job runs or an inspector is shown: what
+/// they show is looked at again only as they are drawn (a job's progress,
+/// the item the inspector shows having changed).
+const BUSY_FRAME_EVERY: Duration = Duration::from_secs(1);
+
+/// How often the app draws while a folder shown is read with nothing listed
+/// yet: the listing says it is being read once that takes a while, seen
+/// only as it is drawn (then it asks as often itself).
+pub(crate) const READING_FRAME_EVERY: Duration = Duration::from_millis(200);
+
+/// How often a window not minimized is drawn with nothing else asking: what
+/// is asked again only as it is drawn (the overlays on the icons after 8
+/// seconds, whether the sidebar's places are there after 5) is asked then.
+pub(crate) const IDLE_FRAME_EVERY: Duration = Duration::from_secs(10);
+
 // ---------------------------------------------------------------- helpers
+
+/// Whether the drives show alike: the same drives, named and sized alike,
+/// their free space told alike and their bars as long to a thousandth.
+fn drives_shown_alike(a: &[DriveInfo], b: &[DriveInfo]) -> bool {
+    let shown = |d: &DriveInfo| {
+        let used = (d.total > 0).then(|| ((1.0 - d.free as f64 / d.total as f64) * 1000.0).round() as u32);
+        (d.root.clone(), d.letter, d.label.clone(), d.kind, d.total, fsutil::format_size(d.free), used)
+    };
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| shown(x) == shown(y))
+}
+
+#[cfg(test)]
+mod drive_tests {
+    use super::*;
+
+    #[test]
+    fn drives_show_otherwise_only_for_what_is_drawn() {
+        let gb = 1u64 << 30;
+        let drive = |letter: char, free: u64| DriveInfo { root: PathBuf::from(format!("{letter}:\\")), letter, label: "Disk".into(), kind: crate::platform::DriveKind::Fixed, total: 500 * gb, free };
+        // 100.55 GiB free: told as 100.5 GiB.
+        let free = 100 * gb + gb * 11 / 20;
+        let kept = vec![drive('C', free)];
+        let alike = |list: Vec<DriveInfo>| drives_shown_alike(&kept, &list);
+        // A few files written: the same free space told, the same bar.
+        assert!(alike(vec![drive('C', free - 4096)]));
+        assert!(!alike(vec![drive('C', free - gb / 10)]), "less free space told");
+        assert!(!alike(vec![drive('C', free), drive('D', gb)]), "a drive added");
+        assert!(!alike(Vec::new()), "the drive gone");
+        assert!(!alike(vec![DriveInfo { label: "Other".into(), ..drive('C', free) }]), "named otherwise");
+    }
+}
 
 /// The chosen scheme `(id, palette, dark)`; when following the system, its
 /// side (dark or light) comes from Windows and the softness from the chosen

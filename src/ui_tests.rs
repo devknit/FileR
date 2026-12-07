@@ -2616,6 +2616,72 @@ fn what_is_told_while_asked_goes_with_its_window_or_another_message() {
     assert!(step_untold_until(&mut h, 5.0, |_| dest.join("b.txt").exists()), "moved once it answers");
 }
 
+/// Left alone, a window asks for no frame for a while: nothing changing,
+/// nothing is drawn (#530; it drew every second). Minimized, it asks for
+/// none, and again from the first frame it is shown in. A message shown
+/// asks for one as it goes, an inspector shown every second (it looks again
+/// at the item shown only as it is drawn).
+#[test]
+fn a_window_left_alone_asks_for_no_frame_for_a_while() {
+    let mut h = Harness::new();
+    h.settle_sidebar();
+    // One frame of the windows (minimized or not) as eframe draws it: the
+    // delay it asks for the next.
+    let frame = |h: &mut Harness, minimized: bool| {
+        h.time += 1.0 / 60.0;
+        let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+        raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { minimized: Some(minimized), ..Default::default() });
+        let app = &mut h.app;
+        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // Draws the frames asked for at once: the delay the last one asks for
+    // the next.
+    let settle = |h: &mut Harness, minimized: bool| {
+        let start = std::time::Instant::now();
+        loop {
+            let wait = frame(h, minimized);
+            if !wait.is_zero() || start.elapsed() > std::time::Duration::from_secs(5) {
+                return wait;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let secs = std::time::Duration::from_secs;
+    let alone = settle(&mut h, false);
+    assert!(alone >= secs(5), "left alone, the next frame is asked for in {alone:?}");
+    // Shown again with nothing else coming in (no focus, as by Win+D again).
+    let minimized = settle(&mut h, true);
+    let restored = frame(&mut h, false);
+    assert!(minimized > crate::app::IDLE_FRAME_EVERY, "minimized, the next frame is asked for in {minimized:?}");
+    assert!(restored <= crate::app::IDLE_FRAME_EVERY, "shown again, the next frame is asked for in {restored:?}");
+    h.app.toast("told".into(), false);
+    let told = settle(&mut h, false);
+    assert!(told > secs(1) && told <= crate::overlay::TOAST_FOR + std::time::Duration::from_millis(100), "a message shown asks for a frame in {told:?}");
+    h.app.overlay.toast = None;
+    h.app.exec(Cmd::ToggleInspector);
+    let inspected = settle(&mut h, false);
+    assert!(inspected <= secs(1), "an inspector shown asks for a frame in {inspected:?}");
+    h.app.exec(Cmd::ToggleInspector);
+    // A folder read with nothing listed yet in a panel not active (the
+    // active one's bar spins while it reads), the listing not saying so
+    // (its reading taken as just started; once it says so, it asks for
+    // frames itself): only the app asks.
+    let dir = TestDir::new();
+    h.app.exec(Cmd::SplitRight);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    h.app.panel_mut(b).unwrap().tab_mut().navigate(dir.0.clone());
+    h.app.active_panel = a;
+    assert!(step_for(&mut h, 5.0, |h| [a, b].iter().all(|&id| h.app.panel(id).unwrap().tab().settled())), "both listed");
+    let tab = h.app.panel_mut(b).unwrap().tab_mut();
+    let held = tab.read_held();
+    tab.load_started = std::time::Instant::now() + secs(3600);
+    let reading = settle(&mut h, false);
+    assert!(reading <= crate::app::READING_FRAME_EVERY, "a folder read with nothing listed asks for a frame in {reading:?}");
+    drop(held);
+}
+
 #[test]
 fn a_message_told_by_one_answer_is_not_covered_by_another_still_asked() {
     let mut h = Harness::new();
