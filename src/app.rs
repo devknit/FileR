@@ -959,6 +959,7 @@ impl App {
         ListOptions {
             show_hidden: self.opts.show_hidden,
             show_system: self.opts.show_system,
+            folder_sizes: self.opts.folder_sizes,
         }
     }
 

@@ -1416,6 +1416,53 @@ fn rows_sorted_again_by_a_count_do_not_pull_back_what_the_wheel_scrolled() {
 }
 
 #[test]
+fn the_size_column_sorts_the_folders_by_their_sizes_once_sized() {
+    use crate::tab::SortKey;
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_size_sort_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Bytes below each folder ("mid" one folder down), and two files.
+    for (name, bytes) in [("big", 9000usize), ("mid", 700), ("small", 20)] {
+        let d = if name == "mid" { dir.join(name).join("in") } else { dir.join(name) };
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::write(d.join("f.bin"), vec![0u8; bytes]).unwrap();
+    }
+    std::fs::write(dir.join("a.txt"), vec![0u8; 300]).unwrap();
+    std::fs::write(dir.join("b.txt"), vec![0u8; 30]).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 5);
+    let names = |h: &Harness| h.app.panel(id).unwrap().tab().rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+    let until = |h: &mut Harness, want: &[&str]| {
+        let start = std::time::Instant::now();
+        while names(h) != want && start.elapsed() < std::time::Duration::from_secs(10) {
+            h.step(Vec::new());
+            std::thread::sleep(std::time::Duration::from_millis(16));
+        }
+        names(h)
+    };
+    // Largest first: the folders as sized, the files by their sizes.
+    h.app.panel_mut(id).unwrap().tab_mut().set_sort(SortKey::Size, false);
+    assert_eq!(until(&mut h, &["big", "mid", "small", "a.txt", "b.txt"]), ["big", "mid", "small", "a.txt", "b.txt"]);
+    h.app.panel_mut(id).unwrap().tab_mut().set_sort(SortKey::Size, true);
+    assert_eq!(until(&mut h, &["small", "mid", "big", "b.txt", "a.txt"]), ["small", "mid", "big", "b.txt", "a.txt"]);
+    // The folders not sized (the option off, as the options do): by name.
+    h.app.opts.folder_sizes = false;
+    h.app.stats.clear();
+    assert_eq!(until(&mut h, &["big", "mid", "small", "b.txt", "a.txt"]), ["big", "mid", "small", "b.txt", "a.txt"]);
+    for _ in 0..20 {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    assert_eq!(names(&h), ["big", "mid", "small", "b.txt", "a.txt"], "stays by name");
+    h.app.opts.folder_sizes = true;
+    h.app.stats.clear();
+    assert_eq!(until(&mut h, &["small", "mid", "big", "b.txt", "a.txt"]), ["small", "mid", "big", "b.txt", "a.txt"]);
+    crate::views::clear();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn an_operation_done_counts_again_only_the_folders_it_changed() {
     use crate::ops::OpKind;
     use crate::tab::SortKey;

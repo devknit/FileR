@@ -1,6 +1,7 @@
 //! State of one tab: a folder listing with history, sorting, filtering,
 //! selection, tree expansion and the "include subfolders" mode.
 
+use crate::folder_stats::{Found, Measure};
 use crate::fsutil::{self, Entry};
 use crate::listing::Chunk;
 use crate::settings::ViewMode;
@@ -318,6 +319,8 @@ pub enum Nav {
 pub struct ListOptions {
     pub show_hidden: bool,
     pub show_system: bool,
+    /// Folders are sized (the option): sorted by their sizes.
+    pub folder_sizes: bool,
 }
 
 pub struct Tab {
@@ -335,13 +338,14 @@ pub struct Tab {
     dirty: bool,
     /// The walk found more since the rows were asked for.
     grown: bool,
-    /// The folders counted (when sorted by a count; see `take_counts`), and
-    /// those counted since the rows were asked for (added as they are).
-    folder_counts: crate::listing::FolderCounts,
+    /// The folders counted or sized (when sorted by a count or the size;
+    /// see `take_counts`), and those since the rows were asked for (added
+    /// as they are).
+    folder_counts: crate::listing::Measures,
     counts_gen: u64,
-    counts_new: Vec<(PathBuf, (usize, usize))>,
-    /// Counted since the rows were asked for, and when the rows were last
-    /// asked for so.
+    counts_new: Vec<(PathBuf, Found)>,
+    /// Counted or sized since the rows were asked for, and when the rows
+    /// were last asked for so.
     recounted: bool,
     counts_at: Option<Instant>,
     /// How far the folders listed were asked for.
@@ -366,7 +370,7 @@ pub struct Tab {
     /// The anchor when the rows were asked for.
     asked_anchor: Option<PathBuf>,
     after_load: Option<AfterLoad>,
-    last_list_opts: (bool, bool),
+    last_list_opts: (bool, bool, bool),
     /// The items chosen, the cursor and where Shift chooses from (the
     /// anchor). The anchor is kept by its item when the rows are built
     /// again; with the item gone, Shift chooses from the cursor.
@@ -476,22 +480,27 @@ fn folder_sign(path: &Path) -> Option<u64> {
 /// Listings up to this many items are built while the frame waits.
 const SMALL_LISTING: usize = 20_000;
 
-/// How often the rows sorted by a count are sorted again as more folders
-/// are counted.
+/// How often the rows sorted by a count or the size are sorted again as
+/// more folders are counted or sized.
 const RECOUNT_EVERY: Duration = Duration::from_millis(300);
 
-/// Folders a tab sorted by a count leaves waiting to be counted at most
-/// (`FolderStats` lets go of the oldest of a long queue).
+/// Folders a tab sorted by a count (the size) leaves waiting to be counted
+/// (sized) at most (`FolderStats` lets go of the oldest of a long queue).
 const ASK_AT_ONCE: usize = 1000;
 
 /// How long the item chosen when the folder was read is kept in sight.
 const FOLLOW_FOR: Duration = Duration::from_secs(2);
 
-/// How far the folders listed were asked for their counts.
+/// How far the folders listed were asked for their counts (sizes).
 struct CountScan {
+    /// What is asked for: the counts, or the sizes.
+    measure: Measure,
+    /// Sorted by the size off a local fixed drive: the folders are not
+    /// sized (taken as "--", as empty) and not asked for.
+    not_sized: bool,
     /// The items scanned (see `Tab::data_gen`).
     data_gen: u64,
-    /// The counts taken in so far (see `FolderStats::counted`).
+    /// The counts (sizes) taken in so far (see `FolderStats::found`).
     seen: (u64, usize),
     /// The next item whose count known is taken in, and the next one asked
     /// for (a few at a time): (chunk, item), the chunk of the folder's items
@@ -506,7 +515,7 @@ struct CountScan {
     children: usize,
     /// The counts before the items were replaced, kept until those of the
     /// folders listed are known again.
-    before: crate::listing::FolderCounts,
+    before: crate::listing::Measures,
 }
 
 /// What was chosen below when the walk started over (see `reselect`).
@@ -562,7 +571,7 @@ impl Tab {
             asked_cursor: None,
             asked_anchor: None,
             after_load: None,
-            last_list_opts: (false, false),
+            last_list_opts: (false, false, false),
             sel: Selection::default(),
             sort: SortKey::Name,
             ascending: true,
@@ -1210,13 +1219,13 @@ impl Tab {
                 self.dirty = true;
             }
         }
-        let lo = (opts.show_hidden, opts.show_system);
+        let lo = (opts.show_hidden, opts.show_system, opts.folder_sizes);
         if lo != self.last_list_opts {
             self.last_list_opts = lo;
             self.dirty = true;
         }
         if let Some(s) = stats {
-            self.take_counts(s);
+            self.take_counts(s, opts);
         }
         // More counted: sorted again, at most every `RECOUNT_EVERY`.
         let recount = self.recounted
@@ -1239,26 +1248,32 @@ impl Tab {
         self.note_choice();
     }
 
-    /// Sorted by a count: takes in the counts of the folders listed, and
-    /// asks `stats` for those not counted yet, a few at a time (see
-    /// `ASK_AT_ONCE`). Only what is new is looked at: the folders counted
-    /// since (`FolderStats::counted_since`), the items found since, and all
-    /// of them only when they are replaced or the counts forgotten. The
-    /// counts known are taken in whatever waits to be counted. Those taken
-    /// in are added to the rows when they are next asked for (see `poll`);
-    /// a count forgotten stays until counted again.
-    fn take_counts(&mut self, stats: &mut crate::folder_stats::FolderStats) {
-        if !matches!(self.sort, SortKey::Folders | SortKey::Files) {
-            if self.counts_scan.is_some() {
-                self.counts_scan = None;
-                self.folder_counts = Default::default();
-                self.counts_gen += 1;
-                self.counts_new.clear();
-                self.recounted = false;
-                self.follow = None;
-            }
-            return;
+    /// Sorted by a count (or the size, the folders sized): takes in the
+    /// counts (sizes) of the folders listed, and asks `stats` for those not
+    /// counted yet, a few at a time (see `ASK_AT_ONCE`). Only what is new
+    /// is looked at: the folders counted since (`FolderStats::found_since`),
+    /// the items found since, and all of them only when they are replaced
+    /// or the counts forgotten. The counts known are taken in whatever
+    /// waits to be counted. Those taken in are added to the rows when they
+    /// are next asked for (see `poll`); a count forgotten stays until
+    /// counted again.
+    fn take_counts(&mut self, stats: &mut crate::folder_stats::FolderStats, opts: &ListOptions) {
+        let measure = match self.sort {
+            SortKey::Folders | SortKey::Files => Some(Measure::Counts),
+            SortKey::Size if opts.folder_sizes => Some(Measure::Size),
+            _ => None,
+        };
+        // Sorted otherwise, or by the other measure: what is known is not
+        // sorted by any longer.
+        if self.counts_scan.as_ref().is_some_and(|s| Some(s.measure) != measure) {
+            self.counts_scan = None;
+            self.folder_counts = Default::default();
+            self.counts_gen += 1;
+            self.counts_new.clear();
+            self.recounted = false;
+            self.follow = None;
         }
+        let Some(measure) = measure else { return };
         let mut scan = match self.counts_scan.take() {
             Some(s) if s.data_gen == self.data_gen => s,
             old => {
@@ -1275,13 +1290,14 @@ impl Tab {
                     Arc::make_mut(&mut before).extend(self.counts_new.drain(..));
                 }
                 self.counts_gen += 1;
-                CountScan { data_gen: self.data_gen, seen: stats.counted(), take: (0, 0), ask: (0, 0), folders: 0, asked_again: None, children: usize::MAX, before }
+                let not_sized = measure == Measure::Size && !crate::folder_stats::local_fixed(&self.path);
+                CountScan { measure, not_sized, data_gen: self.data_gen, seen: stats.found(), take: (0, 0), ask: (0, 0), folders: 0, asked_again: None, children: usize::MAX, before }
             }
         };
-        match stats.counted_since(scan.seen) {
+        match stats.found_since(scan.seen) {
             Some(new) => {
                 for (p, c) in new {
-                    if self.listed_folder(p) {
+                    if c.measure() == measure && self.listed_folder(p) {
                         self.note_count(p, *c);
                     }
                 }
@@ -1294,14 +1310,15 @@ impl Tab {
                 scan.children = usize::MAX;
             }
         }
-        scan.seen = stats.counted();
+        scan.seen = stats.found();
         let chunks: Vec<Chunk> = std::iter::once(self.entries.clone()).chain(self.walk.iter().flat_map(|w| w.found.iter().cloned())).collect();
         // Known (counted, or before): taken in, all of them.
         while let Some(chunk) = chunks.get(scan.take.0) {
             for e in &chunk[scan.take.1.min(chunk.len())..] {
                 if e.is_dir && e.drive.is_none() {
                     scan.folders += 1;
-                    if let Some(c) = stats.known(&e.path).or_else(|| scan.before.get(&e.path).copied()) {
+                    let known = if scan.not_sized { Some(Found::Size(None)) } else { stats.known_as(&e.path, measure).or_else(|| scan.before.get(&e.path).copied()) };
+                    if let Some(c) = known {
                         self.note_count(&e.path, c);
                     }
                 }
@@ -1310,12 +1327,12 @@ impl Tab {
         }
         scan.take = (chunks.len() - 1, chunks.last().map_or(0, |c| c.len()));
         // Not counted yet: asked for while few wait.
-        let mut room = ASK_AT_ONCE.saturating_sub(stats.waiting());
+        let mut room = if scan.not_sized { 0 } else { ASK_AT_ONCE.saturating_sub(stats.waiting(measure)) };
         while let Some(chunk) = chunks.get(scan.ask.0).filter(|_| room > 0) {
             while room > 0 && scan.ask.1 < chunk.len() {
                 let e = &chunk[scan.ask.1];
                 scan.ask.1 += 1;
-                if e.is_dir && e.drive.is_none() && stats.ask_counts(&e.path) {
+                if e.is_dir && e.drive.is_none() && stats.ask(&e.path, measure) {
                     room -= 1;
                 }
             }
@@ -1328,7 +1345,7 @@ impl Tab {
         // All asked for and none waits, yet some are not counted (let go of
         // from a long queue): asked for again, once for each count come.
         let asked_all = scan.ask.0 + 1 >= chunks.len() && chunks.last().is_some_and(|c| scan.ask.1 >= c.len());
-        if asked_all && room == ASK_AT_ONCE && self.counts_new.is_empty() && self.folder_counts.len() < scan.folders && scan.asked_again != Some(scan.seen) {
+        if asked_all && !scan.not_sized && room == ASK_AT_ONCE && self.counts_new.is_empty() && self.folder_counts.len() < scan.folders && scan.asked_again != Some(scan.seen) {
             scan.asked_again = Some(scan.seen);
             scan.ask = (0, 0);
             self.ctx.request_repaint();
@@ -1337,10 +1354,14 @@ impl Tab {
             scan.children = self.children.len();
             let kids: Vec<PathBuf> = self.children.values().flatten().filter(|e| e.is_dir && e.drive.is_none()).map(|e| e.path.clone()).collect();
             for p in kids {
-                if let Some(c) = stats.known(&p).or_else(|| scan.before.get(&p).copied()) {
+                if scan.not_sized {
+                    self.note_count(&p, Found::Size(None));
+                    continue;
+                }
+                if let Some(c) = stats.known_as(&p, measure).or_else(|| scan.before.get(&p).copied()) {
                     self.note_count(&p, c);
                 }
-                stats.ask_counts(&p);
+                stats.ask(&p, measure);
             }
         }
         // Everything listed taken in: what was before is no longer needed.
@@ -1370,7 +1391,7 @@ impl Tab {
         self.follow = None;
     }
 
-    fn note_count(&mut self, path: &Path, c: (usize, usize)) {
+    fn note_count(&mut self, path: &Path, c: Found) {
         if self.folder_counts.get(path) != Some(&c) {
             self.counts_new.push((path.to_path_buf(), c));
             self.recounted = true;
@@ -1427,7 +1448,7 @@ impl Tab {
         self.check_shown = true;
         // Sorted by the counts known from the first rows.
         if let Some(s) = stats {
-            self.take_counts(s);
+            self.take_counts(s, opts);
         }
         self.rebuild(opts);
     }
@@ -1461,7 +1482,7 @@ impl Tab {
             data_gen: self.data_gen,
             chunks,
             query: self.filter.trim().to_lowercase(),
-            order: crate::listing::Order { key: self.sort, ascending: self.ascending, folders: self.folder_order },
+            order: crate::listing::Order { key: self.sort, ascending: self.ascending, folders: self.folder_order, folder_sizes: opts.folder_sizes },
             counts: self.folder_counts.clone(),
             counts_gen: self.counts_gen,
             show: crate::listing::Show {
@@ -1989,7 +2010,7 @@ mod tests {
         std::fs::create_dir_all(&inner).unwrap();
         std::fs::write(sub.join("a.txt"), "x").unwrap();
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Tree);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.expand(&sub, true);
         assert!(t.is_expanded(&sub), "shown open at once");
         let start = Instant::now();
@@ -2020,7 +2041,7 @@ mod tests {
             std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.set_sort(SortKey::Name, true);
         let start = Instant::now();
         while t.rows.len() < 50 && start.elapsed() < Duration::from_secs(5) {
@@ -2075,7 +2096,7 @@ mod tests {
         std::fs::write(base.join("z.txt"), "x").unwrap();
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
         let mut stats = crate::folder_stats::FolderStats::new(&ctx);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
         // As the app does each frame.
         let frame = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats| {
@@ -2175,7 +2196,7 @@ mod tests {
         let want: Vec<String> = want.into_iter().map(|(_, s)| s).collect();
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
         let mut stats = crate::folder_stats::FolderStats::idle(&ctx);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
         let loaded = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats, rows: usize| {
             let start = Instant::now();
@@ -2236,7 +2257,7 @@ mod tests {
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
         let mut stats = crate::folder_stats::FolderStats::idle(&ctx);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
         let loaded = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats| {
             let start = Instant::now();
@@ -2258,7 +2279,7 @@ mod tests {
             stats.get(&PathBuf::from(format!("Z:/nowhere/{i}")), false);
         }
         stats.count_waiting();
-        assert_eq!(stats.waiting(), 0);
+        assert_eq!(stats.waiting(Measure::Counts), 0);
         assert!(base.read_dir().unwrap().all(|e| stats.known(&e.unwrap().path()).is_none()), "none counted");
         // Asked for again, and sorted by the counts.
         let want = ["b", "d", "a", "c"];
@@ -2278,6 +2299,126 @@ mod tests {
     }
 
     #[test]
+    fn folders_off_a_local_fixed_drive_are_not_asked_for_to_sort_by_the_size() {
+        let _guard = crate::test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_by_size_unsized_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        for (name, bytes) in [("a", 300), ("b", 10), ("c", 1000)] {
+            std::fs::create_dir_all(base.join(name)).unwrap();
+            std::fs::write(base.join(name).join("f.bin"), vec![0u8; bytes]).unwrap();
+        }
+        std::fs::write(base.join("x.txt"), vec![0u8; 50]).unwrap();
+        std::fs::write(base.join("y.txt"), vec![0u8; 5]).unwrap();
+        // Spelled as a path that is not sized (starting with two backslashes,
+        // as a network path does).
+        let far = PathBuf::from(format!(r"\\?\{}", base.display()));
+        assert!(!crate::folder_stats::local_fixed(&far));
+        let mut t = Tab::new(&ctx, far, ViewMode::Details);
+        let mut stats = crate::folder_stats::FolderStats::idle(&ctx);
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+        t.set_sort(SortKey::Size, false);
+        let start = Instant::now();
+        loop {
+            stats.poll();
+            t.poll(&opts, false, Some(&mut stats));
+            if (t.rows.len() == 5 && t.settled() && !t.building) || start.elapsed() > Duration::from_secs(10) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        for _ in 0..10 {
+            stats.poll();
+            t.poll(&opts, false, Some(&mut stats));
+        }
+        // As empty ("--"), by name; the files by their sizes.
+        assert_eq!(shown(&t), ["a", "b", "c", "x.txt", "y.txt"]);
+        assert_eq!((stats.asked(), stats.waiting(Measure::Size), stats.waiting(Measure::Counts)), (0, 0, 0), "none asked for");
+        crate::views::clear();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn rows_sorted_by_the_size_are_sorted_again_as_folders_are_sized() {
+        let _guard = crate::test_lock();
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_by_size_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        // Bytes in each folder (one below in "d"); "c" is empty.
+        for (name, bytes) in [("a", 300), ("b", 10), ("c", 0), ("d", 1000)] {
+            let d = if name == "d" { base.join(name).join("deep") } else { base.join(name) };
+            std::fs::create_dir_all(&d).unwrap();
+            if bytes > 0 {
+                std::fs::write(d.join("f.bin"), vec![0u8; bytes]).unwrap();
+            }
+        }
+        std::fs::write(base.join("x.txt"), vec![0u8; 50]).unwrap();
+        std::fs::write(base.join("y.txt"), vec![0u8; 5]).unwrap();
+        let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
+        let mut stats = crate::folder_stats::FolderStats::idle(&ctx);
+        let (on, off) = (ListOptions { show_hidden: false, show_system: false, folder_sizes: true }, ListOptions { show_hidden: false, show_system: false, folder_sizes: false });
+        let shown = |t: &Tab| t.rows.iter().map(|r| r.e.name.clone()).collect::<Vec<_>>();
+        // As the app does each frame (once at least), until the rows are
+        // `want` (or a while).
+        let settle = |t: &mut Tab, stats: &mut crate::folder_stats::FolderStats, opts: &ListOptions, want: &[&str]| {
+            let start = Instant::now();
+            loop {
+                stats.poll();
+                t.poll(opts, false, Some(stats));
+                if (shown(t) == want && t.settled() && !t.building) || start.elapsed() > Duration::from_secs(10) {
+                    return shown(t);
+                }
+                std::thread::sleep(Duration::from_millis(16));
+            }
+        };
+        // The folders not sized (the option off): as empty, by name; none
+        // is asked for.
+        t.set_sort(SortKey::Size, false);
+        assert_eq!(settle(&mut t, &mut stats, &off, &["a", "b", "c", "d", "x.txt", "y.txt"]), ["a", "b", "c", "d", "x.txt", "y.txt"]);
+        assert_eq!((stats.asked(), stats.waiting(Measure::Size)), (0, 0), "nothing asked for");
+        // Sized (the option on): asked for, by name until they are sized.
+        assert_eq!(settle(&mut t, &mut stats, &on, &["a", "b", "c", "d", "x.txt", "y.txt"]), ["a", "b", "c", "d", "x.txt", "y.txt"]);
+        assert_eq!((stats.waiting(Measure::Size), stats.waiting(Measure::Counts)), (4, 0), "all asked for, not counted");
+        // Sized: sorted again by the sizes, the files as before.
+        stats.size_waiting();
+        assert_eq!(settle(&mut t, &mut stats, &on, &["d", "a", "b", "c", "x.txt", "y.txt"]), ["d", "a", "b", "c", "x.txt", "y.txt"]);
+        t.set_sort(SortKey::Size, true);
+        assert_eq!(settle(&mut t, &mut stats, &on, &["c", "b", "a", "d", "y.txt", "x.txt"]), ["c", "b", "a", "d", "y.txt", "x.txt"]);
+        // Mixed with the files, by size.
+        t.folder_order = FolderOrder::Mixed;
+        t.dirty = true;
+        assert_eq!(settle(&mut t, &mut stats, &on, &["c", "y.txt", "b", "x.txt", "a", "d"]), ["c", "y.txt", "b", "x.txt", "a", "d"]);
+        t.folder_order = FolderOrder::FoldersFirst;
+        // A new folder (not sized yet): last, then in its place once sized.
+        std::fs::create_dir_all(base.join("e")).unwrap();
+        std::fs::write(base.join("e").join("f.bin"), vec![0u8; 100]).unwrap();
+        t.refresh();
+        assert_eq!(settle(&mut t, &mut stats, &on, &["c", "b", "a", "d", "e", "y.txt", "x.txt"]), ["c", "b", "a", "d", "e", "y.txt", "x.txt"]);
+        assert_eq!(stats.waiting(Measure::Size), 1, "the new folder asked for");
+        stats.size_waiting();
+        assert_eq!(settle(&mut t, &mut stats, &on, &["c", "b", "e", "a", "d", "y.txt", "x.txt"]), ["c", "b", "e", "a", "d", "y.txt", "x.txt"]);
+        // Sorted by a count, then by the size again: the sizes known sort
+        // the first rows.
+        t.set_sort(SortKey::Folders, true);
+        t.poll(&on, false, Some(&mut stats));
+        assert_eq!(stats.waiting(Measure::Counts), 5, "counted only now");
+        stats.count_waiting();
+        assert_eq!(settle(&mut t, &mut stats, &on, &["a", "b", "c", "e", "d", "x.txt", "y.txt"]), ["a", "b", "c", "e", "d", "x.txt", "y.txt"]);
+        t.set_sort(SortKey::Size, false);
+        stats.poll();
+        t.poll(&on, false, Some(&mut stats));
+        assert_eq!(shown(&t), ["d", "a", "e", "b", "c", "x.txt", "y.txt"]);
+        // The option switched off (everything forgotten, as the app does):
+        // as empty again, by name.
+        stats.clear();
+        assert_eq!(settle(&mut t, &mut stats, &off, &["a", "b", "c", "d", "e", "x.txt", "y.txt"]), ["a", "b", "c", "d", "e", "x.txt", "y.txt"]);
+        assert_eq!(stats.waiting(Measure::Size), 0, "none asked for");
+        crate::views::clear();
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn shift_goes_on_from_the_same_item_after_the_folder_is_read_again() {
         let _guard = crate::test_lock();
         let ctx = egui::Context::default();
@@ -2288,7 +2429,7 @@ mod tests {
             std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
@@ -2335,7 +2476,7 @@ mod tests {
             std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.set_sort(SortKey::Name, true);
         let start = Instant::now();
         while !(t.rows.len() == 10 && t.settled()) && start.elapsed() < Duration::from_secs(5) {
@@ -2371,7 +2512,7 @@ mod tests {
             std::fs::write(sub.join(format!("d{n:02}.txt")), "x").unwrap();
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.set_sort(SortKey::Name, true);
         t.toggle_subfolders();
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
@@ -2412,7 +2553,7 @@ mod tests {
             std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
@@ -2462,7 +2603,7 @@ mod tests {
             std::fs::write(base.join(format!("f{n:02}.txt")), "x").unwrap();
         }
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
             while !(until(t) && t.settled()) && start.elapsed() < Duration::from_secs(5) {
@@ -2504,7 +2645,7 @@ mod tests {
         std::fs::create_dir_all(&sub).unwrap();
         std::fs::write(sub.join("a.txt"), "x").unwrap();
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.toggle_subfolders();
         let start = Instant::now();
         while !t.settled() && start.elapsed() < Duration::from_secs(5) {
@@ -2552,7 +2693,7 @@ mod tests {
         }
         let deep = sub.join("d10.txt");
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.toggle_subfolders();
         let settle = |t: &mut Tab, until: &dyn Fn(&Tab) -> bool| {
             let start = Instant::now();
@@ -2728,7 +2869,7 @@ mod tests {
         }
         let (top, deep) = (base.join("a.txt"), sub.join("d05.txt"));
         let mut t = Tab::new(&ctx, base.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.set_sort(SortKey::Name, true);
         t.toggle_subfolders();
         let settle = |t: &mut Tab| {
@@ -2779,7 +2920,7 @@ mod tests {
             let _guard = crate::test_lock();
             Tab::new(&ctx, base.clone(), ViewMode::Details)
         };
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let size_of = |t: &Tab, p: &Path| t.entries.iter().find(|e| e.path == p).map(|e| e.size);
         // Polled as the app does while nothing happens: once a second.
         let wait_for = |t: &mut Tab, p: &Path, size: u64| {
@@ -2817,7 +2958,7 @@ mod tests {
         std::fs::create_dir_all(&a).unwrap();
         std::fs::create_dir_all(&b).unwrap();
         let mut t = Tab::new(&ctx, a.clone(), ViewMode::Details);
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         let settle = |t: &mut Tab| {
             let start = Instant::now();
             while t.loading.is_some() && start.elapsed() < Duration::from_secs(5) {
@@ -2859,7 +3000,7 @@ mod tests {
             let _guard = crate::test_lock();
             Tab::new(&ctx, base.clone(), ViewMode::Details)
         };
-        let opts = ListOptions { show_hidden: false, show_system: false };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
         t.toggle_subfolders();
         let start = Instant::now();
         while !(t.index_of(&deep).is_some() && t.settled()) && start.elapsed() < Duration::from_secs(5) {

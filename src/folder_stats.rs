@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 /// How long a walk goes on once no tab shows its folder.
 const LET_GO_AFTER: Duration = Duration::from_secs(1);
 
-/// The counts kept for `counted_since` (the oldest half is let go of).
+/// The counts and sizes kept for `found_since` (the oldest half is let go
+/// of).
 const LOG_KEEP: usize = 1 << 16;
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -68,10 +69,28 @@ struct Sizing {
     unwanted_since: Option<Instant>,
 }
 
-#[derive(Debug)]
-enum Found {
+/// What is worked out for a folder: its counts (folders, files), or its
+/// size (None: not sized, as off a local fixed drive).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
     Counts(usize, usize),
     Size(Option<u64>),
+}
+
+/// Which of `Found` (to sort a listing by).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Measure {
+    Counts,
+    Size,
+}
+
+impl Found {
+    pub fn measure(&self) -> Measure {
+        match self {
+            Found::Counts(..) => Measure::Counts,
+            Found::Size(_) => Measure::Size,
+        }
+    }
 }
 
 struct Done {
@@ -97,10 +116,10 @@ pub struct FolderStats {
     counts: Arc<Queue>,
     sizes: Arc<Queue>,
     generation: Generation,
-    /// The folders counted, in the order the counts came (see
-    /// `counted_since`): `log[0]` is the `log_start`th; `epoch` changes
-    /// when the counts are forgotten.
-    log: Vec<(PathBuf, (usize, usize))>,
+    /// The folders counted or sized, in the order the results came (see
+    /// `found_since`): `log[0]` is the `log_start`th; `epoch` changes when
+    /// everything is forgotten.
+    log: Vec<(PathBuf, Found)>,
     log_start: usize,
     epoch: u64,
     tx: Sender<Done>,
@@ -171,12 +190,10 @@ impl FolderStats {
             if matches!(d.found, Found::Size(_)) && self.sizing.get(&d.path).is_some_and(|s| Arc::ptr_eq(&s.dropped, &d.dropped)) {
                 self.sizing.remove(&d.path);
             }
-            if let Found::Counts(dirs, files) = d.found {
-                self.log.push((d.path.clone(), (dirs, files)));
-                if self.log.len() > LOG_KEEP {
-                    self.log.drain(..LOG_KEEP / 2);
-                    self.log_start += LOG_KEEP / 2;
-                }
+            self.log.push((d.path.clone(), d.found));
+            if self.log.len() > LOG_KEEP {
+                self.log.drain(..LOG_KEEP / 2);
+                self.log_start += LOG_KEEP / 2;
             }
             let known = self.map.entry(d.path).or_default();
             match d.found {
@@ -186,15 +203,16 @@ impl FolderStats {
         }
     }
 
-    /// Where the folders counted so far end (to ask `counted_since` later).
-    pub fn counted(&self) -> (u64, usize) {
+    /// Where the folders counted or sized so far end (to ask `found_since`
+    /// later).
+    pub fn found(&self) -> (u64, usize) {
         (self.epoch, self.log_start + self.log.len())
     }
 
-    /// The folders counted since `counted` gave `from`; `None` when the
-    /// counts were forgotten since, or so many came that the first are no
-    /// longer kept (each folder must then be asked for again).
-    pub fn counted_since(&self, from: (u64, usize)) -> Option<&[(PathBuf, (usize, usize))]> {
+    /// The folders counted or sized since `found` gave `from`; `None` when
+    /// everything was forgotten since, or so many came that the first are
+    /// no longer kept (each folder must then be asked for again).
+    pub fn found_since(&self, from: (u64, usize)) -> Option<&[(PathBuf, Found)]> {
         if from.0 != self.epoch || from.1 < self.log_start {
             return None;
         }
@@ -202,26 +220,55 @@ impl FolderStats {
     }
 
     /// The counts of a folder when known (it is not asked for).
+    #[cfg(test)]
     pub fn known(&self, path: &Path) -> Option<(usize, usize)> {
-        match self.map.get(path)?.counts {
-            Work::Done(c) => Some(c),
-            _ => None,
+        match self.known_as(path, Measure::Counts)? {
+            Found::Counts(dirs, files) => Some((dirs, files)),
+            Found::Size(_) => None,
         }
     }
 
-    /// Asks for the counts of a folder (not its size); true when it was
-    /// not asked for yet (it now waits to be counted).
-    pub fn ask_counts(&mut self, path: &Path) -> bool {
-        let asked = self.map.get(path).is_some_and(|k| k.counts != Work::NotAsked);
-        if !asked {
-            self.get(path, false);
+    /// The counts or the size (`m`) of a folder when known (it is not
+    /// asked for).
+    pub fn known_as(&self, path: &Path, m: Measure) -> Option<Found> {
+        let known = self.map.get(path)?;
+        match m {
+            Measure::Counts => match known.counts {
+                Work::Done((dirs, files)) => Some(Found::Counts(dirs, files)),
+                _ => None,
+            },
+            Measure::Size => match known.size {
+                Work::Done(s) => Some(Found::Size(s)),
+                _ => None,
+            },
         }
-        !asked
     }
 
-    /// The folders waiting to be counted.
-    pub fn waiting(&self) -> usize {
-        self.counts.items.lock().unwrap().len()
+    /// Asks for the counts or the size (`m`, not the counts with it) of a
+    /// folder; true when it was not asked for yet (it now waits).
+    pub fn ask(&mut self, path: &Path, m: Measure) -> bool {
+        let known = self.map.entry(path.to_path_buf()).or_default();
+        let asked = match m {
+            Measure::Counts => known.counts != Work::NotAsked,
+            Measure::Size => known.size != Work::NotAsked,
+        };
+        if asked {
+            return false;
+        }
+        match m {
+            Measure::Counts => known.counts = Work::Pending,
+            Measure::Size => known.size = Work::Pending,
+        }
+        self.push(path, m == Measure::Counts);
+        true
+    }
+
+    /// The folders waiting to be counted or sized (`m`).
+    pub fn waiting(&self, m: Measure) -> usize {
+        match m {
+            Measure::Counts => self.counts.items.lock().unwrap().len(),
+            Measure::Size => self.sizes.items.lock().unwrap().len(),
+        }
     }
 
     /// The folders asked for (counted or not).
@@ -243,6 +290,17 @@ impl FolderStats {
         loop {
             let Some(job) = self.counts.items.lock().unwrap().pop() else { break };
             serve(job, &self.generation, &self.tx, count).unwrap();
+        }
+        self.poll();
+    }
+
+    /// Sizes the folders waiting (as the workers would), and takes the
+    /// sizes in.
+    #[cfg(test)]
+    pub fn size_waiting(&mut self) {
+        loop {
+            let Some(job) = self.sizes.items.lock().unwrap().pop() else { break };
+            serve(job, &self.generation, &self.tx, size).unwrap();
         }
         self.poll();
     }
@@ -363,7 +421,7 @@ impl FolderStats {
     /// the folders at or below them and of those holding them, and the
     /// sizes of those further up (spelled in any case). Work on them under
     /// way or queued is dropped; the rest goes on. They are asked for again
-    /// when shown; the counts of the others stay (`counted_since` goes on).
+    /// when shown; the counts of the others stay (`found_since` goes on).
     pub fn forget_changed(&mut self, paths: &[PathBuf]) {
         let fold = |p: &Path| PathBuf::from(p.as_os_str().to_string_lossy().to_lowercase());
         let changed: HashSet<PathBuf> = paths.iter().map(|p| fold(p)).collect();
@@ -462,7 +520,8 @@ fn size(path: &Path, stale: &dyn Fn() -> bool) -> Option<Found> {
     Some(Found::Size(Some(total)))
 }
 
-fn local_fixed(path: &Path) -> bool {
+/// A folder that is sized (on a local fixed drive; see `size`).
+pub fn local_fixed(path: &Path) -> bool {
     let s = path.to_string_lossy();
     if s.starts_with("\\\\") {
         return false;
@@ -518,27 +577,49 @@ mod tests {
     }
 
     #[test]
-    fn the_folders_counted_since_are_told_until_forgotten() {
+    fn the_folders_counted_or_sized_since_are_told_until_forgotten() {
         let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
-        let dir = std::env::temp_dir();
-        let from = stats.counted();
-        assert_eq!(stats.counted_since(from).map(|n| n.len()), Some(0));
-        stats.get(&dir, false);
+        let dir = std::env::temp_dir().join(format!("filer_found_since_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a.txt"), "12345").unwrap();
+        std::fs::write(dir.join("sub").join("b.txt"), "123").unwrap();
+        let from = stats.found();
+        assert_eq!(stats.found_since(from).map(|n| n.len()), Some(0));
+        // The size asked for alone: not counted with it.
+        let other = std::env::temp_dir();
+        assert!(stats.ask(&other, Measure::Size));
+        assert_eq!((stats.waiting(Measure::Counts), stats.waiting(Measure::Size)), (0, 1), "the size only");
+        take(&stats.sizes);
+        assert!(stats.ask(&dir, Measure::Counts));
+        assert!(!stats.ask(&dir, Measure::Counts), "asked for once");
+        assert_eq!((stats.waiting(Measure::Counts), stats.waiting(Measure::Size)), (1, 0), "the counts only");
         let job = take(&stats.counts);
         run(&stats, job, count);
         stats.poll();
-        let new = stats.counted_since(from).expect("still kept");
-        assert_eq!((new.len(), new[0].0 == dir), (1, true));
-        assert_eq!(stats.counted_since(stats.counted()).map(|n| n.len()), Some(0));
+        let new = stats.found_since(from).expect("still kept");
+        assert_eq!(new, [(dir.clone(), Found::Counts(1, 1))]);
+        assert_eq!(stats.known_as(&dir, Measure::Size), None);
+        // The size too (counted already), told as it comes.
+        let at = stats.found();
+        assert!(stats.ask(&dir, Measure::Size));
+        assert!(!stats.ask(&dir, Measure::Size), "asked for once");
+        assert_eq!((stats.waiting(Measure::Counts), stats.waiting(Measure::Size)), (0, 1));
+        stats.size_waiting();
+        assert_eq!(stats.found_since(at).expect("kept"), [(dir.clone(), Found::Size(Some(8)))]);
+        assert_eq!(stats.known_as(&dir, Measure::Size), Some(Found::Size(Some(8))));
+        assert_eq!(stats.known(&dir), Some((1, 1)));
+        assert_eq!(stats.found_since(stats.found()).map(|n| n.len()), Some(0));
+        std::fs::remove_dir_all(&dir).unwrap();
         // Many more: the first are let go of, and those behind are told so.
         for i in 0..LOG_KEEP {
             stats.tx.send(Done { path: PathBuf::from(format!("C:/n/{i}")), generation: stats.generation.now(), dropped: Arc::default(), found: Found::Counts(0, 0) }).unwrap();
         }
         stats.poll();
-        assert!(stats.counted_since(from).is_none());
-        let late = stats.counted();
+        assert!(stats.found_since(from).is_none());
+        let late = stats.found();
         stats.clear();
-        assert!(stats.counted_since(late).is_none(), "forgotten");
+        assert!(stats.found_since(late).is_none(), "forgotten");
     }
 
     #[test]
@@ -695,7 +776,7 @@ mod tests {
         for p in all {
             found(&mut stats, Path::new(p));
         }
-        let from = stats.counted();
+        let from = stats.found();
         // C:\a\src moved into C:\b\dst (spelled in another case).
         stats.forget_changed(&[PathBuf::from(r"C:\a\src"), PathBuf::from(r"c:\B\DST\src")]);
         let size = |stats: &FolderStats, p: &str| stats.map.get(Path::new(p)).map(|k| (matches!(k.counts, Work::Done(_)), k.size));
@@ -707,7 +788,7 @@ mod tests {
         for p in [r"C:\b\near", r"C:\other", r"D:\x"] {
             assert_eq!(size(&stats, p), Some((true, Work::Done(Some(7)))), "{p}: kept");
         }
-        assert_eq!(stats.counted_since(from).map(|n| n.len()), Some(0), "the counts of the others stay");
+        assert_eq!(stats.found_since(from).map(|n| n.len()), Some(0), "the counts of the others stay");
         // Asked for again when shown.
         stats.get(Path::new(r"C:\a"), true);
         stats.get(Path::new(r"C:\b"), true);
