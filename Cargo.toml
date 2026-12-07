@@ -70,6 +70,10 @@ windows = { version = "0.58", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 
+[dev-dependencies]
+# The winit eframe uses, for a test on its own event loop (#531).
+winit = { version = "0.30.13", default-features = false }
+
 [build-dependencies]
 winresource = "0.1"
 
