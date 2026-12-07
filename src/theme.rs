@@ -188,7 +188,21 @@ pub fn mono_font(size: f32) -> FontId {
     FontId::new(size, FontFamily::Monospace)
 }
 
-const CJK_Y_OFFSET: f32 = 0.4;
+/// The CJK fonts with their `y_offset` (`load_tweaked`) after Segoe UI.
+/// egui centers the line box of each font (ascent, descent and line gap) on
+/// the row of the first font, so fonts of other metrics sit higher or
+/// lower: Yu Gothic, with a line gap of half an em, comes out high and is
+/// pushed down by 0.4; YaHei and Malgun Gothic, without one, were pushed as
+/// far down (#534). With these their ideographs (中国日本語) are drawn as
+/// high above the baseline as Yu Gothic's, 0.26 em, in every family
+/// (`align_fallbacks`) at any size and scale
+/// (`the_fallback_fonts_are_drawn_as_high_in_every_family`).
+const JA_FONTS: &[(&str, &str, f32)] = &[("yugothic", "YuGothM.ttc", 0.4), ("meiryo", "meiryo.ttc", 0.144)];
+const ZH_FONTS: &[(&str, &str, f32)] = &[("yahei", "msyh.ttc", 0.072)];
+const KO_FONTS: &[(&str, &str, f32)] = &[("malgun", "malgun.ttf", 0.073)];
+/// Yu Mincho's after Segoe UI as well: 0.348 after Georgia, where it is
+/// drawn (`align_fallbacks`).
+const YU_MINCHO_Y_OFFSET: f32 = 0.407;
 
 fn fonts_dir() -> PathBuf {
     let windir = std::env::var("WINDIR").unwrap_or_else(|_| "C:\\Windows".to_string());
@@ -199,8 +213,8 @@ fn load(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index: u32) -
     load_tweaked(fonts, name, file, index, 0.0)
 }
 
-/// `y_offset` (fraction of the font size) aligns fallback fonts whose
-/// vertical metrics differ from Segoe UI.
+/// `y_offset` (fraction of the font's height, ascent - descent, at the
+/// size) aligns fallback fonts whose vertical metrics differ from Segoe UI.
 fn load_tweaked(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index: u32, y_offset: f32) -> bool {
     let Some(mut data) = font_data(&fonts_dir().join(file)) else {
         return false;
@@ -209,6 +223,76 @@ fn load_tweaked(fonts: &mut egui::FontDefinitions, name: &str, file: &str, index
     data.tweak.y_offset_factor = y_offset;
     fonts.font_data.insert(name.to_string(), Arc::new(data));
     true
+}
+
+/// Where the baseline of a font is below the middle of its line box
+/// (ascent, descent and line gap), and its height (ascent - descent), in
+/// ems: the metrics ab_glyph (ttf-parser) gives egui.
+fn vertical_metrics(font: &[u8], index: u32) -> Option<(f32, f32)> {
+    let read = |at: usize, len: usize| font.get(at..at + len);
+    let u16_at = |at: usize| read(at, 2).map(|b| u16::from_be_bytes([b[0], b[1]]));
+    let i16_at = |at: usize| read(at, 2).map(|b| i16::from_be_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| read(at, 4).map(|b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]) as usize);
+    let start = if read(0, 4)? == b"ttcf" { u32_at(12 + 4 * index as usize)? } else { 0 };
+    let table = |tag: &[u8]| {
+        (0..usize::from(u16_at(start + 4)?))
+            .map(|i| start + 12 + 16 * i)
+            .find(|&record| read(record, 4) == Some(tag))
+            .and_then(|record| u32_at(record + 8))
+    };
+    let units = f32::from(u16_at(table(b"head")? + 18).filter(|&units| units != 0)?);
+    let hhea = table(b"hhea")?;
+    let [ascent, descent, gap] = [4, 6, 8].map(|at| i16_at(hhea + at).unwrap_or(0));
+    let os2 = |at: usize| table(b"OS/2").and_then(|os2| i16_at(os2 + at)).unwrap_or(0);
+    let [typo_ascent, typo_descent, typo_gap] = [68, 70, 72].map(os2);
+    // USE_TYPO_METRICS (from version 4), else hhea, with ttf-parser's
+    // fallbacks for zeros.
+    let (ascent, descent, gap) = if os2(0) >= 4 && os2(62) & 0x80 != 0 {
+        (typo_ascent, typo_descent, typo_gap)
+    } else {
+        let or = |value: i16, typo: i16, windows: i16| if value != 0 { value } else if typo != 0 { typo } else { windows };
+        let typo = (ascent == 0 || descent == 0) && (typo_ascent != 0 || typo_descent != 0);
+        (or(ascent, typo_ascent, os2(74)), or(descent, typo_descent, os2(76).saturating_neg()), if typo { typo_gap } else { gap })
+    };
+    let [ascent, descent, gap] = [ascent, descent, gap].map(|v| f32::from(v) / units);
+    Some(((ascent + descent - gap) / 2.0, ascent - descent))
+}
+
+/// Moves the fallback fonts of the monospace and serif families to where
+/// they are after Segoe UI, the first font of the proportional family, for
+/// which their `y_offset` is. egui centers the line box of each font on the
+/// row of the first font, so after Consolas, whose baseline is 0.26 em
+/// higher in its line box than Segoe UI's, the CJK fonts, Segoe UI Symbol
+/// and egui's fonts were drawn 0.26 em lower, and 0.065 em after Georgia
+/// (#534). Each is lent to egui again under another name (`name.mono`);
+/// a font read into memory (not mapped) is not copied for that, and stays.
+fn align_fallbacks(fonts: &mut egui::FontDefinitions) {
+    let baseline = |fonts: &egui::FontDefinitions, family: &FontFamily| {
+        let data = fonts.font_data.get(fonts.families.get(family)?.first()?)?;
+        vertical_metrics(&data.font, data.index).map(|(baseline, _)| baseline)
+    };
+    let Some(segoe) = baseline(fonts, &FontFamily::Proportional) else {
+        return;
+    };
+    for (family, suffix) in [(FontFamily::Monospace, "mono"), (serif_font(1.0).family, "serif")] {
+        let Some(first) = baseline(fonts, &family).filter(|first| *first != segoe) else {
+            continue;
+        };
+        let mut names = fonts.families[&family].clone();
+        for name in names.iter_mut().skip(1) {
+            let Some(data) = fonts.font_data.get(name.as_str()).filter(|data| matches!(data.font, Cow::Borrowed(_))) else {
+                continue;
+            };
+            let Some((_, height)) = vertical_metrics(&data.font, data.index) else {
+                continue;
+            };
+            let mut data = egui::FontData::clone(data);
+            data.tweak.y_offset_factor += (first - segoe) / (height * data.tweak.scale);
+            *name = format!("{name}.{suffix}");
+            fonts.font_data.insert(name.clone(), Arc::new(data));
+        }
+        fonts.families.insert(family, names);
+    }
 }
 
 /// The font file at `path` for egui, lent from a read-only mapping of the
@@ -310,6 +394,14 @@ pub fn serif_font(size: f32) -> FontId {
 /// Georgia and Yu Mincho for the serif family; without it the family is the
 /// proportional one (those fonts are large, loaded only once needed).
 pub fn install_fonts(ctx: &egui::Context, lang: &str, serif: bool) {
+    let mut fonts = font_definitions(lang, serif);
+    align_fallbacks(&mut fonts);
+    ctx.set_fonts(fonts);
+}
+
+/// The fonts of `install_fonts` before `align_fallbacks`: each fallback
+/// with its offset after Segoe UI.
+fn font_definitions(lang: &str, serif: bool) -> egui::FontDefinitions {
     let mut fonts = egui::FontDefinitions::default();
     let mut proportional: Vec<String> = Vec::new();
     let mut mono: Vec<String> = Vec::new();
@@ -321,17 +413,14 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str, serif: bool) {
         mono.push("consolas".into());
     }
 
-    let ja: &[(&str, &str)] = &[("yugothic", "YuGothM.ttc"), ("meiryo", "meiryo.ttc")];
-    let zh: &[(&str, &str)] = &[("yahei", "msyh.ttc")];
-    let ko: &[(&str, &str)] = &[("malgun", "malgun.ttf")];
-    let groups: Vec<&[(&str, &str)]> = match lang.split('-').next().unwrap_or("") {
-        "zh" => vec![zh, ja, ko],
-        "ko" => vec![ko, ja, zh],
-        _ => vec![ja, zh, ko],
+    let groups: Vec<&[(&str, &str, f32)]> = match lang.split('-').next().unwrap_or("") {
+        "zh" => vec![ZH_FONTS, JA_FONTS, KO_FONTS],
+        "ko" => vec![KO_FONTS, JA_FONTS, ZH_FONTS],
+        _ => vec![JA_FONTS, ZH_FONTS, KO_FONTS],
     };
     for group in groups {
-        for (name, file) in group {
-            if load_tweaked(&mut fonts, name, file, 0, CJK_Y_OFFSET) {
+        for (name, file, y_offset) in group {
+            if load_tweaked(&mut fonts, name, file, 0, *y_offset) {
                 proportional.push(name.to_string());
                 mono.push(name.to_string());
                 break;
@@ -371,14 +460,13 @@ pub fn install_fonts(ctx: &egui::Context, lang: &str, serif: bool) {
         if load(&mut fonts, "georgia", "georgia.ttf", 0) {
             serif_family.push("georgia".into());
         }
-        if load_tweaked(&mut fonts, "yumincho", "yumin.ttf", 0, CJK_Y_OFFSET) {
+        if load_tweaked(&mut fonts, "yumincho", "yumin.ttf", 0, YU_MINCHO_Y_OFFSET) {
             serif_family.push("yumincho".into());
         }
     }
     serif_family.extend(fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default());
     fonts.families.insert(FontFamily::Name("serif".into()), serif_family);
-
-    ctx.set_fonts(fonts);
+    fonts
 }
 
 /// Applies colors and metrics. `font_pt` is the UI font size in points
@@ -512,12 +600,19 @@ mod tests {
         // languages: the same bytes, without more files mapped.
         install_fonts(&ctx, "ja", true);
         let serif = installed(&ctx);
-        let mapped = MAPPED_FONTS.lock().unwrap().len();
+        // Of the files install_fonts reads, as other tests map their own.
+        let files: Vec<PathBuf> = ["segoeui.ttf", "consola.ttf", "seguisym.ttf", "SegoeIcons.ttf", "segmdl2.ttf", "georgia.ttf", "yumin.ttf"]
+            .into_iter()
+            .chain(JA_FONTS.iter().chain(ZH_FONTS).chain(KO_FONTS).map(|(_, file, _)| *file))
+            .map(|file| fonts_dir().join(file))
+            .collect();
+        let mapped = || MAPPED_FONTS.lock().unwrap().keys().filter(|path| files.contains(path)).count();
+        let before = mapped();
         for lang in ["zh", "ko", "ja"] {
             install_fonts(&ctx, lang, true);
             assert_eq!(installed(&ctx), serif, "{lang}");
         }
-        assert_eq!(MAPPED_FONTS.lock().unwrap().len(), mapped);
+        assert_eq!(mapped(), before);
         if font_present(&["georgia.ttf"]) {
             assert!(serif.contains_key("georgia"), "{serif:?}");
         }
@@ -561,6 +656,138 @@ mod tests {
                 assert!(ctx.fonts(|f| f.has_glyphs(&font, text)), "{text} in {font:?}");
             }
         }
+    }
+
+    /// How high each character of `text` is drawn in `font`: the middle of
+    /// its ink as epaint paints it (rows of its glyph in the font atlas,
+    /// weighed by coverage), in ems above the baseline of an H laid out
+    /// before it in the first font of the family.
+    fn heights(fonts: &egui::epaint::text::Fonts, font: &FontId, text: &str) -> Vec<(char, f32)> {
+        let galley = fonts.layout_no_wrap(format!("H{text}"), font.clone(), Color32::WHITE);
+        let atlas = fonts.texture_atlas();
+        let atlas = atlas.lock();
+        let image = atlas.image();
+        let ppp = fonts.pixels_per_point();
+        let glyphs = &galley.rows[0].glyphs;
+        let baseline = glyphs[0].pos.y;
+        glyphs[1..]
+            .iter()
+            .map(|g| {
+                let uv = g.uv_rect;
+                let (mut rows, mut ink) = (0.0, 0.0);
+                for y in uv.min[1]..uv.max[1] {
+                    for x in uv.min[0]..uv.max[0] {
+                        let coverage = image.pixels[usize::from(y) * image.size[0] + usize::from(x)];
+                        rows += coverage * (f32::from(y - uv.min[1]) + 0.5);
+                        ink += coverage;
+                    }
+                }
+                // The glyph is painted from its top rounded to a pixel.
+                let top = ((g.pos.y + uv.offset.y) * ppp).round() / ppp;
+                (g.chr, (baseline - top - rows / ink / ppp) / font.size)
+            })
+            .collect()
+    }
+
+    fn mean(heights: &[(char, f32)]) -> f32 {
+        heights.iter().map(|(_, y)| y).sum::<f32>() / heights.len() as f32
+    }
+
+    #[test]
+    fn the_fallback_fonts_are_drawn_as_high_in_every_family() {
+        // Each CJK font had Yu Gothic's offset (#534): after Segoe UI,
+        // YaHei and Malgun Gothic were drawn 0.43 em lower than Yu Gothic;
+        // after Consolas (the inspector) every fallback 0.26 em lower than
+        // after Segoe UI, and after Georgia (serif Markdown) 0.065 em.
+        let files = ["segoeui.ttf", "consola.ttf", "georgia.ttf", "YuGothM.ttc", "msyh.ttc", "malgun.ttf", "seguisym.ttf"];
+        if !files.iter().all(|f| font_present(&[f])) {
+            return;
+        }
+        let aligned = |mut fonts: egui::FontDefinitions| {
+            align_fallbacks(&mut fonts);
+            fonts
+        };
+        // The characters below in Yu Gothic (or Yu Mincho), in YaHei and
+        // in Malgun Gothic (but 国), each first in its language.
+        let mut langs: Vec<_> = ["ja", "zh", "ko"].map(|lang| (lang, aligned(font_definitions(lang, true)))).into();
+        // And in serif in Yu Gothic, as on a Windows without Yu Mincho.
+        let mut no_mincho = font_definitions("ja", true);
+        for family in no_mincho.families.values_mut() {
+            family.retain(|f| f != "yumincho");
+        }
+        langs.push(("ja without Yu Mincho", aligned(no_mincho.clone())));
+        // And in Meiryo, in place of Yu Gothic as well: read, not mapped, so
+        // that the files mapped stay those of install_fonts
+        // (`the_fonts_are_lent_to_egui_not_copied_for_each_scale`).
+        if font_present(&["meiryo.ttc"]) {
+            let [_, (meiryo, file, y_offset)] = JA_FONTS else { unreachable!() };
+            let mut fonts = no_mincho;
+            let bytes = std::fs::read(fonts_dir().join(file)).unwrap();
+            let mut data = egui::FontData::from_static(Box::leak(bytes.into_boxed_slice()));
+            data.tweak.y_offset_factor = *y_offset;
+            fonts.font_data.insert(meiryo.to_string(), Arc::new(data));
+            for family in fonts.families.values_mut() {
+                family.iter_mut().filter(|f| *f == "yugothic").for_each(|f| *f = meiryo.to_string());
+            }
+            langs.push(("ja with Meiryo", aligned(fonts)));
+        }
+        let shared = "中国日本語";
+        // By the same font as in the proportional family: symbols in Segoe
+        // UI Symbol, egui's emoji-icon-font and Noto Emoji; ★ in the CJK
+        // font (not in serif, where it is Yu Mincho's); Latin that Georgia
+        // lacks, in Segoe UI after it.
+        let same = |family: &FontFamily| match family {
+            FontFamily::Proportional => "",
+            FontFamily::Monospace => "⧸⏻⚙♔❤📁★",
+            FontFamily::Name(_) => "⧸⏻⚙♔❤📁ƠƯ",
+        };
+        let mut apart = Vec::new();
+        for ppp in [1.0, 1.25, 1.5, 2.0] {
+            // The smallest, default and largest font sizes, 7, 10 and 20pt,
+            // and, at one scale, one where the pixels hardly round.
+            let mut sizes = vec![7.0 * 96.0 / 72.0, 10.0 * 96.0 / 72.0, 20.0 * 96.0 / 72.0];
+            if ppp == 1.0 {
+                sizes.push(400.0);
+            }
+            // Japanese in the UI, where it was before #534.
+            let japanese: Vec<_> = {
+                let fonts = egui::epaint::text::Fonts::new(ppp, 8192, langs[0].1.clone());
+                sizes.iter().map(|px| heights(&fonts, &FontId::proportional(*px), shared)).collect()
+            };
+            // One language at a time, for the memory of the atlas.
+            for (lang, defs) in &langs {
+                let fonts = egui::epaint::text::Fonts::new(ppp, 8192, defs.clone());
+                for (&px, japanese) in sizes.iter().zip(&japanese) {
+                    // The designs differ by 0.03 em; egui rounds the baseline
+                    // and the offset of each font to pixels on its own, and
+                    // the H of each family: 3 pixels at most.
+                    let close = |a: f32, b: f32| (a - b).abs() <= 0.03 + 3.0 / (ppp * px);
+                    assert!(close(mean(japanese), 0.26), "{:.3} em at {px}px, {ppp}", mean(japanese));
+                    let proportional = heights(&fonts, &FontId::proportional(px), "⧸⏻⚙♔❤📁★ƠƯ");
+                    for font in [FontId::proportional(px), mono_font(px), serif_font(px)] {
+                        let at = format!("in {lang} {:?} {px:.1}px at {ppp}", font.family);
+                        for ((c, y), (_, want)) in heights(&fonts, &font, shared).iter().zip(japanese) {
+                            if !close(*y, *want) {
+                                apart.push(format!("{c} {at}: {y:.3} em, in Japanese {want:.3}"));
+                            }
+                        }
+                        for text in ["们话这说", "한국글"] {
+                            let y = mean(&heights(&fonts, &font, text));
+                            if !close(y, mean(japanese)) {
+                                apart.push(format!("{text} {at}: {y:.3} em, Japanese {:.3}", mean(japanese)));
+                            }
+                        }
+                        for (c, y) in heights(&fonts, &font, same(&font.family)) {
+                            let want = proportional.iter().find(|(p, _)| *p == c).map_or(f32::NAN, |(_, want)| *want);
+                            if !close(y, want) {
+                                apart.push(format!("{c} {at}: {y:.3} em, proportional {want:.3}"));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(apart.is_empty(), "{} apart:\n{}", apart.len(), apart.join("\n"));
     }
 
     /// A new, empty folder of the test's own, removed when dropped.
