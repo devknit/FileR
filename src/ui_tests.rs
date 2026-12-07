@@ -2682,6 +2682,50 @@ fn a_window_left_alone_asks_for_no_frame_for_a_while() {
     drop(held);
 }
 
+/// A message shown longer than others (the memory for thumbnails lowered
+/// as FileR starts) asks for a frame as it goes, not for one after another
+/// once others would have gone (#529).
+#[test]
+fn a_message_shown_longer_asks_for_one_frame_as_it_goes() {
+    let mut h = Harness::new();
+    h.settle_sidebar();
+    let frame = |h: &mut Harness| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+        let app = &mut h.app;
+        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let settle = |h: &mut Harness| {
+        let start = std::time::Instant::now();
+        loop {
+            let wait = frame(h);
+            if !wait.is_zero() || start.elapsed() > std::time::Duration::from_secs(5) {
+                return wait;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let ms = std::time::Duration::from_millis;
+    h.app.opts.cache_mb_lowered_from = Some(2048);
+    h.app.tell_options_brought_up_to_date();
+    h.app.opts.cache_mb_lowered_from = None;
+    let came = h.app.overlay.toast.as_ref().map(|t| t.2).expect("told");
+    let lasts = h.app.overlay.toast_ends().unwrap() - came;
+    assert!(lasts > crate::overlay::TOAST_FOR, "shown longer: {lasts:?}");
+    // As if shown a second longer than other messages: the next frame
+    // asked for as it goes, none before.
+    let shown = crate::overlay::TOAST_FOR + std::time::Duration::from_secs(1);
+    h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(shown).unwrap();
+    let wait = settle(&mut h);
+    assert!(wait + ms(100) >= lasts - shown && wait <= lasts - shown + ms(100), "the next frame is asked for in {wait:?}, the message going in {:?}", lasts - shown);
+    assert!(h.app.overlay.toast.is_some(), "it stays");
+    // That frame drawn: gone, and nothing asked for it after.
+    h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(lasts + ms(60)).unwrap();
+    let after = frame(&mut h);
+    assert!(h.app.overlay.toast.is_none(), "gone as it was to");
+    assert!(after >= std::time::Duration::from_secs(5), "left alone again, the next frame is asked for in {after:?}");
+}
+
 #[test]
 fn a_message_told_by_one_answer_is_not_covered_by_another_still_asked() {
     let mut h = Harness::new();
@@ -2769,6 +2813,55 @@ fn what_is_told_while_asked_gives_way_to_a_place_being_checked() {
     held_b.release();
     // Renamed on its thread, then answered (a frame or so later).
     assert!(step_for(&mut h, 5.0, |h| a.exists() && h.app.overlay.toast.is_none()), "renamed once it answers, nothing told once both answered");
+}
+
+#[test]
+fn a_place_asked_while_a_message_shows_longer_is_told_as_being_checked_all_the_same() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Link;
+    let mut h = Harness::new();
+    let d = HeldDirs::new(&mut h, "checking_long_message");
+    let dest = d.dir.join("dest");
+    // A message to read through (the memory for thumbnails lowered as
+    // FileR starts), shown for a while: a place asked after it came is
+    // told as being checked after a while all the same, Escape calling it
+    // off (#517).
+    h.app.overlay.toast_for("read me".into(), egui::ViewportId::ROOT, crate::overlay::TOAST_FOR * 3);
+    LinkDirs::wait(&mut h, 0.3);
+    let held = HeldUntil::new(&[&dest]);
+    let start = std::time::Instant::now();
+    h.app.bookmark_op(BmOp::Open(Link::new(dest.clone()), false));
+    assert!(told_after_a_while(&mut h, start), "told while it does not answer");
+    assert!(h.app.checking_told_in(egui::ViewportId::ROOT), "to be called off");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.overlay.toast, None, "what is told goes");
+    held.release();
+    assert!(!step_untold_until(&mut h, 1.0, |h| d.shows(h) != d.dir), "not gone to");
+}
+
+#[test]
+fn the_memory_for_thumbnails_lowered_is_told_once_as_filer_starts() {
+    let _guard = crate::test_lock();
+    crate::settings::forget_app_config();
+    crate::i18n::init(None);
+    let (dir, _home) = (TestDir::new(), TestHome::new());
+    // Started with the options saved, those saved before there were
+    // versions brought up to date (see `Options::load`).
+    let started = || {
+        let mut app = App::with_context(egui::Context::default(), 0, Options::load(), State::default(), Some(dir.0.clone()));
+        app.tell_options_brought_up_to_date();
+        let lasts = app.overlay.toast_ends().zip(app.overlay.toast.as_ref()).map(|(ends, t)| ends - t.2);
+        app.overlay.toast.take().map(|(msg, error, _)| (msg, error, lasts))
+    };
+    assert!(Options { cache_mb: 2048, options_version: 0, ..Options::default() }.save());
+    let (msg, error, lasts) = started().expect("told as it starts");
+    assert!(msg.contains("2048") && msg.contains("256"), "{msg}");
+    assert!(!error);
+    assert!(lasts.is_some_and(|l| l > crate::overlay::TOAST_FOR), "shown longer than other messages: {lasts:?}");
+    assert_eq!(started(), None, "started again: not told again");
+    assert!(Options { cache_mb: 128, options_version: 0, ..Options::default() }.save());
+    assert_eq!(started(), None, "nothing lowered: nothing told");
+    crate::settings::forget_app_config();
 }
 
 /// A drop on a file through its drop handler (#429): one the file refused

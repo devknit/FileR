@@ -313,11 +313,11 @@ impl App {
         let a = &mut self.asked;
         a.pending.retain(|p| open.contains(&p.window));
         let now = Instant::now();
-        let other = self.overlay.toast.as_ref().filter(|_| !self.overlay.toast_held).map(|t| t.2);
+        let other = self.overlay.toast.as_ref().zip(self.overlay.toast_ends()).map(|(t, ends)| (t.2, ends));
         let mut next: Option<Instant> = None;
         let mut due = |asked: Instant, at: Instant| {
             let until = match other {
-                Some(came) if asked <= came => at.max(came + crate::overlay::TOAST_FOR),
+                Some((came, ends)) if asked <= came => at.max(ends),
                 _ => at,
             };
             if until > now {
