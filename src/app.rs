@@ -1904,12 +1904,13 @@ impl App {
     }
 
     /// Asks for a frame only for what needs one with nothing else asking
-    /// (what works in the background asks as it finds something): for the
-    /// message shown to go; every `BUSY_FRAME_EVERY` while a job runs or an
-    /// inspector is shown; every `READING_FRAME_EVERY` while a folder shown
-    /// is read with nothing listed yet (the listing says so once that takes
-    /// a while); and every `IDLE_FRAME_EVERY` while a window is not
-    /// minimized. Nothing changing, the app draws nothing in between.
+    /// (what works in the background asks as it finds something: the
+    /// folders' watches, the drives, the places of the sidebar, the
+    /// overlays, the item the inspector shows): for the message shown to
+    /// go; every `BUSY_FRAME_EVERY` while a job runs; and every
+    /// `READING_FRAME_EVERY` while a folder shown is read with nothing
+    /// listed yet (the listing says so once that takes a while). Nothing
+    /// changing, the app draws nothing (#533).
     fn ask_next_frame(&mut self, ctx: &Context) {
         let shown = std::mem::take(&mut self.window_shown);
         let mut wait: Option<Duration> = None;
@@ -1917,16 +1918,12 @@ impl App {
         if let Some(ends) = self.overlay.toast_ends() {
             within(ends.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
         }
-        let inspected = self.panels.iter().any(|p| p.inspector.is_some());
         let reading = self.panels.iter().filter_map(|p| p.tabs.get(p.active)).any(|t| t.rows.is_empty() && t.is_loading());
-        if !self.jobs.is_empty() || (shown && inspected) {
+        if !self.jobs.is_empty() {
             within(BUSY_FRAME_EVERY);
         }
         if shown && reading {
             within(READING_FRAME_EVERY);
-        }
-        if shown {
-            within(IDLE_FRAME_EVERY);
         }
         if let Some(w) = wait {
             ctx.request_repaint_after_for(w, egui::ViewportId::ROOT);
@@ -2601,20 +2598,14 @@ pub fn give_growth(root: &mut Node, rects: &[(u64, Rect)], id: u64, across: bool
 /// How long close requests sent together are gathered.
 const CLOSE_GATHER: Duration = Duration::from_millis(200);
 
-/// How often the app draws while a job runs or an inspector is shown: what
-/// they show is looked at again only as they are drawn (a job's progress,
-/// the item the inspector shows having changed).
+/// How often the app draws while a job runs: what it shows is looked at
+/// again only as it is drawn (a job's progress).
 const BUSY_FRAME_EVERY: Duration = Duration::from_secs(1);
 
 /// How often the app draws while a folder shown is read with nothing listed
 /// yet: the listing says it is being read once that takes a while, seen
 /// only as it is drawn (then it asks as often itself).
 pub(crate) const READING_FRAME_EVERY: Duration = Duration::from_millis(200);
-
-/// How often a window not minimized is drawn with nothing else asking: what
-/// is asked again only as it is drawn (the overlays on the icons after 8
-/// seconds, whether the sidebar's places are there after 5) is asked then.
-pub(crate) const IDLE_FRAME_EVERY: Duration = Duration::from_secs(10);
 
 // ---------------------------------------------------------------- helpers
 

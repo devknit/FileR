@@ -8,7 +8,7 @@ use egui::{Align2, Color32, ColorImage, FontId, Pos2, Rect, Sense, Stroke, Textu
 use crate::background::{Lanes, OneAtATime};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 
 mod folder;
@@ -267,10 +267,10 @@ pub struct Inspector {
     stamp: Option<Stamp>,
     /// The size and time of change the listing last gave for it.
     listed: Option<Stamp>,
-    /// The size and time of change being asked for, off the UI thread.
-    stamp_rx: Option<Receiver<(PathBuf, Option<Stamp>)>>,
-    /// When they were last asked for.
-    last_check: std::time::Instant,
+    /// The size and time of change being asked for, off the UI thread
+    /// every `CHECK_EVERY` until they change (`stamp_later`), and what
+    /// tells those asking that it is still wanted.
+    stamp_rx: Option<(Receiver<StampTold>, Arc<()>)>,
     /// Read again when drawn next (F5).
     read_again: bool,
     /// Changed while being read: read again once that reading is done (not
@@ -365,7 +365,6 @@ impl Inspector {
             stamp: None,
             listed: None,
             stamp_rx: None,
-            last_check: std::time::Instant::now(),
             read_again: false,
             pending: false,
             reloading: false,
@@ -817,8 +816,8 @@ impl Inspector {
 
     /// Reads what is shown again when it changed: the listing gave it
     /// another stamp, it was asked for and found changed (off the UI thread,
-    /// as a drive may not answer), or F5 was pressed. While it is being
-    /// read, once that is done.
+    /// as a drive may not answer, and drawn or not: `stamp_later`), or F5
+    /// was pressed. While it is being read, once that is done.
     fn reload_if_changed(&mut self, ctx: &egui::Context, e: &Entry) {
         let f5 = std::mem::take(&mut self.read_again);
         self.f5 |= f5;
@@ -838,9 +837,11 @@ impl Inspector {
             if listed.is_some() && listed != self.stamp {
                 self.stamp = listed;
                 again = true;
+                // Asked again for another stamp than this one.
+                self.forget_stamp();
             }
         }
-        if let Some(rx) = &self.stamp_rx {
+        if let Some((rx, _)) = &self.stamp_rx {
             match rx.try_recv() {
                 Ok((path, now)) => {
                     self.stamp_rx = None;
@@ -855,11 +856,11 @@ impl Inspector {
                 Err(TryRecvError::Disconnected) => self.stamp_rx = None,
             }
         }
-        if self.stamp_rx.is_none() && listed.is_some() && self.last_check.elapsed() >= CHECK_EVERY {
-            self.last_check = std::time::Instant::now();
+        if self.stamp_rx.is_none() && listed.is_some() {
             let (tx, rx) = channel();
-            stampers().ask(&e.path, self.id, StampJob { path: e.path.clone(), tx, ctx: ctx.clone() });
-            self.stamp_rx = Some(rx);
+            let wanted = Arc::new(());
+            stamp_later(StampJob { path: e.path.clone(), known: self.stamp, from: self.id, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) });
+            self.stamp_rx = Some((rx, wanted));
         }
         self.pending |= again;
         if self.pending && self.content_rx.is_none() && self.image_rx.is_none() {
@@ -928,7 +929,6 @@ impl Inspector {
             self.forget_stamp();
             self.stamp = entry.and_then(stamp_of);
             self.listed = self.stamp;
-            self.last_check = std::time::Instant::now();
             self.read_again = false;
             self.pending = false;
             self.read_well();
@@ -1352,10 +1352,12 @@ fn bar_room(ui: &Ui) -> f32 {
     s.bar_width + s.bar_outer_margin + s.bar_inner_margin
 }
 
-/// The caret shows: it has the keys, and is on in its blinking (half a
-/// second on, half off, on from when it last moved, at `since`).
+/// The caret shows: it has the keys, in the window that has them (as in
+/// egui's text fields: a window in the background is not drawn again and
+/// again for it, #533), and is on in its blinking (half a second on, half
+/// off, on from when it last moved, at `since`).
 fn caret_shown(ui: &Ui, focused: bool, since: f64) -> bool {
-    if !focused {
+    if !focused || !ui.input(|i| i.focused) {
         return false;
     }
     let phase = (ui.input(|i| i.time) - since).max(0.0) % 1.0;
@@ -1629,24 +1631,82 @@ pub fn read_slowly(path: &std::path::Path, d: std::time::Duration) {
     slow_reads().lock().unwrap().push((path.to_path_buf(), d));
 }
 
+/// A stamp told: the path asked, and its stamp.
+type StampTold = (PathBuf, Option<Stamp>);
+
 struct StampJob {
     path: PathBuf,
-    tx: Sender<(PathBuf, Option<Stamp>)>,
+    /// The stamp shown: only another one is told.
+    known: Option<Stamp>,
+    /// The inspector asking.
+    from: u64,
+    tx: Sender<StampTold>,
     ctx: egui::Context,
+    /// Gone once the inspector no longer waits for it.
+    wanted: std::sync::Weak<()>,
 }
 
 /// Asks the files and folders shown for their stamps, one at a time on each
-/// drive: a drive that does not answer holds up only its own.
+/// drive: a drive that does not answer holds up only its own. A stamp
+/// other than the one shown is told (and a frame asked for); the same one
+/// is asked again in a while (`stamp_later`), drawn or not, as the app
+/// draws nothing while nothing changes (#533).
 fn stampers() -> &'static Lanes<StampJob> {
     static STAMPERS: OnceLock<Lanes<StampJob>> = OnceLock::new();
     STAMPERS.get_or_init(|| {
         Lanes::new(|job: StampJob| {
+            if job.wanted.strong_count() == 0 {
+                return;
+            }
             let now = stamp_now(&job.path);
-            if job.tx.send((job.path, now)).is_ok() {
+            #[cfg(test)]
+            stamped().lock().unwrap().push(job.path.clone());
+            if now.is_none() || now == job.known {
+                stamp_later(job);
+            } else if job.tx.send((job.path, now)).is_ok() {
                 job.ctx.request_repaint();
             }
         })
     })
+}
+
+/// Asks for the stamp of `job` in `CHECK_EVERY`, off the UI thread, unless
+/// it is no longer wanted by then.
+fn stamp_later(job: StampJob) {
+    static LATER: OnceLock<Sender<(std::time::Instant, StampJob)>> = OnceLock::new();
+    let later = LATER.get_or_init(|| {
+        let (tx, rx) = channel::<(std::time::Instant, StampJob)>();
+        std::thread::spawn(move || {
+            let mut waiting: Vec<(std::time::Instant, StampJob)> = Vec::new();
+            loop {
+                let got = match waiting.iter().map(|(at, _)| *at).min() {
+                    Some(at) => rx.recv_timeout(at.saturating_duration_since(std::time::Instant::now())),
+                    None => rx.recv().map_err(|_| RecvTimeoutError::Disconnected),
+                };
+                match got {
+                    Ok(w) => waiting.push(w),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => return,
+                }
+                let now = std::time::Instant::now();
+                waiting.retain(|(_, job)| job.wanted.strong_count() > 0);
+                let (due, rest): (Vec<_>, Vec<_>) = waiting.drain(..).partition(|(at, _)| *at <= now);
+                waiting = rest;
+                for (_, job) in due {
+                    stampers().ask(&job.path.clone(), job.from, job);
+                }
+            }
+        });
+        tx
+    });
+    let _ = later.send((std::time::Instant::now() + CHECK_EVERY, job));
+}
+
+/// The paths whose stamps were asked, in order.
+#[cfg(test)]
+fn stamped() -> &'static std::sync::Mutex<Vec<PathBuf>> {
+    static STAMPED: OnceLock<std::sync::Mutex<Vec<PathBuf>>> = OnceLock::new();
+    STAMPED.get_or_init(Default::default)
 }
 
 /// Reads the images shown into memory, one at a time on each drive: a drive
@@ -1886,6 +1946,61 @@ mod tests {
         }
         assert!(matches!(read_content(&dir.join("gone.txt"), false, "txt"), Content::Error(_)));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_file_shown_is_asked_again_undrawn_and_told_only_once_written() {
+        use super::{stamp_later, stamp_now, stamped, StampJob};
+        use std::sync::Arc;
+        use std::time::Duration;
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let dir = Remove(std::env::temp_dir().join(format!("filer_insp_stamp_{}", std::process::id())));
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let file = dir.0.join("a.txt");
+        std::fs::write(&file, "one").unwrap();
+        let ctx = egui::Context::default();
+        // The first frames of the window (a new one asks for two).
+        let _ = ctx.run(egui::RawInput::default(), |_| {});
+        for _ in 0..4 {
+            if ctx.has_requested_repaint() {
+                let _ = ctx.run(egui::RawInput::default(), |_| {});
+            }
+        }
+        assert!(!ctx.has_requested_repaint());
+        let asked = || stamped().lock().unwrap().iter().filter(|p| **p == file).count();
+        let job = |tx, wanted: &Arc<()>| StampJob { path: file.clone(), known: stamp_now(&file), from: u64::MAX - 7, tx, ctx: ctx.clone(), wanted: Arc::downgrade(wanted) };
+        // Shown, then left alone (nothing drawn): asked again each second,
+        // nothing told and no frame asked for while it stays as it is.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let wanted = Arc::new(());
+        stamp_later(job(tx, &wanted));
+        std::thread::sleep(Duration::from_millis(3500));
+        assert!(asked() >= 2, "asked {} times in 3.5 s", asked());
+        assert!(rx.try_recv().is_err(), "told though the same");
+        assert!(!ctx.has_requested_repaint(), "a frame asked for though the same");
+        // Written in place: told, and a frame asked for.
+        std::fs::write(&file, "two, longer").unwrap();
+        let told = rx.recv_timeout(Duration::from_secs(3)).expect("not told it was written");
+        assert_eq!(told, (file.clone(), stamp_now(&file)));
+        // The frame is asked for just after telling.
+        let start = std::time::Instant::now();
+        while !ctx.has_requested_repaint() && start.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ctx.has_requested_repaint(), "told without a frame asked for");
+        // No longer wanted (the inspector moved on): no longer asked.
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let wanted = Arc::new(());
+        stamp_later(job(tx, &wanted));
+        drop(wanted);
+        let before = asked();
+        std::thread::sleep(Duration::from_millis(2500));
+        assert_eq!(asked(), before, "asked though no longer wanted");
     }
 
     #[test]

@@ -2616,14 +2616,17 @@ fn what_is_told_while_asked_goes_with_its_window_or_another_message() {
     assert!(step_untold_until(&mut h, 5.0, |_| dest.join("b.txt").exists()), "moved once it answers");
 }
 
-/// Left alone, a window asks for no frame for a while: nothing changing,
-/// nothing is drawn (#530; it drew every second). Minimized, it asks for
-/// none, and again from the first frame it is shown in. A message shown
-/// asks for one as it goes, an inspector shown every second (it looks again
-/// at the item shown only as it is drawn).
+/// Left alone, a window asks for no frame: nothing changing, nothing is
+/// drawn (#530; it drew every second, then every 10 seconds until #533).
+/// Minimized or shown again, it asks for none either. A message shown
+/// asks for one as it goes; an inspector shown for none (the item it shows
+/// is looked at again off the UI thread, #533; it asked every second).
 #[test]
 fn a_window_left_alone_asks_for_no_frame_for_a_while() {
     let mut h = Harness::new();
+    // Not the frames an icon the machine has none for (a drive with no
+    // medium in it) asks for to be asked again.
+    h.app.icons.ask_no_frame_to_retry();
     h.settle_sidebar();
     // One frame of the windows (minimized or not) as eframe draws it: the
     // delay it asks for the next.
@@ -2647,20 +2650,21 @@ fn a_window_left_alone_asks_for_no_frame_for_a_while() {
         }
     };
     let secs = std::time::Duration::from_secs;
+    let never = std::time::Duration::MAX;
     let alone = settle(&mut h, false);
-    assert!(alone >= secs(5), "left alone, the next frame is asked for in {alone:?}");
+    assert_eq!(alone, never, "left alone, the next frame is asked for in {alone:?}");
     // Shown again with nothing else coming in (no focus, as by Win+D again).
     let minimized = settle(&mut h, true);
     let restored = frame(&mut h, false);
-    assert!(minimized > crate::app::IDLE_FRAME_EVERY, "minimized, the next frame is asked for in {minimized:?}");
-    assert!(restored <= crate::app::IDLE_FRAME_EVERY, "shown again, the next frame is asked for in {restored:?}");
+    assert_eq!(minimized, never, "minimized, the next frame is asked for in {minimized:?}");
+    assert_eq!(restored, never, "shown again, the next frame is asked for in {restored:?}");
     h.app.toast("told".into(), false);
     let told = settle(&mut h, false);
     assert!(told > secs(1) && told <= crate::overlay::TOAST_FOR + std::time::Duration::from_millis(100), "a message shown asks for a frame in {told:?}");
     h.app.overlay.toast = None;
     h.app.exec(Cmd::ToggleInspector);
     let inspected = settle(&mut h, false);
-    assert!(inspected <= secs(1), "an inspector shown asks for a frame in {inspected:?}");
+    assert_eq!(inspected, never, "an inspector shown asks for a frame in {inspected:?}");
     h.app.exec(Cmd::ToggleInspector);
     // A folder read with nothing listed yet in a panel not active (the
     // active one's bar spins while it reads), the listing not saying so
@@ -5548,6 +5552,52 @@ fn the_inspector_reads_a_file_again_when_it_is_written_and_only_then() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Left alone with a file shown, the inspector asks for no frame while the
+/// file stays as it is (#533: the app drew every second for it), and with
+/// only the frames asked for drawn still shows the file written in place.
+/// Here the folder's watch (#530) finds it written too; the inspector's
+/// own looking again, for what the watch finds late (a large or slow
+/// folder, whose items it reads again only now and then), is seen by
+/// `inspector::tests::a_file_shown_is_asked_again_undrawn_and_told_only_once_written`.
+#[test]
+fn the_inspector_left_alone_shows_its_file_written_in_place() {
+    let mut h = Harness::new();
+    h.app.icons.ask_no_frame_to_retry();
+    let dir = TestDir(file_in_inspector(&mut h, "alone.txt", "one"));
+    // A frame of the windows as eframe draws it: the delay it asks for the
+    // next.
+    let frame = |h: &mut Harness| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+        let app = &mut h.app;
+        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // Draws the frames asked for (at once, or by what works in the
+    // background) for `secs`, or until `done` holds; the delays the frames
+    // drawn asked for the next (none: `MAX`; one asked for at once is two
+    // frames, the first asking for the next at once).
+    let draw_asked = |h: &mut Harness, secs: f32, done: &dyn Fn(&Harness) -> bool| {
+        let mut delays = Vec::new();
+        let start = std::time::Instant::now();
+        while start.elapsed() < std::time::Duration::from_secs_f32(secs) && !done(h) {
+            if h.ctx.has_requested_repaint() {
+                delays.push(frame(h));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        }
+        delays
+    };
+    draw_asked(&mut h, 2.0, &|_| false);
+    let reads = inspector_reads(&h);
+    let alone = draw_asked(&mut h, 3.0, &|_| false);
+    assert!(alone.iter().all(|d| d.is_zero() || *d == std::time::Duration::MAX), "left alone, frames asked for in {alone:?}");
+    assert_eq!((inspector_shows(&h), inspector_reads(&h)), ("one".to_string(), reads), "read again though the same");
+    std::fs::write(dir.0.join("alone.txt"), "two\nlines").unwrap();
+    draw_asked(&mut h, 5.0, &|h| inspector_shows(h) == "two\nlines");
+    assert_eq!(inspector_shows(&h), "two\nlines", "not shown written with only the frames asked for drawn");
+}
+
 #[test]
 fn f5_reads_the_file_in_the_inspector_again() {
     let mut h = Harness::new();
@@ -5917,6 +5967,43 @@ fn the_keys_move_the_caret_in_the_inspector_text() {
     h.key(Key::Escape, Modifiers::NONE);
     assert!(!h.app.insp_focus);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The caret of the inspector's text blinks only while its window has the
+/// keys: with the window in the background it is not drawn, and asks for
+/// no frame (as egui's text fields; it asked for two a second, #533).
+#[test]
+fn the_inspector_caret_asks_for_no_frame_in_a_window_in_the_background() {
+    use egui::Key;
+    let mut h = Harness::new();
+    h.app.icons.ask_no_frame_to_retry();
+    let _dir = TestDir(file_in_inspector(&mut h, "blink.txt", "alpha beta"));
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert!(h.app.insp_focus);
+    // A frame of the windows as eframe draws it, the window having the keys
+    // or not: the delay it asks for the next.
+    let frame = |h: &mut Harness, focused: bool| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), focused, ..Default::default() };
+        let app = &mut h.app;
+        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let settle = |h: &mut Harness, focused: bool| {
+        let start = std::time::Instant::now();
+        loop {
+            let wait = frame(h, focused);
+            if !wait.is_zero() || start.elapsed() > std::time::Duration::from_secs(5) {
+                return wait;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    };
+    let blinking = settle(&mut h, true);
+    assert!(blinking <= std::time::Duration::from_millis(500), "the caret blinks with a frame in {blinking:?}");
+    let background = settle(&mut h, false);
+    assert_eq!(background, std::time::Duration::MAX, "in the background, the next frame is asked for in {background:?}");
+    assert!(h.app.insp_focus, "the inspector keeps the keys");
 }
 
 #[test]
