@@ -6,7 +6,7 @@ use crate::settings::{Thumbnails, CACHE_MB_MAX, CACHE_MB_MIN};
 use crate::shell;
 use egui::{ColorImage, TextureHandle, TextureId, TextureOptions};
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -92,6 +92,17 @@ const OVERLAY_TTL: Duration = Duration::from_secs(8);
 /// not drawn longest go (asked again once drawn).
 const OVERLAYS_KEPT: usize = 4096;
 
+/// How long after the workers give no image it is asked again (a file
+/// locked, gone or being written meanwhile, a shell extension that failed,
+/// the shell still making it), doubled after each time it is none again
+/// (#514): the one icon worker is not kept busy with it.
+const RETRY_WAIT: Duration = Duration::from_secs(8);
+
+/// How many times in all an image is asked for before none is taken for
+/// its image (until `clear`): one the shell has none for (a path gone for
+/// good) is asked for 5 times more in about 4 minutes, then no longer.
+const RETRY_TRIES: u32 = 6;
+
 pub struct IconCache {
     textures: HashMap<Key, Option<TextureHandle>>,
     icons: Arc<Queue>,
@@ -114,6 +125,11 @@ pub struct IconCache {
     /// Pixels of the icons asked for with `item_pixels` (`None` until made,
     /// or when there is none).
     pixels: HashMap<Key, Option<Arc<shell::Image>>>,
+    /// The images the workers gave none for: how many times in a row, and
+    /// when to ask again (`None` while asked again, or once given up).
+    failed: HashMap<Key, (u32, Option<Instant>)>,
+    /// `RETRY_WAIT`, shorter in tests.
+    retry_wait: Duration,
     /// The images asked to be made since `clear`, in order.
     #[cfg(test)]
     asked: Vec<Key>,
@@ -154,6 +170,8 @@ impl IconCache {
             local: HashMap::new(),
             overlay_index: HashMap::new(),
             pixels: HashMap::new(),
+            failed: HashMap::new(),
+            retry_wait: RETRY_WAIT,
             #[cfg(test)]
             asked: Vec::new(),
             #[cfg(test)]
@@ -173,9 +191,21 @@ impl IconCache {
         while let Ok(done) = self.rx.try_recv() {
             match done {
                 Done::Image(key, img, let_go) => {
+                    if img.is_some() {
+                        self.failed.remove(&key);
+                    } else {
+                        let f = self.failed.entry(key.clone()).or_insert((0, None));
+                        f.0 += 1;
+                        f.1 = (f.0 < RETRY_TRIES).then(|| Instant::now() + self.retry_wait * (1 << (f.0 - 1).min(16)));
+                    }
                     let img = img.map(Arc::new);
                     if let Some(kept) = self.pixels.get_mut(&key) {
                         *kept = img.clone();
+                    }
+                    if img.is_none() && self.textures.get(&key).is_some_and(|t| t.is_some()) {
+                        // Made again for its pixels and none this time: the
+                        // icon drawn is kept.
+                        continue;
                     }
                     let tex = img.map(|img| texture(ctx, &format!("icon-{key:?}"), &img));
                     let for_good = self.textures.get(&key).is_some_and(|t| t.is_some()) && !self.thumb_use.contains_key(&key);
@@ -231,6 +261,7 @@ impl IconCache {
             }
             self.thumb_use.remove(&k);
             self.textures.remove(&k);
+            self.failed.remove(&k);
             self.thumb_bytes -= b;
         }
     }
@@ -244,7 +275,10 @@ impl IconCache {
         let k = (key, px);
         let thumb = matches!(k.0, IconKey::Thumb(..));
         let let_go = let_go || matches!(k.0, IconKey::Item(..));
-        if let Some(t) = self.textures.get(&k) {
+        // One the workers gave none for is asked again once it is time,
+        // from the item drawn now (for a kind's icon, maybe another file).
+        let retry = self.textures.get(&k).is_some_and(|t| t.is_none()) && self.retry_due(&k, source);
+        if let Some(t) = self.textures.get(&k).filter(|_| !retry) {
             if let_go || thumb {
                 if let Some(u) = self.thumb_use.get_mut(&k) {
                     u.1 = self.frame;
@@ -269,6 +303,25 @@ impl IconCache {
         };
         self.forget(dropped);
         None
+    }
+
+    /// Whether the image of `k`, which the workers gave none for, is to be
+    /// asked for again now; then taken for asked.
+    fn retry_due(&mut self, k: &Key, source: &str) -> bool {
+        match self.failed.get_mut(k) {
+            Some((tries, at)) if at.is_some_and(|at| Instant::now() >= at) => {
+                *at = None;
+                // An item's own on the network is not asked again: a share
+                // that does not answer would hold the one icon worker up
+                // each time (a kind's icon is, from another file maybe).
+                if matches!(k.0, IconKey::Item(..) | IconKey::Thumb(..)) && crate::fsutil::on_network(Path::new(source)) {
+                    *tries = RETRY_TRIES;
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Jobs let go of unfinished: no longer taken for asked, so that they
@@ -360,10 +413,11 @@ impl IconCache {
     /// the texture is, never on this thread: `None` until then.
     pub fn item_pixels(&mut self, parsing_name: &str, px: u32) -> Option<Arc<shell::Image>> {
         let k = (IconKey::Item(parsing_name.to_string(), 0), px);
-        if let Some(kept) = self.pixels.get(&k) {
-            return kept.clone();
-        }
-        if self.pixels.len() >= PIXELS_KEPT {
+        if let Some(kept) = self.pixels.get(&k).cloned() {
+            if kept.is_some() || !self.retry_due(&k, parsing_name) {
+                return kept;
+            }
+        } else if self.pixels.len() >= PIXELS_KEPT {
             self.pixels.clear();
         }
         self.pixels.insert(k.clone(), None);
@@ -442,6 +496,7 @@ impl IconCache {
         self.thumb_bytes = 0;
         self.local.clear();
         self.pixels.clear();
+        self.failed.clear();
         #[cfg(test)]
         self.asked.clear();
     }
@@ -588,6 +643,165 @@ mod tests {
         let img = cache.item_pixels(&exe, 48).unwrap();
         assert!(img.width > 0 && img.rgba.len() == img.width * img.height * 4);
         assert!(cache.item_icon(&exe, 48).is_some(), "the icon stays drawn");
+    }
+
+    #[test]
+    fn a_kind_whose_first_file_gave_no_icon_is_asked_again_from_another_later() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        cache.retry_wait = Duration::from_millis(600);
+        let dir = std::env::temp_dir().join(format!("filer_icons_retry_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // The first file of the kind drawn is gone (deleted meanwhile): the
+        // shell gives nothing for it.
+        let mut gone = Entry::share(dir.join("gone.zq514"));
+        gone.is_dir = false;
+        gone.ext = "zq514".into();
+        let real = {
+            let p = dir.join("real.zq514");
+            std::fs::write(&p, "x").unwrap();
+            Entry::from_metadata(p.clone(), &std::fs::metadata(&p).unwrap())
+        };
+        let kind = (IconKey::Ext("zq514".into()), 32);
+        assert!(cache.entry_icon(&gone, 32).is_none());
+        let start = Instant::now();
+        while cache.failed.get(&kind).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "never answered");
+            std::thread::sleep(Duration::from_millis(20));
+            cache.poll(&ctx);
+        }
+        let failed_at = Instant::now();
+        let asks = |c: &IconCache| c.asked().iter().filter(|k| **k == kind).count();
+        assert_eq!(asks(&cache), 1);
+        // Not asked again before the wait, though another file is drawn.
+        while failed_at.elapsed() < Duration::from_millis(300) {
+            cache.poll(&ctx);
+            assert!(cache.entry_icon(&real, 32).is_none());
+            assert_eq!(asks(&cache), 1, "asked again at once");
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        // Then asked again from the file drawn now, and made.
+        let start = Instant::now();
+        while {
+            cache.poll(&ctx);
+            cache.entry_icon(&real, 32).is_none()
+        } {
+            assert!(start.elapsed() < Duration::from_secs(20), "never asked again from another file");
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert_eq!(asks(&cache), 2);
+        assert!(cache.failed.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_items_own_image_on_the_network_is_not_asked_again() {
+        let _guard = crate::test_lock();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let share = r"\\server\slow\a.exe";
+        let local = r"C:\a.exe";
+        crate::fsutil::HELD_PATHS.lock().unwrap().push(PathBuf::from(share));
+        let past = Some(Instant::now() - Duration::from_secs(1));
+        let item = |p: &str| (IconKey::Item(p.to_string(), 0), 32);
+        cache.failed.insert(item(share), (1, past));
+        cache.failed.insert(item(local), (1, past));
+        cache.failed.insert((IconKey::Ext("exe".into()), 32), (1, past));
+        let on_share = cache.retry_due(&item(share), share);
+        let ext = cache.retry_due(&(IconKey::Ext("exe".into()), 32), share);
+        crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| *p != PathBuf::from(share));
+        assert!(!on_share, "an item's own on the network asked again");
+        assert_eq!(cache.failed[&item(share)], (RETRY_TRIES, None), "given up on");
+        assert!(cache.retry_due(&item(local), local), "a local one not asked again");
+        assert!(ext, "a kind's icon not asked again");
+    }
+
+    #[test]
+    fn an_image_given_none_is_asked_again_ever_less_often_and_then_no_longer() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let wait = Duration::from_millis(40);
+        cache.retry_wait = wait;
+        // The test answers in place of the icon worker.
+        cache.icons.close();
+        let take = |cache: &IconCache| -> Vec<(Key, String)> {
+            let jobs: Vec<Job> = cache.icons.items.lock().unwrap().drain(..).collect();
+            jobs.into_iter().filter_map(|j| if let Job::Image { key, source, .. } = j { Some((key, source)) } else { None }).collect()
+        };
+        let answer = |cache: &IconCache, key: &Key, img: Option<shell::Image>, let_go: bool| cache.answers.send(Done::Image(key.clone(), img, let_go)).unwrap();
+        let pixel = || Some(shell::Image { width: 2, height: 2, rgba: vec![255; 16] });
+        let folder = |p: &str| Entry::share(PathBuf::from(p));
+        let item = r"C:\nowhere\gone.exe".to_string();
+        // One never made (a path gone for good), drawn every frame (as at
+        // 60 fps): asked again after 1, 2, 4, 8, 16 waits, then no longer.
+        let mut times = Vec::new();
+        let start = Instant::now();
+        while start.elapsed() < wait * 31 * 2 {
+            cache.poll(&ctx);
+            assert!(cache.item_icon(&item, 32).is_none());
+            for (key, _) in take(&cache) {
+                times.push(Instant::now());
+                answer(&cache, &key, None, true);
+            }
+            std::thread::sleep(Duration::from_millis(16));
+        }
+        assert_eq!(times.len(), RETRY_TRIES as usize, "asked {} times", times.len());
+        for (n, t) in times.windows(2).enumerate() {
+            assert!(t[1] - t[0] >= wait * (1 << n), "asked again after {:?}, before {:?}", t[1] - t[0], wait * (1 << n));
+        }
+        assert_eq!(cache.thumb_bytes, 0);
+        // A folder's icon given none from one folder, then made from another
+        // once it is time; kept, and asked no more.
+        cache.poll(&ctx);
+        assert!(cache.entry_icon(&folder(r"C:\nowhere\a"), 32).is_none());
+        let asked = take(&cache);
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].1, r"C:\nowhere\a");
+        answer(&cache, &asked[0].0, None, false);
+        cache.poll(&ctx);
+        assert!(cache.entry_icon(&folder(r"C:\nowhere\b"), 32).is_none());
+        assert!(take(&cache).is_empty(), "asked again at once");
+        std::thread::sleep(wait);
+        cache.poll(&ctx);
+        assert!(cache.entry_icon(&folder(r"C:\nowhere\b"), 32).is_none());
+        let asked = take(&cache);
+        assert_eq!(asked.iter().map(|(k, s)| (k.0.clone(), s.as_str())).collect::<Vec<_>>(), vec![(IconKey::Dir, r"C:\nowhere\b")]);
+        assert!(take(&cache).is_empty());
+        answer(&cache, &asked[0].0, pixel(), false);
+        cache.poll(&ctx);
+        assert!(cache.entry_icon(&folder(r"C:\nowhere\b"), 32).is_some());
+        std::thread::sleep(wait * 2);
+        cache.poll(&ctx);
+        assert!(cache.entry_icon(&folder(r"C:\nowhere\c"), 32).is_some());
+        assert!(take(&cache).is_empty());
+        assert_eq!(cache.icons_kept_for_good(), vec![32], "the folder's icon is not kept for good");
+        // One let go of once not drawn: given none, then made, it counts
+        // the bytes of the image made once.
+        let other = r"C:\nowhere\later.exe".to_string();
+        cache.poll(&ctx);
+        assert!(cache.drag_icon(&other, 64).is_none());
+        let asked = take(&cache);
+        answer(&cache, &asked[0].0, None, true);
+        cache.poll(&ctx);
+        std::thread::sleep(wait);
+        cache.poll(&ctx);
+        assert!(cache.drag_icon(&other, 64).is_none());
+        let asked = take(&cache);
+        assert_eq!(asked.len(), 1, "not asked again from the card");
+        answer(&cache, &asked[0].0, pixel(), true);
+        cache.poll(&ctx);
+        assert!(cache.drag_icon(&other, 64).is_some());
+        assert_eq!(cache.thumb_bytes, 16);
+        // Asked for anew after `clear` (Refresh).
+        cache.clear();
+        cache.poll(&ctx);
+        assert!(cache.item_icon(&item, 32).is_none());
+        assert_eq!(take(&cache).len(), 1, "not asked anew after clear");
     }
 
     #[test]
