@@ -6,6 +6,7 @@ mod bookmarks;
 mod columns;
 mod commands;
 mod csv;
+mod event_target;
 mod exec;
 mod folder_stats;
 mod gdrive_desktop;
@@ -230,6 +231,9 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             configure_egui(&cc.egui_ctx);
+            // winit's window for the thread's events, made with the event
+            // loop: asked to close, it closes FileR's windows (#531).
+            event_target::guard();
             Ok(Box::new(app::App::new(cc, opts, state, start, server, place)))
         }),
     )

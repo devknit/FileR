@@ -501,22 +501,32 @@ pub fn list_drives() -> Vec<DriveInfo> {
 /// windows): the visible ones, and the hidden ones too if `hidden`.
 #[cfg_attr(test, allow(dead_code))]
 pub fn thread_windows(hidden: bool) -> Vec<isize> {
+    thread_windows_of_class("Window Class").into_iter().filter(|(_, visible)| hidden || *visible).map(|(h, _)| h).collect()
+}
+
+/// Top-level windows of the calling thread whose class is `class` (winit's
+/// windows are "Window Class"), each with whether it is visible.
+pub fn thread_windows_of_class(class: &str) -> Vec<(isize, bool)> {
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
     use windows_sys::Win32::UI::WindowsAndMessaging::{EnumThreadWindows, GetClassNameW, IsWindowVisible};
+    struct Found<'a> {
+        class: &'a str,
+        windows: Vec<(isize, bool)>,
+    }
     unsafe extern "system" fn each(h: windows_sys::Win32::Foundation::HWND, l: windows_sys::Win32::Foundation::LPARAM) -> i32 {
-        let out = &mut *(l as *mut Vec<(isize, bool)>);
+        let found = &mut *(l as *mut Found);
         let mut buf = [0u16; 64];
         let n = GetClassNameW(h, buf.as_mut_ptr(), 64);
-        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == "Window Class" {
-            out.push((h as isize, IsWindowVisible(h) != 0));
+        if String::from_utf16_lossy(&buf[..n.max(0) as usize]) == found.class {
+            found.windows.push((h as isize, IsWindowVisible(h) != 0));
         }
         1
     }
-    let mut out: Vec<(isize, bool)> = Vec::new();
+    let mut found = Found { class, windows: Vec::new() };
     unsafe {
-        EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut out as *mut _ as isize);
+        EnumThreadWindows(GetCurrentThreadId(), Some(each), &mut found as *mut Found as isize);
     }
-    out.into_iter().filter(|(_, visible)| hidden || *visible).map(|(h, _)| h).collect()
+    found.windows
 }
 
 /// Hides the app's own windows (`thread_windows`), as when it ends while
