@@ -1071,6 +1071,31 @@ impl App {
         text.max(icon + 8.0).round()
     }
 
+    /// The height of a panel's toolbar (its buttons and crumbs):
+    /// `TOOLBAR_H` up to the default font size, higher with a larger one.
+    pub fn toolbar_h(&self) -> f32 {
+        TOOLBAR_H + self.bar_growth()
+    }
+
+    /// The height of the column header of the details: `HEADER_H` up to
+    /// the default font size, higher with a larger one.
+    pub fn header_h(&self) -> f32 {
+        HEADER_H + self.bar_growth()
+    }
+
+    /// The height of the active panel's bottom bar: `BOTTOM_H` up to the
+    /// default font size, higher with a larger one.
+    pub fn bottom_h(&self) -> f32 {
+        BOTTOM_H + self.bar_growth()
+    }
+
+    /// How much higher than at the default font size a panel's bars are:
+    /// as much as the font is larger (as the rows grow), so that their text
+    /// is not cut (#538); none with a smaller font.
+    fn bar_growth(&self) -> f32 {
+        (self.font_px() - Options::default().font_size * 96.0 / 72.0).max(0.0).round()
+    }
+
     pub(crate) fn new_tab_path(&self) -> PathBuf {
         match self.opts.new_tab_show {
             NewTabShow::Current => self.tab().path.clone(),
