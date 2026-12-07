@@ -1060,7 +1060,7 @@ impl App {
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("file_cross")));
         painter.rect_filled(r, 0.0, self.pal.accent.gamma_multiply(0.18));
         let name = crate::fsutil::display_name(&dest);
-        let label = match crate::tab::drop_op(&fc.paths, &dest, fc.mods) {
+        let label = match crate::tab::drop_op(ctx, &fc.paths, &dest, fc.mods) {
             crate::tab::DropOp::Copy => crate::i18n::trf("drag.copy_to", &[("name", &name)]),
             crate::tab::DropOp::Move => crate::i18n::trf("drag.move_to", &[("name", &name)]),
             crate::tab::DropOp::Link => crate::i18n::trf("drag.link_to", &[("name", &name)]),

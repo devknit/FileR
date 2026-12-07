@@ -91,7 +91,7 @@ impl App {
             Some(program) if launch => Some(trf("drag.open_with", &[("name", &fsutil::display_name(&program))])),
             Some(dest) => {
                 let name = fsutil::display_name(&dest);
-                match crate::tab::drop_op(&paths, &dest, mods) {
+                match crate::tab::drop_op(ctx, &paths, &dest, mods) {
                     crate::tab::DropOp::Copy => Some(trf("drag.copy_to", &[("name", &name)])),
                     crate::tab::DropOp::Move => Some(trf("drag.move_to", &[("name", &name)])),
                     crate::tab::DropOp::Link => Some(trf("drag.link_to", &[("name", &name)])),

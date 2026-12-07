@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
 mod selection;
@@ -133,9 +133,10 @@ pub enum DropOp {
 /// spelled the same is known to be the one they are in without asking the
 /// file system (this runs every frame of a drag): `a` and `A` may be two
 /// folders; whether they are is `drop_sources`' to say. The volumes are
-/// found out in the background (see `volume_known`).
-pub fn drop_op(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
-    op_by(paths, dest, mods, volume_known)
+/// found out in the background (see `volume_known`), `ctx` drawn again
+/// once one is.
+pub fn drop_op(ctx: &egui::Context, paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> DropOp {
+    op_by(paths, dest, mods, |p| volume_known(ctx, p))
 }
 
 /// Whether the folders `a` and `b` are spelled alike: their names in the
@@ -154,7 +155,7 @@ pub fn drop_op_asked(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers) -> D
     op_by(paths, dest, mods, volume_asked)
 }
 
-fn op_by(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers, volume: fn(&Path) -> String) -> DropOp {
+fn op_by(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers, volume: impl Fn(&Path) -> String) -> DropOp {
     let ctrl = mods.ctrl || mods.command;
     if mods.alt || (ctrl && mods.shift) {
         DropOp::Link
@@ -173,7 +174,7 @@ fn op_by(paths: &[PathBuf], dest: &Path, mods: egui::Modifiers, volume: fn(&Path
 
 /// Some of `paths` are on another volume than `dest`. The volume is asked
 /// for one item of each folder only.
-fn on_another_volume(paths: &[PathBuf], dest: &Path, volume: fn(&Path) -> String) -> bool {
+fn on_another_volume(paths: &[PathBuf], dest: &Path, volume: impl Fn(&Path) -> String) -> bool {
     let dest_volume = volume(dest);
     let mut folders = HashSet::new();
     paths.iter().any(|p| folders.insert(p.parent().unwrap_or(p)) && volume(p) != dest_volume)
@@ -197,8 +198,9 @@ fn known_volume(path: &Path) -> Option<String> {
 /// The volume `path` is on, for what runs every frame: asked once, on a
 /// thread of its own (a share that does not answer takes about 20 seconds,
 /// #474); its root (drive or share) until it answers, which is its volume
-/// but for a drive mounted in a folder.
-fn volume_known(path: &Path) -> String {
+/// but for a drive mounted in a folder. Once it answers, `ctx` is drawn
+/// again (the pointer may stay still over where it drops).
+fn volume_known(ctx: &egui::Context, path: &Path) -> String {
     let root = || path.components().take(2).collect::<PathBuf>().to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
     let Ok(mut m) = VOLUMES.lock() else { return root() };
     let m = m.get_or_insert_with(HashMap::new);
@@ -209,12 +211,13 @@ fn volume_known(path: &Path) -> String {
         m.clear();
     }
     m.insert(path.to_path_buf(), None);
-    let p = path.to_path_buf();
+    let (p, ctx) = (path.to_path_buf(), ctx.clone());
     std::thread::spawn(move || {
         let v = volume_asked(&p);
         if let Ok(mut m) = VOLUMES.lock() {
             m.get_or_insert_with(HashMap::new).insert(p, Some(v));
         }
+        ctx.request_repaint();
     });
     root()
 }
@@ -405,14 +408,16 @@ pub struct Tab {
     load_gen: u64,
     pub load_started: Instant,
     dir_mtime: Option<SystemTime>,
-    last_check: Instant,
     /// The `items_sign` of the items listed, how often they are read again
     /// to see that one changed, and when they were last.
     dir_sign: Option<u64>,
     sign_every: Duration,
     last_sign: Instant,
-    /// The folder's time of change being asked (off the UI thread).
+    /// What the watch found changed in the folder (asked off the UI thread).
     mtime_rx: Option<Receiver<Seen>>,
+    /// The folder as the watch compares it, shared with the thread asking
+    /// it (see `tell_watch`): the thread ends once let go of.
+    watched: Option<Watch>,
     pub expanded: HashSet<PathBuf>,
     children: HashMap<PathBuf, Vec<Entry>>,
     tree_tx: Sender<TreeRead>,
@@ -441,6 +446,105 @@ struct Seen {
 /// read all the time).
 const SIGN_EVERY: Duration = Duration::from_millis(1000);
 const SIGN_TIMES: u32 = 20;
+
+/// How often the folder shown is asked whether it changed.
+const CHECK_EVERY: Duration = Duration::from_millis(1000);
+
+/// The folder a tab shows, as the watch compares it with what it finds.
+struct Watched {
+    path: PathBuf,
+    /// The folder's time and its items' `items_sign` as listed (no sign:
+    /// the items are not read again).
+    mtime: Option<SystemTime>,
+    sign: Option<u64>,
+    /// How often the items are read again, and when they were last.
+    sign_every: Duration,
+    last_sign: Instant,
+    /// Not asked meanwhile: the tab is not shown, the folder is being read,
+    /// or an item renamed.
+    paused: bool,
+    /// The tab is not shown: once it is again, the folder is asked at once
+    /// (it may have changed meanwhile).
+    hidden: bool,
+    /// When the folder is asked next.
+    due: Instant,
+    /// The tab let go of it: the thread ends.
+    gone: bool,
+    /// The tab's `dir_mtime`, `dir_sign`, `last_sign` and `sign_every` last
+    /// told: told again only once they change (the items read by the watch
+    /// are not taken for unread).
+    told: (Option<SystemTime>, Option<u64>, Instant, Duration),
+}
+
+/// A tab's watch of its folder: one thread for as long as the tab stays
+/// on the folder, shown or not (see `watch_folder`); it ends once this
+/// goes.
+struct Watch(Arc<(Mutex<Watched>, Condvar)>);
+
+impl Drop for Watch {
+    fn drop(&mut self) {
+        let (watched, wake) = &*self.0;
+        watched.lock().unwrap_or_else(|e| e.into_inner()).gone = true;
+        wake.notify_all();
+    }
+}
+
+/// Asks the folder `watched` holds when due (every `CHECK_EVERY`, at once
+/// when the tab is shown again), until the tab lets go of it; waits,
+/// asking nothing, while paused. Only a change from what is listed is sent
+/// (and a frame asked for): a folder that stays as it is costs the app no
+/// frames.
+fn watch_folder(watched: Arc<(Mutex<Watched>, Condvar)>, tx: Sender<Seen>, ctx: egui::Context) {
+    let (lock, wake) = &*watched;
+    loop {
+        let (path, items) = {
+            let mut w = lock.lock().unwrap();
+            loop {
+                let now = Instant::now();
+                if w.gone {
+                    return;
+                } else if w.paused {
+                    w = wake.wait(w).unwrap();
+                } else if now < w.due {
+                    let wait = w.due - now;
+                    w = wake.wait_timeout(w, wait).unwrap().0;
+                } else {
+                    break;
+                }
+            }
+            w.due = Instant::now() + CHECK_EVERY;
+            let items = w.sign.is_some() && w.last_sign.elapsed() >= w.sign_every;
+            if items {
+                w.last_sign = Instant::now();
+            }
+            (w.path.clone(), items)
+        };
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let items = items.then(|| {
+            let from = Instant::now();
+            let sign = folder_sign(&path);
+            (sign, from.elapsed())
+        });
+        let changed = {
+            let mut w = lock.lock().unwrap();
+            if w.gone {
+                return;
+            }
+            if let Some((_, took)) = items {
+                w.sign_every = SIGN_EVERY.max(took * SIGN_TIMES);
+            }
+            // Compared with the folder as listed now (it may have been read
+            // again meanwhile).
+            !w.paused && (mtime != w.mtime || items.is_some_and(|(s, _)| s != w.sign))
+        };
+        if changed {
+            if tx.send(Seen { path, mtime, items }).is_err() {
+                return;
+            }
+            ctx.request_repaint();
+        }
+    }
+}
 
 /// Whether the items of `path` are read again to see that one changed: a
 /// folder of files, on a drive or shared (`\\server\share\...`); not This
@@ -592,11 +696,11 @@ impl Tab {
             load_gen: 0,
             load_started: Instant::now(),
             dir_mtime: None,
-            last_check: Instant::now(),
             dir_sign: None,
             sign_every: SIGN_EVERY,
             last_sign: Instant::now(),
             mtime_rx: None,
+            watched: None,
             expanded: HashSet::new(),
             children: HashMap::new(),
             tree_tx,
@@ -652,6 +756,17 @@ impl Tab {
 
     pub fn reload(&mut self) {
         self.read_again(false);
+    }
+
+    /// Read again as from a place that does not answer: the reading goes on
+    /// while what is returned is kept.
+    #[cfg(test)]
+    pub(crate) fn read_held(&mut self) -> Box<dyn std::any::Any> {
+        let (tx, rx) = channel::<LoadResult>();
+        self.load_gen += 1;
+        self.loading = Some(rx);
+        self.load_started = Instant::now();
+        Box::new(tx)
     }
 
     /// With `keep_walk` (the folder changed, seen by the watch), the items
@@ -777,6 +892,7 @@ impl Tab {
         self.sign_every = SIGN_EVERY;
         // What is being asked of the folder left is not waited for.
         self.mtime_rx = None;
+        self.watched = None;
         self.dirty = true;
         self.reload();
     }
@@ -1160,58 +1276,43 @@ impl Tab {
         }
         self.take_next_walk();
         // Asked off the UI thread (a drive that does not answer would stall
-        // it), and again only once answered. The folder's time changes as
-        // items come and go; the items are read too (less often when that
-        // takes long) to see one written over where it is. Only that changed
-        // (a file written over), the items below are not walked again: a
-        // log written all the time would keep the walk going.
+        // it), and again only once answered (see `watch_folder`). The
+        // folder's time changes as items come and go; the items are read too
+        // (less often when that takes long) to see one written over where it
+        // is. Only that changed (a file written over), the items below are not
+        // walked again: a log written all the time would keep the walk going.
+        let mut seen = None;
+        let mut gone = false;
         if let Some(rx) = &self.mtime_rx {
-            match rx.try_recv() {
-                Ok(seen) => {
-                    self.mtime_rx = None;
-                    if seen.path == self.path {
-                        if let Some((_, took)) = seen.items {
-                            self.sign_every = SIGN_EVERY.max(took * SIGN_TIMES);
-                        }
-                        if self.loading.is_none() && self.renaming.is_none() {
-                            if seen.mtime != self.dir_mtime {
-                                self.read_again(true);
-                            } else if seen.items.is_some_and(|(s, _)| s != self.dir_sign) {
-                                self.read_folder();
-                            }
-                        }
+            loop {
+                match rx.try_recv() {
+                    Ok(s) => seen = Some(s),
+                    Err(TryRecvError::Empty) => break,
+                    Err(TryRecvError::Disconnected) => {
+                        gone = true;
+                        break;
                     }
                 }
-                Err(TryRecvError::Empty) => {}
-                Err(TryRecvError::Disconnected) => self.mtime_rx = None,
             }
         }
-        if watch
-            && self.loading.is_none()
-            && self.renaming.is_none()
-            && self.mtime_rx.is_none()
-            && !fsutil::is_this_pc(&self.path)
-            && self.last_check.elapsed() > Duration::from_millis(1000)
-        {
-            self.last_check = Instant::now();
-            let items = self.dir_sign.is_some() && self.last_sign.elapsed() >= self.sign_every;
-            if items {
-                self.last_sign = Instant::now();
-            }
-            let (tx, rx) = channel();
-            let (path, ctx) = (self.path.clone(), self.ctx.clone());
-            std::thread::spawn(move || {
-                let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
-                let items = items.then(|| {
-                    let from = Instant::now();
-                    let sign = folder_sign(&path);
-                    (sign, from.elapsed())
-                });
-                let _ = tx.send(Seen { path, mtime, items });
-                ctx.request_repaint();
-            });
-            self.mtime_rx = Some(rx);
+        if gone {
+            // The thread asking is gone: another one is started.
+            self.mtime_rx = None;
+            self.watched = None;
         }
+        if let Some(seen) = seen.filter(|s| s.path == self.path) {
+            if let Some((_, took)) = seen.items {
+                self.sign_every = SIGN_EVERY.max(took * SIGN_TIMES);
+            }
+            if self.loading.is_none() && self.renaming.is_none() {
+                if seen.mtime != self.dir_mtime {
+                    self.read_again(true);
+                } else if seen.items.is_some_and(|(s, _)| s != self.dir_sign) {
+                    self.read_folder();
+                }
+            }
+        }
+        self.tell_watch(watch);
         while let Ok(t) = self.tree_rx.try_recv() {
             if self.expanded.contains(&t.top) {
                 self.children.extend(t.read);
@@ -1246,6 +1347,52 @@ impl Tab {
             self.take_built(Duration::ZERO);
         }
         self.note_choice();
+    }
+
+    /// With `watch` (the tab is shown), has the folder watched and tells
+    /// the watch what is listed: a thread asks the folder every
+    /// `CHECK_EVERY` and sends only what changed (see `watch_folder`), so
+    /// the app draws nothing while it stays as it is. Not shown, the watch
+    /// waits (the same thread, a share that does not answer keeping it
+    /// for a while), and asks at once once shown again. This PC is not
+    /// watched.
+    fn tell_watch(&mut self, watch: bool) {
+        if fsutil::is_this_pc(&self.path) {
+            self.watched = None;
+            self.mtime_rx = None;
+            return;
+        }
+        let told = (self.dir_mtime, self.dir_sign, self.last_sign, self.sign_every);
+        let paused = !watch || self.loading.is_some() || self.renaming.is_some();
+        if let Some(Watch(shared)) = &self.watched {
+            let (lock, wake) = &**shared;
+            let mut w = lock.lock().unwrap();
+            if w.told != told {
+                w.told = told;
+                (w.mtime, w.sign, w.last_sign, w.sign_every) = told;
+            }
+            if w.hidden && watch {
+                w.due = Instant::now();
+            }
+            w.hidden = !watch;
+            if w.paused != paused {
+                w.paused = paused;
+                wake.notify_all();
+            }
+            return;
+        }
+        // Watched once first shown.
+        if !watch {
+            return;
+        }
+        let (mtime, sign, last_sign, sign_every) = told;
+        let watched = Watched { path: self.path.clone(), mtime, sign, sign_every, last_sign, paused, hidden: false, due: Instant::now(), gone: false, told };
+        let shared = Arc::new((Mutex::new(watched), Condvar::new()));
+        let (tx, rx) = channel();
+        let (thread, ctx) = (shared.clone(), self.ctx.clone());
+        std::thread::spawn(move || watch_folder(thread, tx, ctx));
+        self.mtime_rx = Some(rx);
+        self.watched = Some(Watch(shared));
     }
 
     /// Sorted by a count (or the size, the folders sized): takes in the
@@ -1867,38 +2014,38 @@ mod tests {
 
     #[test]
     fn drops_move_within_a_volume_and_copy_across_unless_a_key_says_otherwise() {
-        let none = egui::Modifiers::NONE;
+        let (ctx, none) = (egui::Context::default(), egui::Modifiers::NONE);
         let file = [PathBuf::from(r"C:\Users\a\Downloads\x.json")];
-        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), none), DropOp::Copy, "another drive");
-        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::SHIFT), DropOp::Move);
-        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL | egui::Modifiers::SHIFT), DropOp::Link);
-        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a"), none), DropOp::Move);
-        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), none), DropOp::Nothing, "its own folder");
-        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::CTRL), DropOp::Copy);
-        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL), DropOp::Copy);
-        assert_eq!(drop_op(&file, Path::new(r"E:\Projects"), egui::Modifiers::ALT), DropOp::Link);
-        assert_eq!(drop_op(&file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::SHIFT), DropOp::Nothing);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"E:\Projects"), none), DropOp::Copy, "another drive");
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"E:\Projects"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL | egui::Modifiers::SHIFT), DropOp::Link);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"C:\Users\a"), none), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"C:\Users\a\Downloads"), none), DropOp::Nothing, "its own folder");
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::CTRL), DropOp::Copy);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"E:\Projects"), egui::Modifiers::CTRL), DropOp::Copy);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"E:\Projects"), egui::Modifiers::ALT), DropOp::Link);
+        assert_eq!(drop_op(&ctx, &file, Path::new(r"C:\Users\a\Downloads"), egui::Modifiers::SHIFT), DropOp::Nothing);
     }
 
     #[test]
     fn drops_of_items_from_several_folders_look_at_all_of_them() {
-        let none = egui::Modifiers::NONE;
+        let (ctx, none) = (egui::Context::default(), egui::Modifiers::NONE);
         let mixed = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\x\sub\b.txt")];
-        assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), none), DropOp::Move, "b.txt is not there yet");
-        assert_eq!(drop_op(&mixed, Path::new(r"C:\x"), egui::Modifiers::SHIFT), DropOp::Move);
-        assert_eq!(drop_op(&mixed, Path::new(r"C:\x\sub"), none), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &mixed, Path::new(r"C:\x"), none), DropOp::Move, "b.txt is not there yet");
+        assert_eq!(drop_op(&ctx, &mixed, Path::new(r"C:\x"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &mixed, Path::new(r"C:\x\sub"), none), DropOp::Move);
         let together = [PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"c:\x\b.txt")];
-        assert_eq!(drop_op(&together, Path::new(r"C:\x"), none), DropOp::Nothing, "all already there");
+        assert_eq!(drop_op(&ctx, &together, Path::new(r"C:\x"), none), DropOp::Nothing, "all already there");
         // Spelled in another case, the folder may be another one: the file
         // system says when they are dropped.
         let other_case = vec![PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"C:\X\b.txt")];
-        assert_eq!(drop_op(&other_case, Path::new(r"C:\x"), none), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &other_case, Path::new(r"C:\x"), none), DropOp::Move);
         assert!(drop_sources(other_case, Path::new(r"C:\x"), none).is_empty(), "C:\\ does not tell case apart");
         let drives = [PathBuf::from(r"C:\x\a.txt"), PathBuf::from(r"E:\y\b.txt")];
-        assert_eq!(drop_op(&drives, Path::new(r"C:\z"), none), DropOp::Copy, "b.txt is on another drive");
-        assert_eq!(drop_op(&drives, Path::new(r"C:\z"), egui::Modifiers::SHIFT), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &drives, Path::new(r"C:\z"), none), DropOp::Copy, "b.txt is on another drive");
+        assert_eq!(drop_op(&ctx, &drives, Path::new(r"C:\z"), egui::Modifiers::SHIFT), DropOp::Move);
         let into_one = vec![PathBuf::from(r"C:\x\aaa"), PathBuf::from(r"E:\y\b.txt")];
-        assert_eq!(drop_op(&into_one, Path::new(r"C:\x"), none), DropOp::Copy);
+        assert_eq!(drop_op(&ctx, &into_one, Path::new(r"C:\x"), none), DropOp::Copy);
         assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), none), [PathBuf::from(r"E:\y\b.txt")], "aaa is not duplicated");
         assert_eq!(drop_sources(mixed.to_vec(), Path::new(r"C:\x"), none), [PathBuf::from(r"C:\x\sub\b.txt")]);
         assert_eq!(drop_sources(into_one.clone(), Path::new(r"C:\x"), egui::Modifiers::CTRL), into_one, "Ctrl duplicates");
@@ -1909,8 +2056,8 @@ mod tests {
     /// from its root until then.
     #[test]
     fn what_a_drop_does_is_told_without_waiting_for_the_volume() {
-        let none = egui::Modifiers::NONE;
-        let dir = std::env::temp_dir().join(format!("filer_drop_volume_{}", std::process::id()));
+        let (ctx, none) = (egui::Context::default(), egui::Modifiers::NONE);
+        let dir = TestFolder(std::env::temp_dir().join(format!("filer_drop_volume_{}", std::process::id())));
         std::fs::create_dir_all(dir.join("dest")).unwrap();
         let (dest, file) = (dir.join("dest"), [dir.join("a.txt")]);
         crate::fsutil::HELD_PATHS.lock().unwrap().push(dest.clone());
@@ -1921,25 +2068,42 @@ mod tests {
         });
         let start = Instant::now();
         for _ in 0..3 {
-            assert_eq!(drop_op(&file, &dest, none), DropOp::Move, "the same drive");
+            assert_eq!(drop_op(&ctx, &file, &dest, none), DropOp::Move, "the same drive");
         }
         assert!(start.elapsed() < Duration::from_millis(500), "waited {:?}", start.elapsed());
-        assert_eq!(drop_op(&file, Path::new(r"\\server\share\x"), none), DropOp::Copy, "another volume, by its root");
+        assert_eq!(drop_op(&egui::Context::default(), &file, Path::new(r"\\server\share\x"), none), DropOp::Copy, "another volume, by its root");
         assert!(start.elapsed() < Duration::from_millis(500), "waited {:?}", start.elapsed());
+        // The item's volume found out first (it is not held), the frame it
+        // asks for drawn.
+        while start.elapsed() < Duration::from_secs(5) && known_volume(&file[0]).is_none() {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let item_found = Instant::now();
+        while !ctx.has_requested_repaint() && item_found.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        draw_asked(&ctx);
+        let asked_before = ctx.has_requested_repaint();
         release.join().unwrap();
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(5) && known_volume(&dest).is_none() {
             std::thread::sleep(Duration::from_millis(10));
         }
         assert_eq!(known_volume(&dest), Some(crate::platform::volume_of(&dest)), "found out meanwhile");
-        assert_eq!(drop_op(&file, &dest, none), DropOp::Move);
-        std::fs::remove_dir_all(&dir).unwrap();
+        // Drawn again once found out, with nothing else coming in (the
+        // pointer still over where it drops).
+        let found = Instant::now();
+        while !ctx.has_requested_repaint() && found.elapsed() < Duration::from_secs(1) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!((asked_before, ctx.has_requested_repaint()), (false, true), "a frame asked for once the volume is found out");
+        assert_eq!(drop_op(&ctx, &file, &dest, none), DropOp::Move);
     }
 
     /// Run only where a folder can be made to tell case apart.
     #[test]
     fn drops_from_a_into_capital_a_move_where_the_folder_tells_them_apart() {
-        let none = egui::Modifiers::NONE;
+        let (ctx, none) = (egui::Context::default(), egui::Modifiers::NONE);
         let dir = std::env::temp_dir().join(format!("filer_drop_case_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1952,12 +2116,12 @@ mod tests {
         std::fs::create_dir(dir.join("A")).unwrap();
         std::fs::write(dir.join("a").join("x.txt"), b"x").unwrap();
         let file = vec![dir.join("a").join("x.txt")];
-        assert_eq!(drop_op(&file, &dir.join("A"), none), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &file, &dir.join("A"), none), DropOp::Move);
         assert_eq!(drop_sources(file.clone(), &dir.join("A"), none), file);
-        assert_eq!(drop_op(&file, &dir.join("a"), none), DropOp::Nothing, "its own folder");
+        assert_eq!(drop_op(&ctx, &file, &dir.join("a"), none), DropOp::Nothing, "its own folder");
         // The folders above do not tell case apart.
         let upper = PathBuf::from(dir.to_string_lossy().to_uppercase());
-        assert_eq!(drop_op(&file, &upper.join("a"), none), DropOp::Move);
+        assert_eq!(drop_op(&ctx, &file, &upper.join("a"), none), DropOp::Move);
         assert!(drop_sources(file, &upper.join("a"), none).is_empty(), "the same folder");
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -2983,6 +3147,138 @@ mod tests {
         t.poll(&opts, false, None);
         std::fs::remove_dir_all(&base).unwrap();
         assert_eq!((dropped, every_after_move, t.sign_every), (true, SIGN_EVERY, SIGN_EVERY));
+    }
+
+    /// A test's folder in the temp folder, removed once dropped (by a test
+    /// failing too).
+    struct TestFolder(PathBuf);
+
+    impl Drop for TestFolder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl std::ops::Deref for TestFolder {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    /// A tab on a folder of its own in the temp folder, read, its frames
+    /// asked for so far drawn (as the app draws them).
+    fn watched_tab(ctx: &egui::Context, name: &str) -> (Tab, TestFolder) {
+        let base = std::env::temp_dir().join(format!("filer_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        let mut t = {
+            let _guard = crate::test_lock();
+            Tab::new(ctx, base.clone(), ViewMode::Details)
+        };
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        let start = Instant::now();
+        while !(t.settled() && t.rows.len() == 1) && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, true, None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        draw_asked(ctx);
+        (t, TestFolder(base))
+    }
+
+    /// Draws the frames asked for, as eframe does (an immediate repaint
+    /// is two frames).
+    fn draw_asked(ctx: &egui::Context) {
+        for _ in 0..4 {
+            if ctx.has_requested_repaint() {
+                let _ = ctx.run(egui::RawInput::default(), |_| {});
+            }
+        }
+    }
+
+    #[test]
+    fn the_watch_asks_for_no_frame_while_the_folder_stays_as_it_is() {
+        let ctx = egui::Context::default();
+        let (mut t, _folder) = watched_tab(&ctx, "still");
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        // Polled once a second (more often than the app now draws), the
+        // items read again each time.
+        let mut asked = 0;
+        for _ in 0..4 {
+            std::thread::sleep(Duration::from_millis(1100));
+            t.poll(&opts, true, None);
+            if ctx.has_requested_repaint() {
+                asked += 1;
+                draw_asked(&ctx);
+            }
+        }
+        let listed = t.rows.len();
+        drop(t);
+        assert_eq!((asked, listed), (0, 1));
+    }
+
+    #[test]
+    fn a_change_in_the_folder_asks_for_a_frame_with_none_drawn_since() {
+        let ctx = egui::Context::default();
+        let (mut t, base) = watched_tab(&ctx, "changed");
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        std::fs::write(base.join("b.txt"), "x").unwrap();
+        // Nothing drawn until a frame is asked for.
+        let start = Instant::now();
+        while !ctx.has_requested_repaint() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let asked_in = start.elapsed();
+        // Then drawn as asked: the item comes.
+        while t.rows.len() != 2 && start.elapsed() < Duration::from_secs(10) {
+            if ctx.has_requested_repaint() {
+                draw_asked(&ctx);
+                t.poll(&opts, true, None);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let listed = t.rows.len();
+        drop(t);
+        assert!(asked_in < Duration::from_millis(2500), "asked for a frame after {asked_in:?}");
+        assert_eq!(listed, 2);
+    }
+
+    #[test]
+    fn a_tab_shown_again_lists_at_once_what_came_while_hidden_on_the_same_watch() {
+        let ctx = egui::Context::default();
+        let (mut t, base) = watched_tab(&ctx, "hidden");
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        let watch_of = |t: &Tab| t.watched.as_ref().map(|w| Arc::as_ptr(&w.0));
+        let shown_first = watch_of(&t);
+        let hide_for = |t: &mut Tab, ms: u64| {
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(ms) {
+                t.poll(&opts, false, None);
+                draw_asked(&ctx);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        };
+        hide_for(&mut t, 1500);
+        std::fs::write(base.join("b.txt"), "x").unwrap();
+        hide_for(&mut t, 1500);
+        let listed_hidden = t.rows.len();
+        let watch_hidden = watch_of(&t);
+        // Shown again, polled as the app draws (the frames asked for).
+        let from = Instant::now();
+        while t.rows.len() != 2 && from.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, true, None);
+            draw_asked(&ctx);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let listed_in = from.elapsed();
+        let watch_shown = watch_of(&t);
+        let listed = t.rows.len();
+        drop(t);
+        assert!(listed_in < Duration::from_millis(500), "listed after {listed_in:?}");
+        assert_eq!((listed_hidden, listed), (1, 2));
+        assert!(shown_first.is_some());
+        assert_eq!((watch_hidden, watch_shown), (shown_first, shown_first));
     }
 
     #[test]
