@@ -117,23 +117,62 @@ impl Overlays {
 mod tests {
     use super::*;
     use crate::shell::com_init;
+    use std::sync::mpsc::RecvTimeoutError;
+
+    /// Overlay handlers kept out of the test, as the app keeps out ignored
+    /// shell extensions: the PS4 SDK's can block in a windowless test process
+    /// (#5).
+    const KEPT_OUT: &[&str] = &["OrbisNeighborhoodx64.dll"];
 
     #[test]
-    #[ignore = "loads every registered overlay handler; the PS4 SDK one can block in a windowless test process (run with --ignored)"]
     fn overlay_handlers_load() {
         let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        struct Remove(std::path::PathBuf);
+        impl Drop for Remove {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        // A file of the test's own, in no repository or synced folder.
+        let file = Remove(std::env::temp_dir().join(format!("filer-overlay-{}.txt", std::process::id())));
+        std::fs::write(&file.0, "overlay").unwrap();
+        let path = file.0.to_string_lossy().into_owned();
         // On a helper thread with a deadline: a blocked extension must fail
         // the test rather than hang the run.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             com_init();
+            // Kept out of this thread's apartment only, and let in again
+            // when the thread is done (also when it panics).
+            struct Refused(Vec<u32>);
+            impl Drop for Refused {
+                fn drop(&mut self) {
+                    for &cookie in &self.0 {
+                        crate::shell_block::revoke(cookie);
+                    }
+                }
+            }
+            let classes = crate::shell_block::classes_of(&KEPT_OUT.iter().map(|d| d.to_string()).collect::<Vec<_>>());
+            let refused = Refused(classes.iter().filter_map(|c| crate::shell_block::refuse_on_this_thread(c)).collect());
+            assert_eq!(refused.0.len(), classes.len(), "not every class of {KEPT_OUT:?} is kept out");
             let o = Overlays::load();
-            let _ = tx.send((o.count(), o.index_for(r"C:\Windows\no-such-file.xyz")));
+            // Every handler loaded is asked about the file (IsMemberOf).
+            let member = o.index_for(&path);
+            let _ = tx.send((o.count(), member, o.index_for(r"C:\Windows\no-such-file.xyz")));
             std::mem::forget(o);
+            drop(refused);
         });
-        let (count, index) = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("overlay handlers did not load within 30 s");
-        // Every Windows install registers a few (EnhancedStorageShell, Offline Files, ...).
-        assert!(count > 0);
-        assert_eq!(index, 0);
+        let (count, member, missing) = match rx.recv_timeout(std::time::Duration::from_secs(30)) {
+            Ok(got) => got,
+            Err(RecvTimeoutError::Timeout) => panic!("overlay handlers did not load and answer within 30 s"),
+            Err(RecvTimeoutError::Disconnected) => panic!("the thread loading the overlay handlers panicked"),
+        };
+        // How many handlers there are, and whether one claims the file,
+        // differs from one machine to another (a GitHub runner may have
+        // none): checked is only that loading and asking them all end in
+        // time, that the answer is one of them or none, and that a file not
+        // there gets none without asking.
+        assert!(usize::from(member) <= count, "overlay {member} of {count} handlers");
+        assert_eq!(missing, 0);
     }
 }
