@@ -324,7 +324,7 @@ impl App {
                     0 => tr("keys.default"),
                     n => trf("keys.count", &[("count", &n)]),
                 }),
-                Opt::IgnoredExtensions => RowRight::Choice(match o_.ignored_shell_extensions.len() {
+                Opt::IgnoredExtensions => RowRight::Choice(match self.ignored_dlls().len() {
                     0 => tr("ignored.none"),
                     n => trf("ignored.count", &[("count", &n)]),
                 }),
@@ -332,9 +332,15 @@ impl App {
                 _ => RowRight::None,
             }
         };
+        let mut desc = tr(&format!("{}.desc", opt_key(o)));
+        // What is counted without being listed is told, first: the
+        // description is cut to one line.
+        if let (Opt::IgnoredExtensions, Some(name)) = (o, self.ignored_automatically()) {
+            desc = format!("{} {desc}", trf("ignored.automatic_note", &[("name", &name)]));
+        }
         PRow {
             title: tr(opt_key(o)),
-            desc: Some(tr(&format!("{}.desc", opt_key(o)))),
+            desc: Some(desc),
             right,
             ..Default::default()
         }
@@ -449,7 +455,7 @@ impl App {
             Opt::InactiveDim => near(o_.inactive_dim, d.inactive_dim),
             Opt::CacheSize => o_.cache_mb == d.cache_mb,
             Opt::KeyBindings => o_.key_bindings.is_empty(),
-            Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty(),
+            Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty() && (!self.work_folders_unused || o_.load_work_folders_extension == d.load_work_folders_extension),
             _ => true,
         }
     }
@@ -479,8 +485,9 @@ impl App {
             Opt::InactiveDim => o_.inactive_dim = d.inactive_dim,
             Opt::CacheSize => o_.cache_mb = d.cache_mb,
             Opt::KeyBindings => o_.key_bindings.clear(),
-            Opt::IgnoredExtensions if !o_.ignored_shell_extensions.is_empty() => {
+            Opt::IgnoredExtensions if !o_.ignored_shell_extensions.is_empty() || (self.work_folders_unused && o_.load_work_folders_extension != d.load_work_folders_extension) => {
                 o_.ignored_shell_extensions.clear();
+                o_.load_work_folders_extension = d.load_work_folders_extension;
                 self.toast(tr("ignored.restart"), false);
             }
             _ => {}
@@ -837,6 +844,10 @@ impl App {
             None,
             Add(String),
             Remove(String),
+            /// Loads Work Folders' extension, kept out without being listed.
+            Load,
+            /// Keeps Work Folders' extension out again where it is unused.
+            Automatic,
         }
         self.ensure_ext_scan();
         if !probed && self.ext_scan.is_some() {
@@ -848,7 +859,12 @@ impl App {
         let q = st.query.trim().to_string();
         let ql = q.to_lowercase();
         let listed = self.opts.ignored_shell_extensions.clone();
-        let is_listed = |name: &str| listed.iter().any(|l| l.eq_ignore_ascii_case(name));
+        // Work Folders' extension where it is kept out unless loaded (and
+        // not listed): whether the options load it. It has a row of its own
+        // switching that, and is not offered to be listed.
+        let work_folders = crate::shell_block::WORK_FOLDERS;
+        let work_folders_loaded = (self.work_folders_unused && !listed.iter().any(|l| l.trim().eq_ignore_ascii_case(work_folders))).then_some(self.opts.load_work_folders_extension);
+        let is_listed = |name: &str| listed.iter().map(String::as_str).chain(work_folders_loaded.map(|_| work_folders)).any(|l| l.eq_ignore_ascii_case(name));
         let matches = |d: &crate::shell_block::ExtDll| -> Option<Vec<(usize, usize)>> {
             if let Some(hl) = match_name(&ql, &d.file) {
                 return Some(hl);
@@ -865,6 +881,18 @@ impl App {
             if let Some(hl) = match_name(&ql, name) {
                 let desc = format!("{}  |  {}", tr("ignored.remove_hint"), self.ext_desc(find(name)));
                 rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title: name.clone(), hl, desc: Some(desc), indent: 14.0, ..Default::default() }, Target::Remove(name.clone()));
+            }
+        }
+        if let Some(loaded) = work_folders_loaded {
+            if let Some(hl) = match_name(&ql, work_folders) {
+                let (title, hint, target) = if loaded {
+                    ("ignored.loaded", "ignored.loaded_hint", Target::Automatic)
+                } else {
+                    ("ignored.automatic", "ignored.automatic_hint", Target::Load)
+                };
+                let desc = format!("{}  |  {}", tr(hint), self.ext_desc(find(work_folders)));
+                let title = trf(title, &[("name", &work_folders)]);
+                rows.push(PRow { icon: RowIcon::Glyph(glyph::EXTENSION), title, hl, desc: Some(desc), indent: 14.0, ..Default::default() }, target);
             }
         }
         match &scan {
@@ -908,6 +936,16 @@ impl App {
                 }
                 Some(Target::Remove(name)) => {
                     self.opts.ignored_shell_extensions.retain(|l| l != name);
+                    self.save_options();
+                    self.toast(tr("ignored.restart"), false);
+                }
+                Some(Target::Load) => {
+                    self.opts.load_work_folders_extension = true;
+                    self.save_options();
+                    self.toast(tr("ignored.restart"), false);
+                }
+                Some(Target::Automatic) => {
+                    self.opts.load_work_folders_extension = false;
                     self.save_options();
                     self.toast(tr("ignored.restart"), false);
                 }

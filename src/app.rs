@@ -495,6 +495,9 @@ pub struct App {
     pub ext_probing: bool,
     /// Name of the item whose context menu the items were taken from.
     pub ext_sample: Option<String>,
+    /// Work Folders' extension is kept out unless the options load it
+    /// (`shell_block::work_folders_unused`, as FileR started).
+    pub work_folders_unused: bool,
     /// Menu being built: token, anchor, target paths, request time.
     /// A shell menu being built: token, anchor, items, when asked, and the
     /// window it opens in.
@@ -856,6 +859,7 @@ impl App {
             dropped: std::sync::mpsc::channel(),
             ext_probing: false,
             ext_sample: None,
+            work_folders_unused: crate::shell_block::work_folders_unused(),
             pending_menu: None,
             asked: Default::default(),
             menu_wait_noted: 0,

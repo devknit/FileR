@@ -16,7 +16,7 @@ use windows::Win32::System::Com::{
     CLSIDFromString, CoRegisterClassObject, IClassFactory, IClassFactory_Impl, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE,
 };
 use windows::Win32::System::Registry::{
-    RegEnumKeyExW, RegGetValueW, HKEY, HKEY_CLASSES_ROOT, RRF_RT_REG_EXPAND_SZ,
+    RegEnumKeyExW, RegGetValueW, HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ,
     RRF_RT_REG_SZ,
 };
 
@@ -68,11 +68,76 @@ thread_local! {
     static REGISTERED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Sets the DLLs to keep out and starts looking up their classes in the
-/// background (a registry scan of ~0.3 s that should not delay startup).
-/// Called on the UI thread, which then does not wait for the lookup.
-pub fn configure(dlls: &[String]) {
-    BLOCK.configure(dlls);
+/// Windows' Work Folders extension. Every time the shell creates its
+/// context menu handler, the handler starts a thread that never ends (#3).
+/// Where Work Folders is not set up the handler adds nothing to any menu
+/// (its `Initialize` fails), so there it is kept out unless the user loads
+/// it anyway.
+pub const WORK_FOLDERS: &str = "WorkFoldersShell.dll";
+
+/// The user's Work Folders partnerships, a subkey each, written by the Work
+/// Folders service. WorkFoldersShell.dll itself looks here first and takes
+/// Work Folders as not set up when there is no subkey.
+const WORK_FOLDERS_PARTNERSHIPS: &str = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\WorkFolders\Partnership";
+/// Group Policy that sets Work Folders up (possibly after FileR started).
+const WORK_FOLDERS_POLICY: &str = r"Software\Policies\Microsoft\Windows\WorkFolders";
+
+/// Whether Work Folders' extension is kept out here unless the user loads
+/// it: it is installed and Work Folders is not set up (`configure`).
+static WORK_FOLDERS_UNUSED: OnceLock<bool> = OnceLock::new();
+
+/// Sets the DLLs to keep out (those the user `listed`, and `automatic`'s)
+/// and starts looking up their classes in the background (a registry scan
+/// of ~0.3 s that should not delay startup). Called on the UI thread, which
+/// then does not wait for the lookup.
+pub fn configure(listed: &[String], load_work_folders: bool) {
+    let unused = *WORK_FOLDERS_UNUSED.get_or_init(|| work_folders_unused_in(&system_folder(), HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE));
+    BLOCK.configure(&kept_out(listed, load_work_folders, unused));
+}
+
+/// Whether Work Folders' extension is kept out in this FileR unless the
+/// user loads it (looked up when FileR started; false before, as in tests).
+pub fn work_folders_unused() -> bool {
+    WORK_FOLDERS_UNUSED.get().copied().unwrap_or(false)
+}
+
+/// The DLLs to keep out: those the user listed, and `automatic`'s.
+fn kept_out(listed: &[String], load_work_folders: bool, work_folders_unused: bool) -> Vec<String> {
+    let mut dlls = listed.to_vec();
+    dlls.extend(automatic(listed, load_work_folders, work_folders_unused).map(str::to_string));
+    dlls
+}
+
+/// What is kept out on top of what the user listed: Work Folders'
+/// extension where it is installed and Work Folders is not set up
+/// (`work_folders_unused`), unless the user loads it anyway or lists it
+/// already.
+pub fn automatic(listed: &[String], load_work_folders: bool, work_folders_unused: bool) -> Option<&'static str> {
+    let listed_already = listed.iter().any(|d| d.trim().eq_ignore_ascii_case(WORK_FOLDERS));
+    (!load_work_folders && work_folders_unused && !listed_already).then_some(WORK_FOLDERS)
+}
+
+/// Windows' System32 folder.
+fn system_folder() -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot").or_else(|| std::env::var_os("WINDIR")).unwrap_or_else(|| "C:\\Windows".into());
+    std::path::Path::new(&root).join("System32")
+}
+
+/// Whether Work Folders' extension is installed (in `system`) where Work
+/// Folders is not set up. Where it is not installed (Windows Server...)
+/// nothing is kept out, and the classes are not looked up for it.
+fn work_folders_unused_in(system: &std::path::Path, user: HKEY, machine: HKEY) -> bool {
+    system.join(WORK_FOLDERS).is_file() && !work_folders_set_up(user, machine)
+}
+
+/// Whether Work Folders is set up for this user, from the registry alone
+/// (no call to the Work Folders service, nothing over the network): a
+/// partnership is registered, or Group Policy sets Work Folders up. `user`
+/// and `machine` are HKEY_CURRENT_USER and HKEY_LOCAL_MACHINE (tests pass
+/// hives of their own).
+fn work_folders_set_up(user: HKEY, machine: HKEY) -> bool {
+    let partnership = open_key(user, WORK_FOLDERS_PARTNERSHIPS).is_some_and(|k| !subkeys(*k).is_empty());
+    partnership || open_key(user, WORK_FOLDERS_POLICY).is_some() || open_key(machine, WORK_FOLDERS_POLICY).is_some()
 }
 
 /// Classes kept out in this process (0 until a thread registered).
@@ -422,6 +487,129 @@ mod tests {
         // shell32.dll serves many classes on every Windows install.
         let c = super::classes_of(&["shell32.dll".to_string()]);
         assert!(!c.is_empty());
+    }
+
+    /// A registry hive of its own, in a file under the temp folder (the
+    /// user's registry is never touched); unloaded and removed on drop.
+    struct Hive {
+        key: windows_sys::Win32::System::Registry::HKEY,
+        dir: std::path::PathBuf,
+    }
+
+    impl Hive {
+        fn new(name: &str) -> Hive {
+            use windows_sys::Win32::System::Registry::{RegLoadAppKeyW, KEY_ALL_ACCESS};
+            let dir = std::env::temp_dir().join(format!("filer_hive_{name}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let file = super::wide(dir.join("hive.dat"));
+            let mut key = std::ptr::null_mut();
+            assert_eq!(unsafe { RegLoadAppKeyW(file.as_ptr(), &mut key, KEY_ALL_ACCESS, 0, 0) }, 0);
+            Hive { key, dir }
+        }
+
+        fn add(&self, path: &str) {
+            use windows_sys::Win32::System::Registry::{RegCloseKey, RegCreateKeyExW, KEY_ALL_ACCESS, REG_OPTION_NON_VOLATILE};
+            let w = super::wide(path);
+            let mut k = std::ptr::null_mut();
+            let r = unsafe { RegCreateKeyExW(self.key, w.as_ptr(), 0, std::ptr::null(), REG_OPTION_NON_VOLATILE, KEY_ALL_ACCESS, std::ptr::null(), &mut k, std::ptr::null_mut()) };
+            assert_eq!(r, 0, "{path}");
+            unsafe { RegCloseKey(k) };
+        }
+
+        fn root(&self) -> super::HKEY {
+            super::HKEY(self.key)
+        }
+    }
+
+    impl Drop for Hive {
+        fn drop(&mut self) {
+            unsafe { windows_sys::Win32::System::Registry::RegCloseKey(self.key) };
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[test]
+    fn work_folders_is_set_up_with_a_partnership_or_a_policy() {
+        let (user, machine) = (Hive::new("user"), Hive::new("machine"));
+        let set_up = || super::work_folders_set_up(user.root(), machine.root());
+        assert!(!set_up());
+        // As on a PC where it was never set up: the key, empty.
+        user.add(r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\WorkFolders");
+        assert!(!set_up());
+        // No partnership in it (WorkFoldersShell.dll takes this as not set up).
+        user.add(super::WORK_FOLDERS_PARTNERSHIPS);
+        assert!(!set_up());
+        user.add(&format!(r"{}\Microsoft.SyncShare.UserData", super::WORK_FOLDERS_PARTNERSHIPS));
+        assert!(set_up());
+
+        let (user, machine) = (Hive::new("user_policy"), Hive::new("machine_policy"));
+        user.add(super::WORK_FOLDERS_POLICY);
+        assert!(super::work_folders_set_up(user.root(), machine.root()));
+        let (user, machine) = (Hive::new("user_none"), Hive::new("machine_only"));
+        machine.add(super::WORK_FOLDERS_POLICY);
+        assert!(super::work_folders_set_up(user.root(), machine.root()));
+    }
+
+    #[test]
+    fn work_folders_is_unused_only_where_its_extension_is_installed_and_it_is_not_set_up() {
+        let system = std::env::temp_dir().join(format!("filer_system32_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&system);
+        std::fs::create_dir_all(&system).unwrap();
+        let (user, machine) = (Hive::new("user_installed"), Hive::new("machine_installed"));
+        let unused = || super::work_folders_unused_in(&system, user.root(), machine.root());
+        // Not installed (Windows Server...): nothing to keep out.
+        assert!(!unused());
+        std::fs::write(system.join(super::WORK_FOLDERS), b"").unwrap();
+        assert!(unused());
+        user.add(&format!(r"{}\Microsoft.SyncShare.UserData", super::WORK_FOLDERS_PARTNERSHIPS));
+        assert!(!unused());
+        let _ = std::fs::remove_dir_all(&system);
+    }
+
+    #[test]
+    fn work_folders_is_kept_out_where_it_is_unused_unless_loaded() {
+        let listed = vec!["Example64.dll".to_string()];
+        let o = crate::settings::Options::default();
+        assert_eq!(super::kept_out(&listed, o.load_work_folders_extension, true), ["Example64.dll", super::WORK_FOLDERS]);
+        // Set up, or not installed.
+        assert_eq!(super::kept_out(&listed, o.load_work_folders_extension, false), ["Example64.dll"]);
+        assert_eq!(super::kept_out(&listed, true, true), ["Example64.dll"]);
+        // Listed by the user already (in any case): once.
+        let listed = vec![" workfoldersshell.DLL".to_string()];
+        assert_eq!(super::kept_out(&listed, false, true), [" workfoldersshell.DLL"]);
+        assert_eq!(super::automatic(&listed, false, true), None);
+    }
+
+    /// Whether this thread is refused Work Folders' context menu handler,
+    /// whose every instance starts a thread that never ends (#3).
+    fn work_folders_menu_refused() -> bool {
+        use windows::Win32::System::Com::CoCreateInstance;
+        let clsid = super::GUID::from_u128(0xE61BF828_5E63_4287_BEF1_60B1A4FDE0E3);
+        let r: windows::core::Result<super::IUnknown> = unsafe { CoCreateInstance(&clsid, None, super::CLSCTX_INPROC_SERVER) };
+        matches!(r, Err(e) if e.code() == super::CLASS_E_CLASSNOTAVAILABLE)
+    }
+
+    #[test]
+    fn with_the_default_options_work_folders_menu_is_refused_where_it_is_not_set_up() {
+        static BLOCK: super::Block = super::Block::new(super::classes_of);
+        let served = super::classes_of(&[super::WORK_FOLDERS.to_string()]);
+        if !served.iter().any(|c| c.eq_ignore_ascii_case("{E61BF828-5E63-4287-BEF1-60B1A4FDE0E3}")) {
+            eprintln!("Work Folders' context menu handler is not registered here: nothing to keep out");
+            return;
+        }
+        let _guard = crate::test_lock();
+        let o = crate::settings::Options::default();
+        let dlls = super::kept_out(&o.ignored_shell_extensions, o.load_work_folders_extension, true);
+        // A thread of its own (what is registered stays with a thread), not
+        // the one that configured (that one registers from its message loop).
+        BLOCK.configure(&dlls);
+        let refused = std::thread::spawn(|| {
+            crate::shell::com_init();
+            BLOCK.register_on_this_thread();
+            work_folders_menu_refused()
+        });
+        assert!(refused.join().unwrap());
     }
 
     /// Holds the lookup of the test below until the test lets it go.

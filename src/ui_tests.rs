@@ -4063,6 +4063,88 @@ fn only_the_tab_menu_tells_the_double_click_of_the_lock() {
     assert_eq!(strip, vec![crate::i18n::tr("cmd.toggle_tab_lock")], "the strip's menu tells no key for the lock");
 }
 
+/// Where Work Folders' extension is kept out without being listed (#3), the
+/// options count it and say so, and its row among the ignored extensions
+/// switches between keeping it out and loading it.
+#[test]
+fn work_folders_kept_out_automatically_is_told_and_switched_in_the_options() {
+    use crate::app::Popup;
+    use crate::i18n::{tr, trf};
+    use crate::shell_block::WORK_FOLDERS;
+    fn find(s: &egui::Shape, wanted: &dyn Fn(&str) -> bool) -> Option<Rect> {
+        match s {
+            egui::Shape::Text(t) if wanted(t.galley.text()) => Some(t.visual_bounding_rect()),
+            egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, wanted)),
+            _ => None,
+        }
+    }
+    fn shown(h: &Harness, text: &str) -> Option<Rect> {
+        h.shapes.iter().find_map(|c| find(&c.shape, &|t| t == text))
+    }
+    let mut h = Harness::new();
+    let title = tr("opt.ignored_extensions");
+    // The DLL's name is only in the description of the options' row: the row
+    // is found by it when the description tells the DLL kept out.
+    let mut st = crate::palette::PaletteState::default();
+    st.query = WORK_FOLDERS.to_lowercase();
+    h.app.overlay.popup = Some(Popup::Options { st, choice: None });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(shown(&h, &title).is_none(), "nothing kept out: not told");
+    // As where the extension is installed and Work Folders is not set up.
+    h.app.work_folders_unused = true;
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(shown(&h, &title).is_some(), "the row tells the DLL kept out");
+    assert!(shown(&h, &trf("ignored.count", &[("count", &1)])).is_some(), "the row counts it");
+    assert!(shown(&h, &tr("ignored.none")).is_none(), "the row counts it");
+    // First in the description, which is cut to one line.
+    let note = trf("ignored.automatic_note", &[("name", &WORK_FOLDERS)]);
+    assert!(h.shapes.iter().any(|c| find(&c.shape, &|t| t.starts_with(&note)).is_some()), "the description tells it first");
+
+    // No lookup of the registered extensions, nor of their menu items.
+    h.app.ext_scan = Some(Default::default());
+    h.app.overlay.popup = Some(Popup::IgnoredExtensions { st: Default::default(), probed: true });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let automatic = trf("ignored.automatic", &[("name", &WORK_FOLDERS)]);
+    let loaded = trf("ignored.loaded", &[("name", &WORK_FOLDERS)]);
+    assert_eq!(h.app.ignored_dlls(), [WORK_FOLDERS.to_lowercase()]);
+    assert!(shown(&h, &loaded).is_none());
+    let at = shown(&h, &automatic).expect("the row of the DLL kept out automatically");
+    h.click(at.center());
+    assert!(h.app.opts.load_work_folders_extension, "selecting it loads it");
+    assert!(h.app.ignored_dlls().is_empty());
+    assert!(shown(&h, &automatic).is_none());
+    let at = shown(&h, &loaded).expect("a row to keep it out automatically again");
+    h.click(at.center());
+    assert!(!h.app.opts.load_work_folders_extension, "selecting that keeps it out again");
+    assert!(shown(&h, &automatic).is_some());
+    // Listed by the user: listed as any other DLL, with no row of its own.
+    h.app.opts.ignored_shell_extensions = vec![WORK_FOLDERS.to_string()];
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(shown(&h, &automatic).is_none() && shown(&h, &loaded).is_none());
+    assert!(shown(&h, WORK_FOLDERS).is_some());
+    assert_eq!(h.app.ignored_dlls(), [WORK_FOLDERS.to_lowercase()]);
+
+    // Loaded by choice: something to reset only where it would be kept out.
+    let reset = crate::theme::glyph::RESET.to_string();
+    h.app.opts.ignored_shell_extensions.clear();
+    h.app.opts.load_work_folders_extension = true;
+    let mut st = crate::palette::PaletteState::default();
+    st.query = title.to_lowercase();
+    h.app.overlay.popup = Some(Popup::Options { st, choice: None });
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(shown(&h, &title).is_some() && shown(&h, &reset).is_some(), "loaded where it would be kept out: reset to keep it out");
+    h.app.work_folders_unused = false;
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(shown(&h, &title).is_some() && shown(&h, &tr("ignored.none")).is_some());
+    assert!(shown(&h, &reset).is_none(), "nothing kept out either way: nothing to reset");
+}
+
 #[test]
 fn up_in_the_goto_palette_chooses_the_folder_it_came_from() {
     let mut h = Harness::new();
