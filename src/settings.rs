@@ -109,6 +109,9 @@ pub enum StoreRecents {
 pub const CACHE_MB_MIN: u32 = 128;
 pub const CACHE_MB_MAX: u32 = 4096;
 
+/// The version of the options this FileR saves (`Options::migrated`).
+const OPTIONS_VERSION: u32 = 1;
+
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Debug)]
 pub enum NewTabShow {
     Current,
@@ -192,6 +195,16 @@ pub struct Options {
     /// keyboard keys ("split_right": ["Ctrl+Shift+S", "F6"]).
     #[serde(deserialize_with = "lenient_key_bindings")]
     pub key_bindings: std::collections::BTreeMap<String, Vec<String>>,
+    /// What version of the options these are (`OPTIONS_VERSION`); 0 when
+    /// saved before there were versions. Older ones are brought up to date
+    /// once, at startup (`Options::migrated`).
+    #[serde(default)]
+    pub options_version: u32,
+    /// The memory kept for thumbnails these options had before they were
+    /// brought up to date at this startup, lowered (told once, as FileR
+    /// starts); not saved.
+    #[serde(skip)]
+    pub cache_mb_lowered_from: Option<u32>,
 }
 
 /// The key bindings as written, or none when they are not a map of lists
@@ -233,7 +246,7 @@ impl Default for Options {
             show_tooltips: true,
             folder_sizes: true,
             thumbnails: Thumbnails::LocalDisk,
-            cache_mb: 1024,
+            cache_mb: 256,
             store_recents: StoreRecents::Persistent,
             show_selection_boxes: true,
             single_click_open: false,
@@ -255,6 +268,8 @@ impl Default for Options {
             load_work_folders_extension: false,
             markdown_theme: "auto".into(),
             key_bindings: std::collections::BTreeMap::new(),
+            options_version: OPTIONS_VERSION,
+            cache_mb_lowered_from: None,
         }
     }
 }
@@ -502,7 +517,9 @@ fn read_json<T: for<'de> Deserialize<'de> + Serialize + Default>(name: &str) -> 
 /// FileR): the entries that read, the others left at their defaults.
 fn read_lenient<T: for<'de> Deserialize<'de> + Serialize + Default>(text: &str) -> Option<T> {
     let serde_json::Value::Object(entries) = serde_json::from_str(text).ok()? else { return None };
-    let mut read = serde_json::to_value(T::default()).ok()?;
+    // An entry not there means what it does in a file read whole (an
+    // older version of the options...).
+    let mut read = serde_json::to_value(serde_json::from_str::<T>("{}").unwrap_or_default()).ok()?;
     for (key, value) in entries {
         let mut next = read.clone();
         next.as_object_mut()?.insert(key, value);
@@ -599,7 +616,45 @@ fn write_config(name: &str, text: String) -> bool {
 
 impl Options {
     pub fn load() -> Self {
-        load_json("options.json")
+        Self::load_from("options.json", |o| save_json("options.json", o))
+    }
+
+    /// The options saved in `name`, brought up to date and saved (`save`)
+    /// so when they are older: what the file holds then (another FileR may
+    /// have changed it meanwhile), with the memory kept for thumbnails it
+    /// had when that was lowered. Left as they are when that could not be
+    /// saved, to be brought up to date the next time: only then is what
+    /// the user changes afterwards kept (1024 MiB chosen again...).
+    fn load_from(name: &str, save: impl FnOnce(&Options) -> bool) -> Self {
+        let read: Options = load_json(name);
+        if read.options_version >= OPTIONS_VERSION {
+            return read;
+        }
+        let mut lowered_from = None;
+        let bring_up = |disk: &Options| {
+            let up = disk.migrated();
+            lowered_from = (up.cache_mb < disk.cache_mb).then_some(disk.cache_mb);
+            up
+        };
+        match save_merged(name, &read.migrated(), bring_up, save) {
+            Some(saved) => Options { cache_mb_lowered_from: lowered_from, ..saved },
+            None => read,
+        }
+    }
+
+    /// These options brought up to the version this FileR saves. Version 1
+    /// lowered the memory kept for thumbnails to the default (#529: with
+    /// the OpenGL driver of an AMD Radeon, 1024 MiB of thumbnails took
+    /// about 2.1 GB more memory, never given back): more is lowered to it
+    /// too, less is kept as chosen.
+    fn migrated(&self) -> Options {
+        let mut o = self.clone();
+        let default_mb = Options::default().cache_mb;
+        if o.options_version < 1 && o.cache_mb > default_mb {
+            o.cache_mb = default_mb;
+        }
+        o.options_version = o.options_version.max(OPTIONS_VERSION);
+        o
     }
     pub fn save(&self) -> bool {
         save_json("options.json", self)
@@ -846,6 +901,95 @@ mod tests {
         let merged = save_merged("missing.json", &mine, |disk| merge_changes(disk, &mine, &base), save("missing.json")).unwrap();
         assert!(merged.double_click_parent);
         assert!(read_config("missing.json.bad").is_err(), "nothing to set aside");
+    }
+
+    /// The options in `name` as FileR loads them at startup, saved there.
+    fn load_saving(name: &str) -> Options {
+        Options::load_from(name, |o| save_json(name, o))
+    }
+
+    #[test]
+    fn the_memory_for_thumbnails_is_256_mib_by_default() {
+        assert_eq!(Options::default().cache_mb, 256);
+        // Not there yet: the defaults, nothing saved and nothing to tell.
+        let loaded = load_saving("i529_missing.json");
+        assert_eq!((loaded.cache_mb, loaded.cache_mb_lowered_from), (256, None));
+        assert!(read_config("i529_missing.json").is_err());
+    }
+
+    #[test]
+    fn more_memory_for_thumbnails_than_the_default_is_lowered_once() {
+        // Names of their own: the other tests share the files saved.
+        // Saved before there were versions: more than 256 MiB lowered to
+        // it (what it was kept, to be told), less kept as chosen; the other
+        // options kept, and saved so.
+        for (mb, to) in [(128, 128), (256, 256), (512, 256), (1024, 256), (2048, 256), (4096, 256)] {
+            let name = format!("i529_{mb}.json");
+            write_config(&name, format!(r#"{{"font_size": 12.0, "cache_mb": {mb}, "show_hidden": false}}"#));
+            let loaded = load_saving(&name);
+            assert_eq!(loaded.cache_mb, to, "{mb}");
+            assert_eq!(loaded.cache_mb_lowered_from, (to < mb).then_some(mb), "{mb}: told");
+            assert_eq!((loaded.font_size, loaded.show_hidden), (12.0, false), "{mb}");
+            let saved: Options = load_json(&name);
+            assert_eq!(saved, Options { cache_mb_lowered_from: None, ..loaded }, "{mb}: saved as loaded");
+            assert!(read_config(&name).unwrap().contains("\"options_version\": 1"), "{mb}");
+            // Started again: up to date already, nothing to tell.
+            let again = load_saving(&name);
+            assert_eq!((again.cache_mb, again.cache_mb_lowered_from), (to, None), "{mb}: started again");
+        }
+
+        // More chosen again afterwards, saved as an option changed: kept.
+        let base = load_saving("i529_1024.json");
+        let mine = Options { cache_mb: 2048, ..base.clone() };
+        save_merged("i529_1024.json", &mine, |disk| merge_changes(disk, &mine, &base), |o| save_json("i529_1024.json", o)).unwrap();
+        assert_eq!(load_saving("i529_1024.json").cache_mb, 2048);
+        assert_eq!(load_saving("i529_1024.json").cache_mb, 2048, "and the next time");
+
+        // Saved by a FileR of a later version: left as it is.
+        write_config("i529_later.json", r#"{"cache_mb": 1024, "options_version": 7}"#.into());
+        let later = load_saving("i529_later.json");
+        assert_eq!((later.cache_mb, later.cache_mb_lowered_from), (1024, None));
+        assert_eq!(read_config("i529_later.json").unwrap(), r#"{"cache_mb": 1024, "options_version": 7}"#, "not saved over");
+    }
+
+    #[test]
+    fn options_saved_by_another_filer_keep_the_memory_for_thumbnails_lowered() {
+        // Each FileR saves only what it changed: 1024 MiB chosen again in
+        // one stays when another, which lowered it as well at startup,
+        // saves another option.
+        write_config("i529_two.json", r#"{"cache_mb": 1024}"#.into());
+        let lowered = load_saving("i529_two.json");
+        assert_eq!(lowered.cache_mb, 256);
+        let save = |o: &Options| save_json("i529_two.json", o);
+        let chosen = Options { cache_mb: 1024, ..lowered.clone() };
+        save_merged("i529_two.json", &chosen, |disk| merge_changes(disk, &chosen, &lowered), save).unwrap();
+        let mine = Options { show_hidden: false, ..lowered.clone() };
+        let merged = save_merged("i529_two.json", &mine, |disk| merge_changes(disk, &mine, &lowered), save).unwrap();
+        assert_eq!((merged.cache_mb, merged.show_hidden), (1024, false));
+        let again = load_saving("i529_two.json");
+        assert_eq!((again.cache_mb, again.cache_mb_lowered_from), (1024, None), "saved: kept");
+    }
+
+    #[test]
+    fn options_not_saved_once_brought_up_to_date_are_brought_up_to_date_the_next_time() {
+        // Could not be saved: started with them as they were, nothing told
+        // (nothing lowered), and the file left for the next time.
+        let text = r#"{"cache_mb": 2048}"#;
+        write_config("i529_unsaved.json", text.into());
+        let loaded = Options::load_from("i529_unsaved.json", |_| false);
+        assert_eq!((loaded.cache_mb, loaded.cache_mb_lowered_from, loaded.options_version), (2048, None, 0));
+        assert_eq!(read_config("i529_unsaved.json").unwrap(), text, "left as it was");
+        let next = load_saving("i529_unsaved.json");
+        assert_eq!((next.cache_mb, next.cache_mb_lowered_from), (256, Some(2048)), "saved the next time");
+    }
+
+    #[test]
+    fn options_written_wrong_are_brought_up_to_date_as_well() {
+        // One entry of the wrong type, read entry by entry: an entry not
+        // there means what it means in a file read whole.
+        write_config("i529_wrong.json", r#"{"cache_mb": 1024, "follow_system_theme": 5}"#.into());
+        let loaded = load_saving("i529_wrong.json");
+        assert_eq!((loaded.cache_mb, loaded.cache_mb_lowered_from), (256, Some(1024)));
     }
 
     #[test]

@@ -743,6 +743,7 @@ impl App {
         if app.opts.check_updates {
             app.check_for_update(false);
         }
+        app.tell_options_brought_up_to_date();
         app
     }
 
@@ -1888,8 +1889,8 @@ impl App {
         let shown = std::mem::take(&mut self.window_shown);
         let mut wait: Option<Duration> = None;
         let mut within = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
-        if let Some((_, _, at)) = self.overlay.toast.as_ref().filter(|_| !self.overlay.toast_held) {
-            within(crate::overlay::TOAST_FOR.saturating_sub(at.elapsed()) + Duration::from_millis(50));
+        if let Some(ends) = self.overlay.toast_ends() {
+            within(ends.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
         }
         let inspected = self.panels.iter().any(|p| p.inspector.is_some());
         let reading = self.panels.iter().filter_map(|p| p.tabs.get(p.active)).any(|t| t.rows.is_empty() && t.is_loading());

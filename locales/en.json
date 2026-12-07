@@ -464,6 +464,7 @@
   "key.mouse_middle": "MouseMiddle",
   "key.double_click": "DoubleClick",
   "toast.menu_waiting": "Waiting for a shell extension to build the menu...",
+  "toast.cache_lowered": "The thumbnail cache size was lowered from {from} MiB to {to} MiB to use less memory. You can change it in Options under Thumbnail Cache Size.",
   "cmd.toggle_subfolders": "Toggle Subfolders",
   "cmd.toggle_subfolders.desc": "Include files and folders from subfolders in the current listing.",
   "cmd.toggle_inspector": "Toggle Inspector",

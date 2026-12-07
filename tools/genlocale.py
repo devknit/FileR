@@ -440,6 +440,7 @@ t("ignored.restart", "Restart FileR to apply the ignored shell extensions.", "�
 t("key.mouse_middle", "MouseMiddle", "中ボタン")
 t("key.double_click", "DoubleClick", "ダブルクリック")
 t("toast.menu_waiting", "Waiting for a shell extension to build the menu...", "シェル拡張がメニューを返すのを待っています…")
+t("toast.cache_lowered", "The thumbnail cache size was lowered from {from} MiB to {to} MiB to use less memory. You can change it in Options under Thumbnail Cache Size.", "サムネイルのキャッシュの上限を {from} MiB から {to} MiB に下げました（メモリーの使用を抑えるため）。オプションの「サムネイルのキャッシュ サイズ」で変えられます。")
 
 C = {
     "toggle_subfolders": ("Toggle Subfolders", "サブフォルダーを含める", "Include files and folders from subfolders in the current listing.", "サブフォルダー内のファイルとフォルダーも一覧に含めます。"),

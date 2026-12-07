@@ -20,6 +20,9 @@ pub struct Overlay {
     pub confirm: Option<Confirm>,
     /// A message: its text, whether it tells of an error, and when it came.
     pub toast: Option<(String, bool, Instant)>,
+    /// How long the message shows: `TOAST_FOR`, longer for one to read
+    /// through (`toast_for`).
+    pub toast_lasts: Duration,
     /// The message tells of something still under way: it stays until
     /// taken away (`drop_held_toast`), or another message takes its place.
     pub toast_held: bool,
@@ -57,8 +60,22 @@ impl Overlay {
 
     pub fn toast(&mut self, msg: String, error: bool, at: ViewportId) {
         self.toast = Some((msg, error, Instant::now()));
+        self.toast_lasts = TOAST_FOR;
         self.toast_vid = Some(at);
         self.toast_held = false;
+    }
+
+    /// Shows `msg` in window `at` for `long`, longer than other messages (one
+    /// to read through).
+    pub fn toast_for(&mut self, msg: String, at: ViewportId, long: Duration) {
+        self.toast(msg, false, at);
+        self.toast_lasts = long;
+    }
+
+    /// When the message shown goes; none for one held (it stays until
+    /// taken away).
+    pub fn toast_ends(&self) -> Option<Instant> {
+        self.toast.as_ref().filter(|_| !self.toast_held).map(|t| t.2 + self.toast_lasts)
     }
 
     /// Shows `msg` in window `at` until taken away (`drop_held_toast`).
@@ -82,7 +99,7 @@ impl Overlay {
 
     /// The message goes once it has shown long enough (one held stays).
     pub fn expire_toast(&mut self) {
-        if !self.toast_held && self.toast.as_ref().is_some_and(|t| t.2.elapsed() > TOAST_FOR) {
+        if self.toast_ends().is_some_and(|ends| Instant::now() > ends) {
             self.toast = None;
         }
     }
@@ -198,6 +215,35 @@ mod tests {
         assert!(!o.holds_toast());
         o.drop_held_toast();
         assert_eq!(o.toast.as_ref().map(|t| t.0.as_str()), Some("error"), "another message in its place stays");
+    }
+
+    #[test]
+    fn a_message_shown_longer_goes_once_shown_that_long() {
+        use super::TOAST_FOR;
+        use std::time::Duration;
+        let a = ViewportId::from_hash_of("a");
+        let mut o = Overlay::default();
+        let came = |o: &Overlay| o.toast.as_ref().unwrap().2;
+        // As if shown for `d`.
+        let stays_after = |o: &mut Overlay, d: Duration| {
+            o.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(d).unwrap();
+            o.expire_toast();
+            o.toast.is_some()
+        };
+        o.toast_for("read me".into(), a, TOAST_FOR * 3);
+        assert!(came(&o) <= std::time::Instant::now(), "dated when it came");
+        assert_eq!(o.toast_ends(), Some(came(&o) + TOAST_FOR * 3));
+        assert!(stays_after(&mut o, TOAST_FOR * 2), "longer than another message: it stays");
+        assert!(!o.holds_toast(), "not held: it goes by itself");
+        assert!(!stays_after(&mut o, TOAST_FOR * 3 + Duration::from_secs(1)), "once shown as long as asked: gone");
+        // Another message in its place shows as long as others do.
+        o.toast_for("read me".into(), a, TOAST_FOR * 3);
+        o.toast("other".into(), false, a);
+        assert_eq!(o.toast_ends(), Some(came(&o) + TOAST_FOR));
+        assert!(!stays_after(&mut o, TOAST_FOR + Duration::from_secs(1)));
+        // One held does not go by itself.
+        o.hold_toast("checking".into(), a);
+        assert_eq!(o.toast_ends(), None);
     }
 
     #[test]

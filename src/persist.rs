@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 /// Options changed are saved as they are made, not more often than this.
 const OPTIONS_EVERY: Duration = Duration::from_millis(300);
 
+/// What bringing the options up to date changed shows this long: longer
+/// than other messages, to be read through.
+const NOTICE_FOR: Duration = Duration::from_secs(15);
+
 /// What this FileR last read or wrote of the files: only what changed since
 /// goes over them.
 pub struct Persist {
@@ -64,6 +68,16 @@ impl Persist {
         }
         *state = merged.clone();
         self.state_base = merged;
+    }
+}
+
+impl crate::app::App {
+    /// Tells, as FileR starts, what bringing the options up to date at
+    /// startup changed: the memory kept for thumbnails lowered (#529).
+    pub fn tell_options_brought_up_to_date(&mut self) {
+        let Some(from) = self.opts.cache_mb_lowered_from else { return };
+        let msg = crate::i18n::trf("toast.cache_lowered", &[("from", &from), ("to", &self.opts.cache_mb)]);
+        self.overlay.toast_for(msg, egui::ViewportId::ROOT, NOTICE_FOR);
     }
 }
 

@@ -464,6 +464,7 @@
   "key.mouse_middle": "中ボタン",
   "key.double_click": "ダブルクリック",
   "toast.menu_waiting": "シェル拡張がメニューを返すのを待っています…",
+  "toast.cache_lowered": "サムネイルのキャッシュの上限を {from} MiB から {to} MiB に下げました（メモリーの使用を抑えるため）。オプションの「サムネイルのキャッシュ サイズ」で変えられます。",
   "cmd.toggle_subfolders": "サブフォルダーを含める",
   "cmd.toggle_subfolders.desc": "サブフォルダー内のファイルとフォルダーも一覧に含めます。",
   "cmd.toggle_inspector": "インスペクターの切り替え",
