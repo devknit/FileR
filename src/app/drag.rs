@@ -194,7 +194,7 @@ mod tests {
         let bmp = dir.join("red.bmp");
         red_bmp(&bmp);
         let ctx = Context::default();
-        let mut app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), None);
+        let mut app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir.clone()));
         app.icons.configure(crate::settings::Thumbnails::Always, 64);
         // Asking does not make the image on this (the UI) thread.
         assert!(app.drag_image(&bmp, 1.0).is_none(), "made on the UI thread");
@@ -229,7 +229,7 @@ mod tests {
         red_bmp(&bmp);
         let source = crate::ui_chrome::icon_source(&bmp);
         let ctx = Context::default();
-        let mut app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), None);
+        let mut app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir.clone()));
         for (ppp, px) in [(1.25, 120), (2.0, 192)] {
             let start = Instant::now();
             let img = loop {
