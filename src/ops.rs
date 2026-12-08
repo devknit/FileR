@@ -17,6 +17,8 @@ use std::time::Instant;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, SetFileAttributesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
 
+pub mod unfinished;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum OpKind {
     Copy,
@@ -385,6 +387,7 @@ pub fn start(
         copied_from: None,
         copied_to: None,
         items: 0,
+        records: unfinished::store(),
     };
     std::thread::spawn(move || {
         // Dropped last, however the job ends.
@@ -412,7 +415,8 @@ pub fn start(
 /// bug) too, told as an error, or the job would run on for good, FileR
 /// waiting for it (to close once the jobs are done, to restart for an
 /// update, to let Windows shut down). Dropped once what the job held is let
-/// go (a name taken for a file written aside, see `Writing`).
+/// go (a name taken for a file written aside, see `Writing`) and its record
+/// taken away (see `unfinished::Recorded`).
 struct Done {
     progress: Arc<Mutex<Progress>>,
     ctx: egui::Context,
@@ -468,6 +472,8 @@ struct Worker {
     /// The items registered in `Progress::busy` so far (the next one's
     /// number).
     items: usize,
+    /// Where the job records the folder it writes into (#561).
+    records: Option<Arc<unfinished::Store>>,
 }
 
 impl Worker {
@@ -786,6 +792,15 @@ impl Worker {
             .zip(sizes.iter().chain(std::iter::repeat(&0)))
             .map(|((s, t, ..), &n)| self.mark_busy(&[(s, from), (t, Role::Target)], n))
             .collect();
+        // Written into from here on (what was moved by renaming alone is
+        // whole where it is): cut short with its process, the job leaves
+        // its targets half written, told where at the next start (#561).
+        // Recorded once, not for each file; taken away as the job ends.
+        let _recorded = self
+            .records
+            .as_ref()
+            .filter(|_| !pending.is_empty() && !self.cancelled())
+            .map(|r| r.add(unfinished::Record::new(dest, mv, pending.iter().map(|(_, t, ..)| t.as_path()), srcs.iter().map(PathBuf::as_path))));
 
         for ((src, target, replace, each), ids) in pending.into_iter().zip(ids) {
             if self.cancelled() {
@@ -2070,6 +2085,158 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// Where the jobs this test starts record what they write into (see
+    /// `unfinished::record_here`): a folder of its own, gone with it.
+    struct Records(Arc<unfinished::Store>, PathBuf);
+
+    impl Records {
+        fn new(name: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("filer_job_records_{name}_{}", std::process::id()));
+            let _ = fs::remove_dir_all(&dir);
+            let store = Arc::new(unfinished::Store::new(dir.clone()).unwrap());
+            unfinished::record_here(Some(store.clone()));
+            Self(store, dir)
+        }
+
+        /// The folders the jobs under way write into, as on disk.
+        fn dests(&self) -> Vec<PathBuf> {
+            self.0.on_disk().unwrap_or_default().into_iter().map(|r| r.dest).collect()
+        }
+    }
+
+    impl Drop for Records {
+        fn drop(&mut self) {
+            unfinished::record_here(None);
+            self.0.end();
+            let _ = fs::remove_dir_all(&self.1);
+        }
+    }
+
+    /// A copy under way has the folder it writes into on disk (what its
+    /// process ended then leaves: the next FileR finds it), recorded once
+    /// for the job, not for each file. The record goes as the job ends,
+    /// done, called off, failing or panicking, before it is seen done:
+    /// FileR, closing once its jobs are done, ends then. Two jobs at once
+    /// have a record each (#561).
+    #[test]
+    fn a_job_writing_is_recorded_until_it_ends_however_it_ends() {
+        let base = base("records");
+        let (src, dst, other) = (base.join("src"), base.join("dst"), base.join("other"));
+        let (small, big) = (src.join("a.txt"), src.join("big.bin"));
+        fs::create_dir_all(&other).unwrap();
+        fs::write(&small, "a").unwrap();
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let records = Records::new("ends");
+        let ctx = egui::Context::default();
+        let ended = |job: &Job, how: &str| {
+            wait(job);
+            assert_eq!(records.0.on_disk(), Some(Vec::new()), "{how}: the record goes before the job is seen done");
+        };
+        let empty = || {
+            fs::remove_dir_all(&dst).unwrap();
+            fs::create_dir(&dst).unwrap();
+        };
+
+        // Done.
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![small.clone(), big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        let names = vec!["a.txt".to_string(), "big.bin".to_string()];
+        assert_eq!(records.0.on_disk(), Some(vec![unfinished::Record { dest: dst.clone(), moving: false, names, count: 2, from: Vec::new() }]));
+        let found = unfinished::find_in(&records.1, |_, _| false);
+        assert_eq!(found.places.iter().map(|p| p.dest.clone()).collect::<Vec<_>>(), [dst.clone()], "ended now, it is found cut short");
+        assert!(unfinished::find_in(&records.1, unfinished::running).places.is_empty(), "this process runs: its job is not cut short");
+        pause(&big, false);
+        ended(&job, "done");
+        assert_eq!(names_in(&dst), ["a.txt", "big.bin"]);
+        assert_eq!(records.0.writes(), 2, "written as it started writing and as it ended, not for each file");
+        empty();
+
+        // Called off.
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        assert_eq!(records.dests(), [dst.clone()]);
+        job.cancel.store(true, Ordering::Relaxed);
+        ended(&job, "called off");
+        pause(&big, false);
+
+        // Failing: the source can be read no further (locked).
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        let held = OpenOptions::new().read(true).open(&big).unwrap();
+        held.lock().unwrap();
+        pause(&big, false);
+        ended(&job, "failing");
+        drop(held);
+        assert_eq!(job.progress.lock().unwrap().errors.len(), 1);
+
+        // Panicking (a bug).
+        panic_in(&big, Some(false));
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        ended(&job, "panicking");
+        panic_in(&big, None);
+        assert_eq!(names_in(&dst), Vec::<String>::new());
+
+        // Two at once, into two folders: the one left running keeps its own.
+        pause(&big, true);
+        hold(&small, true);
+        let a = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        let b = start(OpKind::Copy, vec![small.clone()], Some(other.clone()), ctx.clone());
+        reach(&b, "a.txt");
+        assert_eq!(records.dests(), [dst.clone(), other.clone()]);
+        hold(&small, false);
+        wait(&b);
+        assert_eq!(records.dests(), [dst.clone()], "the other's stays while it runs");
+        pause(&big, false);
+        ended(&a, "both done");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A move that renames alone (on the same drive) leaves nothing half
+    /// written: nothing is recorded for it, nor for deleting. One merging a
+    /// folder into another there copies what it holds: it is, with the
+    /// folder it moves from (part may be left there) (#561).
+    #[test]
+    fn only_jobs_that_write_are_recorded() {
+        let base = base("records_written");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        fs::create_dir_all(src.join("f")).unwrap();
+        fs::write(src.join("f").join("a.txt"), "a").unwrap();
+        fs::write(src.join("b.txt"), "b").unwrap();
+        let records = Records::new("written");
+        let ctx = egui::Context::default();
+        let job = start(OpKind::Move, vec![src.join("f"), src.join("b.txt")], Some(dst.clone()), ctx.clone());
+        wait(&job);
+        assert_eq!(job.progress.lock().unwrap().errors, Vec::<String>::new());
+        assert_eq!(names_in(&dst), ["b.txt", "f"]);
+        assert_eq!(records.0.writes(), 0, "moved by renaming: nothing recorded");
+        let job = start(OpKind::Delete, vec![dst.join("b.txt")], None, ctx.clone());
+        wait(&job);
+        assert_eq!(names_in(&dst), ["f"]);
+        assert_eq!(records.0.writes(), 0, "deleted: nothing recorded");
+
+        let c = src.join("f").join("c.txt");
+        fs::create_dir_all(src.join("f")).unwrap();
+        fs::write(&c, "c").unwrap();
+        hold(&c, true);
+        let job = start(OpKind::Move, vec![src.join("f")], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        reach(&job, "c.txt");
+        let recorded = records.0.on_disk().unwrap_or_default().into_iter().map(|r| (r.dest, r.moving, r.from)).collect::<Vec<_>>();
+        assert_eq!(recorded, [(dst.clone(), true, vec![src.clone()])], "merged into the folder there: recorded, with where it is moved from");
+        hold(&c, false);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(names_in(&dst.join("f")), ["a.txt", "c.txt"]);
+        assert!(!src.join("f").exists());
+        assert_eq!(records.dests(), Vec::<PathBuf>::new());
+        assert_eq!(records.0.writes(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn what_is_under_the_name_to_write_aside_at_is_left_as_it_was() {
         let base = base("aside_there");
@@ -3146,6 +3313,7 @@ mod tests {
             copied_from: None,
             copied_to: None,
             items: 0,
+            records: None,
         };
         let job = Job { id: 0, kind: OpKind::Delete, count: 3, progress, cancel };
         let sources: Vec<PathBuf> = ["a", "b", "c"].iter().map(PathBuf::from).collect();

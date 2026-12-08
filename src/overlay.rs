@@ -1,8 +1,9 @@
 //! What shows over the panels of a window: a popup (a palette, a menu, a
 //! dropdown), a confirmation, the question about a name already in the
 //! target folder, the dialogs about Google Drive, about closing a window
-//! with locked tabs and about closing FileR while jobs run, and a message;
-//! each in the window it opened in.
+//! with locked tabs, about closing FileR while jobs run and about the
+//! copies cut short as it last ended, and a message; each in the window it
+//! opened in.
 
 use crate::app::{Confirm, GdrivePrompt, Popup};
 use egui::ViewportId;
@@ -115,6 +116,10 @@ pub struct Overlay {
     pub close_prompt: Option<ViewportId>,
     /// FileR asked to close while jobs run (see `JobsClose`).
     pub jobs_close: Option<JobsClose>,
+    /// The copies and moves cut short as FileR last ended (#561): told once
+    /// for all windows, once looked for at start (`unfinished_look`).
+    pub unfinished: Option<crate::ops::unfinished::Found>,
+    pub unfinished_look: Option<std::sync::mpsc::Receiver<crate::ops::unfinished::Found>>,
     /// The button of a dialog with the keyboard focus: the dialog, the
     /// button, and the frame it was last drawn in.
     pub dialog_focus: Option<(egui::Id, usize, u64)>,
@@ -221,6 +226,21 @@ impl Overlay {
 
     pub fn gdrive_in(&self, vid: ViewportId) -> bool {
         self.gdrive_prompt.as_ref().is_some_and(|(_, v)| *v == vid)
+    }
+
+    /// What was looked for at start (see `unfinished_look`), once found: to
+    /// be told, if anything was.
+    pub fn take_unfinished(&mut self) {
+        use std::sync::mpsc::TryRecvError;
+        let Some(look) = &self.unfinished_look else { return };
+        match look.try_recv() {
+            Ok(found) => {
+                self.unfinished = Some(found);
+                self.unfinished_look = None;
+            }
+            Err(TryRecvError::Disconnected) => self.unfinished_look = None,
+            Err(TryRecvError::Empty) => {}
+        }
     }
 
     /// Window `vid` goes: what shows in it moves to the main window, but a
