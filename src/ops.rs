@@ -148,6 +148,12 @@ pub struct JobItem {
 
 static NEXT_JOB: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// How many times an item of a job was called off (`Job::cancel_item`), of
+/// any job: a folder being deleted looks at it between its items, an atomic
+/// read, and at its own item (under its job's lock) only once it changed
+/// (see `Worker::called_off`).
+static CALLED_OFF: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// The items every running job works on, with how far along each is (0..1).
 /// Kept for all windows; set once a frame.
 static BUSY: Mutex<Vec<(PathBuf, f32, Role)>> = Mutex::new(Vec::new());
@@ -211,7 +217,7 @@ static TEST_CANCEL_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 static TEST_PAUSE_IN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
-fn test_pause(src: &Path, off: impl Fn() -> bool) {
+fn test_pause(src: &Path, mut off: impl FnMut() -> bool) {
     let paused = || TEST_PAUSE_IN.lock().unwrap().iter_mut().find(|(p, _)| p == src).map(|(_, waits)| *waits = true).is_some();
     while !off() && paused() {
         std::thread::sleep(std::time::Duration::from_millis(5));
@@ -256,6 +262,24 @@ pub fn panic_in(file: &Path, held: Option<bool>) {
     if let Some(held) = held {
         p.push((file.to_path_buf(), held));
     }
+}
+
+/// Makes the copy of `file`, or its removal from a folder being deleted,
+/// wait once under way until called off (see `TEST_PAUSE_IN`); `false`: lets
+/// it go on.
+#[cfg(test)]
+pub fn pause_in(file: &Path, on: bool) {
+    let mut p = TEST_PAUSE_IN.lock().unwrap();
+    p.retain(|(f, _)| f != file);
+    if on {
+        p.push((file.to_path_buf(), false));
+    }
+}
+
+/// Whether the copy or removal of `file` waits under way (see `pause_in`).
+#[cfg(test)]
+pub fn paused_in(file: &Path) -> bool {
+    TEST_PAUSE_IN.lock().unwrap().iter().any(|(f, waits)| f == file && *waits)
 }
 
 // Sources whose move finds a file (`true`: a folder holding one) made at
@@ -337,6 +361,11 @@ impl Job {
                 b.cancel = true;
             }
         }
+        // Counted as the job's lock is held: once it sees the count change,
+        // the job sees the item called off.
+        if !items.is_empty() {
+            CALLED_OFF.fetch_add(1, Ordering::Relaxed);
+        }
         !items.is_empty()
     }
 
@@ -388,6 +417,7 @@ pub fn start(
         copied_from: None,
         copied_to: None,
         items: 0,
+        called_off_seen: 0,
         records: unfinished::store(),
         asks: job_asks(&sources, dest.as_deref()),
     };
@@ -499,6 +529,9 @@ struct Worker {
     /// The items registered in `Progress::busy` so far (the next one's
     /// number).
     items: usize,
+    /// `CALLED_OFF` as it was before the item being removed was looked at
+    /// (see `called_off`).
+    called_off_seen: u64,
     /// Where the job records the folder it writes into (#561).
     records: Option<Arc<unfinished::Store>>,
     /// The asks of the job's places (see `ask`).
@@ -585,6 +618,26 @@ impl Worker {
     fn item_cancelled(&self, ids: Option<&[usize]>) -> bool {
         let p = self.progress.lock().unwrap();
         ids.unwrap_or(&self.current).iter().any(|&i| p.busy.get(i).is_some_and(|b| b.cancel))
+    }
+
+    /// Whether the user called off the job, or the item being removed
+    /// (`seen`: `CALLED_OFF` as last looked at), looked at between the items
+    /// of a folder being deleted (see `removal`): atomic reads, the item
+    /// itself (under the job's lock) only once an item was called off since.
+    /// Called off, it is so each time asked after.
+    fn called_off(&self, seen: &mut u64) -> bool {
+        if self.cancel.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = CALLED_OFF.load(Ordering::Relaxed);
+        if now == *seen {
+            return false;
+        }
+        if self.item_cancelled(None) {
+            return true;
+        }
+        *seen = now;
+        false
     }
 
     /// Leaves the rest of a called-off item out of the job's total.
@@ -1247,10 +1300,12 @@ impl Worker {
 
     fn delete(&mut self, sources: &[PathBuf]) {
         self.remove_each(sources, |w, s| {
-            // FileR ending, what is left of it stays, as of a job called
-            // off: not an error.
-            if let Err(e) = remove_entry(s, &w.asks) {
-                if !w.asks.ending() {
+            let mut seen = w.called_off_seen;
+            // Called off, by the user or by FileR ending, between the items
+            // of a folder (stopped as `Interrupted`): what is left of it
+            // stays, as of a copy called off, and that is not an error.
+            if let Err(e) = remove_entry(s, &w.asks, || w.called_off(&mut seen)) {
+                if e.kind() != std::io::ErrorKind::Interrupted && !w.asks.ending() {
                     w.error(s, e);
                 }
             }
@@ -1266,12 +1321,16 @@ impl Worker {
             if self.cancelled() {
                 return;
             }
+            // Before the item is looked at: called off after, it is seen
+            // as it is removed (see `called_off`).
+            self.called_off_seen = CALLED_OFF.load(Ordering::Relaxed);
             if self.item_cancelled(Some(&ids)) {
                 self.finish_busy(&ids);
                 self.add_item();
                 continue;
             }
             self.set_current(s);
+            self.current = ids.clone();
             remove(self, s);
             self.finish_busy(&ids);
             self.add_item();
@@ -1473,14 +1532,23 @@ fn merges_into(src: &Path, dst: &Path, item: &Path) -> bool {
 
 /// Removes `path` for good: a folder with what it holds, a link (to a folder
 /// or a file) by itself, a read-only one too. Asked with `asks` (a job's,
-/// see `Worker::ask`): FileR ending, what is left stays.
-fn remove_entry(path: &Path, asks: &PathAsks) -> std::io::Result<()> {
+/// see `Worker::ask`): FileR ending, or the user calling it off (as
+/// `called_off` tells, looked at between the items of a folder), what is
+/// left stays.
+fn remove_entry(path: &Path, asks: &PathAsks, called_off: impl FnMut() -> bool) -> std::io::Result<()> {
     let md = asks.ask().ok_or_else(fsutil::ending).and_then(|_ask| fs::symlink_metadata(path))?;
     if entry_of(&md) == Entry::Folder {
-        return removal::remove_folder(path, asks);
+        return removal::remove_folder(path, asks, called_off);
     }
     let _ask = asks.ask().ok_or_else(fsutil::ending)?;
     remove_item(path, &md)
+}
+
+/// What a folder being deleted stops with once the user calls it off (see
+/// `removal`), as with `fsutil::ending` once FileR is ending: neither told
+/// as an error.
+fn called_off_error() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "called off")
 }
 
 /// Whether `e` is of a folder not empty.
@@ -1511,7 +1579,9 @@ fn remove_item(path: &Path, md: &fs::Metadata) -> std::io::Result<()> {
 /// junction meanwhile goes by itself, not what it leads to. Removed at once
 /// (POSIX semantics), read-only ones too; where the file system cannot, as
 /// Windows removes it. What is listed at once (and what is done with it) is
-/// one ask; between the items FileR ending is only looked at.
+/// one ask. Between the items, whether it is called off (by the user, or by
+/// FileR ending) is only looked at (atomic reads): it stops there, what is
+/// left staying, as Explorer stops (#581).
 mod removal {
     use crate::fsutil;
     use crate::platform::PathAsks;
@@ -1542,8 +1612,9 @@ mod removal {
     /// `OBJ_DONT_REPARSE`: no link followed on the way to what is opened.
     const DONT_REPARSE: u32 = 0x1000;
 
-    /// The removal of the folder `path` with what it holds (see `removal`).
-    pub fn remove_folder(path: &Path, asks: &PathAsks) -> io::Result<()> {
+    /// The removal of the folder `path` with what it holds (see `removal`),
+    /// stopped once `called_off` (by the user) or FileR is ending.
+    pub fn remove_folder(path: &Path, asks: &PathAsks, mut called_off: impl FnMut() -> bool) -> io::Result<()> {
         let top = {
             let _ask = asks.ask().ok_or_else(fsutil::ending)?;
             Folder::open(path)?
@@ -1554,6 +1625,10 @@ mod removal {
         'folders: while let Some(dir) = folders.pop() {
             let _ask = asks.ask().ok_or_else(fsutil::ending)?;
             if !dir.list(&mut listed, restart)? {
+                // Called off once emptied: it stays, empty.
+                if called_off() {
+                    return Err(super::called_off_error());
+                }
                 // Empty: what was removed may take a moment to be gone.
                 retry(|| dir.remove(&[]), ERROR_DIR_NOT_EMPTY)?;
                 // Closed while asked: removed as Windows removes it (not
@@ -1567,6 +1642,9 @@ mod removal {
                 if asks.ending() {
                     return Err(fsutil::ending());
                 }
+                if called_off() {
+                    return Err(super::called_off_error());
+                }
                 if folder {
                     // Emptied first; listed again from its start after.
                     let Some(sub) = dir.open_folder(&name)? else { continue };
@@ -1578,7 +1656,7 @@ mod removal {
                 #[cfg(test)]
                 {
                     use std::os::windows::ffi::OsStringExt;
-                    super::test_pause(&dir.path.join(std::ffi::OsString::from_wide(&name)), || asks.ending());
+                    super::test_pause(&dir.path.join(std::ffi::OsString::from_wide(&name)), || asks.ending() || called_off());
                 }
             }
             folders.push(dir);
@@ -1976,17 +2054,13 @@ mod tests {
 
     /// Makes the copy of `file` wait once under way (`false`: lets it go on).
     fn pause(file: &Path, on: bool) {
-        let mut p = TEST_PAUSE_IN.lock().unwrap();
-        p.retain(|(f, _)| f != file);
-        if on {
-            p.push((file.to_path_buf(), false));
-        }
+        pause_in(file, on);
     }
 
     /// Waits for the copy of `file` to wait under way (see `pause`).
     fn under_way(file: &Path) {
         for _ in 0..500 {
-            if TEST_PAUSE_IN.lock().unwrap().iter().any(|(f, waits)| f == file && *waits) {
+            if paused_in(file) {
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -2833,6 +2907,59 @@ mod tests {
         assert_eq!(names_in(&d.join("s")), ["c.txt"]);
         assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
         drop(records);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Called off while a folder is deleted (the whole job, or that item),
+    /// the deletion stops at once, inside the folder too (in a folder in
+    /// it, among them), as Explorer does: what is left of it stays (#581).
+    /// The whole job called off, nothing more is deleted; the item alone,
+    /// the next one is. Neither is an error, as for a copy called off.
+    #[test]
+    fn a_deletion_called_off_stops_inside_the_folder() {
+        let base = base("delete_called_off");
+        let src = base.join("src");
+        let d = src.join("d");
+        fs::create_dir_all(d.join("s")).unwrap();
+        for n in 0..500 {
+            fs::write(d.join(format!("f{n:03}.txt")), "f").unwrap();
+            fs::write(d.join("s").join(format!("g{n:03}.txt")), "g").unwrap();
+        }
+        let next = src.join("x.txt");
+        fs::write(&next, "x").unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+        let names = |n: std::ops::Range<usize>, of: &str| n.map(|n| format!("{of}{n:03}.txt")).collect::<Vec<_>>();
+
+        // The whole job, as the folder's 101st file is removed (they go in
+        // the order listed).
+        let at = d.join("f100.txt");
+        pause(&at, true);
+        let job = start(OpKind::Delete, vec![d.clone(), next.clone()], None, ctx.clone());
+        under_way(&at);
+        job.cancel.store(true, Ordering::Relaxed);
+        pause(&at, false);
+        wait(&job);
+        let mut left = names(101..500, "f");
+        left.push("s".into());
+        assert_eq!(fs::read_dir(&d).map(|_| names_in(&d)).ok(), Some(left), "stopped after the file under way");
+        assert_eq!(names_in(&d.join("s")), names(0..500, "g"), "nothing more removed");
+        assert!(next.exists(), "nothing more deleted");
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+
+        // That item alone, in a folder in it, as its 101st file is removed.
+        let at = d.join("s").join("g100.txt");
+        pause(&at, true);
+        let job = start(OpKind::Delete, vec![d.clone(), next.clone()], None, ctx.clone());
+        under_way(&at);
+        assert!(job.cancel_item(&d));
+        pause(&at, false);
+        wait(&job);
+        assert_eq!(fs::read_dir(&d).map(|_| names_in(&d)).ok(), Some(vec!["s".to_string()]), "stopped in the folder in it");
+        assert_eq!(names_in(&d.join("s")), names(101..500, "g"), "stopped after the file under way");
+        assert!(!next.exists(), "the next item deleted");
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(job.items().iter().map(|i| i.state).collect::<Vec<_>>(), [ItemState::Cancelled, ItemState::Done]);
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -3912,6 +4039,7 @@ mod tests {
             copied_from: None,
             copied_to: None,
             items: 0,
+            called_off_seen: 0,
             records: None,
             asks: PathAsks::of_any(std::iter::empty()),
         };
