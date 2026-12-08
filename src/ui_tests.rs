@@ -2879,12 +2879,17 @@ fn a_message_shown_longer_asks_for_one_frame_as_it_goes() {
         let app = &mut h.app;
         h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
     };
+    // Draws the frames asked for at once: the delay the last one asks for
+    // the next, and the times it was drawn between (the app reads the time
+    // as it draws it: the frames asked for at once before it, and a busy
+    // machine, draw it later than the test set the message, #564).
     let settle = |h: &mut Harness| {
         let start = std::time::Instant::now();
         loop {
+            let from = std::time::Instant::now();
             let wait = frame(h);
             if !wait.is_zero() || start.elapsed() > std::time::Duration::from_secs(5) {
-                return wait;
+                return (wait, from, std::time::Instant::now());
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
@@ -2900,8 +2905,12 @@ fn a_message_shown_longer_asks_for_one_frame_as_it_goes() {
     // asked for as it goes, none before.
     let shown = crate::overlay::TOAST_FOR + std::time::Duration::from_secs(1);
     h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(shown).unwrap();
-    let wait = settle(&mut h);
-    assert!(wait + ms(100) >= lasts - shown && wait <= lasts - shown + ms(100), "the next frame is asked for in {wait:?}, the message going in {:?}", lasts - shown);
+    let ends = h.app.overlay.toast_ends().unwrap();
+    let (wait, from, to) = settle(&mut h);
+    // What was left of the message as that frame was drawn: the next asked
+    // for once it goes, not before, and not much later.
+    let (least, most) = (ends.saturating_duration_since(to), ends.saturating_duration_since(from));
+    assert!(wait >= least && wait <= most + crate::repaint::FRAME_LATE, "the next frame is asked for in {wait:?}, the message going in {least:?} to {most:?}");
     assert!(h.app.overlay.toast.is_some(), "it stays");
     // That frame drawn: gone, and nothing asked for it after.
     h.app.overlay.toast.as_mut().unwrap().2 = std::time::Instant::now().checked_sub(lasts + ms(60)).unwrap();
