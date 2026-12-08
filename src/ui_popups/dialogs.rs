@@ -7,6 +7,17 @@ use super::*;
 /// click takes.
 const JOBS_CLOSE_SETTLE: f64 = 0.5;
 
+/// What a job cut short was copying or moving into `place`: the names of
+/// its first items, and how many more there were.
+fn unfinished_items(place: &crate::ops::unfinished::Place) -> String {
+    let mut names = place.names.join(", ");
+    let more = place.count.saturating_sub(place.names.len());
+    if more > 0 {
+        names = trf("unfinished.more", &[("names", &names), ("count", &more)]);
+    }
+    trf(if place.moving { "unfinished.moving" } else { "unfinished.copying" }, &[("names", &names)])
+}
+
 impl App {
     // ------------------------------------------------------------ dialogs
 
@@ -335,6 +346,97 @@ impl App {
                 self.start_update(rel);
             }
         }
+    }
+
+    /// The copies and moves cut short as FileR last ended (#561): where each
+    /// was writing, what it copied or moved there, whether the folder is
+    /// gone (deleted, or its drive not there; not yet looked at, it shows as
+    /// it is), and where a move took its items from (part may be left
+    /// there); those whose records do not read, as not known where (those
+    /// alone: as maybe cut short, the title too). "Open"
+    /// shows a folder in a new tab of the window it shows in, the dialog
+    /// staying for the others; "Close" (and Escape) forgets them, not to be
+    /// told again. The focus starts on the first "Open"; moved by the keys,
+    /// the list scrolls to it.
+    pub fn draw_unfinished(&mut self, ctx: &Context) {
+        let Some(found) = &self.overlay.unfinished else { return };
+        let (places, unknown) = (found.places.clone(), found.unknown);
+        // What each "Open" opens, in their order.
+        let opens: Vec<std::path::PathBuf> = places.iter().flat_map(|pl| std::iter::once(pl.dest.clone()).chain(pl.from.iter().cloned())).collect();
+        let p = self.pal;
+        let close = opens.len();
+        let key = egui::Id::new("unfinished");
+        let before = self.overlay.dialog_focus.filter(|(k, ..)| *k == key).map(|(_, at, _)| at);
+        let (focus, press) = self.dialog_focus(ctx, key, &vec![true; close + 1], 0);
+        let moved = before.is_some_and(|b| b != focus);
+        let mut chosen = press.then_some(focus);
+        let title_px = self.font_px() * 1.15;
+        let screen = ctx.screen_rect();
+        dialog_frame(ctx, "unfinished", &p, self.opts.round_corners, |ui| {
+            ui.set_max_width((screen.width() - 80.0).min(520.0));
+            let (title, message) = if places.is_empty() { ("unfinished.title_unknown", "unfinished.unknown_only") } else { ("unfinished.title", "unfinished.message") };
+            ui.label(egui::RichText::new(tr(title)).color(p.text).size(title_px));
+            ui.add_space(6.0);
+            ui.label(tr(message));
+            ui.add_space(8.0);
+            let mut open = |ui: &mut egui::Ui, i: usize| {
+                let r = ui.add(dialog_button(&p, &tr("unfinished.open"), i == focus));
+                if r.clicked() {
+                    chosen = Some(i);
+                }
+                if moved && i == focus {
+                    r.scroll_to_me(None);
+                }
+            };
+            egui::ScrollArea::vertical().max_height(screen.height() * 0.5).show(ui, |ui| {
+                let mut i = 0;
+                for place in &places {
+                    ui.horizontal(|ui| {
+                        open(ui, i);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new(place.dest.display().to_string()).color(p.text));
+                            ui.colored_label(p.text_dim, unfinished_items(place));
+                            if place.there.get() == Some(&false) {
+                                ui.colored_label(p.danger, tr("unfinished.gone"));
+                            }
+                        });
+                    });
+                    i += 1;
+                    for from in &place.from {
+                        ui.horizontal(|ui| {
+                            open(ui, i);
+                            ui.vertical(|ui| {
+                                ui.colored_label(p.text_dim, tr("unfinished.from"));
+                                ui.label(egui::RichText::new(from.display().to_string()).color(p.text));
+                            });
+                        });
+                        i += 1;
+                    }
+                    ui.add_space(4.0);
+                }
+            });
+            if unknown > 0 && !places.is_empty() {
+                ui.add_space(4.0);
+                ui.label(tr("unfinished.unknown"));
+            }
+            ui.add_space(10.0);
+            if ui.add(dialog_button(&p, &tr("unfinished.close"), focus == close)).clicked() {
+                chosen = Some(close);
+            }
+        });
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            chosen = Some(close);
+        }
+        match chosen {
+            Some(i) if i < close => self.open_tab_in(self.active_panel, opens[i].clone()),
+            Some(_) => {
+                if let Some(found) = self.overlay.unfinished.take() {
+                    found.forget();
+                }
+            }
+            None => return,
+        }
+        ctx.request_repaint();
     }
 
     /// Google Drive needs Google Drive for desktop: install it (winget or

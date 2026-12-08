@@ -741,6 +741,8 @@ pub enum Dialog {
     /// Asking what to do with the jobs running as FileR closes, or telling
     /// it waits for them (see `overlay::JobsClose`).
     Jobs,
+    /// Telling of the copies cut short as FileR last ended (#561).
+    Unfinished,
     Update,
     Gdrive,
 }
@@ -785,6 +787,9 @@ impl App {
             app.check_for_update(false);
         }
         app.tell_options_brought_up_to_date();
+        // What copies cut short as FileR last ended left (#561), told once
+        // found.
+        app.overlay.unfinished_look = Some(crate::ops::unfinished::look(&app.ctx));
         app
     }
 
@@ -1210,6 +1215,7 @@ impl App {
         // may not come soon).
         self.hold_session_end();
         self.poll_update();
+        self.overlay.take_unfinished();
         self.overlay.expire_toast();
     }
 
@@ -1640,7 +1646,8 @@ impl App {
     /// else (but a window's locked tabs); then, closing once they are done,
     /// it waits behind what they ask (a name already there). Asking whether
     /// to close now, or closing now, it stays in front of what they ask:
-    /// a click meant for it would answer that (#560).
+    /// a click meant for it would answer that (#560). What copies cut short
+    /// as FileR last ended left (#561) is told before an update is offered.
     pub(crate) fn front_dialog(&self) -> Option<Dialog> {
         use crate::overlay::CloseStage;
         let jobs_asked = self.overlay.jobs_close.as_ref().map(|c| matches!(c.stage, CloseStage::Asked | CloseStage::Ending) || c.now_asked);
@@ -1654,6 +1661,8 @@ impl App {
             Some(Dialog::Clash)
         } else if jobs_asked == Some(false) {
             Some(Dialog::Jobs)
+        } else if self.overlay.unfinished.is_some() {
+            Some(Dialog::Unfinished)
         } else if self.updater.offer.is_some() {
             Some(Dialog::Update)
         } else if self.overlay.gdrive_prompt.is_some() {
@@ -2149,6 +2158,12 @@ impl App {
         }
         if self.front_dialog() == Some(Dialog::Clash) && self.overlay.clash_in(vid) {
             self.draw_clash(ctx);
+        }
+        // Once for all windows (FileR's, not one of a window), in the one
+        // last in the front: restored with others, the main one may be
+        // behind them, which wait for it.
+        if self.front_dialog() == Some(Dialog::Unfinished) && self.wins.cur == self.focused_window() {
+            self.draw_unfinished(ctx);
         }
         // In the window last in the front: the one taking the keys, which
         // wait for the answer in every window.

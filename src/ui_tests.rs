@@ -9852,6 +9852,185 @@ fn only_the_dialog_in_front_takes_the_keys() {
     h.app.jobs.clear();
 }
 
+/// The copies and moves a FileR no longer running left cut short are told
+/// once found, before the other dialogs waiting: each folder, what was
+/// copied or moved there, a folder gone as such (one not yet looked at
+/// shows as it is), where a move took its items from, and records that do
+/// not read as not known where. "Open" shows a folder in a new tab, the
+/// dialog staying for the others; a drop from another program is taken
+/// meanwhile, as with the other dialogs. "Close" (Escape) forgets the
+/// records, not to be told again, as the message says (#561).
+#[test]
+fn the_copies_cut_short_are_told_until_closed() {
+    use crate::app::GdrivePrompt;
+    use crate::i18n::{tr, trf};
+    use crate::ops::unfinished::{self, Record};
+    use egui::Key;
+    let mut h = Harness::new();
+    let (records, kept, gone, src) = (h.dir.0.join("records"), h.dir.0.join("kept"), h.dir.0.join("gone"), h.dir.0.join("src"));
+    for d in [&records, &kept, &src] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let jobs = vec![
+        Record { dest: kept.clone(), moving: false, names: vec!["a.txt".into(), "b".into()], count: 5, from: Vec::new() },
+        Record { dest: gone.clone(), moving: true, names: vec!["m".into()], count: 1, from: vec![src.clone()] },
+    ];
+    let (file, broken) = (records.join("1-2.json"), records.join("3-4.json"));
+    std::fs::write(&file, serde_json::json!({ "pid": 1, "started": 2, "jobs": jobs }).to_string()).unwrap();
+    std::fs::write(&broken, "").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(unfinished::find_in(&records, |_, _| false)).unwrap();
+    h.app.overlay.unfinished_look = Some(rx);
+    h.app.overlay.gdrive_prompt = Some((GdrivePrompt::Uninstall, egui::ViewportId::ROOT));
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.dialog_shown("unfinished"), "told once found");
+    assert!(!h.dialog_shown("gdrive_prompt"), "one dialog at a time");
+    assert!(h.text_drawn(&tr("unfinished.message")), "telling that closing forgets them");
+    assert!(h.text_drawn(&kept.display().to_string()) && h.text_drawn(&gone.display().to_string()));
+    let more = trf("unfinished.more", &[("names", &"a.txt, b"), ("count", &3)]);
+    assert!(h.text_drawn(&trf("unfinished.copying", &[("names", &more)])));
+    assert!(h.text_drawn(&trf("unfinished.moving", &[("names", &"m")])));
+    assert!(h.text_drawn(&tr("unfinished.from")) && h.text_drawn(&src.display().to_string()), "where it was moved from");
+    assert!(h.text_drawn(&tr("unfinished.unknown")), "a record not read: not known where");
+    assert!(!h.text_drawn(&tr("unfinished.gone")), "not looked at yet: shown as it is");
+    let _ = h.app.overlay.unfinished.as_ref().unwrap().places[1].there.set(false);
+    h.step(Vec::new());
+    assert!(h.text_drawn(&tr("unfinished.gone")), "gone: told so");
+
+    // Opened in a new tab (the focus starts on the first place's "Open"),
+    // the dialog staying.
+    let tabs = h.app.active().tabs.len();
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.app.active().tabs.len(), tabs + 1);
+    assert_eq!(h.app.tab().path, kept, "the first place opens");
+    assert!(h.dialog_shown("unfinished"), "the dialog stays for the others");
+    // The others', clicked: the place gone, and where it was moved from.
+    fn all(s: &egui::Shape, text: &str, out: &mut Vec<Rect>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == text => out.push(t.galley.rect.translate(t.pos.to_vec2())),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| all(s, text, out)),
+            _ => {}
+        }
+    }
+    let area = h.ctx.memory(|m| m.area_rect(egui::Id::new("unfinished"))).expect("the dialog's place");
+    let mut opens = Vec::new();
+    for c in &h.shapes {
+        all(&c.shape, &tr("unfinished.open"), &mut opens);
+    }
+    opens.retain(|r| area.contains_rect(*r));
+    assert_eq!(opens.len(), 3, "an Open for each place, and for where one was moved from");
+    h.click(opens[1].center());
+    assert_eq!(h.app.active().tabs.len(), tabs + 2);
+    assert_eq!(h.app.tab().path, gone, "the second place opens");
+    h.click(opens[2].center());
+    assert_eq!(h.app.active().tabs.len(), tabs + 3);
+    assert_eq!(h.app.tab().path, src, "where it was moved from opens");
+    assert!(h.dialog_shown("unfinished"));
+    assert!(file.exists() && broken.exists(), "not forgotten yet");
+
+    // A drop from another program meanwhile: taken into the tab, the
+    // dialog staying.
+    let outside = h.dir.0.join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("d.txt"), "d").unwrap();
+    h.time += 1.0 / 60.0;
+    let raw = RawInput {
+        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))),
+        time: Some(h.time),
+        dropped_files: vec![egui::DroppedFile { path: Some(outside.join("d.txt")), ..Default::default() }],
+        ..Default::default()
+    };
+    let app = &mut h.app;
+    let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+    let start = std::time::Instant::now();
+    while !src.join("d.txt").exists() && start.elapsed() < std::time::Duration::from_secs(5) {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(src.join("d.txt").exists(), "dropped into the tab");
+    h.step(Vec::new());
+    assert!(h.dialog_shown("unfinished"), "the dialog stays");
+
+    // Closed: forgotten, and the dialog waiting shows.
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.unfinished.is_none() && !h.dialog_shown("unfinished"));
+    let start = std::time::Instant::now();
+    while (file.exists() || broken.exists()) && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!file.exists() && !broken.exists(), "the records are forgotten, the one not read too");
+    assert!(unfinished::find_in(&records, |_, _| false).is_empty(), "not told again");
+    assert!(h.dialog_shown("gdrive_prompt"));
+    h.key(Key::Escape, Modifiers::NONE);
+}
+
+/// Records that do not read alone: told as maybe cut short, the title as
+/// the message, with nothing to open; closed, forgotten (#561).
+#[test]
+fn the_copies_maybe_cut_short_are_told_as_maybe() {
+    use crate::i18n::tr;
+    use crate::ops::unfinished;
+    use egui::Key;
+    let mut h = Harness::new();
+    let records = h.dir.0.join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let broken = records.join("3-4.json");
+    std::fs::write(&broken, "\0\0\0\0").unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(unfinished::find_in(&records, |_, _| false)).unwrap();
+    h.app.overlay.unfinished_look = Some(rx);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.dialog_shown("unfinished"));
+    assert!(h.text_drawn(&tr("unfinished.title_unknown")) && !h.text_drawn(&tr("unfinished.title")), "the title says maybe too");
+    assert!(h.text_drawn(&tr("unfinished.unknown_only")) && !h.text_drawn(&tr("unfinished.message")));
+    assert!(!h.text_drawn(&tr("unfinished.open")) && !h.text_drawn(&tr("unfinished.unknown")), "nothing to open");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.unfinished.is_none() && !h.dialog_shown("unfinished"));
+    let start = std::time::Instant::now();
+    while broken.exists() && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(!broken.exists(), "forgotten");
+}
+
+/// Many places, more than the dialog shows at once: the list scrolls to the
+/// "Open" the keys move to (#561).
+#[test]
+fn the_copies_cut_short_scroll_to_the_button_the_keys_move_to() {
+    use crate::ops::unfinished::{self, Record};
+    use egui::Key;
+    let mut h = Harness::new();
+    let records = h.dir.0.join("records");
+    std::fs::create_dir_all(&records).unwrap();
+    let long = "a folder whose name is long enough to take more than one line of the dialog ".repeat(2);
+    let dests: Vec<PathBuf> = (0..20).map(|i| h.dir.0.join(format!("{long}{i}"))).collect();
+    let jobs: Vec<Record> = dests.iter().map(|d| Record { dest: d.clone(), moving: false, names: vec!["x".into()], count: 1, from: Vec::new() }).collect();
+    std::fs::write(records.join("1-2.json"), serde_json::json!({ "pid": 1, "started": 2, "jobs": jobs }).to_string()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(unfinished::find_in(&records, |_, _| false)).unwrap();
+    h.app.overlay.unfinished_look = Some(rx);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let (first, last) = (dests[0].display().to_string(), dests[19].display().to_string());
+    assert!(h.text_drawn(&first) && !h.text_drawn(&last), "the last place is out of sight");
+    // Back from the first "Open": "Close", then the last place's "Open".
+    // (It scrolls smoothly: within half a second.)
+    let settle = |h: &mut Harness| (0..30).for_each(|_| h.step(Vec::new()));
+    h.key(Key::Tab, Modifiers::SHIFT);
+    h.key(Key::Tab, Modifiers::SHIFT);
+    settle(&mut h);
+    assert!(h.text_drawn(&last) && !h.text_drawn(&first), "scrolled to the last place");
+    // Round to the first again.
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::Tab, Modifiers::NONE);
+    settle(&mut h);
+    assert!(h.text_drawn(&first) && !h.text_drawn(&last), "scrolled back to the first");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.unfinished.is_none());
+}
+
 #[test]
 fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
     use crate::app::Popup;
