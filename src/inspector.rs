@@ -992,7 +992,10 @@ impl Inspector {
         let mut ev = Event::None;
         ui.painter().rect_filled(rect, 0.0, p.bg);
         let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), 30.0));
-        let body = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), Pos2::new(rect.right(), rect.bottom() - 34.0));
+        // The footer's filter and labels are in the main font (not the
+        // inspector's): the footer and the filter grow as its line does (#544).
+        let grow = crate::app::line_growth(ui.ctx(), egui::TextStyle::Body.resolve(ui.style()).size);
+        let body = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), Pos2::new(rect.right(), rect.bottom() - 34.0 - grow));
         let footer = Rect::from_min_max(Pos2::new(rect.left(), body.bottom()), rect.max);
 
         // Header: name, view tools, layout toggle, close
@@ -1168,7 +1171,7 @@ impl Inspector {
                 Content::Text { lines, .. } => trf("inspector.filter_lines", &[("count", &lines.len())]),
                 _ => String::new(),
             };
-            let fr = fui.allocate_exact_size(Vec2::new((footer.width() * 0.45).min(240.0), 26.0), Sense::hover()).0;
+            let fr = fui.allocate_exact_size(Vec2::new((footer.width() * 0.45).min(240.0), 26.0 + grow), Sense::hover()).0;
             fui.painter().rect_filled(fr, widgets::radius(round, 5), p.chrome);
             paint_glyph(&fui, Pos2::new(fr.left() + 14.0, fr.center().y), glyph::SEARCH, 12.0, p.text_dim);
             let mut child = fui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(fr.left() + 26.0, fr.top() + 4.0), fr.max - Vec2::new(4.0, 2.0))));

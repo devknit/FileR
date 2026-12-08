@@ -1,6 +1,6 @@
 //! Running a command (from a key, the palette or a menu), by its kind.
 
-use crate::app::{App, BmOp, Confirm, GdrivePrompt, GoNav, Popup, TITLE_H};
+use crate::app::{App, BmOp, Confirm, GdrivePrompt, GoNav, Popup};
 use crate::commands::{self, Cmd};
 use crate::fsutil;
 use crate::i18n::{tr, trf};
@@ -178,12 +178,12 @@ impl App {
             Cmd::FolderDropdown => {
                 let dir = self.tab().path.clone();
                 let rect = self.panel_rect(self.active_panel);
-                let pos = rect.left_top() + egui::vec2(160.0, TITLE_H + self.toolbar_h());
+                let pos = rect.left_top() + egui::vec2(160.0, self.title_h() + self.toolbar_h());
                 self.open_folder_dropdown(self.active_panel, dir, pos);
             }
             Cmd::TypesDropdown => {
                 let rect = self.panel_rect(self.active_panel);
-                let pos = Pos2::new(rect.center().x, rect.top() + TITLE_H + self.toolbar_h() + self.header_h());
+                let pos = Pos2::new(rect.center().x, rect.top() + self.title_h() + self.toolbar_h() + self.header_h());
                 self.open_popup(Popup::Types { panel: self.active_panel, pos, sel: 0 });
             }
             Cmd::Back => self.tab_mut().go_back(),
@@ -298,8 +298,8 @@ impl App {
                 t.set_sort(k, !a);
             }
             Cmd::ResetFontSize => self.opts.font_size = Options::default().font_size,
-            Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(20.0),
-            Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(7.0),
+            Cmd::FontSizeUp => self.opts.font_size = (self.opts.font_size + 1.0).min(*crate::settings::FONT_SIZES.end()),
+            Cmd::FontSizeDown => self.opts.font_size = (self.opts.font_size - 1.0).max(*crate::settings::FONT_SIZES.start()),
             _ => {}
         }
     }
@@ -387,7 +387,7 @@ impl App {
             }
             Cmd::TabMenu => {
                 let rect = self.panel_rect(self.active_panel);
-                let pos = rect.left_top() + egui::vec2(20.0 + 180.0 * self.active().active as f32, TITLE_H);
+                let pos = rect.left_top() + egui::vec2(20.0 + 180.0 * self.active().active as f32, self.title_h());
                 self.open_popup(Popup::TabMenu { panel: self.active_panel, tab: self.active().active, pos, sel: 0, subs: Vec::new() });
             }
             Cmd::DuplicateTab => {

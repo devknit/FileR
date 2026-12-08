@@ -285,11 +285,25 @@ impl App {
         };
         let items = job.items();
         let p = self.pal;
-        let row_h = (self.font_px() + 12.0).round();
+        // Each item's bar (3 in from its row) holds a line of the font, a
+        // point to spare: the line grows faster than the font (#544).
+        let line = crate::app::line_h(ctx, font);
+        let row_h = (self.font_px() + 12.0).max(line + 7.0).round();
         let width = 340.0;
         let shown = items.len().min(12);
-        let height = (shown.max(1) as f32) * row_h + 12.0;
-        let pos = Pos2::new(at.x - 8.0, at.y - height - 12.0);
+        // Up to 12 rows, no more than the window holds with the frame
+        // around them (14): a list higher than the window would run past its
+        // top, its first rows out of reach (#544).
+        let cap = (12.0 * row_h).min(ctx.screen_rect().height() - 14.0).max(row_h);
+        let height = ((shown.max(1) as f32) * row_h).min(cap) + 12.0;
+        // As far above the bottom bar as at the default font size: the job's
+        // bar stays in the middle of a taller bottom bar.
+        let lower = (self.bottom_h() - crate::app::BOTTOM_H) / 2.0;
+        let pos = Pos2::new(at.x - 8.0, at.y - height - 12.0 - lower);
+        // The rows shown in full, as the list grows (the font, or items
+        // added): the area keeps the size it had the frame before, which
+        // would leave the list as high as it was.
+        let rows_h = shown as f32 * row_h + shown.saturating_sub(1) as f32 * ctx.style().spacing.item_spacing.y;
         let mut cancel = None;
         let area = egui::Area::new(egui::Id::new(("job_items", id))).order(egui::Order::Foreground).fixed_pos(pos).show(ctx, |ui| {
             egui::Frame::new()
@@ -303,7 +317,7 @@ impl App {
                     if items.is_empty() {
                         ui.label(egui::RichText::new(tr("job.items_none")).color(p.text_dim));
                     }
-                    egui::ScrollArea::vertical().max_height(12.0 * row_h).show(ui, |ui| {
+                    egui::ScrollArea::vertical().max_height(cap).min_scrolled_height(rows_h.min(cap)).show(ui, |ui| {
                         for it in &items {
                             let (r, _) = ui.allocate_exact_size(Vec2::new(width, row_h), Sense::hover());
                             let bar = Rect::from_min_max(Pos2::new(r.left() + 4.0, r.top() + 3.0), Pos2::new(r.right() - 30.0, r.bottom() - 3.0));

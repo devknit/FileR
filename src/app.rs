@@ -645,6 +645,21 @@ pub struct App {
     persist: crate::persist::Persist,
 }
 
+/// The height of a line of `font` as egui lays it out (to whole pixels).
+pub fn line_h(ctx: &Context, font: &egui::FontId) -> f32 {
+    let ppp = ctx.pixels_per_point();
+    (ctx.fonts(|f| f.row_height(font)) * ppp).round() / ppp
+}
+
+/// How much taller a line of the font of `font_px` is than one at the
+/// default font size, in whole points; none with a smaller font. A field
+/// or row holding a line grows by it, so that the line stays in it (#544):
+/// the line grows faster than the font (by about 1.33 times).
+pub fn line_growth(ctx: &Context, font_px: f32) -> f32 {
+    let line = |px: f32| line_h(ctx, &egui::FontId::proportional(px));
+    (line(font_px) - line(Options::default().font_size * 96.0 / 72.0)).max(0.0).round()
+}
+
 /// While a dialog asks, the window behind it takes no clicks but on its
 /// title bar (`open`: moved, minimized or closed as ever), and an egui
 /// context menu open there closes: the dialog takes the keys, and what is
@@ -1071,6 +1086,13 @@ impl App {
         text.max(icon + 8.0).round()
     }
 
+    /// The height of a panel's tab strip (and of the sidebar's top, beside
+    /// the strips): `TITLE_H` up to the default font size, higher with a
+    /// larger one (#544).
+    pub fn title_h(&self) -> f32 {
+        TITLE_H + self.bar_growth()
+    }
+
     /// The height of a panel's toolbar (its buttons and crumbs):
     /// `TOOLBAR_H` up to the default font size, higher with a larger one.
     pub fn toolbar_h(&self) -> f32 {
@@ -1092,8 +1114,14 @@ impl App {
     /// How much higher than at the default font size a panel's bars are:
     /// as much as the font is larger (as the rows grow), so that their text
     /// is not cut (#538); none with a smaller font.
-    fn bar_growth(&self) -> f32 {
+    pub(crate) fn bar_growth(&self) -> f32 {
         (self.font_px() - Options::default().font_size * 96.0 / 72.0).max(0.0).round()
+    }
+
+    /// How much taller a line of the main font is than at the default size
+    /// (see `line_growth`).
+    pub fn line_growth(&self) -> f32 {
+        line_growth(&self.ctx, self.font_px())
     }
 
     pub(crate) fn new_tab_path(&self) -> PathBuf {
@@ -2210,13 +2238,13 @@ impl App {
         } else {
             let Some(back) = self.back_rect() else { return };
             let back = match &prior {
-                Some(g) => ungrow(back, &mut root, &self.layout_at(back, ppp), &[(id, g)], shares, ppp),
+                Some(g) => ungrow(back, &mut root, &self.layout_at(back, ppp), &[(id, g)], shares, ppp, self.title_h()),
                 None => back,
             };
             (back, layout_at(&root, back, ppp, if self.sidebar_visible { self.sidebar_w } else { 0.0 }))
         };
         let Some(r) = rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { return };
-        let listing = if below { r.height() - TITLE_H } else { r.width() };
+        let listing = if below { r.height() - self.title_h() } else { r.width() };
         let px = (growth_for(listing, share, min) * ppp).round() as i32;
         let to = grown_rect(win, if below { (0, px) } else { (px, 0) }, work);
         if to == win && prior.is_none() {
@@ -2290,7 +2318,7 @@ impl App {
                     return;
                 }
                 let Some(r) = self.panel_rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { return };
-                let listing = if g.below { r.height() - TITLE_H } else { r.width() };
+                let listing = if g.below { r.height() - self.title_h() } else { r.width() };
                 let to = narrowed(win, &g, listing, shares, ppp);
                 let Some(after) = win_ops::set_window_rect(self.hwnd, to) else { return };
                 if splits {
@@ -2301,8 +2329,8 @@ impl App {
             }
             Some(WinFit::Maximized) => {
                 let Some(back) = self.back_rect() else { return };
-                let rects = self.layout_at(back, ppp);
-                let to = ungrow(back, &mut self.root, &rects, &[(id, &g)], shares, ppp);
+                let (rects, title_h) = (self.layout_at(back, ppp), self.title_h());
+                let to = ungrow(back, &mut self.root, &rects, &[(id, &g)], shares, ppp, title_h);
                 win_ops::set_normal_rect(self.hwnd, to);
             }
             _ => {}
@@ -2331,7 +2359,7 @@ impl App {
         }
         let ppp = self.ppp_of(&self.ctx, i);
         let rects = layout_at(&root, p.rect, ppp, if self.sidebar_visible { self.sidebar_w } else { 0.0 });
-        p.rect = ungrow(p.rect, &mut root, &rects, &grown, (self.inspector_w, self.inspector_h), ppp);
+        p.rect = ungrow(p.rect, &mut root, &rects, &grown, (self.inspector_w, self.inspector_h), ppp, self.title_h());
         (Some(p), root)
     }
 }
@@ -2411,13 +2439,13 @@ fn narrowed(win: (i32, i32, i32, i32), g: &Grown, listing: f32, shares: (f32, f3
 }
 
 /// `rect` (a window's or where it goes back to, pixels) and its panels'
-/// tree `root` (laid out there as `rects`, at `ppp` pixels per point) with
-/// the inspectors of `grown` (by panel) closed, as closing them would
-/// leave them: back to the size and splits before for each that only
-/// moved the window since, else narrowed by the inspector's size now. The
-/// splits of one that grew only where the window goes back to are as
-/// before already.
-pub fn ungrow(mut rect: (i32, i32, i32, i32), root: &mut Node, rects: &[(u64, Rect)], grown: &[(u64, &Grown)], shares: (f32, f32), ppp: f32) -> (i32, i32, i32, i32) {
+/// tree `root` (laid out there as `rects`, at `ppp` pixels per point, their
+/// tab strips `title_h` high) with the inspectors of `grown` (by panel)
+/// closed, as closing them would leave them: back to the size and splits
+/// before for each that only moved the window since, else narrowed by the
+/// inspector's size now. The splits of one that grew only where the window
+/// goes back to are as before already.
+pub fn ungrow(mut rect: (i32, i32, i32, i32), root: &mut Node, rects: &[(u64, Rect)], grown: &[(u64, &Grown)], shares: (f32, f32), ppp: f32, title_h: f32) -> (i32, i32, i32, i32) {
     let mut left = grown.to_vec();
     while let Some(k) = left.iter().position(|(_, g)| moved_back(rect, g, shares).is_some()) {
         let (_, g) = left.remove(k);
@@ -2428,7 +2456,7 @@ pub fn ungrow(mut rect: (i32, i32, i32, i32), root: &mut Node, rects: &[(u64, Re
     }
     for (id, g) in left {
         let Some(r) = rects.iter().find(|(p, _)| *p == id).map(|(_, r)| *r) else { continue };
-        let listing = if g.below { r.height() - TITLE_H } else { r.width() };
+        let listing = if g.below { r.height() - title_h } else { r.width() };
         let to = narrowed(rect, g, listing, shares, ppp);
         if g.put == Put::Window {
             let size = |r: (i32, i32, i32, i32)| if g.below { r.3 - r.1 } else { r.2 - r.0 };

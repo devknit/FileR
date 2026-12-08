@@ -1,7 +1,7 @@
 //! A panel: tab strip, toolbar with breadcrumbs, the listing (details, tree,
 //! list, icons), the bottom bar and the inspector.
 
-use crate::app::{Act, App, Panel, Popup, TITLE_H};
+use crate::app::{Act, App, Panel, Popup};
 use crate::columns::{self, COUNT, NAME};
 use crate::commands::Cmd;
 use crate::folder_stats::FolderStats;
@@ -112,7 +112,7 @@ impl App {
         if pressed_here && !active && self.overlay.popup.is_none() {
             self.acts.push(Act::ActivatePanel(id));
         }
-        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), TITLE_H));
+        let header = Rect::from_min_size(rect.min, Vec2::new(rect.width(), self.title_h()));
         let tab_rect = self.draw_tab_strip(ui, id, header, left_reserve, controls);
 
         let below = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), rect.max);

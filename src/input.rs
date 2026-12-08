@@ -1,7 +1,7 @@
 //! The keyboard: keys held and letters typed, and what they do in the
 //! listing, the sidebar, the inspector and the filter.
 
-use crate::app::{App, Popup, TITLE_H, VK_DELETE, VK_INSERT, VK_V};
+use crate::app::{App, Popup, VK_DELETE, VK_INSERT, VK_V};
 use crate::commands::{self, Cmd};
 use crate::platform;
 use crate::settings::ViewMode;
@@ -347,7 +347,7 @@ impl App {
             }
         }
         if key == Key::F10 && plain {
-            let pos = Pos2::new(8.0, TITLE_H);
+            let pos = Pos2::new(8.0, self.title_h());
             self.open_popup(Popup::Hamburger { pos, sel: 0, sub: None });
             return None;
         }
