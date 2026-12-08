@@ -58,6 +58,14 @@ impl Asked {
     pub fn done(self) {
         let _ = self.answer.send(());
     }
+
+    /// `request` as the pipe hands it over, with what its sender is told:
+    /// handled (`Ok`), or refused (the answer dropped: `Disconnected`).
+    #[cfg(test)]
+    pub fn sent(request: Request) -> (Self, std::sync::mpsc::Receiver<()>) {
+        let (answer, told) = channel();
+        (Self { request, answer }, told)
+    }
 }
 
 /// How long the running FileR's UI may take to handle a request before the

@@ -559,6 +559,13 @@ pub struct App {
     drag_cancelled: bool,
     /// Requests of FileRs started later (bring forward, new window, open).
     instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Asked>>,
+    /// Those handled (their windows opened), their senders told so on the
+    /// main window's next frame, or refused should FileR end meanwhile
+    /// (see `take_instance_requests`).
+    asked_untold: Vec<crate::instance::Asked>,
+    /// Those come as FileR ends, opened should its closing be called off
+    /// on its last frame, refused otherwise (see `settle_ending`).
+    asked_waiting: Vec<crate::instance::Asked>,
     /// "Open in FileR" in Explorer's menus as last registered (and the
     /// language of its title); None until checked at start.
     explorer_menu_applied: Option<(bool, String)>,
@@ -639,6 +646,13 @@ pub struct App {
     waiting_closes: Vec<egui::ViewportId>,
     /// Saved and closing: the main window's close goes through.
     quitting: bool,
+    /// Closing called off once FileR was told to end, something begun
+    /// since (see `call_off_close`): the main window's close is cancelled
+    /// as eframe asks it.
+    quit_called_off: bool,
+    /// Windows said the session ends (#540): it ends FileR, which nothing
+    /// keeps open then (see `take_instance_requests`).
+    session_ending: bool,
     /// The tab clicked last: a double click toggles its lock only when both
     /// clicks were on it.
     pub tab_last_click: Option<u64>,
@@ -949,6 +963,8 @@ impl App {
             swallowed_buttons: 0,
             drag_cancelled: false,
             instance_rx: None,
+            asked_untold: Vec::new(),
+            asked_waiting: Vec::new(),
             explorer_menu_applied: None,
             handoff_pending: None,
             drag_returned: false,
@@ -978,6 +994,8 @@ impl App {
             pending_since: None,
             waiting_closes: Vec::new(),
             quitting: false,
+            quit_called_off: false,
+            session_ending: false,
             tab_last_click: None,
         }
     }
@@ -1372,14 +1390,56 @@ impl App {
         }
     }
 
-    /// Handles what FileRs started later asked of this one.
+    /// Takes the requests of FileRs started later from `rx`, as from the
+    /// pipe (see `App::new`).
+    #[cfg(test)]
+    pub fn take_requests_from(&mut self, rx: std::sync::mpsc::Receiver<crate::instance::Asked>) {
+        self.instance_rx = Some(rx);
+    }
+
+    /// Handles what FileRs started later asked of this one, before anything
+    /// on the frame decides to close (see `frame`): a window opened keeps
+    /// FileR open as one opened a moment before does (#569). Each sender is
+    /// told on the main window's next frame, once FileR did not come to end
+    /// on this one (the quit command, another window). Told to end, FileR
+    /// tells none, nor opens what comes: on its last frame, once every
+    /// window is drawn, it refuses them (the other FileR opening the window
+    /// itself once this one is gone), or, its closing called off on that
+    /// frame (a job begun), takes them (see `settle_ending`). Told the
+    /// window was taken, it would close with FileR; refused, it would open
+    /// it in a FileR of its own as this one stays, which takes no more
+    /// requests once it refused one (see `instance::Server::serve`). As the
+    /// session ends, they do not keep FileR open as Windows closes it (they
+    /// wait for it to decide), and those opened are saved with the windows,
+    /// to open again at the next start, their senders told at once: Windows
+    /// ends FileR at any moment (refused then, another FileR would start as
+    /// the session ends, and save its window alone).
     fn take_instance_requests(&mut self) {
         let Some(rx) = &self.instance_rx else { return };
-        let asked: Vec<crate::instance::Asked> = rx.try_iter().collect();
-        for a in asked {
-            self.open_as_asked(&a.request);
+        if self.quitting && !self.quit_called_off {
+            self.asked_waiting.extend(rx.try_iter());
+            return;
+        }
+        for a in std::mem::take(&mut self.asked_untold) {
             a.done();
         }
+        if self.session_ending && self.pending_since.is_some() {
+            return;
+        }
+        let asked: Vec<crate::instance::Asked> = rx.try_iter().collect();
+        if asked.is_empty() {
+            return;
+        }
+        for a in &asked {
+            self.open_as_asked(&a.request);
+        }
+        if self.session_ending {
+            self.save_all();
+            asked.into_iter().for_each(crate::instance::Asked::done);
+            return;
+        }
+        self.asked_untold.extend(asked);
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     /// Opens the window another FileR asked for. FileR closing (waiting for
@@ -1398,9 +1458,12 @@ impl App {
     /// FileR may restart for the update put in place: no job runs, and it
     /// is not closing (asking about the jobs, waiting for them or for what
     /// they asked, or ending now: it would open again, closed as asked). It
-    /// starts the new version the next time (#553).
+    /// starts the new version the next time (#553). Nor before the FileRs
+    /// whose windows it opened are told so (on the next frame): refused as
+    /// it ends, they would open them themselves as the new version starts,
+    /// which opens them again, saved (#569).
     pub(crate) fn may_restart_for_update(&self) -> bool {
-        self.jobs.is_empty() && self.overlay.jobs_close.is_none() && !self.quitting
+        self.jobs.is_empty() && self.overlay.jobs_close.is_none() && !self.quitting && self.asked_untold.is_empty()
     }
 
     fn poll_update(&mut self) {
@@ -1946,11 +2009,13 @@ impl App {
         platform::set_left_drag(elsewhere || self.left_drags(ctx, left), ours);
     }
 
-    /// One frame of all windows: the main one, the others, then the next
+    /// One frame of all windows: the main one, the others, what FileR
+    /// ending does once all are drawn (`settle_ending`), then the next
     /// frame asked for as they are all shown now (`ask_next_frame`).
     pub fn frame_with_windows(&mut self, ctx: &Context) {
         self.frame(ctx);
         self.show_windows(ctx);
+        self.settle_ending(ctx);
         self.ask_next_frame(ctx);
     }
 
@@ -1974,6 +2039,9 @@ impl App {
         if self.persist.options_due(&self.opts) {
             self.save_options();
         }
+        // Before FileR decides here to close (the requests to close
+        // gathered, the jobs it waited for done, #569).
+        self.take_instance_requests();
         if let Some((vid, carry)) = self.close_request.take() {
             self.close_window(ctx, vid, carry);
         }
@@ -1981,7 +2049,6 @@ impl App {
         self.restack_windows();
         self.apply_appearance();
         self.poll();
-        self.take_instance_requests();
         self.apply_explorer_menu();
         self.tab_drag_tick(ctx);
         self.file_cross_tick(ctx);

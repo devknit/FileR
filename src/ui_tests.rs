@@ -152,7 +152,11 @@ impl Harness {
         if self.hook {
             eframe::App::raw_input_hook(app, &self.ctx, &mut raw);
         }
-        let out = self.ctx.run(raw, |ctx| app.frame(ctx));
+        // As `App::frame_with_windows` (the other windows not drawn here).
+        let out = self.ctx.run(raw, |ctx| {
+            app.frame(ctx);
+            app.settle_ending(ctx);
+        });
         if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
             self.commands.extend(v.commands.iter().cloned());
         }
@@ -5836,6 +5840,334 @@ fn something_begun_as_filer_closes_keeps_it_open() {
         }
         assert!(!h.quit_sent(), "{begun}, {answer}: FileR stays open: {:?}", h.commands);
     }
+}
+
+/// Another FileR asks this one for a window on `path` (FileR started
+/// again, "Open in FileR"), as the pipe hands it over: what the other is
+/// told comes back (taken, or refused: the answer dropped).
+fn ask_for(tx: &std::sync::mpsc::Sender<crate::instance::Asked>, path: &std::path::Path) -> std::sync::mpsc::Receiver<()> {
+    let (asked, told) = crate::instance::Asked::sent(crate::instance::Request::Open(path.to_path_buf()));
+    tx.send(asked).unwrap();
+    told
+}
+
+/// A window another FileR asks for on the very frame FileR decides to
+/// close (its last window's close button, the jobs it waited for done,
+/// "Close now" confirmed) keeps it open, as one asked for a moment before
+/// does: opened (the main window, closing, takes it over), the closing
+/// called off, and the other FileR told once FileR stays open (#569).
+#[test]
+fn a_window_asked_for_as_filer_decides_to_close_keeps_it_open() {
+    use crate::i18n::tr;
+    use crate::overlay::CloseAnswer;
+    use egui::{Key, ViewportId};
+    use std::sync::mpsc::TryRecvError;
+    for decided in ["close button", "jobs done", "close now"] {
+        let mut h = Harness::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.take_requests_from(rx);
+        let asked = h.dir.0.join("asked");
+        std::fs::create_dir_all(&asked).unwrap();
+        let shown = |h: &Harness| h.app.panels.iter().any(|p| p.tabs.iter().any(|t| t.path == asked));
+        let job = (decided != "close button").then(|| job_running(&mut h));
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        match &job {
+            // The requests to close gathered: decided on the next frame.
+            None => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Some((progress, _)) => {
+                h.after_gather();
+                h.key(Key::Enter, Modifiers::NONE);
+                assert!(h.dialog_shown("jobs_close"), "{decided}: FileR waits for the job");
+                if decided == "jobs done" {
+                    progress.lock().unwrap().finished = true;
+                } else {
+                    h.app.answer_jobs_close(CloseAnswer::Now);
+                    h.app.answer_jobs_close(CloseAnswer::NowConfirmed);
+                }
+            }
+        }
+        let told = ask_for(&tx, &asked);
+        h.step(Vec::new());
+        assert!(!h.quit_sent(), "{decided}: FileR stays open: {:?}", h.commands);
+        assert!(shown(&h), "{decided}: opened");
+        assert!(h.app.overlay.jobs_close.is_none(), "{decided}: no longer closing");
+        if decided == "close now" {
+            assert_eq!(h.app.overlay.toast.as_ref().map(|t| t.0.clone()), Some(tr("close_jobs.called_off")), "{decided}: told");
+        }
+        assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "{decided}: told once FileR stays open");
+        h.step(Vec::new());
+        assert_eq!(told.try_recv(), Ok(()), "{decided}: taken");
+        for _ in 0..5 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent() && shown(&h), "{decided}: {:?}", h.commands);
+        h.app.jobs.clear();
+    }
+}
+
+/// A window another FileR asks for as FileR ends is not opened only to
+/// close with it: the other FileR is refused, and opens it itself once
+/// this one is gone (#569). So it is once FileR was told to end (on the
+/// frame after, its last), and when FileR comes to end after the window
+/// opened, on that frame (the quit command, from a menu or another
+/// window): the other FileR is told on the next frame only. Refused on
+/// the last frame once every window is drawn, not before: something begun
+/// on it may still keep FileR open (see the test after).
+#[test]
+fn a_window_asked_for_as_filer_ends_is_refused() {
+    use std::sync::mpsc::TryRecvError;
+    for when in ["ending", "quit as it opened"] {
+        let mut h = Harness::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.take_requests_from(rx);
+        let asked = h.dir.0.join("asked");
+        std::fs::create_dir_all(&asked).unwrap();
+        h.step(Vec::new());
+        h.commands.clear();
+        let opened = h.app.wins.list.len();
+        let told = if when == "ending" {
+            h.app.exec(Cmd::Quit);
+            h.step(Vec::new());
+            assert!(h.quit_sent(), "{when}");
+            ask_for(&tx, &asked)
+        } else {
+            let told = ask_for(&tx, &asked);
+            h.step(Vec::new());
+            assert_eq!(h.app.wins.list.len(), opened + 1, "{when}: opened");
+            assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "{when}: not told yet");
+            h.app.exec(Cmd::Quit);
+            h.step(Vec::new());
+            assert!(h.quit_sent(), "{when}");
+            told
+        };
+        assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "{when}: not before the last frame");
+        h.commands.clear();
+        h.step_closing();
+        assert!(!h.commands.contains(&egui::ViewportCommand::CancelClose), "{when}: FileR ends: {:?}", h.commands);
+        let now = if when == "ending" { opened } else { opened + 1 };
+        assert_eq!(h.app.wins.list.len(), now, "{when}: not opened");
+        assert_eq!(told.try_recv(), Err(TryRecvError::Disconnected), "{when}: refused");
+    }
+}
+
+/// A window another FileR asks for as FileR ends, its closing called off
+/// on its last frame (files dropped on it start a job, #553), is opened
+/// and its sender told so, not refused: refused, it would open the window
+/// in a FileR of its own as this one stays (two FileRs), which takes no
+/// more requests once it refused one (#569). So it is for one asked for
+/// once FileR was told to end, and for one opened as it came to end, its
+/// sender not told yet.
+#[test]
+fn a_window_asked_for_as_filer_ends_is_opened_if_its_closing_is_called_off() {
+    use crate::i18n::tr;
+    use std::sync::mpsc::TryRecvError;
+    for when in ["ending", "quit as it opened"] {
+        let mut h = Harness::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.take_requests_from(rx);
+        let asked = h.dir.0.join("asked");
+        std::fs::create_dir_all(&asked).unwrap();
+        let from = h.dir.0.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        let src = from.join("a.txt");
+        std::fs::write(&src, b"new").unwrap();
+        let shown = |h: &Harness| h.app.panels.iter().any(|p| p.tabs.iter().any(|t| t.path == asked));
+        h.step(Vec::new());
+        h.commands.clear();
+        let told = if when == "ending" {
+            h.app.exec(Cmd::Quit);
+            h.step(Vec::new());
+            assert!(h.quit_sent(), "{when}");
+            ask_for(&tx, &asked)
+        } else {
+            let told = ask_for(&tx, &asked);
+            h.step(Vec::new());
+            assert!(shown(&h), "{when}: opened");
+            h.app.exec(Cmd::Quit);
+            h.step(Vec::new());
+            assert!(h.quit_sent(), "{when}");
+            told
+        };
+        h.commands.clear();
+        h.step_closing_with(|raw| {
+            raw.modifiers = Modifiers::CTRL;
+            raw.dropped_files.push(egui::DroppedFile { path: Some(src.clone()), ..Default::default() });
+        });
+        assert!(!h.app.jobs.is_empty(), "{when}: the copy begun");
+        assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "{when}: FileR stays open: {:?}", h.commands);
+        assert_eq!(h.app.overlay.toast.as_ref().map(|t| t.0.clone()), Some(tr("close_jobs.called_off")), "{when}: told");
+        assert!(shown(&h), "{when}: opened");
+        assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "{when}: told once FileR stays open");
+        h.step(Vec::new());
+        assert_eq!(told.try_recv(), Ok(()), "{when}: taken");
+        assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty()), "{when}: the copy is done");
+        assert_eq!(std::fs::read(h.dir.0.join("a.txt")).unwrap(), b"new", "{when}");
+        h.commands.clear();
+        for _ in 0..5 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent() && shown(&h) && h.app.may_restart_for_update(), "{when}: not closing: {:?}", h.commands);
+    }
+}
+
+/// As the session ends (#540), a window another FileR asks for does not
+/// keep FileR open as Windows closes its windows (Restart Manager does,
+/// once it said the session ends): it waits for FileR to decide, and is
+/// refused as FileR ends. One asked for before that is opened and saved
+/// with the windows, to open again at the next start, and the other FileR
+/// told so at once: Windows may end FileR before the next frame (#569).
+#[test]
+fn as_the_session_ends_a_window_asked_for_does_not_keep_filer_open() {
+    use egui::ViewportId;
+    use std::sync::mpsc::TryRecvError;
+    let mut h = Harness::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.take_requests_from(rx);
+    let (first, then, during) = (h.dir.0.join("asked_first_569"), h.dir.0.join("asked_then_569"), h.dir.0.join("asked_during_569"));
+    for d in [&first, &then, &during] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let shown = |h: &Harness, path: &PathBuf| h.app.panels.iter().any(|p| p.tabs.iter().any(|t| &t.path == path));
+    h.step(Vec::new());
+    // On the frame drawn for the end, then after.
+    for (path, name) in [(&first, "asked_first_569"), (&then, "asked_then_569")] {
+        let told = ask_for(&tx, path);
+        if name == "asked_first_569" {
+            crate::event_target::end_session();
+        }
+        h.step(Vec::new());
+        assert!(shown(&h, path), "{name}: opened");
+        let saved = serde_json::to_string(&h.app.state.windows).unwrap();
+        assert!(saved.contains(name), "{name}: saved for the next start: {saved}");
+        assert_eq!(told.try_recv(), Ok(()), "{name}: told at once");
+    }
+    // Windows closes each window.
+    h.commands.clear();
+    h.app.ask_close(ViewportId::ROOT);
+    for k in 1..h.app.wins.list.len() {
+        let vid = h.app.wins.list[k].vid;
+        h.app.ask_close(vid);
+    }
+    let told = ask_for(&tx, &during);
+    h.step(Vec::new());
+    assert!(!shown(&h, &during), "not opened as FileR closes");
+    h.after_gather();
+    assert!(h.quit_sent(), "FileR ends: {:?}", h.commands);
+    h.commands.clear();
+    h.step_closing();
+    assert!(!h.commands.contains(&egui::ViewportCommand::CancelClose), "FileR ends: {:?}", h.commands);
+    assert!(!shown(&h, &during), "not opened");
+    assert_eq!(told.try_recv(), Err(TryRecvError::Disconnected), "refused");
+}
+
+impl Harness {
+    /// Steps a frame of the input `edit` makes of the usual one (files
+    /// dropped, the main window asked to close).
+    fn step_input(&mut self, edit: impl FnOnce(&mut RawInput)) {
+        self.time += 1.0 / 60.0;
+        let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(self.time), modifiers: self.mods, ..Default::default() };
+        edit(&mut raw);
+        let app = &mut self.app;
+        if self.hook {
+            eframe::App::raw_input_hook(app, &self.ctx, &mut raw);
+        }
+        // As `App::frame_with_windows` (the other windows not drawn here).
+        let out = self.ctx.run(raw, |ctx| {
+            app.frame(ctx);
+            app.settle_ending(ctx);
+        });
+        if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
+            self.commands.extend(v.commands.iter().cloned());
+        }
+        self.shapes = out.shapes;
+    }
+
+    /// Steps the frame eframe draws once FileR told its main window to
+    /// close: the window asked to close (as by its close button), which
+    /// closes after it unless the frame cancels it.
+    fn step_closing(&mut self) {
+        self.step_closing_with(|_| {});
+    }
+
+    /// `step_closing`, with the input `edit` makes of it.
+    fn step_closing_with(&mut self, edit: impl FnOnce(&mut RawInput)) {
+        self.step_input(|raw| {
+            raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
+            edit(raw);
+        });
+    }
+}
+
+/// Files dropped on FileR as it decides to close (the frame its close
+/// button's request is taken, or the jobs it waited for are done) start a
+/// job FileR would end halfway, ending on the next frame: FileR stays open
+/// instead (as for one begun a moment before, #553), its closing cancelled
+/// on that frame, and the job is done (#569).
+#[test]
+fn a_job_begun_as_filer_decides_to_close_keeps_it_open() {
+    use crate::i18n::tr;
+    use egui::{Key, ViewportId};
+    for decided in ["close button", "jobs done"] {
+        let mut h = Harness::new();
+        let from = h.dir.0.join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        let src = from.join("a.txt");
+        std::fs::write(&src, b"new").unwrap();
+        let copied = h.dir.0.join("a.txt");
+        let job = (decided == "jobs done").then(|| job_running(&mut h));
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        match &job {
+            None => std::thread::sleep(std::time::Duration::from_millis(250)),
+            Some((progress, _)) => {
+                h.after_gather();
+                h.key(Key::Enter, Modifiers::NONE);
+                assert!(h.dialog_shown("jobs_close"), "{decided}: FileR waits for the job");
+                progress.lock().unwrap().finished = true;
+            }
+        }
+        h.step_input(|raw| {
+            raw.modifiers = Modifiers::CTRL;
+            raw.dropped_files.push(egui::DroppedFile { path: Some(src.clone()), ..Default::default() });
+        });
+        assert!(h.quit_sent(), "{decided}: decided on this frame");
+        assert!(!h.app.jobs.is_empty(), "{decided}: the copy begun");
+        h.commands.clear();
+        h.step_closing();
+        assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "{decided}: FileR stays open: {:?}", h.commands);
+        assert_eq!(h.app.overlay.toast.as_ref().map(|t| t.0.clone()), Some(tr("close_jobs.called_off")), "{decided}: told");
+        assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty()), "{decided}: the copy is done");
+        assert_eq!(std::fs::read(&copied).unwrap(), b"new", "{decided}");
+        for _ in 0..5 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent() && h.app.may_restart_for_update(), "{decided}: not closing: {:?}", h.commands);
+    }
+}
+
+/// FileR does not restart for an update put in place while a window
+/// another FileR asked for waits to be told open (the next frame): it
+/// would end before telling, the other FileR refused then, which would
+/// open the window itself as the new version starts (#569). Told, it may
+/// (the window, saved, opens again in the new version).
+#[test]
+fn an_update_does_not_restart_before_a_window_asked_for_is_told_open() {
+    use std::sync::mpsc::TryRecvError;
+    let mut h = Harness::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.take_requests_from(rx);
+    h.step(Vec::new());
+    assert!(h.app.may_restart_for_update(), "nothing asked");
+    let told = ask_for(&tx, &h.dir.0.clone());
+    h.step(Vec::new());
+    assert_eq!(told.try_recv(), Err(TryRecvError::Empty), "not told yet");
+    assert!(!h.app.may_restart_for_update(), "the other FileR not told yet");
+    h.step(Vec::new());
+    assert_eq!(told.try_recv(), Ok(()), "taken");
+    assert!(h.app.may_restart_for_update(), "told");
 }
 
 /// Asked to close again with no job running, FileR closes at once though
