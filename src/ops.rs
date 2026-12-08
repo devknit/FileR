@@ -201,6 +201,37 @@ static TEST_HOLD: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(test)]
 static TEST_CANCEL_IN: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
+// Files whose copy waits once under way (some bytes written, within
+// `CopyFileExW`) until taken out, or called off, with whether it waits: what
+// is there then is what a process ended meanwhile leaves.
+#[cfg(test)]
+static TEST_PAUSE_IN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_pause(src: &Path, off: impl Fn() -> bool) {
+    let paused = || TEST_PAUSE_IN.lock().unwrap().iter_mut().find(|(p, _)| p == src).map(|(_, waits)| *waits = true).is_some();
+    while !off() && paused() {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+// Files whose copy, once written aside, finds what is aside held open (not
+// to be deleted, as a virus scanner might hold it) for the time paired with
+// it.
+#[cfg(test)]
+static TEST_HELD_ASIDE: Mutex<Vec<(PathBuf, std::time::Duration)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_held_aside(src: &Path, tmp: &Path) {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+    let Some(held) = TEST_HELD_ASIDE.lock().unwrap().iter().find(|(p, _)| p == src).map(|(_, d)| *d) else { return };
+    let f = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE).open(tmp).unwrap();
+    std::thread::spawn(move || {
+        std::thread::sleep(held);
+        drop(f);
+    });
+}
+
 // Sources whose move finds a file (`true`: a folder holding one) made at
 // the path paired with it, just before it is moved (each once, in turn): as
 // if another program had made it meanwhile.
@@ -492,7 +523,8 @@ impl Worker {
             more,
             alone,
             src_file: file(src),
-            target_file: file(existing),
+            // Being written aside by another job: as written so far.
+            target_file: file(existing).or_else(|| writing(existing).and_then(|a| file(&a))),
             chosen: chosen.map(Path::to_path_buf),
         };
         let policy = if chosen.is_some() {
@@ -608,8 +640,10 @@ impl Worker {
                 .unwrap_or(false);
             let first = dest.join(name);
             let before = taken.get(&key(&first)).cloned();
+            // A name another job is writing a file aside for is taken too,
+            // as it would be with the file under it.
             let unique = |taken: &HashMap<String, PathBuf>| {
-                fsutil::unique_target_but(dest, &name.to_string_lossy(), is_dir, |p| taken.contains_key(&key(p)))
+                fsutil::unique_target_but(dest, &name.to_string_lossy(), is_dir, |p| taken.contains_key(&key(p)) || writing(p).is_some())
             };
             let mut replace = false;
             // A name taken after it was looked at (by another program, say)
@@ -617,7 +651,7 @@ impl Worker {
             // another name is found.
             let (mut kept_both, mut taken_meanwhile) = (false, 0);
             let target = loop {
-                let target = if kept_both || same || (before.is_none() && fs::symlink_metadata(&first).is_err()) {
+                let target = if kept_both || same || (before.is_none() && fs::symlink_metadata(&first).is_err() && writing(&first).is_none()) {
                     unique(&taken)
                 } else {
                     let more = is_dir || n + 1 < sources.len();
@@ -644,7 +678,16 @@ impl Worker {
                 }
                 #[cfg(test)]
                 test_appear(src);
-                let moved = if replace { replace_file(src, &target) } else { fsutil::rename_no_replace(src, &target) };
+                // A name another job writes a file aside for is taken (that
+                // job would fail once all is copied): not moved to, as a
+                // copy is not written there.
+                let moved = if writing(&target).is_some() {
+                    Err(std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32))
+                } else if replace {
+                    replace_file(src, &target)
+                } else {
+                    fsutil::rename_no_replace(src, &target)
+                };
                 match moved {
                     Ok(()) => {
                         self.progress.lock().unwrap().renamed.push((src.clone(), target));
@@ -771,7 +814,7 @@ impl Worker {
                 let child = e.path();
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
-                if merge && fs::symlink_metadata(&target).is_ok() {
+                if merge && (fs::symlink_metadata(&target).is_ok() || writing(&target).is_some()) {
                     if !told_apart && written.contains(&lower(&target)) {
                         self.error(&child, std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32));
                         ok = false;
@@ -795,7 +838,7 @@ impl Worker {
                     };
                     let unique = || {
                         let is_dir = e.metadata().is_ok_and(|m| fsutil::is_dir_md(&m));
-                        fsutil::unique_target(dst, &e.file_name().to_string_lossy(), is_dir)
+                        fsutil::unique_target_but(dst, &e.file_name().to_string_lossy(), is_dir, |p| writing(p).is_some())
                     };
                     match Placed::of(choice, &target, unique) {
                         Placed::Cancelled => return false,
@@ -821,27 +864,13 @@ impl Worker {
                 copy_folder_meta(dst, &md);
             }
             ok
-        } else if replace && fs::symlink_metadata(dst).is_ok() {
-            // Written aside, then put in the old file's place: a copy
-            // called off or failing leaves the old file as it was.
-            let mut name = dst.file_name().unwrap_or_default().to_os_string();
-            name.push(".filer-tmp");
-            let tmp = fsutil::unique_target(dst.parent().unwrap_or(Path::new("")), &name.to_string_lossy(), false);
-            if !self.copy_file(src, &tmp, &md) {
-                return false;
-            }
-            if let Err(e) = replace_file(&tmp, dst) {
-                let _ = fs::remove_file(&tmp);
-                self.error(dst, e);
-                return false;
-            }
-            self.record_copied(src, dst, false);
-            true
-        } else if self.copy_file(src, dst, &md) {
-            self.record_copied(src, dst, false);
-            true
         } else {
-            false
+            let over = replace && fs::symlink_metadata(dst).is_ok();
+            if !self.copy_file(src, dst, &md, over) {
+                return false;
+            }
+            self.record_copied(src, dst, false);
+            true
         }
     }
 
@@ -856,13 +885,131 @@ impl Worker {
         }
     }
 
+    /// Copies the file `src` to `dst` with its attributes, alternate data
+    /// streams and times. Over a file there (`over`), or of `ASIDE_FROM` or
+    /// more, it is written aside (see `copy_aside`): a copy cut short, the
+    /// process ended too, leaves no part of it under its name. A smaller
+    /// one is written under its name, as `COPY_FILE_FAIL_IF_EXISTS` does
+    /// (called off or failing, what was written goes).
+    fn copy_file(&mut self, src: &Path, dst: &Path, md: &fs::Metadata, over: bool) -> bool {
+        if !over && md.len() < ASIDE_FROM {
+            // A name another job writes a file aside for is taken.
+            let copied = match writing(dst) {
+                Some(_) => Err(NotCopied { err: Some(std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32)), made: false }),
+                None => self.copy_data(src, dst, md),
+            };
+            if let Err(n) = copied {
+                if let Some(e) = n.err {
+                    self.error(src, e);
+                }
+                return false;
+            }
+        } else if !self.copy_aside(src, dst, md, over) {
+            return false;
+        }
+        // Once under its name: Windows gives what is put under a name
+        // deleted moments before that file's creation time (tunneling).
+        if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(dst) {
+            let _ = f.set_times(times_of(md));
+        }
+        self.add_item();
+        true
+    }
+
+    /// `copy_file` written aside (see `aside`), then put under its name
+    /// once whole. With `over`, it replaces the file there, left as it was
+    /// if the copy is called off or fails; without, a name taken meanwhile
+    /// is not replaced, as `COPY_FILE_FAIL_IF_EXISTS` would not.
+    fn copy_aside(&mut self, src: &Path, dst: &Path, md: &fs::Metadata, over: bool) -> bool {
+        // A new name is taken for the copy from the start (as the file
+        // under it would take it): one there already, or taken by another
+        // job, is not this copy's.
+        let taken = if over { None } else { Writing::claim(dst) };
+        if !over && taken.is_none() {
+            self.error(src, std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32));
+            return false;
+        }
+        // Not looked for first (each look slows a copy down): a name there
+        // already (another copy's aside, a folder), the next free one.
+        let mut tmp = aside(dst, false);
+        // The item's target, not there yet, is busy as what is aside (over
+        // a file, that file stays busy).
+        let shown_as = |w: &mut Worker, from: &Path, to: &Path| {
+            if let Some(taken) = &taken {
+                w.busy_as(from, to);
+                taken.at(to);
+            }
+        };
+        shown_as(self, dst, &tmp);
+        let mut copied = self.copy_data(src, &tmp, md);
+        if matches!(&copied, Err(NotCopied { err: Some(_), made: false })) && fs::symlink_metadata(&tmp).is_ok() {
+            let free = aside(dst, true);
+            shown_as(self, &tmp, &free);
+            tmp = free;
+            copied = self.copy_data(src, &tmp, md);
+        }
+        let ok = match copied {
+            Err(n) => {
+                if let Some(e) = n.err {
+                    self.error(src, e);
+                }
+                false
+            }
+            Ok(()) => {
+                #[cfg(test)]
+                test_held_aside(src, &tmp);
+                // Held open just after it was written (by a virus scanner,
+                // say), it is tried again for a while.
+                let started = Instant::now();
+                let placed = loop {
+                    let placed = if over {
+                        replace_file(&tmp, dst)
+                    } else {
+                        fsutil::rename_no_replace(&tmp, dst).map_err(|e| {
+                            if e.kind() == std::io::ErrorKind::AlreadyExists { std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32) } else { e }
+                        })
+                    };
+                    match placed {
+                        Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32) && started.elapsed() < std::time::Duration::from_secs(1) => {
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        placed => break placed,
+                    }
+                };
+                match placed {
+                    Ok(()) => true,
+                    Err(e) => {
+                        remove_made(&tmp);
+                        self.error(if over { dst } else { src }, e);
+                        false
+                    }
+                }
+            }
+        };
+        shown_as(self, &tmp, dst);
+        ok
+    }
+
+    /// Shows the target `from` of the item being worked on (if it is that
+    /// file, not inside a folder) as `to` in `Progress::busy`.
+    fn busy_as(&self, from: &Path, to: &Path) {
+        let mut p = self.progress.lock().unwrap();
+        for &i in &self.current {
+            if let Some(b) = p.busy.get_mut(i).filter(|b| b.role == Role::Target && b.path == from) {
+                b.path = to.to_path_buf();
+            }
+        }
+    }
+
     /// Copies a file with its attributes and alternate data streams
-    /// (`CopyFileExW`), and its creation time.
-    fn copy_file(&mut self, src: &Path, dst: &Path, md: &fs::Metadata) -> bool {
+    /// (`CopyFileExW`). Called off or failing, nothing of it is left.
+    fn copy_data(&mut self, src: &Path, dst: &Path, md: &fs::Metadata) -> Result<(), NotCopied> {
         struct Copying<'a> {
             worker: &'a mut Worker,
             size: u64,
             counted: u64,
+            // Told its progress: `dst` was made by this copy.
+            made: bool,
             #[cfg(test)]
             src: &'a Path,
         }
@@ -878,6 +1025,7 @@ impl Worker {
             data: *const c_void,
         ) -> u32 {
             let c = unsafe { &mut *(data as *mut Copying) };
+            c.made = true;
             // Past the size are the alternate streams, not counted.
             let done = (done.max(0) as u64).min(c.size);
             if done > c.counted {
@@ -887,6 +1035,10 @@ impl Worker {
             #[cfg(test)]
             if done > 0 && TEST_CANCEL_IN.lock().unwrap().iter().any(|p| p == c.src) {
                 c.worker.cancel.store(true, Ordering::Relaxed);
+            }
+            #[cfg(test)]
+            if done > 0 {
+                test_pause(c.src, || c.worker.cancelled() || c.worker.item_cancelled(None));
             }
             if c.worker.cancelled() || c.worker.item_cancelled(None) {
                 PROGRESS_CANCEL
@@ -899,12 +1051,13 @@ impl Worker {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         if self.cancelled() || self.item_cancelled(None) {
-            return false;
+            return Err(NotCopied { err: None, made: false });
         }
         let mut c = Copying {
             worker: self,
             size: md.len(),
             counted: 0,
+            made: false,
             #[cfg(test)]
             src,
         };
@@ -914,22 +1067,20 @@ impl Worker {
             CopyFileExW(from.as_ptr(), to.as_ptr(), Some(progress), &mut c as *mut Copying as *const c_void, std::ptr::null_mut(), flags)
         } != 0;
         let err = std::io::Error::last_os_error();
-        let counted = c.counted;
+        let (counted, made) = (c.counted, c.made);
         if !copied {
-            // Called off: CopyFileExW has taken away what it wrote.
-            if self.cancelled() || self.item_cancelled(None) {
-                let _ = fs::remove_file(dst);
-            } else {
-                self.error(src, err);
+            // Called off or failing, CopyFileExW takes away what it wrote
+            // (what it would leave goes too). Not made by it, what is there
+            // is not this copy's: a file of the name, a folder (the source
+            // not to be opened, it is not even looked at).
+            if made {
+                remove_made(dst);
             }
-            return false;
+            let err = (!(self.cancelled() || self.item_cancelled(None))).then_some(err);
+            return Err(NotCopied { err, made });
         }
         self.add_bytes(md.len().saturating_sub(counted));
-        if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(dst) {
-            let _ = f.set_times(times_of(md));
-        }
-        self.add_item();
-        true
+        Ok(())
     }
 
     fn trash(&mut self, sources: &[PathBuf]) {
@@ -1008,6 +1159,7 @@ impl Placed {
 
 const ERROR_NOT_SAME_DEVICE: u32 = 17;
 const ERROR_FILE_EXISTS: u32 = 80;
+const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
 const PROGRESS_CONTINUE: u32 = 0;
 const PROGRESS_CANCEL: u32 = 1;
@@ -1016,6 +1168,90 @@ const COPY_FILE_ALLOW_DECRYPTED_DESTINATION: u32 = 8;
 /// The attributes a copied folder takes (`desktop.ini` folders are read-only
 /// or system, for one).
 const FOLDER_ATTRIBUTES: u32 = 0x1 | 0x2 | 0x4 | 0x20 | 0x2000;
+
+/// Where a copy to `dst` is written until whole: `name.filer-tmp` beside it
+/// (with `free`, `name (2).filer-tmp`... if taken). A name too long for that
+/// (255 UTF-16 units at most, with room for the number) is cut short.
+fn aside(dst: &Path, free: bool) -> PathBuf {
+    const SUFFIX: &str = ".filer-tmp";
+    const ROOM: usize = 255 - SUFFIX.len() - " (99999)".len();
+    let name = dst.file_name().unwrap_or_default().to_string_lossy();
+    let mut units = 0;
+    let kept: String = name.chars().take_while(|c| {
+        units += c.len_utf16();
+        units <= ROOM
+    }).collect();
+    let (dir, name) = (dst.parent().unwrap_or(Path::new("")), format!("{kept}{SUFFIX}"));
+    if free { fsutil::unique_target(dir, &name, false) } else { dir.join(name) }
+}
+
+/// Takes away the file `path` a copy made: a file only (not a folder made
+/// there meanwhile), a read-only one too.
+fn remove_made(path: &Path) {
+    if fs::symlink_metadata(path).is_ok_and(|m| entry_of(&m) == Entry::File) {
+        let _ = remove_entry(path);
+    }
+}
+
+/// What `Worker::copy_data` did not copy: called off (no error) or failing,
+/// with whether it had made the file it was to write.
+struct NotCopied {
+    err: Option<std::io::Error>,
+    made: bool,
+}
+
+/// Files of this size or more are written aside to be put under their name
+/// once whole (see `Worker::copy_file`). A smaller one is copied in some
+/// milliseconds on an SSD, and putting it under its name after (from some
+/// tenths of a millisecond to one, measured) would slow a copy of many
+/// down: by a tenth or so for 1 to 16 MiB, by less than it varies from
+/// 32 MiB.
+const ASIDE_FROM: u64 = 32 << 20;
+
+/// The files the jobs of this process write aside for a new name: the name,
+/// with where it is written. The name is taken as if the file were under
+/// it: another job asks about it, or finds another.
+static WRITING: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+/// Where the file to be named `path` is written aside, if a job does.
+fn writing(path: &Path) -> Option<PathBuf> {
+    WRITING.lock().unwrap().iter().find(|(p, _)| fsutil::same_spelling(p, path)).map(|(_, at)| at.clone())
+}
+
+/// A name taken for a file written aside (see `WRITING`), until dropped.
+struct Writing(PathBuf);
+
+impl Writing {
+    /// Takes the name `dst`, unless there is something under it or another
+    /// job has it.
+    fn claim(dst: &Path) -> Option<Writing> {
+        if fs::symlink_metadata(dst).is_ok() {
+            return None;
+        }
+        let mut w = WRITING.lock().unwrap();
+        if w.iter().any(|(p, _)| fsutil::same_spelling(p, dst)) {
+            return None;
+        }
+        w.push((dst.to_path_buf(), PathBuf::new()));
+        Some(Writing(dst.to_path_buf()))
+    }
+
+    /// The file is written at `at`.
+    fn at(&self, at: &Path) {
+        if let Some(w) = WRITING.lock().unwrap().iter_mut().find(|(p, _)| *p == self.0) {
+            w.1 = at.to_path_buf();
+        }
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        let mut w = WRITING.lock().unwrap();
+        if let Some(i) = w.iter().position(|(p, _)| *p == self.0) {
+            w.remove(i);
+        }
+    }
+}
 
 fn times_of(md: &fs::Metadata) -> fs::FileTimes {
     let mut t = fs::FileTimes::new();
@@ -1218,6 +1454,33 @@ mod tests {
         if on {
             h.push(file.to_path_buf());
         }
+    }
+
+    /// Makes the copy of `file` wait once under way (`false`: lets it go on).
+    fn pause(file: &Path, on: bool) {
+        let mut p = TEST_PAUSE_IN.lock().unwrap();
+        p.retain(|(f, _)| f != file);
+        if on {
+            p.push((file.to_path_buf(), false));
+        }
+    }
+
+    /// Waits for the copy of `file` to wait under way (see `pause`).
+    fn under_way(file: &Path) {
+        for _ in 0..500 {
+            if TEST_PAUSE_IN.lock().unwrap().iter().any(|(f, waits)| f == file && *waits) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the copy of {} did not get under way", file.display());
+    }
+
+    /// The names in `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
     }
 
     /// Waits for the job to come to the file `name` (held there).
@@ -1519,6 +1782,440 @@ mod tests {
         hold(&src.join("big.bin"), false);
         assert_eq!(fs::read_to_string(dst.join("f").join("other.txt")).unwrap(), "o");
         assert_eq!(fs::read_dir(dst.join("f")).unwrap().count(), 1, "the rest copied is not left");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_file_being_copied_is_under_its_name_only_once_whole() {
+        let base = base("aside");
+        let (src, dst) = (base.join("src").join("f"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+        let busy = |job: &Job, path: &Path| find_busy(&job.busy(), path).is_some();
+        // A process ended while the copy waits under way leaves what is
+        // there then: never a part of the file under its own name.
+
+        // To a new name.
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        assert_eq!(names_in(&dst), ["big.bin.filer-tmp"]);
+        assert!(busy(&job, &dst.join("big.bin.filer-tmp")), "what is written aside takes no operation meanwhile");
+        pause(&big, false);
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(names_in(&dst), ["big.bin"]);
+        assert_eq!(fs::metadata(dst.join("big.bin")).unwrap().len(), ASIDE_FROM);
+        assert!(job.busy().is_empty());
+        let targets: Vec<PathBuf> = job.progress.lock().unwrap().busy.iter().filter(|b| b.role == Role::Target).map(|b| b.path.clone()).collect();
+        assert_eq!(targets, [dst.join("big.bin")], "the target is under its name again");
+
+        // Over a file there: it stays as it was meanwhile.
+        fs::write(dst.join("big.bin"), "old").unwrap();
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        under_way(&big);
+        assert_eq!(names_in(&dst), ["big.bin", "big.bin.filer-tmp"]);
+        assert_eq!(fs::read_to_string(dst.join("big.bin")).unwrap(), "old");
+        assert!(busy(&job, &dst.join("big.bin")), "the file there takes no operation meanwhile");
+        pause(&big, false);
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(names_in(&dst), ["big.bin"]);
+        assert_eq!(fs::metadata(dst.join("big.bin")).unwrap().len(), ASIDE_FROM);
+        fs::remove_file(dst.join("big.bin")).unwrap();
+
+        // In a folder copied.
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![src.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        assert_eq!(names_in(&dst.join("f")), ["a.txt", "big.bin.filer-tmp"]);
+        assert!(busy(&job, &dst.join("f").join("big.bin.filer-tmp")));
+        pause(&big, false);
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(names_in(&dst.join("f")), ["a.txt", "big.bin"]);
+        fs::remove_dir_all(dst.join("f")).unwrap();
+
+        // What another copy left aside stays as it was: written beside it.
+        fs::write(dst.join("big.bin.filer-tmp"), "left").unwrap();
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        assert_eq!(names_in(&dst), ["big.bin (2).filer-tmp", "big.bin.filer-tmp"]);
+        assert!(busy(&job, &dst.join("big.bin (2).filer-tmp")));
+        pause(&big, false);
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(names_in(&dst), ["big.bin", "big.bin.filer-tmp"]);
+        assert_eq!(fs::read_to_string(dst.join("big.bin.filer-tmp")).unwrap(), "left");
+        fs::remove_file(dst.join("big.bin")).unwrap();
+        fs::remove_file(dst.join("big.bin.filer-tmp")).unwrap();
+
+        // Its name taken meanwhile (by another program): not replaced, as
+        // the copy made under it would not be (`COPY_FILE_FAIL_IF_EXISTS`).
+        // A read-only source makes what is written aside read-only.
+        for read_only in [false, true] {
+            set_attributes(&big, if read_only { 0x1 } else { 0x80 });
+            pause(&big, true);
+            let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+            under_way(&big);
+            fs::write(dst.join("big.bin"), "made meanwhile").unwrap();
+            pause(&big, false);
+            wait(&job);
+            let exists = std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32);
+            assert_eq!(errors(&job), [format!("{}: {exists}", big.display())]);
+            assert!(job.items().iter().all(|i| i.state == ItemState::Failed));
+            assert_eq!(fs::read_to_string(dst.join("big.bin")).unwrap(), "made meanwhile");
+            assert_eq!(names_in(&dst), ["big.bin"], "nothing is left aside");
+            fs::remove_file(dst.join("big.bin")).unwrap();
+        }
+        set_attributes(&big, 0x80);
+
+        // A file smaller than `ASIDE_FROM` is written under its name (a
+        // name changed after would slow a copy of many down); one of that
+        // size, aside.
+        let sized = |len: u64| {
+            let file = base.join("src").join(format!("s{len}.bin"));
+            fs::write(&file, vec![2u8; len as usize]).unwrap();
+            file
+        };
+        for (file, written_as) in [(sized(ASIDE_FROM - 1), format!("s{}.bin", ASIDE_FROM - 1)), (sized(ASIDE_FROM), format!("s{ASIDE_FROM}.bin.filer-tmp"))] {
+            pause(&file, true);
+            let job = start(OpKind::Copy, vec![file.clone()], Some(dst.clone()), ctx.clone());
+            under_way(&file);
+            assert_eq!(names_in(&dst), [written_as]);
+            pause(&file, false);
+            wait(&job);
+            assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+            assert_eq!(names_in(&dst), [file.file_name().unwrap().to_string_lossy()]);
+            fs::remove_file(dst.join(file.file_name().unwrap())).unwrap();
+        }
+
+        // Moved to another drive: the source stays until the copy is whole.
+        if let Some(other) = other_drive().map(|o| o.with_file_name(format!("filer_ops_drive_aside_{}", std::process::id()))) {
+            let _ = fs::remove_dir_all(&other);
+            fs::create_dir_all(&other).unwrap();
+            pause(&big, true);
+            let job = start(OpKind::Move, vec![big.clone()], Some(other.clone()), ctx.clone());
+            under_way(&big);
+            assert_eq!(names_in(&other), ["big.bin.filer-tmp"]);
+            assert!(big.exists());
+            pause(&big, false);
+            wait(&job);
+            assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+            assert_eq!(names_in(&other), ["big.bin"]);
+            assert!(!big.exists());
+            fs::remove_dir_all(&other).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_copy_cut_short_leaves_nothing_aside() {
+        let base = base("cut_short");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+
+        // Called off.
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        job.cancel.store(true, Ordering::Relaxed);
+        wait(&job);
+        pause(&big, false);
+        assert!(job.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(names_in(&dst), Vec::<String>::new());
+
+        // Failing: the source can be read no further (locked).
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        let held = OpenOptions::new().read(true).open(&big).unwrap();
+        held.lock().unwrap();
+        pause(&big, false);
+        wait(&job);
+        drop(held);
+        let errors = job.progress.lock().unwrap().errors.clone();
+        let locked = std::io::Error::from_raw_os_error(33);
+        assert_eq!(errors, [format!("{}: {locked}", big.display())]);
+        assert_eq!(names_in(&dst), Vec::<String>::new());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn what_is_under_the_name_to_write_aside_at_is_left_as_it_was() {
+        let base = base("aside_there");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let tmp = dst.join("big.bin.filer-tmp");
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+
+        // The source not to be opened (held without sharing): `CopyFileExW`
+        // fails before it makes anything. Another copy's aside (read-only
+        // here) stays, and nothing else is left.
+        fs::write(&tmp, "left").unwrap();
+        set_attributes(&tmp, 0x1);
+        let held = OpenOptions::new().read(true).share_mode(0).open(&big).unwrap();
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        wait(&job);
+        drop(held);
+        let shared = std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32);
+        assert_eq!(errors(&job), [format!("{}: {shared}", big.display())]);
+        assert_eq!(names_in(&dst), ["big.bin.filer-tmp"]);
+        assert_eq!(fs::read_to_string(&tmp).unwrap(), "left");
+        assert_eq!(attributes(&tmp), 0x1);
+        set_attributes(&tmp, 0x80);
+        fs::remove_file(&tmp).unwrap();
+
+        // A folder of that name: written beside it.
+        fs::create_dir(&tmp).unwrap();
+        for over in [false, true] {
+            if over {
+                fs::write(dst.join("big.bin"), "old").unwrap();
+            }
+            let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+            if over {
+                answer(&job, Choice::Overwrite, false);
+            }
+            wait(&job);
+            assert!(errors(&job).is_empty(), "over: {over}: {:?}", errors(&job));
+            assert_eq!(names_in(&dst), ["big.bin", "big.bin.filer-tmp"], "over: {over}");
+            assert_eq!(fs::metadata(dst.join("big.bin")).unwrap().len(), ASIDE_FROM);
+            assert!(tmp.is_dir());
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_name_another_job_writes_aside_for_is_taken() {
+        let base = base("taken_aside");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+        // The job has chosen where its items go (and is on its way).
+        let placed = |job: &Job| {
+            for _ in 0..500 {
+                if !job.progress.lock().unwrap().busy.is_empty() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            panic!("the job did not get under way");
+        };
+
+        // Pasted twice in its folder: the second copy takes the next name,
+        // as it would with the first one's file under its name.
+        pause(&big, true);
+        let first = start(OpKind::Copy, vec![big.clone()], Some(src.clone()), ctx.clone());
+        under_way(&big);
+        let second = start(OpKind::Copy, vec![big.clone()], Some(src.clone()), ctx.clone());
+        placed(&second);
+        pause(&big, false);
+        wait(&first);
+        wait(&second);
+        assert!(errors(&first).is_empty() && errors(&second).is_empty(), "{:?} {:?}", errors(&first), errors(&second));
+        assert_eq!(names_in(&src), ["big (2).bin", "big (3).bin", "big.bin"]);
+        fs::remove_file(src.join("big (2).bin")).unwrap();
+        fs::remove_file(src.join("big (3).bin")).unwrap();
+
+        // Pasted twice in another folder: the second asks about the name,
+        // telling what is written so far.
+        pause(&big, true);
+        let first = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        let second = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        let c = answer(&second, Choice::KeepBoth, false);
+        assert_eq!(c.target, dst.join("big.bin"));
+        assert!(c.target_file.is_some() && !c.target_dir);
+        placed(&second);
+        pause(&big, false);
+        wait(&first);
+        wait(&second);
+        assert!(errors(&first).is_empty() && errors(&second).is_empty(), "{:?} {:?}", errors(&first), errors(&second));
+        assert_eq!(names_in(&dst), ["big (2).bin", "big.bin"]);
+        fs::remove_file(dst.join("big.bin")).unwrap();
+        fs::remove_file(dst.join("big (2).bin")).unwrap();
+
+        // Chosen by both before either wrote: the one later to write fails
+        // as it starts (not once all is copied), as it did when the file
+        // was written under its name.
+        let x = src.join("x.txt");
+        fs::write(&x, "x").unwrap();
+        hold(&x, true);
+        let first = start(OpKind::Copy, vec![x.clone(), big.clone()], Some(dst.clone()), ctx.clone());
+        reach(&first, "x.txt");
+        pause(&big, true);
+        let second = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        hold(&x, false);
+        wait(&first);
+        let exists = std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32);
+        assert_eq!(errors(&first), [format!("{}: {exists}", big.display())]);
+        assert!(!second.progress.lock().unwrap().finished, "the other copy is still on its way");
+        pause(&big, false);
+        wait(&second);
+        assert!(errors(&second).is_empty(), "{:?}", errors(&second));
+        assert_eq!(names_in(&dst), ["big.bin", "x.txt"]);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn overwriting_a_name_another_job_writes_aside_for_fails() {
+        let base = base("over_aside");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+        let exists = std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32);
+
+        // A file moved there on the same drive, or a smaller one copied
+        // there (written under its name), fails as the copy written aside
+        // would (it is not replaced either). Nothing is put under the name
+        // meanwhile.
+        let other = src.join("o");
+        fs::create_dir_all(&other).unwrap();
+        let small = other.join("big.bin");
+        for kind in [OpKind::Move, OpKind::Copy] {
+            fs::write(&small, "small").unwrap();
+            pause(&big, true);
+            let first = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+            under_way(&big);
+            let second = start(kind, vec![small.clone()], Some(dst.clone()), ctx.clone());
+            let c = answer(&second, Choice::Overwrite, false);
+            assert_eq!(c.target, dst.join("big.bin"), "{kind:?}");
+            wait(&second);
+            assert_eq!(errors(&second), [format!("{}: {exists}", small.display())], "{kind:?}");
+            assert!(small.exists(), "{kind:?}: the source stays");
+            assert_eq!(names_in(&dst), ["big.bin.filer-tmp"], "{kind:?}");
+            pause(&big, false);
+            wait(&first);
+            assert!(errors(&first).is_empty(), "{kind:?}: {:?}", errors(&first));
+            assert_eq!(names_in(&dst), ["big.bin"], "{kind:?}");
+            assert_eq!(fs::metadata(dst.join("big.bin")).unwrap().len(), ASIDE_FROM, "{kind:?}");
+            fs::remove_file(dst.join("big.bin")).unwrap();
+        }
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_name_another_job_writes_aside_for_is_taken_in_a_folder_merged_into() {
+        let base = base("merge_aside");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+
+        // Asked about, and kept both, the next name (not the one written
+        // aside for).
+        let f = src.join("o").join("f");
+        fs::create_dir_all(&f).unwrap();
+        fs::write(f.join("big.bin"), "small").unwrap();
+        fs::create_dir_all(dst.join("f")).unwrap();
+        pause(&big, true);
+        let first = start(OpKind::Copy, vec![big.clone()], Some(dst.join("f")), ctx.clone());
+        under_way(&big);
+        let second = start(OpKind::Copy, vec![f.clone()], Some(dst.clone()), ctx.clone());
+        let c = answer(&second, Choice::Overwrite, false);
+        assert!(c.src_dir && c.target_dir);
+        let c = answer(&second, Choice::KeepBoth, false);
+        assert_eq!(c.target, dst.join("f").join("big.bin"));
+        wait(&second);
+        assert!(errors(&second).is_empty(), "{:?}", errors(&second));
+        assert_eq!(names_in(&dst.join("f")), ["big (2).bin", "big.bin.filer-tmp"]);
+        pause(&big, false);
+        wait(&first);
+        assert!(errors(&first).is_empty(), "{:?}", errors(&first));
+        assert_eq!(names_in(&dst.join("f")), ["big (2).bin", "big.bin"]);
+        assert_eq!(fs::read_to_string(dst.join("f").join("big (2).bin")).unwrap(), "small");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn what_is_written_aside_held_a_moment_is_put_under_its_name() {
+        let base = base("held_aside");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let a = src.join("a.txt");
+        fs::write(&a, "new").unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+        let held = |d: Option<std::time::Duration>| {
+            let mut h = TEST_HELD_ASIDE.lock().unwrap();
+            h.retain(|(p, _)| p != &a);
+            if let Some(d) = d {
+                h.push((a.clone(), d));
+            }
+        };
+        let overwrite = || {
+            fs::write(dst.join("a.txt"), "old").unwrap();
+            let job = start(OpKind::Copy, vec![a.clone()], Some(dst.clone()), ctx.clone());
+            answer(&job, Choice::Overwrite, false);
+            wait(&job);
+            job
+        };
+
+        // Held open a moment (by a virus scanner, say): tried again.
+        held(Some(std::time::Duration::from_millis(300)));
+        let job = overwrite();
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "new");
+        assert_eq!(names_in(&dst), ["a.txt"]);
+
+        // Held longer: given up after a second, the file there as it was.
+        // What is aside is left while held.
+        held(Some(std::time::Duration::from_millis(2500)));
+        let job = overwrite();
+        held(None);
+        let shared = std::io::Error::from_raw_os_error(ERROR_SHARING_VIOLATION as i32);
+        assert_eq!(errors(&job), [format!("{}: {shared}", dst.join("a.txt").display())]);
+        assert_eq!(fs::read_to_string(dst.join("a.txt")).unwrap(), "old");
+        assert_eq!(names_in(&dst), ["a.txt", "a.txt.filer-tmp"]);
+        // Let go of in a while.
+        for _ in 0..100 {
+            if fs::remove_dir_all(&base).is_ok() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("what is aside was held on");
+    }
+
+    #[test]
+    fn a_file_of_a_long_name_is_copied() {
+        let base = base("long_name");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        // As long as a name can be: with `.filer-tmp`, too long. Large
+        // enough to be written aside to a new name too.
+        let name = format!("{}.txt", "n".repeat(251));
+        fs::write(src.join(&name), vec![2u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+        let errors = |job: &Job| job.progress.lock().unwrap().errors.clone();
+
+        let job = start(OpKind::Copy, vec![src.join(&name)], Some(dst.clone()), ctx.clone());
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(names_in(&dst), [name.as_str()]);
+
+        fs::write(dst.join(&name), "old").unwrap();
+        let job = start(OpKind::Copy, vec![src.join(&name)], Some(dst.clone()), ctx);
+        answer(&job, Choice::Overwrite, false);
+        wait(&job);
+        assert!(errors(&job).is_empty(), "{:?}", errors(&job));
+        assert_eq!(names_in(&dst), [name.as_str()]);
+        assert_eq!(fs::metadata(dst.join(&name)).unwrap().len(), ASIDE_FROM);
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -1979,6 +2676,29 @@ mod tests {
         assert_marked(&dst.join("f"), old);
         assert_marked(&src, old);
 
+        // A file of the name deleted just before: Windows gives what is
+        // made or renamed under it that file's creation time (file name
+        // tunneling). Over a file there, the same.
+        let a = dst.join("a.txt");
+        for over in [false, true] {
+            fs::write(&a, "there before").unwrap();
+            if !over {
+                fs::remove_file(&a).unwrap();
+            }
+            let job = start(OpKind::Copy, vec![src.join("a.txt")], Some(dst.clone()), ctx.clone());
+            if over {
+                answer(&job, Choice::Overwrite, false);
+            }
+            wait(&job);
+            let errors = job.progress.lock().unwrap().errors.clone();
+            assert!(errors.is_empty(), "{errors:?}");
+            let md = fs::metadata(&a).unwrap();
+            assert_eq!(md.created().unwrap(), old, "over: {over}");
+            assert_eq!(md.modified().unwrap(), old, "over: {over}");
+            assert_eq!(fs::read_to_string(dst.join("a.txt:Zone.Identifier")).unwrap(), "[ZoneTransfer]\r\nZoneId=3", "over: {over}");
+            assert_eq!(names_in(&dst), ["a.txt", "f"], "over: {over}");
+        }
+
         // Moved to another drive: copied, then the source removed.
         if let Some(other) = other_drive() {
             let _ = fs::remove_dir_all(&other);
@@ -2373,7 +3093,31 @@ mod tests {
             assert_eq!(fs::read_to_string(&a).unwrap(), "new", "{kind:?}");
             assert_eq!(fs::read_dir(&dst).unwrap().count(), 1, "nothing is left aside");
         }
+        // A read-only source: what was written aside (read-only too) goes.
+        set_attributes(&a, 0x1);
+        assert_eq!(overwrite(OpKind::Copy).len(), 1);
+        assert_eq!(fs::read_to_string(&b).unwrap(), "moved");
+        assert_eq!(names_in(&dst), ["a.txt"], "nothing is left aside");
+        set_attributes(&a, 0x80);
         drop(open);
+
+        // Copied to a new name: read-only there too, its times kept (the
+        // time it was made too, not only the one `CopyFileExW` copies).
+        set_attributes(&b, 0x80);
+        fs::remove_file(&b).unwrap();
+        let old = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_500_000_000);
+        fs::File::options().write(true).open(&a).unwrap().set_times(fs::FileTimes::new().set_created(old).set_modified(old)).unwrap();
+        set_attributes(&a, 0x1);
+        let job = start(OpKind::Copy, vec![a.clone()], Some(dst.clone()), ctx.clone());
+        wait(&job);
+        let errors = job.progress.lock().unwrap().errors.clone();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "new");
+        assert_eq!(attributes(&b), 0x1);
+        assert_eq!(fs::metadata(&b).unwrap().modified().unwrap(), old);
+        assert_eq!(fs::metadata(&b).unwrap().created().unwrap(), old);
+        assert_eq!(names_in(&dst), ["a.txt"]);
+        set_attributes(&a, 0x80);
         set_attributes(&b, 0x80);
         fs::remove_dir_all(&base).unwrap();
     }
