@@ -7155,6 +7155,77 @@ fn a_bookmark_rename_is_drawn_only_in_the_window_it_started_in() {
     assert!(h.app.bm_renaming.is_none());
 }
 
+/// What showed in a window that closes moves to the main window (a
+/// bookmark's rename, a message): closed in the frame that takes the
+/// requests to close once they are gathered, with no input in it, once the
+/// main window is drawn. That frame asks for the next at once, and what
+/// moved is drawn then, not once something else comes (#557).
+#[test]
+fn what_moves_to_the_main_window_as_another_closes_is_drawn_in_the_next_frame() {
+    use crate::app::BmOp;
+    use crate::bookmarks::Bm;
+    use crate::widgets::FieldFocus;
+    use std::time::{Duration, Instant};
+    fn shown(s: &egui::Shape, text: &str) -> bool {
+        match s {
+            egui::Shape::Text(t) => t.galley.text() == text,
+            egui::Shape::Vec(v) => v.iter().any(|s| shown(s, text)),
+            _ => false,
+        }
+    }
+    for message in [false, true] {
+        let mut h = Harness::new();
+        let ctx = h.ctx.clone();
+        h.app.state.sidebar.hidden_sections = vec!["storage".to_string(), "places".to_string()];
+        for (k, name) in ["f1", "f2", "f3"].into_iter().enumerate() {
+            h.app.bm_tree_mut().insert(k, Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+        }
+        let vid = h.app.new_window(crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details), crate::wins::Place::at([40, 40]));
+        // Frames of every window as eframe draws them, with no input: the
+        // frame asked for next, and whether the message was drawn.
+        let frame = |h: &mut Harness| {
+            h.time += 1.0 / 60.0;
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(h.time), ..Default::default() };
+            let app = &mut h.app;
+            let out = h.ctx.run(raw, |ctx| app.frame_with_windows(ctx));
+            (out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, out.shapes.iter().any(|c| shown(&c.shape, "moved")))
+        };
+        // Drawn until nothing asks for a frame soon (the new window shown,
+        // the folders listed).
+        let start = Instant::now();
+        while frame(&mut h).0 < Duration::from_secs(1) {
+            assert!(start.elapsed() < Duration::from_secs(5), "frames asked for one after another");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if message {
+            h.app.overlay.toast("moved".into(), false, vid);
+        } else {
+            h.app.in_window(1, |a| a.bookmark_op(BmOp::StartRename(vec![1])));
+        }
+        h.app.ask_close(vid);
+        std::thread::sleep(Duration::from_millis(250));
+        let (wait, drawn) = frame(&mut h);
+        assert_eq!(h.app.wins.list.len(), 1, "closed (message {message})");
+        if message {
+            assert_eq!(h.app.overlay.toast_vid, Some(egui::ViewportId::ROOT), "the message moved to the main window");
+            assert!(!drawn, "not drawn in the frame it moved in");
+        } else {
+            assert!(h.app.bm_renaming.as_ref().is_some_and(|(at, _, focus)| *at == vec![1] && *focus == FieldFocus::Again), "the rename moved to the main window");
+            assert!(!h.app.bm_field_drawn, "its field not drawn in the frame it moved in");
+        }
+        assert_eq!(wait, Duration::ZERO, "the frame the window closes in asks for the next at once (message {message})");
+        // Drawn in the next frame (a message is laid out unseen first, and
+        // shown in the frame egui asks for at once: see `egui::Area`).
+        let (next, drawn) = frame(&mut h);
+        if message {
+            let drawn = drawn || (next == Duration::ZERO && frame(&mut h).1);
+            assert!(drawn, "the message is drawn in the main window");
+        } else {
+            assert!(h.app.bm_field_drawn, "the field is drawn in the main window in the next frame");
+        }
+    }
+}
+
 #[test]
 fn hiding_the_sidebar_takes_the_keys_from_it_in_every_window() {
     let mut h = Harness::new();
