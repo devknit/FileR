@@ -4878,6 +4878,84 @@ fn the_session_ending_saves_the_session_on_the_frame_drawn_for_it() {
     assert!(!h.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close)), "asked to close: {:?}", h.commands);
 }
 
+/// While a job runs, Windows is kept from shutting down or signing out,
+/// told what FileR does (one kind of job, or several), from the moment the
+/// job starts, by the main window whichever window started it; the jobs
+/// done, it may end again (#543).
+#[test]
+fn a_job_running_keeps_the_session_from_ending_and_says_why() {
+    use crate::event_target::end_held;
+    use crate::i18n::tr;
+    use crate::ops::{Job, OpKind, Progress};
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.step(Vec::new());
+    assert_eq!(end_held(), None, "no job");
+    let push = |h: &mut Harness, kind: OpKind| {
+        let progress = Arc::new(Mutex::new(Progress::default()));
+        h.app.jobs.push(Job { id: u64::MAX, kind, count: 1, progress: progress.clone(), cancel: Default::default() });
+        progress
+    };
+    let finish = |h: &mut Harness, progress: &Arc<Mutex<Progress>>| {
+        progress.lock().unwrap().finished = true;
+        h.step(Vec::new());
+    };
+    for (kind, key) in [(OpKind::Copy, "job.shutdown.copy"), (OpKind::Move, "job.shutdown.move"), (OpKind::Trash, "job.shutdown.trash"), (OpKind::Delete, "job.shutdown.delete")] {
+        let job = push(&mut h, kind);
+        h.step(Vec::new());
+        assert_eq!(end_held(), Some(tr(key)), "{kind:?}");
+        finish(&mut h, &job);
+        assert_eq!(end_held(), None, "{kind:?} done");
+    }
+    let (copy, delete) = (push(&mut h, OpKind::Copy), push(&mut h, OpKind::Delete));
+    h.step(Vec::new());
+    assert_eq!(end_held(), Some(tr("job.shutdown.several")), "two kinds");
+    finish(&mut h, &copy);
+    assert_eq!(end_held(), Some(tr("job.shutdown.delete")), "one kind left");
+    finish(&mut h, &delete);
+    assert_eq!(end_held(), None, "both done");
+    // Held as the job starts, before any frame (nothing there to copy).
+    let dest = h.app.tab().path.clone();
+    h.app.start_job(OpKind::Copy, vec![dest.join("missing").join("none.txt")], Some(dest.clone()));
+    assert_eq!(end_held(), Some(tr("job.shutdown.copy")), "as it starts");
+    assert!(step_for(&mut h, 10.0, |h| h.app.jobs.is_empty()), "the job ends");
+    assert_eq!(end_held(), None, "done");
+    // Started in another window, the job has the main one keep the session
+    // from ending: it refuses, with the reason set on it, as the job starts
+    // and on the frames after; the other one lets it end.
+    use windows_sys::Win32::System::Shutdown::ShutdownBlockReasonQuery;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_QUERYENDSESSION};
+    let (main, other) = (TestWindow::new((100, 100, 740, 500)), TestWindow::new((300, 200, 940, 600)));
+    let tab = crate::tab::Tab::new(&h.ctx.clone(), dest.clone(), crate::settings::ViewMode::Details);
+    h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    h.app.hwnd = main.0;
+    h.app.wins.list[1].st.hwnd = other.0;
+    let told = |hwnd: isize| {
+        let may_end = unsafe { SendMessageW(hwnd as _, WM_QUERYENDSESSION, 0, 0) };
+        let mut buf = [0u16; 256];
+        let mut n = buf.len() as u32;
+        let set = unsafe { ShutdownBlockReasonQuery(hwnd as _, buf.as_mut_ptr(), &mut n) } != 0;
+        (may_end, set.then(|| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(0)])))
+    };
+    h.app.activate(1);
+    h.app.start_job(OpKind::Copy, vec![dest.join("missing").join("none.txt")], Some(dest));
+    let copying = Some(tr("job.shutdown.copy"));
+    assert_eq!([told(main.0), told(other.0)], [(0, copying.clone()), (1, None)], "(main, other) as it starts in the other");
+    assert!(step_for(&mut h, 10.0, |h| h.app.jobs.is_empty()), "the job ends");
+    assert_eq!([told(main.0), told(other.0)], [(1, None), (1, None)], "(main, other) done");
+    // A job going on in the other window (one that ends only when told),
+    // over the frames.
+    h.app.activate(1);
+    let job = push(&mut h, OpKind::Copy);
+    h.step(Vec::new());
+    assert_eq!([told(main.0), told(other.0)], [(0, copying), (1, None)], "(main, other) on the frame after");
+    finish(&mut h, &job);
+    assert_eq!([told(main.0), told(other.0)], [(1, None), (1, None)], "(main, other) that one done");
+    h.app.activate(0);
+    h.app.hwnd = 0;
+    h.app.wins.list[1].st.hwnd = 0;
+}
+
 #[test]
 fn drag_inspector_edge_resizes_and_double_click_resets() {
     use crate::app::{inspector_extent, INSPECTOR_H, INSPECTOR_MIN_H, INSPECTOR_MIN_W, INSPECTOR_W, TITLE_H};

@@ -1173,6 +1173,9 @@ impl App {
         self.poll_menus();
         self.poll_asked();
         self.poll_jobs();
+        // Once the jobs done are taken out: let go of on this frame (another
+        // may not come soon).
+        self.hold_session_end();
         self.poll_update();
         self.overlay.expire_toast();
     }
