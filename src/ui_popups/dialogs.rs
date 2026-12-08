@@ -2,10 +2,27 @@
 
 use super::*;
 
-/// How long (in seconds) a click on the dialog about FileR closing is not
-/// taken once it changed (see `draw_jobs_close`): longer than a double
-/// click takes.
-const JOBS_CLOSE_SETTLE: f64 = 0.5;
+/// How long (in seconds) a dialog coming up unasked, or in place of
+/// another, does not take what is pressed (see `Settle`): longer than a
+/// double click takes.
+const DIALOG_SETTLE: f64 = 0.5;
+
+/// What a dialog does not take for `DIALOG_SETTLE` as it comes up: meant
+/// for what was there before (a button clicked twice, a row), a click or a
+/// key would answer what came under the pointer or the focus (#575). One
+/// asked for (by a key, a menu, a button) takes them at once, as ever.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Settle {
+    /// Asked for: no click only as it comes up in place of another dialog
+    /// (that one answered, or one in front of it gone).
+    Asked,
+    /// Coming up unasked, or changing as it is answered: no click.
+    Clicks,
+    /// Coming up unasked, at a moment not chosen, with what cannot be undone
+    /// among its buttons: no click, nor Enter, Space or Escape (taken, to
+    /// go nowhere else).
+    Keys,
+}
 
 /// What a job cut short was copying or moving into `place`: the names of
 /// its first items, and how many more there were.
@@ -23,13 +40,17 @@ impl App {
 
     /// The keyboard focus among the buttons of the dialog `key` (`enabled`
     /// each): it starts on `default`; Left/Right and Tab/Shift+Tab move it,
-    /// wrapping round, past disabled buttons. Returns it, and whether Enter
-    /// or Space pressed it.
-    fn dialog_focus(&mut self, ctx: &Context, key: egui::Id, enabled: &[bool], default: usize) -> (usize, bool) {
-        let pass = ctx.cumulative_pass_nr();
-        let mut at = match self.overlay.dialog_focus {
-            Some((k, at, last)) if k == key && last + 1 >= pass => at,
-            _ => default,
+    /// wrapping round, past disabled buttons. Returns it, whether Enter
+    /// or Space pressed it, whether a click is not taken, and whether
+    /// Escape is not: the dialog only just come up, as `settle` says (#575).
+    fn dialog_focus(&mut self, ctx: &Context, key: egui::Id, enabled: &[bool], default: usize, settle: Settle) -> (usize, bool, bool, bool) {
+        let (pass, window, now) = (ctx.cumulative_pass_nr(), ctx.viewport_id(), ctx.input(|i| i.time));
+        let last = self.overlay.dialog_focus.filter(|d| d.window == window && d.pass + 1 >= pass);
+        let (mut at, since, in_place) = match last {
+            Some(d) if d.key == key => (d.at, d.since, d.in_place),
+            // Another dialog drawn on the pass before: this one comes up in
+            // its place.
+            other => (default, now, other.is_some()),
         };
         let n = enabled.len();
         let step = |from: usize, back: bool| {
@@ -57,20 +78,25 @@ impl App {
         if forward {
             at = step(at, false);
         }
-        self.overlay.dialog_focus = Some((key, at, pass));
-        (at, press && enabled.get(at) == Some(&true))
+        self.overlay.dialog_focus = Some(crate::overlay::DialogFocus { key, at, window, pass, since, in_place });
+        let settling = now - since < DIALOG_SETTLE;
+        let no_click = settling && (settle != Settle::Asked || in_place);
+        let no_key = settling && settle == Settle::Keys;
+        (at, press && enabled.get(at) == Some(&true) && !no_key, no_click, no_key)
     }
 
     /// A dialog of a title, a message and a row of buttons, over the middle
     /// of the window. The keys move among the buttons (`dialog_focus`, from
     /// `default`); Escape chooses the last one (the one that gives up).
-    /// `more` draws what goes under the message. Returns the button chosen.
+    /// Just come up, it may take no click, nor Enter, Space or Escape, as
+    /// `settle` says. `more` draws what goes under the message. Returns the
+    /// button chosen.
     #[allow(clippy::too_many_arguments)]
-    fn button_dialog(&mut self, ctx: &Context, id: &str, key: egui::Id, title: &str, msg: &str, buttons: &[String], default: usize, more: impl FnOnce(&mut egui::Ui)) -> Option<usize> {
+    fn button_dialog(&mut self, ctx: &Context, id: &str, key: egui::Id, title: &str, msg: &str, buttons: &[String], default: usize, settle: Settle, more: impl FnOnce(&mut egui::Ui)) -> Option<usize> {
         let p = self.pal;
         let title_px = self.font_px() * 1.15;
         let mut chosen = None;
-        let (focus, press) = self.dialog_focus(ctx, key, &vec![true; buttons.len()], default);
+        let (focus, press, no_click, no_key) = self.dialog_focus(ctx, key, &vec![true; buttons.len()], default, settle);
         if press {
             chosen = Some(focus);
         }
@@ -84,13 +110,13 @@ impl App {
             ui.add_space(10.0);
             ui.horizontal(|ui| {
                 for (i, b) in buttons.iter().enumerate() {
-                    if ui.add(dialog_button(&p, b, i == focus)).clicked() {
+                    if ui.add(dialog_button(&p, b, i == focus)).clicked() && !no_click {
                         chosen = Some(i);
                     }
                 }
             });
         });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && !no_key {
             chosen = Some(buttons.len() - 1);
         }
         chosen
@@ -121,14 +147,21 @@ impl App {
         };
         let permanent = c.permanent;
         let why = c.not_trashed.clone();
-        let key = egui::Id::new(("confirm", c.paths.len(), c.paths.first().cloned(), c.bookmark.is_some()));
+        // Asked whether to delete for good what the Recycle Bin refused, in
+        // place of the question about the same files (answered, the Recycle
+        // Bin refusing at once): a question of its own, just come up (#575).
+        let key = egui::Id::new(("confirm", c.paths.len(), c.paths.first().cloned(), c.bookmark.is_some(), c.permanent, c.not_trashed.is_some()));
         let buttons = [tr("common.ok"), tr("common.cancel")];
         // What the Recycle Bin refused, asked as FileR closes: it comes up in
         // place of the dialog about closing, the keys meant for that; Enter
         // pressed again does not delete for good (#560).
         let default = if c.not_trashed.is_some() && self.overlay.jobs_close.is_some() { 1 } else { 0 };
+        // Asked as the job ends, at a moment not chosen: a click or Enter
+        // meant for a row does not delete for good (#575). Asked for (Delete,
+        // the menu), it takes them at once.
+        let settle = if c.not_trashed.is_some() { Settle::Keys } else { Settle::Asked };
         let result = self
-            .button_dialog(ctx, "confirm", key, &tr("confirm.title"), &msg, &buttons, default, |ui| {
+            .button_dialog(ctx, "confirm", key, &tr("confirm.title"), &msg, &buttons, default, settle, |ui| {
                 if let Some(why) = &why {
                     ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
                 }
@@ -195,7 +228,10 @@ impl App {
         buttons.push((tr("common.cancel"), None));
         let enabled: Vec<bool> = buttons.iter().map(|(_, choice)| *choice != Some(Choice::Overwrite) || c.can_overwrite()).collect();
         let mut result: Option<Option<Choice>> = None;
-        let (focus, press) = self.dialog_focus(ctx, egui::Id::new(("clash", &c.target)), &enabled, 0);
+        // Asked as the job comes to the name, at a moment not chosen: a
+        // click or Enter meant for a row does not overwrite, nor Escape
+        // meant for the filter cancel the job (#575).
+        let (focus, press, no_click, no_key) = self.dialog_focus(ctx, egui::Id::new(("clash", &c.target)), &enabled, 0, Settle::Keys);
         if press {
             result = Some(buttons[focus].1);
         }
@@ -217,21 +253,21 @@ impl App {
                     let (r, resp) = ui.allocate_exact_size(Vec2::new(label.size().x + 26.0, label.size().y.max(18.0) + 4.0), Sense::click());
                     widgets::paint_check(ui, &p, Rect::from_center_size(Pos2::new(r.left() + 8.0, r.center().y), Vec2::splat(14.0)), all);
                     ui.painter().galley(Pos2::new(r.left() + 24.0, r.center().y - label.size().y / 2.0), label, p.text);
-                    if resp.clicked() {
+                    if resp.clicked() && !no_click {
                         all = !all;
                     }
                 }
                 ui.add_space(10.0);
                 ui.horizontal(|ui| {
                     for (i, (label, choice)) in buttons.iter().enumerate() {
-                        if ui.add_enabled(enabled[i], dialog_button(&p, label, i == focus)).clicked() {
+                        if ui.add_enabled(enabled[i], dialog_button(&p, label, i == focus)).clicked() && !no_click {
                             result = Some(*choice);
                         }
                     }
                 });
         });
         self.overlay.clash_all = all;
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && !no_key {
             result = Some(None);
         }
         match result {
@@ -334,7 +370,7 @@ impl App {
         let key = egui::Id::new(("update_offer", &rel.version));
         let buttons = [tr("update.now"), tr("update.later")];
         let result = self
-            .button_dialog(ctx, "update_offer", key, &tr("update.title"), &msg, &buttons, 0, |ui| {
+            .button_dialog(ctx, "update_offer", key, &tr("update.title"), &msg, &buttons, 0, Settle::Clicks, |ui| {
                 if ui.link(egui::RichText::new(tr("update.notes")).color(p.highlight)).clicked() {
                     crate::update::open_page(&page);
                 }
@@ -366,8 +402,11 @@ impl App {
         let p = self.pal;
         let close = opens.len();
         let key = egui::Id::new("unfinished");
-        let before = self.overlay.dialog_focus.filter(|(k, ..)| *k == key).map(|(_, at, _)| at);
-        let (focus, press) = self.dialog_focus(ctx, key, &vec![true; close + 1], 0);
+        let before = self.overlay.dialog_focus.filter(|d| d.key == key).map(|d| d.at);
+        // Comes up as the records are read after FileR starts, at a moment
+        // not chosen: a click, Enter or Escape meant for what was there
+        // does not forget them (#575).
+        let (focus, press, no_click, no_key) = self.dialog_focus(ctx, key, &vec![true; close + 1], 0, Settle::Keys);
         let moved = before.is_some_and(|b| b != focus);
         let mut chosen = press.then_some(focus);
         let title_px = self.font_px() * 1.15;
@@ -381,7 +420,7 @@ impl App {
             ui.add_space(8.0);
             let mut open = |ui: &mut egui::Ui, i: usize| {
                 let r = ui.add(dialog_button(&p, &tr("unfinished.open"), i == focus));
-                if r.clicked() {
+                if r.clicked() && !no_click {
                     chosen = Some(i);
                 }
                 if moved && i == focus {
@@ -420,11 +459,11 @@ impl App {
                 ui.label(tr("unfinished.unknown"));
             }
             ui.add_space(10.0);
-            if ui.add(dialog_button(&p, &tr("unfinished.close"), focus == close)).clicked() {
+            if ui.add(dialog_button(&p, &tr("unfinished.close"), focus == close)).clicked() && !no_click {
                 chosen = Some(close);
             }
         });
-        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+        if ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) && !no_key {
             chosen = Some(close);
         }
         match chosen {
@@ -452,7 +491,7 @@ impl App {
         // Uninstalling cannot be undone: the focus starts on Cancel.
         let default = if prompt == GdrivePrompt::Uninstall { buttons.len() - 1 } else { 0 };
         let key = egui::Id::new(("gdrive_prompt", &msg));
-        let chosen = self.button_dialog(ctx, "gdrive_prompt", key, &tr("place.gdrive"), &msg, &buttons, default, |_| {});
+        let chosen = self.button_dialog(ctx, "gdrive_prompt", key, &tr("place.gdrive"), &msg, &buttons, default, Settle::Asked, |_| {});
         let Some(i) = chosen else { return };
         self.overlay.gdrive_prompt = None;
         match (&prompt, i) {
@@ -483,7 +522,7 @@ impl App {
         let msg = trf("close_locked.message", &[("count", &count)]);
         let buttons = [tr("close_locked.carry"), tr("close_locked.discard"), tr("common.cancel")];
         let key = egui::Id::new(("close_prompt", vid));
-        let chosen = self.button_dialog(ctx, "close_prompt", key, &tr("close_locked.title"), &msg, &buttons, 0, |_| {});
+        let chosen = self.button_dialog(ctx, "close_prompt", key, &tr("close_locked.title"), &msg, &buttons, 0, Settle::Asked, |_| {});
         let Some(i) = chosen else { return };
         self.overlay.close_prompt = None;
         if i < 2 {
@@ -498,19 +537,15 @@ impl App {
     /// or close now. Closing now is asked first, saying what may be left
     /// (#560); the focus starts on going back. Done with errors, close or
     /// not. Escape never closes (asked whether to close now, it goes back
-    /// to waiting); a click just as it changes (`JOBS_CLOSE_SETTLE`) is not
-    /// taken: meant for what was there before (a button clicked twice), it
-    /// would answer what came under the pointer (cancel the jobs, say,
-    /// where "Close When Done" was with a larger font).
+    /// to waiting); a click just as it comes up or changes, or comes up
+    /// again after what a job asked (`DIALOG_SETTLE`, #575), is not taken:
+    /// meant for what was there before (a button clicked twice), it would
+    /// answer what came under the pointer (cancel the jobs, say, where
+    /// "Close When Done" was with a larger font).
     pub fn draw_jobs_close(&mut self, ctx: &Context) {
         use crate::overlay::{CloseAnswer, CloseStage};
         let Some(c) = &self.overlay.jobs_close else { return };
         let dialog = c.dialog();
-        let now = ctx.input(|i| i.time);
-        let shown = match c.shown {
-            Some((d, at)) if d == dialog => at,
-            _ => now,
-        };
         let doing = self.end_held_for().unwrap_or_default();
         let (msg, answers, default) = match c.stage {
             // Only deleting: nothing is left half written.
@@ -543,14 +578,10 @@ impl App {
         let key = egui::Id::new(("jobs_close", dialog));
         // Escape does not close FileR, whichever button is last.
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-        let chosen = self.button_dialog(ctx, "jobs_close", key, &tr("close_jobs.title"), &msg, &buttons, default, |_| {});
-        if let Some(c) = &mut self.overlay.jobs_close {
-            c.shown = Some((dialog, shown));
-        }
-        let settling = now - shown < JOBS_CLOSE_SETTLE && ctx.input(|i| i.pointer.any_click());
+        let chosen = self.button_dialog(ctx, "jobs_close", key, &tr("close_jobs.title"), &msg, &buttons, default, Settle::Clicks, |_| {});
         if escape {
             self.answer_jobs_close(if dialog.1 { CloseAnswer::Back } else { CloseAnswer::Keep });
-        } else if let Some(i) = chosen.filter(|_| !settling) {
+        } else if let Some(i) = chosen {
             self.answer_jobs_close(answers[i]);
         }
     }

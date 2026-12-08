@@ -28,16 +28,12 @@ pub struct JobsClose {
     /// Recycle Bin or for good): it says so, whatever runs or asks after
     /// (the jobs done meanwhile, what the Recycle Bin refused).
     pub now_deleting: bool,
-    /// When the dialog shown (see `dialog`) was first drawn (egui's time):
-    /// a click on it a moment later was meant for the one before (a button
-    /// clicked twice), not for what came under the pointer.
-    pub shown: Option<((CloseStage, bool), f64)>,
 }
 
 impl JobsClose {
     /// Asked in `window`, nothing gone wrong yet.
     pub fn asked(window: ViewportId) -> Self {
-        Self { stage: CloseStage::Asked, window, errors: Vec::new(), now_asked: false, now_deleting: false, shown: None }
+        Self { stage: CloseStage::Asked, window, errors: Vec::new(), now_asked: false, now_deleting: false }
     }
 
     /// The dialog shown: that of the stage, or the one asking whether to
@@ -85,6 +81,25 @@ pub enum CloseAnswer {
     Back,
 }
 
+/// The dialog last drawn (see `App::dialog_focus`).
+#[derive(Clone, Copy, Debug)]
+pub struct DialogFocus {
+    pub key: egui::Id,
+    /// The button with the keyboard focus.
+    pub at: usize,
+    /// The window it was last drawn in, and that window's pass then.
+    pub window: ViewportId,
+    pub pass: u64,
+    /// When it came up (egui's time), drawn since on every pass of that
+    /// window: a click a moment later may have been meant for what was there
+    /// before (a button clicked twice), not for what came under the pointer
+    /// (#553, #575).
+    pub since: f64,
+    /// It came up in place of another dialog, drawn on the pass before: that
+    /// one answered, or one in front of it gone.
+    pub in_place: bool,
+}
+
 #[derive(Default)]
 pub struct Overlay {
     pub popup: Option<Popup>,
@@ -120,9 +135,9 @@ pub struct Overlay {
     /// for all windows, once looked for at start (`unfinished_look`).
     pub unfinished: Option<crate::ops::unfinished::Found>,
     pub unfinished_look: Option<std::sync::mpsc::Receiver<crate::ops::unfinished::Found>>,
-    /// The button of a dialog with the keyboard focus: the dialog, the
-    /// button, and the frame it was last drawn in.
-    pub dialog_focus: Option<(egui::Id, usize, u64)>,
+    /// The dialog last drawn: the button with the keyboard focus, and since
+    /// when it shows (see `DialogFocus`).
+    pub dialog_focus: Option<DialogFocus>,
 }
 
 impl Overlay {
