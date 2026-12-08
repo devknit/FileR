@@ -2,6 +2,7 @@
 //! quit.
 
 use super::*;
+use crate::overlay::{CloseAnswer, CloseStage, JobsClose};
 
 impl App {
     /// Closes the windows asked to close: all of them at once quits, saving
@@ -33,8 +34,13 @@ impl App {
         let asked = std::mem::take(&mut self.pending_closes);
         let open: Vec<egui::ViewportId> = self.wins.list.iter().filter(|w| !w.closing).map(|w| w.vid).collect();
         if open.len() > 1 && open.iter().all(|v| asked.contains(v)) {
+            // Each window is asked with the others: not again, should FileR
+            // stay open (jobs running, see `quit_from`).
             self.overlay.close_prompt = None;
-            self.quit(ctx);
+            self.waiting_closes.clear();
+            // Asked about the jobs in the window last in front.
+            let front = self.wins.last_focused;
+            self.quit_from(ctx, front);
             return;
         }
         for &vid in &asked {
@@ -97,10 +103,11 @@ impl App {
         } else if i != 0 {
             self.wins.list[i].closing = true;
         } else if let Some(k) = heir {
-            // Another window lives on: the main window takes it over.
+            // Another window lives on: the main window takes it over (the
+            // jobs, FileR's, go on).
             self.adopt_window(ctx, k);
         } else {
-            self.quit(ctx);
+            self.quit_from(ctx, vid);
         }
     }
 
@@ -114,7 +121,7 @@ impl App {
 
     /// What keeps the session from ending: what the jobs running do (one
     /// kind of job, or several); none running, nothing.
-    fn end_held_for(&self) -> Option<String> {
+    pub(crate) fn end_held_for(&self) -> Option<String> {
         let kind = self.jobs.first()?.kind;
         let key = match kind {
             _ if self.jobs.iter().any(|j| j.kind != kind) => "job.shutdown.several",
@@ -126,8 +133,124 @@ impl App {
         Some(tr(key))
     }
 
-    /// Saves every window and ends FileR.
+    /// Saves every window and ends FileR, as `quit_from` the window in
+    /// front.
     pub fn quit(&mut self, ctx: &Context) {
+        let here = self.here();
+        self.quit_from(ctx, here);
+    }
+
+    /// Saves every window and ends FileR, asked in window `vid`; with jobs
+    /// running, asks there first what to do with them (#553): ended with
+    /// FileR, a copy would leave its target half written, of the name it
+    /// is to have. Already asked (or waiting for them), the window asking
+    /// comes forward (restored if minimized), and nothing more. With no job
+    /// running, it closes at once, even while it waits (asked again, by
+    /// Restart Manager say): the jobs done with errors, or what one asked
+    /// not answered (whether to delete for good what the Recycle Bin
+    /// refused: left as it was, nothing begun).
+    pub(crate) fn quit_from(&mut self, ctx: &Context, vid: egui::ViewportId) {
+        if self.jobs.is_empty() {
+            self.overlay.jobs_close = None;
+            self.quit_now(ctx);
+            return;
+        }
+        let window = match &self.overlay.jobs_close {
+            Some(c) => c.window,
+            None => {
+                let open = self.wins.list.iter().any(|w| w.vid == vid && !w.closing);
+                let window = if open { vid } else { egui::ViewportId::ROOT };
+                self.overlay.jobs_close = Some(JobsClose::asked(window));
+                window
+            }
+        };
+        self.bring_forward(window);
+        ctx.request_repaint_of(window);
+    }
+
+    /// Brings window `vid` to the front (restored if minimized): what FileR
+    /// closing asks or tells is seen (#553).
+    pub(crate) fn bring_forward(&mut self, vid: egui::ViewportId) {
+        #[cfg(test)]
+        self.brought_forward.push(vid);
+        if let Some(i) = self.wins.list.iter().position(|w| w.vid == vid) {
+            platform::bring_to_front(self.hwnd_of(i));
+        }
+    }
+
+    /// Something new begun as FileR closes (a window opened as another
+    /// FileR asked, a job started: a drop taken with a dialog open, say):
+    /// FileR stays open, as told in window `at`, and the jobs go on (#553).
+    /// Waiting for the jobs, it would end what was just begun with it.
+    pub(crate) fn call_off_close(&mut self, at: egui::ViewportId) {
+        if self.overlay.jobs_close.take().is_some() {
+            self.overlay.toast(tr("close_jobs.called_off"), false, at);
+            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        }
+    }
+
+    /// The answer to the dialog about the jobs running as FileR closes (see
+    /// `quit_from`): wait for them, or cancel them, and close; close, they
+    /// done with errors; or not close (they go on). FileR closes on the main
+    /// window's next frame once they are done (`close_after_jobs`), not in
+    /// the middle of another window's. Waiting for them, it saves every
+    /// window now too: ended meanwhile (forced to), it opens them again.
+    pub(crate) fn answer_jobs_close(&mut self, answer: CloseAnswer) {
+        let Some(c) = &mut self.overlay.jobs_close else { return };
+        match answer {
+            CloseAnswer::Wait => c.stage = CloseStage::Waiting,
+            CloseAnswer::Cancel => {
+                for j in &self.jobs {
+                    j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                c.stage = CloseStage::Cancelling;
+            }
+            CloseAnswer::Close => {
+                c.errors.clear();
+                c.stage = CloseStage::Waiting;
+            }
+            CloseAnswer::Keep => self.overlay.jobs_close = None,
+        }
+        if matches!(answer, CloseAnswer::Wait | CloseAnswer::Cancel) {
+            self.save_all();
+        }
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// FileR closing once the jobs are done (see `quit_from`): it quits
+    /// once none runs and nothing they asked waits for an answer (whether
+    /// to delete for good what the Recycle Bin refused, which may start
+    /// another job); done with errors, it tells them first and asks again.
+    /// Cancelled, it quits once they have cleaned up (a job is done only
+    /// then), whatever they left.
+    pub(super) fn close_after_jobs(&mut self) {
+        let Some(c) = &mut self.overlay.jobs_close else { return };
+        if !self.jobs.is_empty() || c.stage == CloseStage::Failed {
+            return;
+        }
+        // Done while asked: nothing is left to ask about.
+        if c.stage == CloseStage::Asked {
+            c.stage = CloseStage::Waiting;
+        }
+        if c.stage == CloseStage::Waiting {
+            if self.overlay.confirm.is_some() {
+                return;
+            }
+            if !c.errors.is_empty() {
+                c.stage = CloseStage::Failed;
+                let window = c.window;
+                self.bring_forward(window);
+                self.ctx.request_repaint_of(window);
+                return;
+            }
+        }
+        self.overlay.jobs_close = None;
+        let ctx = self.ctx.clone();
+        self.quit_now(&ctx);
+    }
+
+    /// Saves every window and ends FileR, jobs or not.
+    fn quit_now(&mut self, ctx: &Context) {
         self.save_all();
         self.quitting = true;
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);

@@ -418,7 +418,21 @@ impl App {
         });
     }
 
+    /// Starts a job of `kind`: something new begun, FileR closing stays
+    /// open (see `call_off_close`), whatever starts it (a paste, a drop, a
+    /// deletion confirmed). Every job starts here, or in `start_job_asked`.
     pub fn start_job(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
+        if !sources.is_empty() {
+            let here = self.here();
+            self.call_off_close(here);
+            self.start_job_asked(kind, sources, dest);
+        }
+    }
+
+    /// Starts a job as another one asked (deleting for good what the
+    /// Recycle Bin refused): the rest of that one, which FileR closing
+    /// waits for too (#553).
+    pub(crate) fn start_job_asked(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
         if !sources.is_empty() {
             self.jobs.push(ops::start(kind, sources, dest, self.ctx.clone()));
             self.hold_session_end();

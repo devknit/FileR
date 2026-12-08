@@ -2,6 +2,11 @@
 
 use super::*;
 
+/// How long (in seconds) a click on the dialog about FileR closing is not
+/// taken once it changed (see `draw_jobs_close`): longer than a double
+/// click takes.
+const JOBS_CLOSE_SETTLE: f64 = 0.5;
+
 impl App {
     // ------------------------------------------------------------ dialogs
 
@@ -125,7 +130,12 @@ impl App {
                     self.bookmark_op(crate::app::BmOp::Remove(at));
                 }
             } else if ok {
-                self.start_job(if c.permanent { OpKind::Delete } else { OpKind::Trash }, c.paths, None);
+                let kind = if c.permanent { OpKind::Delete } else { OpKind::Trash };
+                if c.not_trashed.is_some() {
+                    self.start_job_asked(kind, c.paths, None);
+                } else {
+                    self.start_job(kind, c.paths, None);
+                }
             }
         }
     }
@@ -374,6 +384,60 @@ impl App {
             self.close_request = Some((vid, i == 0));
         }
         ctx.request_repaint_of(egui::ViewportId::ROOT);
+    }
+
+    /// FileR closing while jobs run (#553): close once they are done,
+    /// cancel them and close, or not close. Then, while it waits for them,
+    /// not close or cancel them; done with errors, close or not. Escape
+    /// never closes; a click just as it changes (`JOBS_CLOSE_SETTLE`) is
+    /// not taken: meant for what was there before (a button clicked
+    /// twice), it would answer what came under the pointer (cancel the
+    /// jobs, say, where "Close When Done" was with a larger font).
+    pub fn draw_jobs_close(&mut self, ctx: &Context) {
+        use crate::overlay::{CloseAnswer, CloseStage};
+        let Some(c) = &self.overlay.jobs_close else { return };
+        let stage = c.stage;
+        let now = ctx.input(|i| i.time);
+        let shown = match c.shown {
+            Some((s, at)) if s == stage => at,
+            _ => now,
+        };
+        let doing = self.end_held_for().unwrap_or_default();
+        let (msg, answers, default) = match stage {
+            CloseStage::Asked => (trf("close_jobs.asked", &[("doing", &doing)]), vec![CloseAnswer::Wait, CloseAnswer::Cancel, CloseAnswer::Keep], 0),
+            // Not cancelling them where "Close When Done" was (clicked
+            // twice), nor by Enter pressed again.
+            CloseStage::Waiting => (trf("close_jobs.waiting", &[("doing", &doing)]), vec![CloseAnswer::Keep, CloseAnswer::Cancel], 0),
+            CloseStage::Cancelling => (tr("close_jobs.cancelling"), vec![CloseAnswer::Keep], 0),
+            CloseStage::Failed => {
+                let first = c.errors.first().cloned().unwrap_or_default();
+                (trf("close_jobs.failed", &[("count", &c.errors.len()), ("first", &first)]), vec![CloseAnswer::Close, CloseAnswer::Keep], 0)
+            }
+        };
+        let buttons: Vec<String> = answers
+            .iter()
+            .map(|a| {
+                tr(match a {
+                    CloseAnswer::Wait => "close_jobs.wait",
+                    CloseAnswer::Cancel => "close_jobs.cancel",
+                    CloseAnswer::Close => "close_jobs.close",
+                    CloseAnswer::Keep => "close_jobs.keep",
+                })
+            })
+            .collect();
+        let key = egui::Id::new(("jobs_close", stage));
+        // Escape does not close FileR, whichever button is last.
+        let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let chosen = self.button_dialog(ctx, "jobs_close", key, &tr("close_jobs.title"), &msg, &buttons, default, |_| {});
+        if let Some(c) = &mut self.overlay.jobs_close {
+            c.shown = Some((stage, shown));
+        }
+        let settling = now - shown < JOBS_CLOSE_SETTLE && ctx.input(|i| i.pointer.any_click());
+        if escape {
+            self.answer_jobs_close(CloseAnswer::Keep);
+        } else if let Some(i) = chosen.filter(|_| !settling) {
+            self.answer_jobs_close(answers[i]);
+        }
     }
 
     pub fn draw_toast(&mut self, ctx: &Context) {

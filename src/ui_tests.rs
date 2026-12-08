@@ -4977,6 +4977,569 @@ fn quit_saves_the_session_as_closing_all_windows_does() {
     assert!(h.app.state.session.is_some(), "the windows are saved for the next start");
 }
 
+/// A job that runs until told it is done (`finished`), as a copy: its
+/// progress, and whether it was cancelled.
+fn job_running(h: &mut Harness) -> (std::sync::Arc<std::sync::Mutex<crate::ops::Progress>>, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    let progress = std::sync::Arc::new(std::sync::Mutex::new(crate::ops::Progress::default()));
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    h.app.jobs.push(crate::ops::Job { id: u64::MAX, kind: crate::ops::OpKind::Copy, count: 1, progress: progress.clone(), cancel: cancel.clone() });
+    (progress, cancel)
+}
+
+impl Harness {
+    /// FileR was told to end (its main window to close) in the frames
+    /// stepped.
+    fn quit_sent(&self) -> bool {
+        self.commands.iter().any(|c| matches!(c, egui::ViewportCommand::Close))
+    }
+
+    /// Steps once the requests to close sent with one another are taken
+    /// (`CLOSE_GATHER` after the first).
+    fn after_gather(&mut self) {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        self.step(Vec::new());
+        self.step(Vec::new());
+    }
+
+    /// The dialog `id` was drawn (in the main window) in the last frame.
+    fn dialog_shown(&self, id: &str) -> bool {
+        use egui::{Id, LayerId, Order};
+        self.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))))
+    }
+
+    /// The last frame stepped drew `text` (as one piece).
+    fn text_drawn(&self, text: &str) -> bool {
+        self.text_rect(text).is_some()
+    }
+
+    /// Where the last frame stepped drew `text` (as one piece).
+    fn text_rect(&self, text: &str) -> Option<egui::Rect> {
+        fn find(s: &egui::Shape, text: &str) -> Option<egui::Rect> {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == text => Some(t.galley.rect.translate(t.pos.to_vec2())),
+                egui::Shape::Vec(v) => v.iter().find_map(|s| find(s, text)),
+                _ => None,
+            }
+        }
+        self.shapes.iter().find_map(|c| find(&c.shape, text))
+    }
+}
+
+/// FileR asked to close while a job runs asks first (the job, ended with
+/// FileR, would leave its target half written), whichever way it is asked:
+/// the close button, Alt+F4 or WM_CLOSE of its only window, the quit
+/// command, every window at once (the taskbar), or the last window once
+/// the other closed alone (the job going on). Asked again meanwhile, it
+/// still asks. Not closed, the job goes on, and FileR once it is done; with
+/// no job, it closes as ever (#553).
+#[test]
+fn closing_while_a_job_runs_asks_first_whichever_way_it_closes() {
+    use egui::{Key, ViewportId};
+    use std::sync::atomic::Ordering::Relaxed;
+    for way in ["only window", "quit command", "every window", "last window"] {
+        let mut h = Harness::new();
+        let ctx = h.ctx.clone();
+        let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
+        let (progress, cancel) = job_running(&mut h);
+        let b = matches!(way, "every window" | "last window").then(|| h.app.new_window(tab, crate::wins::Place::at([40, 40])));
+        h.step(Vec::new());
+        if let (Some(b), "last window") = (b, way) {
+            h.app.ask_close(b);
+            h.after_gather();
+            assert!(!h.dialog_shown("jobs_close"), "{way}: another window closing alone is not asked about");
+            assert_eq!(h.app.wins.list.iter().filter(|w| !w.closing).count(), 1, "{way}: it closes");
+            assert!(!h.quit_sent() && !cancel.load(Relaxed), "{way}: FileR and the job go on");
+        }
+        h.app.state.session = None;
+        h.commands.clear();
+        let ask = |h: &mut Harness| {
+            match (way, b) {
+                ("quit command", _) => h.app.exec(Cmd::Quit),
+                ("every window", Some(b)) => {
+                    h.app.ask_close(b);
+                    h.app.ask_close(ViewportId::ROOT);
+                }
+                _ => h.app.ask_close(ViewportId::ROOT),
+            }
+            h.after_gather();
+        };
+        ask(&mut h);
+        assert!(h.dialog_shown("jobs_close"), "{way}: asked");
+        assert!(!h.quit_sent(), "{way}: FileR goes on: {:?}", h.commands);
+        assert!(h.app.state.session.is_none(), "{way}: not saved as at exit");
+        assert!(!cancel.load(Relaxed), "{way}: the job goes on");
+        if way == "every window" {
+            assert_eq!(h.app.wins.list.iter().filter(|w| !w.closing).count(), 2, "{way}: every window stays");
+        }
+        ask(&mut h);
+        assert!(h.dialog_shown("jobs_close") && !h.quit_sent(), "{way}: asked again, still asking");
+        // Not closed: the job goes on, and FileR once it is done.
+        h.key(Key::Escape, Modifiers::NONE);
+        assert!(!h.dialog_shown("jobs_close"), "{way}: answered");
+        progress.lock().unwrap().finished = true;
+        assert!(step_for(&mut h, 2.0, |h| h.app.jobs.is_empty()), "{way}: the job done");
+        h.step(Vec::new());
+        assert!(!h.quit_sent() && !cancel.load(Relaxed), "{way}: not closed, nor the job cancelled");
+        // No job: closed at once, saved.
+        ask(&mut h);
+        assert!(h.quit_sent() && h.app.state.session.is_some(), "{way}: no job: closed, saved");
+        assert!(!h.dialog_shown("jobs_close"), "{way}: not asked");
+    }
+}
+
+/// Asked as FileR closes while a job runs: closed once it is done (told
+/// meanwhile that FileR waits), the job cancelled and closed once it has
+/// cleaned up (its `finished` comes only then), or not closed, then or as
+/// it waits (Escape: not the last button there, which cancels). Waiting,
+/// every window is saved at once (should FileR be ended meanwhile), and
+/// again as it closes (#553).
+#[test]
+fn closing_while_a_job_runs_waits_for_it_cancels_it_or_stays_as_answered() {
+    use egui::{Key, ViewportId};
+    use std::sync::atomic::Ordering::Relaxed;
+    for answer in ["wait", "cancel", "keep", "wait, then keep"] {
+        let mut h = Harness::new();
+        let (progress, cancel) = job_running(&mut h);
+        h.step(Vec::new());
+        h.app.state.session = None;
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        assert!(h.dialog_shown("jobs_close"), "{answer}: asked");
+        match answer {
+            "cancel" => {
+                h.key(Key::ArrowRight, Modifiers::NONE);
+                h.key(Key::Enter, Modifiers::NONE);
+            }
+            "keep" => h.key(Key::Escape, Modifiers::NONE),
+            _ => h.key(Key::Enter, Modifiers::NONE),
+        }
+        assert_eq!(h.app.state.session.is_some(), answer != "keep", "{answer}: saved as answered");
+        h.app.state.session = None;
+        if answer == "wait, then keep" {
+            h.key(Key::Escape, Modifiers::NONE);
+        }
+        let kept = answer.ends_with("keep");
+        // A while later, the job still running (or cleaning up).
+        for _ in 0..5 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent(), "{answer}: not while the job runs: {:?}", h.commands);
+        assert_eq!(cancel.load(Relaxed), answer == "cancel", "{answer}: the job cancelled");
+        assert_eq!(h.dialog_shown("jobs_close"), !kept, "{answer}: told FileR waits for it");
+        assert!(h.app.state.session.is_none(), "{answer}: not saved as at exit yet");
+        progress.lock().unwrap().finished = true;
+        assert_eq!(step_for(&mut h, 2.0, |h| h.quit_sent()), !kept, "{answer}: closed once the job is done");
+        assert_eq!(h.app.state.session.is_some(), !kept, "{answer}: saved as at exit");
+        assert!(h.app.jobs.is_empty(), "{answer}");
+        assert!(!h.dialog_shown("jobs_close"), "{answer}");
+    }
+}
+
+/// "Close When Done" clicked twice: the second click answers nothing,
+/// whatever came under it as FileR tells it waits ("Cancel and Close" with
+/// a larger font, "Don't Close" with a smaller one); a moment later, a
+/// click answers (#553).
+#[test]
+fn close_when_done_clicked_twice_does_not_cancel_the_jobs() {
+    use crate::i18n::tr;
+    use crate::overlay::CloseStage;
+    use egui::ViewportId;
+    use std::sync::atomic::Ordering::Relaxed;
+    let stage = |h: &Harness| h.app.overlay.jobs_close.as_ref().map(|c| c.stage);
+    for size in [7, 10, 14, 20] {
+        let mut h = Harness::new();
+        h.app.opts.font_size = size as f32;
+        let (_progress, cancel) = job_running(&mut h);
+        h.step(Vec::new());
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        for _ in 0..40 {
+            h.step(Vec::new());
+        }
+        let wait = h.text_rect(&tr("close_jobs.wait")).expect("asked");
+        // At its end: where "Cancel and Close" comes with a larger font.
+        let at = egui::pos2(wait.right() - 4.0, wait.center().y);
+        h.click(at);
+        assert_eq!(stage(&h), Some(CloseStage::Waiting), "{size}pt: told it waits");
+        h.click(at);
+        assert_eq!(stage(&h), Some(CloseStage::Waiting), "{size}pt: the second click answers nothing");
+        assert!(!cancel.load(Relaxed), "{size}pt: not cancelled");
+        for _ in 0..40 {
+            h.step(Vec::new());
+        }
+        let c = h.text_rect(&tr("close_jobs.cancel")).expect("told it waits");
+        h.click(c.center());
+        assert_eq!(stage(&h), Some(CloseStage::Cancelling), "{size}pt: a moment later, a click answers");
+        assert!(cancel.load(Relaxed), "{size}pt");
+        h.app.jobs.clear();
+    }
+}
+
+/// A copy asking about a name already there as FileR closes: FileR asks
+/// first; closing once the copy is done, the copy's question shows then,
+/// and FileR closes once it is answered and the copy done. Cancelled, the
+/// copy stops asking, and FileR closes once it is done, nothing copied
+/// (#553).
+#[test]
+fn closing_while_a_copy_asks_about_a_name_waits_for_the_answer_or_cancels_it() {
+    use crate::ops::OpKind;
+    use egui::{Key, ViewportId};
+    for answer in ["wait", "cancel"] {
+        let mut h = Harness::new();
+        let (src, dst) = (h.dir.0.join("src"), h.dir.0.join("dst"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&dst).unwrap();
+        std::fs::write(src.join("a.txt"), b"new").unwrap();
+        std::fs::write(dst.join("a.txt"), b"old").unwrap();
+        h.app.start_job(OpKind::Copy, vec![src.join("a.txt")], Some(dst.clone()));
+        assert!(step_for(&mut h, 5.0, |h| h.dialog_shown("clash")), "{answer}: the copy asks");
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        assert!(h.dialog_shown("jobs_close") && !h.dialog_shown("clash"), "{answer}: FileR asks first");
+        if answer == "wait" {
+            h.key(Key::Enter, Modifiers::NONE);
+            assert!(h.dialog_shown("clash") && !h.dialog_shown("jobs_close"), "the copy's question shows again");
+            for _ in 0..5 {
+                h.step(Vec::new());
+            }
+            assert!(!h.quit_sent(), "not while the copy asks");
+            // Both kept.
+            h.key(Key::ArrowRight, Modifiers::NONE);
+            h.key(Key::Enter, Modifiers::NONE);
+        } else {
+            h.key(Key::ArrowRight, Modifiers::NONE);
+            h.key(Key::Enter, Modifiers::NONE);
+        }
+        assert!(step_for(&mut h, 5.0, |h| h.quit_sent()), "{answer}: closed once the copy is done");
+        assert!(h.app.jobs.is_empty(), "{answer}");
+        let mut names: Vec<String> = std::fs::read_dir(&dst).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let want: &[&str] = if answer == "wait" { &["a (2).txt", "a.txt"] } else { &["a.txt"] };
+        assert_eq!(names, want, "{answer}");
+        assert_eq!(std::fs::read(dst.join("a.txt")).unwrap(), b"old", "{answer}: what was there stays");
+    }
+}
+
+/// Closing once the jobs are done, those done with errors are told first,
+/// and FileR asks again (closed or kept open as answered); one asking
+/// whether to delete for good what the Recycle Bin refused is answered
+/// first, and the deletion so begun (the rest of that job) waited for.
+/// What is told or asked comes to the front (#553).
+#[test]
+fn closing_once_the_jobs_are_done_tells_their_errors_and_waits_for_their_questions() {
+    use crate::i18n::trf;
+    use egui::{Key, ViewportId};
+    for answer in ["close", "keep"] {
+        let mut h = Harness::new();
+        let failed = trf("close_jobs.failed", &[("count", &1), ("first", &"x.txt: denied")]);
+        let (progress, _) = job_running(&mut h);
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        h.key(Key::Enter, Modifiers::NONE);
+        h.app.brought_forward.clear();
+        {
+            let mut p = progress.lock().unwrap();
+            p.errors.push("x.txt: denied".into());
+            p.finished = true;
+        }
+        assert!(step_for(&mut h, 2.0, |h| h.app.jobs.is_empty()), "{answer}");
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent(), "{answer}: not closed at once");
+        assert!(h.dialog_shown("jobs_close") && h.text_drawn(&failed), "{answer}: told, and asked again");
+        assert_eq!(h.app.brought_forward, [ViewportId::ROOT], "{answer}: brought to the front, once");
+        h.key(if answer == "close" { Key::Enter } else { Key::Escape }, Modifiers::NONE);
+        assert_eq!(step_for(&mut h, 1.0, |h| h.quit_sent()), answer == "close", "{answer}");
+        assert!(!h.dialog_shown("jobs_close"), "{answer}");
+    }
+    // Moved to the Recycle Bin, some refused: asked whether to delete them
+    // for good, answered before FileR closes; deleted, once that is done.
+    for answer in ["ok", "cancel"] {
+        let mut h = Harness::new();
+        let refused = h.dir.0.join("big.bin");
+        std::fs::write(&refused, b"x").unwrap();
+        let (progress, _) = job_running(&mut h);
+        h.app.jobs[0].kind = crate::ops::OpKind::Trash;
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        h.key(Key::Enter, Modifiers::NONE);
+        h.app.brought_forward.clear();
+        {
+            let mut p = progress.lock().unwrap();
+            p.not_trashed.push((refused.clone(), "0x80270000".into()));
+            p.finished = true;
+        }
+        assert!(step_for(&mut h, 2.0, |h| h.dialog_shown("confirm")), "{answer}: asked about what the Recycle Bin refused");
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent(), "{answer}: not closed while it asks");
+        assert_eq!(h.app.brought_forward, [ViewportId::ROOT], "{answer}: brought to the front, once");
+        h.key(if answer == "ok" { Key::Enter } else { Key::Escape }, Modifiers::NONE);
+        assert!(step_for(&mut h, 5.0, |h| h.quit_sent()), "{answer}: closed once answered (and deleted)");
+        assert_eq!(refused.exists(), answer == "cancel", "{answer}: deleted as answered");
+        assert!(h.app.jobs.is_empty(), "{answer}");
+    }
+    // A job asking about a name already there while FileR waits for it.
+    let mut h = Harness::new();
+    let (progress, _) = job_running(&mut h);
+    h.step(Vec::new());
+    h.commands.clear();
+    h.app.ask_close(ViewportId::ROOT);
+    h.after_gather();
+    h.key(Key::Enter, Modifiers::NONE);
+    h.app.brought_forward.clear();
+    let target = h.dir.0.join("a.txt");
+    progress.lock().unwrap().clash = Some(crate::ops::Clash { target, src_dir: false, target_dir: false, more: false, alone: true, src_file: None, target_file: None, chosen: None });
+    assert!(step_for(&mut h, 2.0, |h| h.dialog_shown("clash")), "asked about a name");
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(!h.quit_sent(), "not closed while it asks");
+    assert_eq!(h.app.brought_forward, [ViewportId::ROOT], "asked about a name: brought to the front, once");
+}
+
+/// While a job runs, the main window closing as another stays (taking it
+/// over) asks nothing, nor does that one closing alone: the job, FileR's,
+/// goes on (#553).
+#[test]
+fn a_window_closing_while_others_stay_is_not_asked_about_the_jobs() {
+    use egui::ViewportId;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut h = Harness::new();
+    let ctx = h.ctx.clone();
+    let tab = crate::tab::Tab::new(&ctx, h.dir.0.clone(), crate::settings::ViewMode::Details);
+    let (_progress, cancel) = job_running(&mut h);
+    h.app.new_window(tab, crate::wins::Place::at([40, 40]));
+    h.commands.clear();
+    h.app.ask_close(ViewportId::ROOT);
+    h.after_gather();
+    assert_eq!(h.app.wins.list.len(), 1, "the main window took the other over");
+    assert!(!h.dialog_shown("jobs_close"), "not asked");
+    assert!(!h.quit_sent() && !cancel.load(Relaxed), "FileR and the job go on");
+    assert_eq!(h.app.jobs.len(), 1);
+    h.app.jobs.clear();
+}
+
+/// The question about a window's locked tabs and the one about the jobs
+/// running as FileR closes show one at a time: the main window, closing
+/// while another's locked tabs are asked about, waits for that answer, and
+/// once the other closed, closing the last window asks about the jobs.
+/// Asked about the jobs (by the quit command), another window with locked
+/// tabs closing is asked about first, the jobs then (#553).
+#[test]
+fn the_questions_about_locked_tabs_and_about_jobs_show_one_at_a_time() {
+    use egui::{Key, ViewportId};
+    let mut h = Harness::new();
+    let (_dirs, d) = ClosedDirs::new("jobs_locked", &["main", "a"]);
+    let ctx = h.ctx.clone();
+    let locked = |p: &PathBuf| {
+        let mut t = crate::tab::Tab::new(&ctx, p.clone(), crate::settings::ViewMode::Details);
+        t.locked = true;
+        t
+    };
+    let main = h.app.panels[0].id;
+    h.app.panel_mut(main).unwrap().tabs = vec![locked(&d[0])];
+    let a = h.app.new_window(locked(&d[1]), crate::wins::Place::at([40, 40]));
+    let _job = job_running(&mut h);
+    h.commands.clear();
+    h.app.ask_close(a);
+    h.after_gather();
+    assert_eq!(h.app.overlay.close_prompt, Some(a), "A's locked tabs asked about");
+    h.app.ask_close(ViewportId::ROOT);
+    h.after_gather();
+    assert_eq!(h.app.overlay.close_prompt, Some(a), "still A's");
+    assert!(!h.dialog_shown("jobs_close") && !h.quit_sent(), "the main window waits");
+    // A closed without its tabs: the main window, the last, asks about the job.
+    h.app.overlay.close_prompt = None;
+    h.app.close_request = Some((a, false));
+    h.step(Vec::new());
+    h.after_gather();
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert!(h.dialog_shown("jobs_close"), "asked about the job");
+    assert!(!h.quit_sent(), "{:?}", h.commands);
+    h.key(Key::Escape, Modifiers::NONE);
+    // Quitting asks about the job; another window with locked tabs closing
+    // meanwhile is asked about first.
+    let a = h.app.new_window(locked(&d[1]), crate::wins::Place::at([40, 40]));
+    h.app.exec(Cmd::Quit);
+    h.step(Vec::new());
+    assert!(h.dialog_shown("jobs_close"));
+    h.app.ask_close(a);
+    h.after_gather();
+    assert_eq!(h.app.overlay.close_prompt, Some(a));
+    assert!(!h.dialog_shown("jobs_close"), "one at a time");
+    // Moved and closed: then the job.
+    h.app.overlay.close_prompt = None;
+    h.app.close_request = Some((a, true));
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert_eq!(h.app.wins.list.len(), 1);
+    assert!(h.dialog_shown("jobs_close"), "asked about the job again");
+    assert!(!h.quit_sent(), "{:?}", h.commands);
+    h.app.jobs.clear();
+}
+
+/// Something new begun as FileR closes keeps it open: a window another
+/// FileR asked for (FileR started again, "Open in FileR"), or a job (a
+/// drop, taken with the dialog shown), whether FileR waits for the jobs or
+/// cancels them. It says so (in the window opened, or where the drop
+/// went), the jobs go on (the new one not cancelled), and it does not
+/// close once they are done (#553).
+#[test]
+fn something_begun_as_filer_closes_keeps_it_open() {
+    use crate::i18n::tr;
+    use egui::{Key, ViewportId};
+    use std::sync::atomic::Ordering::Relaxed;
+    for (begun, answer) in [("window", "wait"), ("window", "cancel"), ("drop", "wait"), ("drop", "cancel")] {
+        let mut h = Harness::new();
+        let (progress, cancel) = job_running(&mut h);
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        if answer == "cancel" {
+            h.key(Key::ArrowRight, Modifiers::NONE);
+        }
+        h.key(Key::Enter, Modifiers::NONE);
+        assert!(h.dialog_shown("jobs_close"), "{begun}, {answer}: told FileR waits");
+        let (src, dst) = (h.dir.0.join("a.txt"), h.dir.0.join("dst"));
+        let told_in = if begun == "window" {
+            let opened = h.app.wins.list.len();
+            h.app.open_as_asked(&crate::instance::Request::NewWindow);
+            h.step(Vec::new());
+            assert_eq!(h.app.wins.list.len(), opened + 1, "{begun}, {answer}: opened");
+            h.app.wins.list.last().unwrap().vid
+        } else {
+            // A name already there: the copy asks, and waits.
+            std::fs::write(&src, b"new").unwrap();
+            std::fs::create_dir_all(&dst).unwrap();
+            std::fs::write(dst.join("a.txt"), b"old").unwrap();
+            h.app.drop_paths(vec![src.clone()], dst.clone(), Modifiers::CTRL);
+            assert!(step_for(&mut h, 5.0, |h| h.app.jobs.len() == 2), "{begun}, {answer}: the job started");
+            ViewportId::ROOT
+        };
+        assert!(h.app.overlay.jobs_close.is_none(), "{begun}, {answer}: no longer closing");
+        assert_eq!(h.app.overlay.toast.as_ref().map(|t| t.0.clone()), Some(tr("close_jobs.called_off")), "{begun}, {answer}: told");
+        assert_eq!(h.app.overlay.toast_vid, Some(told_in), "{begun}, {answer}: told there");
+        h.step(Vec::new());
+        assert!(!h.dialog_shown("jobs_close"), "{begun}, {answer}");
+        assert_eq!(cancel.load(Relaxed), answer == "cancel", "{begun}, {answer}: the job as answered");
+        assert!(h.app.jobs.iter().filter(|j| j.id != u64::MAX).all(|j| !j.cancel.load(Relaxed)), "{begun}, {answer}: the new one not cancelled");
+        if begun == "drop" {
+            assert!(step_for(&mut h, 5.0, |h| h.dialog_shown("clash")), "{begun}, {answer}: the new copy asks");
+            // Both kept.
+            h.key(Key::ArrowRight, Modifiers::NONE);
+            h.key(Key::Enter, Modifiers::NONE);
+            assert!(step_for(&mut h, 5.0, |_| dst.join("a (2).txt").exists()), "{begun}, {answer}: copied");
+        }
+        progress.lock().unwrap().finished = true;
+        assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty()), "{begun}, {answer}: done");
+        for _ in 0..5 {
+            h.step(Vec::new());
+        }
+        assert!(!h.quit_sent(), "{begun}, {answer}: FileR stays open: {:?}", h.commands);
+    }
+}
+
+/// Asked to close again with no job running, FileR closes at once though
+/// it waits (Restart Manager asking, say): the jobs done with errors told,
+/// or the Recycle Bin's refusals asked about (left as they were: nothing
+/// begun yet) (#553).
+#[test]
+fn closing_asked_again_with_no_job_running_closes_at_once() {
+    use crate::overlay::CloseStage;
+    use egui::{Key, ViewportId};
+    for waits_for in ["errors told", "the Recycle Bin asking"] {
+        let mut h = Harness::new();
+        let refused = h.dir.0.join("big.bin");
+        std::fs::write(&refused, b"x").unwrap();
+        let (progress, _) = job_running(&mut h);
+        h.app.jobs[0].kind = crate::ops::OpKind::Trash;
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        h.key(Key::Enter, Modifiers::NONE);
+        {
+            let mut p = progress.lock().unwrap();
+            if waits_for == "errors told" {
+                p.errors.push("x.txt: denied".into());
+            } else {
+                p.not_trashed.push((refused.clone(), "0x80270000".into()));
+            }
+            p.finished = true;
+        }
+        let waiting = |h: &Harness| match waits_for {
+            "errors told" => h.app.overlay.jobs_close.as_ref().is_some_and(|c| c.stage == CloseStage::Failed),
+            _ => h.dialog_shown("confirm"),
+        };
+        assert!(step_for(&mut h, 2.0, |h| h.app.jobs.is_empty() && waiting(h)), "{waits_for}");
+        assert!(!h.quit_sent(), "{waits_for}: not closed yet");
+        h.app.state.session = None;
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        assert!(h.quit_sent(), "{waits_for}: closed at once: {:?}", h.commands);
+        assert!(h.app.state.session.is_some(), "{waits_for}: saved");
+        assert!(refused.exists(), "{waits_for}: nothing deleted");
+    }
+}
+
+/// FileR closing does not restart for an update put in place (it would
+/// open again, closed as asked): not while it asks about the jobs, waits
+/// for them or for what they ask, nor tells their errors, nor as it ends;
+/// once closing is called off with no job running, it may (#553).
+#[test]
+fn filer_closing_does_not_restart_for_an_update() {
+    use crate::overlay::CloseStage;
+    use egui::{Key, ViewportId};
+    let mut h = Harness::new();
+    assert!(h.app.may_restart_for_update(), "no job, not closing");
+    let (progress, _) = job_running(&mut h);
+    h.step(Vec::new());
+    assert!(!h.app.may_restart_for_update(), "a job running");
+    h.app.ask_close(ViewportId::ROOT);
+    h.after_gather();
+    h.key(Key::Enter, Modifiers::NONE);
+    {
+        let mut p = progress.lock().unwrap();
+        p.errors.push("x.txt: denied".into());
+        p.finished = true;
+    }
+    assert!(step_for(&mut h, 2.0, |h| h.app.jobs.is_empty()));
+    assert_eq!(h.app.overlay.jobs_close.as_ref().map(|c| c.stage), Some(CloseStage::Failed));
+    assert!(!h.app.may_restart_for_update(), "telling the errors, no job running");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.jobs_close.is_none());
+    assert!(h.app.may_restart_for_update(), "not closing, no job");
+    // Waiting for what a job asked: the Recycle Bin's refusals.
+    let (progress, _) = job_running(&mut h);
+    h.app.jobs[0].kind = crate::ops::OpKind::Trash;
+    h.step(Vec::new());
+    h.app.ask_close(ViewportId::ROOT);
+    h.after_gather();
+    h.key(Key::Enter, Modifiers::NONE);
+    {
+        let mut p = progress.lock().unwrap();
+        p.not_trashed.push((h.dir.0.join("big.bin"), "0x80270000".into()));
+        p.finished = true;
+    }
+    assert!(step_for(&mut h, 2.0, |h| h.dialog_shown("confirm")));
+    assert!(h.app.jobs.is_empty() && !h.app.may_restart_for_update(), "waiting for the answer, no job running");
+    // Answered: FileR ends.
+    h.commands.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(step_for(&mut h, 1.0, |h| h.quit_sent()));
+    assert!(h.app.overlay.jobs_close.is_none() && !h.app.may_restart_for_update(), "ending");
+}
+
 /// Windows shutting down or signing out: the frame drawn as a window is
 /// told saves every window, as at exit, once for the end, and asks nothing
 /// to close (Windows ends FileR itself) (#540).
