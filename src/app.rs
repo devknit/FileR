@@ -1205,7 +1205,7 @@ impl App {
         // What the jobs done changed.
         let mut changed = Vec::new();
         self.jobs.retain(|j| {
-            let p = j.progress.lock().unwrap();
+            let p = j.lock();
             if p.finished {
                 let mut seen = std::collections::HashSet::new();
                 let called_off = p.busy.iter().filter(|b| b.cancel && seen.insert(b.item)).count();
@@ -1572,9 +1572,12 @@ impl App {
     /// only with none of them (see `close_popup_under_dialog`). FileR
     /// closing while jobs run asks what to do with them before anything
     /// else (but a window's locked tabs); then, closing once they are done,
-    /// it waits behind what they ask (a name already there).
+    /// it waits behind what they ask (a name already there). Asking whether
+    /// to close now, or closing now, it stays in front of what they ask:
+    /// a click meant for it would answer that (#560).
     pub(crate) fn front_dialog(&self) -> Option<Dialog> {
-        let jobs_asked = self.overlay.jobs_close.as_ref().map(|c| c.stage == crate::overlay::CloseStage::Asked);
+        use crate::overlay::CloseStage;
+        let jobs_asked = self.overlay.jobs_close.as_ref().map(|c| matches!(c.stage, CloseStage::Asked | CloseStage::Ending) || c.now_asked);
         if self.overlay.close_prompt.is_some() {
             Some(Dialog::Close)
         } else if jobs_asked == Some(true) {

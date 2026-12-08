@@ -112,8 +112,12 @@ impl App {
         let why = c.not_trashed.clone();
         let key = egui::Id::new(("confirm", c.paths.len(), c.paths.first().cloned(), c.bookmark.is_some()));
         let buttons = [tr("common.ok"), tr("common.cancel")];
+        // What the Recycle Bin refused, asked as FileR closes: it comes up in
+        // place of the dialog about closing, the keys meant for that; Enter
+        // pressed again does not delete for good (#560).
+        let default = if c.not_trashed.is_some() && self.overlay.jobs_close.is_some() { 1 } else { 0 };
         let result = self
-            .button_dialog(ctx, "confirm", key, &tr("confirm.title"), &msg, &buttons, 0, |ui| {
+            .button_dialog(ctx, "confirm", key, &tr("confirm.title"), &msg, &buttons, default, |ui| {
                 if let Some(why) = &why {
                     ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
                 }
@@ -388,31 +392,38 @@ impl App {
 
     /// FileR closing while jobs run (#553): close once they are done,
     /// cancel them and close, or not close. Then, while it waits for them,
-    /// not close or cancel them; done with errors, close or not. Escape
-    /// never closes; a click just as it changes (`JOBS_CLOSE_SETTLE`) is
-    /// not taken: meant for what was there before (a button clicked
-    /// twice), it would answer what came under the pointer (cancel the
-    /// jobs, say, where "Close When Done" was with a larger font).
+    /// not close, cancel them, or close now; while they clean up, not close
+    /// or close now. Closing now is asked first, saying what may be left
+    /// (#560); the focus starts on going back. Done with errors, close or
+    /// not. Escape never closes (asked whether to close now, it goes back
+    /// to waiting); a click just as it changes (`JOBS_CLOSE_SETTLE`) is not
+    /// taken: meant for what was there before (a button clicked twice), it
+    /// would answer what came under the pointer (cancel the jobs, say,
+    /// where "Close When Done" was with a larger font).
     pub fn draw_jobs_close(&mut self, ctx: &Context) {
         use crate::overlay::{CloseAnswer, CloseStage};
         let Some(c) = &self.overlay.jobs_close else { return };
-        let stage = c.stage;
+        let dialog = c.dialog();
         let now = ctx.input(|i| i.time);
         let shown = match c.shown {
-            Some((s, at)) if s == stage => at,
+            Some((d, at)) if d == dialog => at,
             _ => now,
         };
         let doing = self.end_held_for().unwrap_or_default();
-        let (msg, answers, default) = match stage {
+        let (msg, answers, default) = match c.stage {
+            // Only deleting: nothing is left half written.
+            _ if c.now_asked => (tr(if c.now_deleting { "close_jobs.now_asked_delete" } else { "close_jobs.now_asked" }), vec![CloseAnswer::NowConfirmed, CloseAnswer::Back], 1),
             CloseStage::Asked => (trf("close_jobs.asked", &[("doing", &doing)]), vec![CloseAnswer::Wait, CloseAnswer::Cancel, CloseAnswer::Keep], 0),
             // Not cancelling them where "Close When Done" was (clicked
             // twice), nor by Enter pressed again.
-            CloseStage::Waiting => (trf("close_jobs.waiting", &[("doing", &doing)]), vec![CloseAnswer::Keep, CloseAnswer::Cancel], 0),
-            CloseStage::Cancelling => (tr("close_jobs.cancelling"), vec![CloseAnswer::Keep], 0),
+            CloseStage::Waiting => (trf("close_jobs.waiting", &[("doing", &doing)]), vec![CloseAnswer::Keep, CloseAnswer::Cancel, CloseAnswer::Now], 0),
+            CloseStage::Cancelling => (tr("close_jobs.cancelling"), vec![CloseAnswer::Keep, CloseAnswer::Now], 0),
             CloseStage::Failed => {
                 let first = c.errors.first().cloned().unwrap_or_default();
                 (trf("close_jobs.failed", &[("count", &c.errors.len()), ("first", &first)]), vec![CloseAnswer::Close, CloseAnswer::Keep], 0)
             }
+            // Ending on the main window's next frame: nothing is asked.
+            CloseStage::Ending => return,
         };
         let buttons: Vec<String> = answers
             .iter()
@@ -420,21 +431,23 @@ impl App {
                 tr(match a {
                     CloseAnswer::Wait => "close_jobs.wait",
                     CloseAnswer::Cancel => "close_jobs.cancel",
-                    CloseAnswer::Close => "close_jobs.close",
+                    CloseAnswer::Close | CloseAnswer::NowConfirmed => "close_jobs.close",
                     CloseAnswer::Keep => "close_jobs.keep",
+                    CloseAnswer::Now => "close_jobs.now",
+                    CloseAnswer::Back => "close_jobs.back",
                 })
             })
             .collect();
-        let key = egui::Id::new(("jobs_close", stage));
+        let key = egui::Id::new(("jobs_close", dialog));
         // Escape does not close FileR, whichever button is last.
         let escape = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
         let chosen = self.button_dialog(ctx, "jobs_close", key, &tr("close_jobs.title"), &msg, &buttons, default, |_| {});
         if let Some(c) = &mut self.overlay.jobs_close {
-            c.shown = Some((stage, shown));
+            c.shown = Some((dialog, shown));
         }
         let settling = now - shown < JOBS_CLOSE_SETTLE && ctx.input(|i| i.pointer.any_click());
         if escape {
-            self.answer_jobs_close(CloseAnswer::Keep);
+            self.answer_jobs_close(if dialog.1 { CloseAnswer::Back } else { CloseAnswer::Keep });
         } else if let Some(i) = chosen.filter(|_| !settling) {
             self.answer_jobs_close(answers[i]);
         }

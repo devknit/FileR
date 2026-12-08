@@ -191,10 +191,13 @@ impl App {
 
     /// The answer to the dialog about the jobs running as FileR closes (see
     /// `quit_from`): wait for them, or cancel them, and close; close, they
-    /// done with errors; or not close (they go on). FileR closes on the main
-    /// window's next frame once they are done (`close_after_jobs`), not in
-    /// the middle of another window's. Waiting for them, it saves every
-    /// window now too: ended meanwhile (forced to), it opens them again.
+    /// done with errors; or not close (they go on). Waiting for them (or
+    /// for their cleaning up), close now, asked first whether to (#560): a
+    /// job that does not end (stuck on a drive) keeps FileR open otherwise.
+    /// FileR closes on the main window's next frame once they are done
+    /// (`close_after_jobs`), or as closing now, not in the middle of another
+    /// window's. Waiting for them, it saves every window now too: ended
+    /// meanwhile (forced to), it opens them again.
     pub(crate) fn answer_jobs_close(&mut self, answer: CloseAnswer) {
         let Some(c) = &mut self.overlay.jobs_close else { return };
         match answer {
@@ -210,6 +213,21 @@ impl App {
                 c.stage = CloseStage::Waiting;
             }
             CloseAnswer::Keep => self.overlay.jobs_close = None,
+            CloseAnswer::Now => {
+                c.now_asked = true;
+                c.now_deleting = !self.jobs.is_empty() && self.jobs.iter().all(|j| matches!(j.kind, OpKind::Trash | OpKind::Delete));
+            }
+            CloseAnswer::Back => c.now_asked = false,
+            CloseAnswer::NowConfirmed => {
+                // Told to stop: not to begin more as FileR ends (a move
+                // removing its sources, the next item deleted), and to let
+                // go of what they have open. They are not waited for.
+                for j in &self.jobs {
+                    j.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                c.now_asked = false;
+                c.stage = CloseStage::Ending;
+            }
         }
         if matches!(answer, CloseAnswer::Wait | CloseAnswer::Cancel) {
             self.save_all();
@@ -222,10 +240,11 @@ impl App {
     /// to delete for good what the Recycle Bin refused, which may start
     /// another job); done with errors, it tells them first and asks again.
     /// Cancelled, it quits once they have cleaned up (a job is done only
-    /// then), whatever they left.
+    /// then), whatever they left. So it does if they are done as it asks
+    /// whether to close now; closing now, it quits whatever runs (#560).
     pub(super) fn close_after_jobs(&mut self) {
         let Some(c) = &mut self.overlay.jobs_close else { return };
-        if !self.jobs.is_empty() || c.stage == CloseStage::Failed {
+        if c.stage != CloseStage::Ending && (!self.jobs.is_empty() || c.stage == CloseStage::Failed) {
             return;
         }
         // Done while asked: nothing is left to ask about.
@@ -238,6 +257,7 @@ impl App {
             }
             if !c.errors.is_empty() {
                 c.stage = CloseStage::Failed;
+                c.now_asked = false;
                 let window = c.window;
                 self.bring_forward(window);
                 self.ctx.request_repaint_of(window);
