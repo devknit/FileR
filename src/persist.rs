@@ -204,6 +204,15 @@ pub fn save_node(node: &Node, panels: &[Panel]) -> SavedNode {
 mod tests {
     use super::{Persist, OPTIONS_EVERY};
     use crate::settings::{Options, SavedNode, SavedTab, State, ViewMode};
+    use std::time::Duration;
+
+    /// Checks that answer at once are told within this, even on a machine
+    /// under load (which may take longer than `CHECK_WITHIN` to run them).
+    const ANSWERED_WITHIN: Duration = Duration::from_secs(2);
+
+    /// A check that does not answer (a share) is held until let go of (its
+    /// `let_go` dropped), or this has passed.
+    const HELD_FOR: Duration = Duration::from_secs(30);
 
     #[test]
     fn changed_options_are_due_a_moment_after_the_last_save() {
@@ -226,7 +235,9 @@ mod tests {
         let tab = |p: &std::path::PathBuf| SavedTab { path: p.clone(), view: ViewMode::Details, zoom: 0, locked: false };
         let active_of = |tabs: Vec<SavedTab>, active: usize| {
             let mut panels = Vec::new();
-            super::restore(&ctx, &SavedNode::Panel { tabs, active }, &mut panels);
+            // As `restore`, waiting long enough for the folders to answer:
+            // `CHECK_WITHIN` may pass first on a machine under load.
+            super::restore_with(&ctx, &SavedNode::Panel { tabs, active }, &mut panels, ANSWERED_WITHIN, super::fsutil::is_folder);
             let p = &panels[0];
             p.tabs[p.active].path.clone()
         };
@@ -244,10 +255,13 @@ mod tests {
         let _guard = crate::test_lock();
         let ctx = egui::Context::default();
         let tab = |p: &str| SavedTab { path: std::path::PathBuf::from(p), view: ViewMode::Details, zoom: 0, locked: false };
-        // Like a share that does not answer: told after 3 s, gone.
-        let is_folder = |p: &std::path::Path| match p.to_str() {
+        // Like a share that does not answer: told (gone) only once let go
+        // of, after the session is restored.
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let is_folder = move |p: &std::path::Path| match p.to_str() {
             Some(r"\\server\slow") => {
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = held.lock().unwrap().recv_timeout(HELD_FOR);
                 false
             }
             Some(r"C:\here") => true,
@@ -261,9 +275,10 @@ mod tests {
         };
         let mut panels = Vec::new();
         let started = std::time::Instant::now();
-        super::restore_with(&ctx, &node, &mut panels, super::CHECK_WITHIN, is_folder);
+        super::restore_with(&ctx, &node, &mut panels, ANSWERED_WITHIN, is_folder);
         let took = started.elapsed();
-        assert!(took < std::time::Duration::from_millis(1500), "waited {took:?} on the share");
+        assert!(took < HELD_FOR, "waited {took:?} on the share");
+        drop(let_go);
         let paths = |i: usize| panels[i].tabs.iter().map(|t| t.path.to_string_lossy().into_owned()).collect::<Vec<_>>();
         // Not told in time: kept. Told gone: left out.
         assert_eq!(paths(0), vec![r"\\server\slow"]);
@@ -274,19 +289,24 @@ mod tests {
     #[test]
     fn checks_not_answered_in_time_are_left_untold() {
         let paths: Vec<std::path::PathBuf> = ["fast", "slow", "no"].iter().map(std::path::PathBuf::from).collect();
+        // "slow" answers only once let go of, after the wait.
+        let (let_go, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
         let started = std::time::Instant::now();
-        let found = super::checked_within(&paths, std::time::Duration::from_millis(300), |p: &std::path::Path| {
+        let found = super::checked_within(&paths, ANSWERED_WITHIN, move |p: &std::path::Path| {
             if p.as_os_str() == "slow" {
-                std::thread::sleep(std::time::Duration::from_secs(3));
+                let _ = held.lock().unwrap().recv_timeout(HELD_FOR);
             }
             p.as_os_str() != "no"
         });
-        assert!(started.elapsed() < std::time::Duration::from_millis(1500));
+        let took = started.elapsed();
+        drop(let_go);
+        assert!(took < HELD_FOR, "back after {took:?}");
         assert_eq!(found, vec![Some(true), None, Some(false)]);
         // All answered: back as soon as they are, not at the end of the wait.
         let started = std::time::Instant::now();
-        let found = super::checked_within(&paths, std::time::Duration::from_secs(5), |p: &std::path::Path| p.as_os_str() != "no");
-        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        let found = super::checked_within(&paths, HELD_FOR, |p: &std::path::Path| p.as_os_str() != "no");
+        assert!(started.elapsed() < HELD_FOR / 2, "back after {:?}", started.elapsed());
         assert_eq!(found, vec![Some(true), Some(true), Some(false)]);
     }
 }
