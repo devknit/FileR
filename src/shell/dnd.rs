@@ -285,12 +285,18 @@ pub fn has_drop_handler(ext: &str) -> bool {
 /// program runs with them, a script gets them...), as Explorer does. The
 /// modifier keys pick copy (Ctrl), move (Shift) or link (Alt). Returns the
 /// effect the handler told on the drop (None: it refused them, not dropped
-/// on).
+/// on). The items and the file are opened, and the handler called, with the
+/// end of the process held off (see `platform::PathAsks`): on a thread of
+/// FileR's, one on Google Drive's drive would leave FileR behind for good
+/// were it closed meanwhile (#555). Not once FileR is ending. What the
+/// handler goes on doing on threads of its own is not waited for.
 pub fn drop_on(target: &Path, paths: &[PathBuf], ctrl: bool, shift: bool, alt: bool) -> windows::core::Result<Option<u32>> {
-    use windows::Win32::Foundation::POINTL;
+    use windows::Win32::Foundation::{E_ABORT, POINTL};
     use windows::Win32::System::Ole::IDropTarget;
     use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
     use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+    let asks = crate::platform::PathAsks::of_any(std::iter::once(target).chain(paths.iter().map(PathBuf::as_path)));
+    let Some(_ask) = asks.ask() else { return Err(E_ABORT.into()) };
     unsafe {
         // What is dropped: all of them, from whatever folders.
         let (_pidls, data) = data_object(HWND::default(), paths)?;
@@ -448,6 +454,28 @@ mod tests {
         fn Drop(&self, _: Option<&windows::Win32::System::Com::IDataObject>, _: windows::Win32::System::SystemServices::MODIFIERKEYS_FLAGS, _: &windows::Win32::Foundation::POINTL, effect: *mut windows::Win32::System::Ole::DROPEFFECT) -> windows::core::Result<()> {
             self.answer("Drop", self.dropped.map(Ok).unwrap_or(self.over), effect)
         }
+    }
+
+    /// A drop on a file is made (the items and the file opened, the
+    /// handler called) with the end of the process held off: on a thread of
+    /// FileR's, an item on Google Drive's drive would leave FileR behind for
+    /// good were it closed meanwhile (#555). (The file is not there: no
+    /// handler runs in tests.)
+    #[test]
+    fn a_drop_on_a_file_is_made_with_the_end_of_the_process_held_off() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("filer-drop-on-held-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let (f, target) = (file.clone(), dir.join("gone.exe"));
+        let (held, dropped) = crate::platform::held_off(&file, move || {
+            com_init();
+            drop_on(&target, &[f], false, false, false).is_ok()
+        });
+        assert_eq!((held, dropped), (true, false));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
