@@ -91,13 +91,16 @@ pub fn wheel_scroll_lines() -> Option<u32> {
 /// Also makes the process aware of each monitor's scale, as winit does
 /// once its event loop starts: the place of the window to restore is
 /// worked out before that, and an unaware process sees the screen in
-/// points of the system's scale.
+/// points of the system's scale. And lets the shell's work keep the
+/// process until it is done (a zip written for a command of a context
+/// menu, #560).
 pub fn init_process() {
     use windows_sys::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
     unsafe {
         SetErrorMode(SEM_FAILCRITICALERRORS);
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
+    crate::shell::keep_process();
 }
 
 /// Opens a file with its associated application, with command-line
@@ -394,7 +397,7 @@ pub fn drive_roots() -> Vec<PathBuf> {
 /// ending it (#494). So the process waits for the asks before it ends.
 /// A file or folder on the drive is opened just the same when it is asked
 /// (its kind, its items, its icon): those asks count too (see `path_ask`,
-/// #548).
+/// #548). So does work that must not be cut short (see `hold_exit`, #560).
 pub struct DriveAsks {
     state: std::sync::Mutex<(usize, bool)>,
     done: std::sync::Condvar,
@@ -456,6 +459,20 @@ impl DriveAsks {
         let (s, _) = self.done.wait_timeout_while(s, timeout, |s| s.0 > 0).unwrap_or_else(|e| e.into_inner());
         s.0 == 0
     }
+
+    /// `end`, having first hidden the app's own windows (`hide`) if it is to
+    /// wait (#560).
+    pub fn end_hiding(&self, timeout: std::time::Duration, hide: impl FnOnce()) -> bool {
+        let under_way = {
+            let mut s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            s.1 = true;
+            s.0 > 0
+        };
+        if under_way {
+            hide();
+        }
+        self.end(timeout)
+    }
 }
 
 static DRIVE_ASKS: DriveAsks = DriveAsks::new();
@@ -466,13 +483,15 @@ const DRIVE_ASKS_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5
 /// The asks of the drives of the process. The first use has the process
 /// wait for the asks when it ends: after `main` returns, while the other
 /// threads still run (`ExitProcess` would stop them in the middle of their
-/// asks).
+/// asks). FileR's windows are hidden meanwhile: winit destroys them in its
+/// event loop, over by then, and they would stay until the process ends,
+/// answering nothing (#560).
 fn drive_asks() -> &'static DriveAsks {
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> i32;
     }
     extern "C" fn at_exit() {
-        end_drive_asks();
+        DRIVE_ASKS.end_hiding(DRIVE_ASKS_AT_EXIT, hide_thread_windows);
     }
     static AT_EXIT: std::sync::Once = std::sync::Once::new();
     AT_EXIT.call_once(|| unsafe {
@@ -484,6 +503,15 @@ fn drive_asks() -> &'static DriveAsks {
 /// Holds off the end of the process while a drive is asked (see
 /// `DriveAsks`); `None` once the process is ending: the drive is not asked.
 pub fn drive_ask() -> Option<DriveAsk<'static>> {
+    drive_asks().start()
+}
+
+/// Holds off the end of the process, as an ask of a drive does (see
+/// `DriveAsks`), while work runs that must not be cut short: an update
+/// putting the new executable in place, there being none between its two
+/// renames (#560). `None` once the process is ending: the work is not
+/// started.
+pub fn hold_exit() -> Option<DriveAsk<'static>> {
     drive_asks().start()
 }
 
@@ -603,8 +631,9 @@ fn wait_while_ask_held(path: &Path) {
     }
 }
 
-/// Waits for the drives being asked before the process ends without
-/// returning from `main` (`std::process::exit` does not wait).
+/// Waits for the drives being asked (and the work held, `hold_exit`) before
+/// the process ends without returning from `main` (`std::process::exit`
+/// does not wait).
 pub fn end_drive_asks() {
     DRIVE_ASKS.end(DRIVE_ASKS_AT_EXIT);
 }
@@ -1555,9 +1584,14 @@ mod tests {
         static ASKS: DriveAsks = DriveAsks::new();
         let ask = ASKS.start().unwrap();
         let start = Instant::now();
-        let ending = std::thread::spawn(move || (ASKS.end(Duration::from_secs(20)), start.elapsed()));
+        let hidden = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let ending = {
+            let hidden = hidden.clone();
+            std::thread::spawn(move || (ASKS.end_hiding(Duration::from_secs(20), move || hidden.store(true, std::sync::atomic::Ordering::SeqCst)), start.elapsed()))
+        };
         std::thread::sleep(Duration::from_millis(300));
         assert!(!ending.is_finished(), "ended with an ask under way");
+        assert!(hidden.load(std::sync::atomic::Ordering::SeqCst), "the app's windows not hidden while waiting (#560)");
         drop(ask);
         let (all, took) = ending.join().unwrap();
         assert!(all);
@@ -1569,6 +1603,9 @@ mod tests {
         let start = Instant::now();
         assert!(!STUCK.end(Duration::from_millis(200)));
         assert!(start.elapsed() < Duration::from_secs(5));
+        // None under way: the windows are left to winit.
+        static NONE: DriveAsks = DriveAsks::new();
+        assert!(NONE.end_hiding(Duration::from_secs(20), || panic!("hid the windows, none under way")));
     }
 
     /// The asks of names on the drives of this PC are waited for as those

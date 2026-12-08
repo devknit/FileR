@@ -70,6 +70,17 @@ pub struct Updater {
     pub offer: Option<Release>,
     /// The new executable is in place: FileR restarts once no job runs.
     restart: Option<PathBuf>,
+    /// The UI, to be drawn once the shell's work lets go of the process,
+    /// the restart waiting for it; given as the download starts.
+    ctx: Option<egui::Context>,
+    /// A thread waits for the shell's work, to have the UI drawn then.
+    waking: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// That wait gave up on the work (it showed nothing for a while, see
+    /// `shell::wait_for_the_shell`): the restart goes ahead, once, unless a
+    /// job ran meanwhile. A wait that saw the work let go leaves nothing:
+    /// work holding the process after it was begun since (a second zip),
+    /// waited for in turn.
+    given_up: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Updater {
@@ -90,18 +101,58 @@ impl Updater {
             return None;
         }
         let note = (trf("update.downloading", &[("version", &rel.version)]), false);
+        self.ctx = Some(ctx.clone());
         self.rx = Some(in_background(ctx, move || Msg::Installed(install(&rel))));
         Some(note)
     }
 
-    /// The new executable to restart with, once it is in place and no job
-    /// runs (`idle`).
+    /// The new executable to restart with, once it is in place, no job runs
+    /// (`idle`), and the shell's work was waited for if it holds the
+    /// process, as when FileR ends (`shell::wait_for_the_shell`: a zip
+    /// being written, Properties closed): the restart ends it at once,
+    /// which would leave a zip written for a command of a context menu cut
+    /// short (#560).
     pub fn restart_due(&mut self, idle: bool) -> Option<PathBuf> {
-        if idle {
-            self.restart.take()
-        } else {
-            None
+        self.restart_due_with(idle, crate::shell::process_held(), crate::shell::wait_for_the_shell)
+    }
+
+    /// `restart_due`, the shell's work holding the process or not
+    /// (`shell`): if it does, it is waited for (`wait`, whether it let go),
+    /// and the UI drawn again then; still held, it is waited for again, as
+    /// it was begun since (see `given_up`).
+    fn restart_due_with(&mut self, idle: bool, shell: bool, wait: impl FnOnce() -> bool + Send + 'static) -> Option<PathBuf> {
+        use std::sync::atomic::Ordering;
+        if !idle {
+            // The work a job begun meanwhile leaves (a zip begun with it) is
+            // waited for anew.
+            self.given_up.store(false, Ordering::SeqCst);
+            return None;
         }
+        self.restart.as_ref()?;
+        let given_up = self.given_up.swap(false, Ordering::SeqCst);
+        if shell && !given_up {
+            self.wait_for_the_shell(wait);
+            return None;
+        }
+        self.restart.take()
+    }
+
+    /// Waits for the shell's work on a thread of its own (`wait`), once at
+    /// a time, the UI drawn once it is done.
+    fn wait_for_the_shell(&self, wait: impl FnOnce() -> bool + Send + 'static) {
+        use std::sync::atomic::Ordering;
+        let Some(ctx) = self.ctx.clone() else { return };
+        if self.waking.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let (waking, given_up) = (self.waking.clone(), self.given_up.clone());
+        std::thread::spawn(move || {
+            if !wait() {
+                given_up.store(true, Ordering::SeqCst);
+            }
+            waking.store(false, Ordering::SeqCst);
+            ctx.request_repaint();
+        });
     }
 
     /// Takes in what the background work reported, if it has; `idle`: no
@@ -133,7 +184,7 @@ impl Updater {
             Msg::Checked(_) => None,
             Msg::Installed(Ok(exe)) => {
                 self.restart = Some(exe);
-                (!idle).then(|| (tr("update.after_jobs"), false))
+                waiting_for(idle, crate::shell::process_held())
             }
             Msg::Installed(Err(Error::ReadOnly(page))) => {
                 open_page(&page);
@@ -141,6 +192,18 @@ impl Updater {
             }
             Msg::Installed(Err(e)) => Some((error(e), true)),
         }
+    }
+}
+
+/// What the new executable in place waits for, told: the jobs (unless
+/// `idle`), or else the shell's work if it holds the process (`shell`, a
+/// zip being written for a command of a context menu), nothing told if it
+/// restarts at once.
+fn waiting_for(idle: bool, shell: bool) -> Option<Note> {
+    match (idle, shell) {
+        (false, _) => Some((tr("update.after_jobs"), false)),
+        (true, true) => Some((tr("update.after_shell"), false)),
+        (true, false) => None,
     }
 }
 
@@ -294,13 +357,31 @@ pub fn install(rel: &Release) -> Result<PathBuf, Error> {
         Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => return Err(Error::ReadOnly(rel.page.clone())),
         Err(e) => return Err(failed(e)),
     };
-    let result = download(rel, &mut file);
+    // On the disk before it takes the executable's place: a power cut must
+    // not leave a broken FileR.exe in its stead (`flush` does nothing for a
+    // file).
+    let result = download(rel, &mut file).and_then(|()| file.sync_all().map_err(failed));
     drop(file);
-    if let Err(e) = result.and_then(|()| swap(&exe, &new).map_err(failed)) {
-        let _ = std::fs::remove_file(&new);
+    put_in_place(&exe, &new, result, swap)
+}
+
+/// Puts `new`, downloaded and checked (`downloaded`), in place of `exe`
+/// with `swap`. Not downloaded, it is removed; not put in place, too,
+/// unless the executable is not there any more (the swap failed and could
+/// not undo its first step): it is then left, checked, as is `<exe>.old`,
+/// for FileR to be started again with.
+fn put_in_place(exe: &Path, new: &Path, downloaded: Result<(), Error>, swap: impl FnOnce(&Path, &Path) -> std::io::Result<()>) -> Result<PathBuf, Error> {
+    if let Err(e) = downloaded {
+        let _ = std::fs::remove_file(new);
         return Err(e);
     }
-    Ok(exe)
+    if let Err(e) = swap(exe, new) {
+        if exe.is_file() {
+            let _ = std::fs::remove_file(new);
+        }
+        return Err(failed(e));
+    }
+    Ok(exe.to_path_buf())
 }
 
 fn download(rel: &Release, file: &mut std::fs::File) -> Result<(), Error> {
@@ -324,7 +405,6 @@ fn download(rel: &Release, file: &mut std::fs::File) -> Result<(), Error> {
         hasher.update(&buf[..n]);
         file.write_all(&buf[..n]).map_err(failed)?;
     }
-    file.flush().map_err(failed)?;
     let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if got != want || !first.starts_with(b"MZ") {
         return Err(Error::Mismatch);
@@ -334,12 +414,23 @@ fn download(rel: &Release, file: &mut std::fs::File) -> Result<(), Error> {
 
 /// Puts `new` in place of `exe`. The running executable cannot be deleted
 /// but can be renamed: it becomes `<exe>.old`, removed at the next start.
+/// Between the two renames there is no `exe`, nothing to start FileR
+/// with: the end of the process waits for them (#560), and once it is
+/// ending, they do not start.
 pub fn swap(exe: &Path, new: &Path) -> std::io::Result<()> {
+    swap_holding(exe, new, crate::platform::hold_exit(), || {})
+}
+
+/// `swap`, holding off the end of the process with `held` (`None`: it is
+/// ending); `between` runs between the two renames.
+fn swap_holding(exe: &Path, new: &Path, held: Option<crate::platform::DriveAsk<'_>>, between: impl FnOnce()) -> std::io::Result<()> {
+    let Some(_held) = held else { return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "FileR is ending")) };
     let old = with_suffix(exe, ".old");
     if old.exists() {
         std::fs::remove_file(&old)?;
     }
     std::fs::rename(exe, &old)?;
+    between();
     if let Err(e) = std::fs::rename(new, exe) {
         let _ = std::fs::rename(&old, exe);
         return Err(e);
@@ -436,6 +527,54 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The process ending halfway through a swap (no executable between the
+    /// two renames) waits for it to be done; once ending, none starts
+    /// (#560).
+    #[test]
+    fn ending_waits_for_a_swap_under_way() {
+        use crate::platform::DriveAsks;
+        use std::time::Instant;
+        static ENDING: DriveAsks = DriveAsks::new();
+        let dir = std::env::temp_dir().join(format!("filer-update-ending-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("FileR.exe");
+        let new = with_suffix(&exe, ".new");
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&new, "new").unwrap();
+        let (halfway_tx, halfway) = channel();
+        let (go, go_rx) = channel::<()>();
+        let swapping = {
+            let (exe, new) = (exe.clone(), new.clone());
+            std::thread::spawn(move || {
+                swap_holding(&exe, &new, ENDING.start(), move || {
+                    halfway_tx.send(()).unwrap();
+                    let _ = go_rx.recv();
+                })
+            })
+        };
+        halfway.recv_timeout(Duration::from_secs(10)).expect("the swap did not start");
+        assert!(!exe.exists(), "halfway: no executable");
+        let start = Instant::now();
+        let ending = std::thread::spawn(move || (ENDING.end(Duration::from_secs(20)), start.elapsed()));
+        std::thread::sleep(Duration::from_millis(300));
+        let ended_halfway = ending.is_finished();
+        go.send(()).unwrap();
+        swapping.join().unwrap().unwrap();
+        let (all, took) = ending.join().unwrap();
+        assert!(!ended_halfway, "ended with the swap halfway");
+        assert!(all && took >= Duration::from_millis(250) && took < Duration::from_secs(10), "{all} {took:?}");
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        // Ending: the next one does not start, and the executable stays.
+        let newer = with_suffix(&exe, ".newer");
+        std::fs::write(&newer, "newer").unwrap();
+        let refused = swap_holding(&exe, &newer, ENDING.start(), || panic!("started while ending"));
+        assert_eq!(refused.unwrap_err().kind(), std::io::ErrorKind::Interrupted);
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        assert_eq!(std::fs::read_to_string(with_suffix(&exe, ".old")).unwrap(), "old");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// An updater whose background work reports `msg`.
     fn reporting(msg: Msg, manual: bool) -> Updater {
         let (tx, rx) = channel();
@@ -464,5 +603,160 @@ mod tests {
         assert!(u.restart_due(true).is_none());
         let mut u = reporting(Msg::Installed(Ok(PathBuf::from("new.exe"))), false);
         assert!(u.poll(true).is_none());
+    }
+
+    /// While the shell's work holds the process (a zip written for a command
+    /// of a context menu), the new executable waits for it as for the jobs,
+    /// as FileR's end does, the UI drawn once it was waited for. A wait that
+    /// saw the work let go leaves nothing behind: a second zip, begun during
+    /// a job begun as the first was being written, holds the restart off as
+    /// the job ends. One that gave up on it lets the restart go, once, unless
+    /// a job ran meanwhile (#560).
+    #[test]
+    fn the_new_executable_waits_for_the_shell() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // The UI of `u`, made anew (egui tells of a repaint asked for once
+        // until it draws): waits until it is asked to be drawn.
+        let watch = |u: &mut Updater| {
+            let ctx = egui::Context::default();
+            let asked = Arc::new(AtomicBool::new(false));
+            {
+                let asked = asked.clone();
+                ctx.set_request_repaint_callback(move |_| asked.store(true, Ordering::SeqCst));
+            }
+            u.ctx = Some(ctx);
+            move || {
+                let start = std::time::Instant::now();
+                while !asked.load(Ordering::SeqCst) {
+                    assert!(start.elapsed() < Duration::from_secs(10), "not drawn once the shell was waited for");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+        };
+        // A wait, told how it ends (whether the work let go).
+        let waits = Arc::new(AtomicUsize::new(0));
+        let wait = || {
+            let (tx, rx) = channel::<bool>();
+            let waits = waits.clone();
+            (tx, move || {
+                waits.fetch_add(1, Ordering::SeqCst);
+                rx.recv().unwrap_or(true)
+            })
+        };
+        let not_waited = || -> bool { panic!("waited") };
+        let new_exe = PathBuf::from("new.exe");
+        let mut u = reporting(Msg::Installed(Ok(new_exe.clone())), false);
+        assert!(u.poll(true).is_none());
+        // In place as a zip is being written: waited for.
+        let drawn = watch(&mut u);
+        let (first_written, waiting) = wait();
+        assert!(u.restart_due_with(true, true, waiting).is_none());
+        // A copy begun meanwhile; the first zip written as it runs.
+        assert!(u.restart_due_with(false, true, not_waited).is_none());
+        first_written.send(true).unwrap();
+        drawn();
+        // A second zip begun as the copy runs: once it is done, the zip is
+        // waited for, not cut short.
+        assert!(u.restart_due_with(false, true, not_waited).is_none());
+        let drawn = watch(&mut u);
+        let (second_written, waiting) = wait();
+        assert!(u.restart_due_with(true, true, waiting).is_none(), "restarted with the second zip being written");
+        second_written.send(true).unwrap();
+        drawn();
+        assert_eq!(u.restart_due_with(true, false, not_waited), Some(new_exe.clone()));
+        assert!(u.restart_due_with(true, false, not_waited).is_none());
+        // Given up on (work showing nothing for a while): restarts once.
+        u.restart = Some(new_exe.clone());
+        let drawn = watch(&mut u);
+        let (given_up, waiting) = wait();
+        assert!(u.restart_due_with(true, true, waiting).is_none());
+        given_up.send(false).unwrap();
+        drawn();
+        assert_eq!(u.restart_due_with(true, true, not_waited), Some(new_exe.clone()));
+        u.restart = Some(new_exe.clone());
+        let drawn = watch(&mut u);
+        let (let_go, waiting) = wait();
+        assert!(u.restart_due_with(true, true, waiting).is_none(), "gave up on the work once, restarted without waiting again");
+        let_go.send(true).unwrap();
+        drawn();
+        // Given up on, then a job ran: what it left is waited for anew.
+        let drawn = watch(&mut u);
+        let (given_up, waiting) = wait();
+        assert!(u.restart_due_with(true, true, waiting).is_none());
+        given_up.send(false).unwrap();
+        drawn();
+        assert!(u.restart_due_with(false, true, not_waited).is_none());
+        let drawn = watch(&mut u);
+        let (let_go, waiting) = wait();
+        assert!(u.restart_due_with(true, true, waiting).is_none(), "a job ran after giving up, restarted without waiting");
+        let_go.send(true).unwrap();
+        drawn();
+        assert_eq!(u.restart_due_with(true, false, not_waited), Some(new_exe.clone()));
+        assert_eq!(waits.load(Ordering::SeqCst), 6);
+        // Not holding the process: at once; the shell waited for as FileR's
+        // end does (this process's holds nothing: at once).
+        let mut u = reporting(Msg::Installed(Ok(new_exe.clone())), false);
+        assert!(u.poll(true).is_none());
+        assert_eq!(u.restart_due_with(true, false, not_waited), Some(new_exe.clone()));
+        assert!(crate::shell::wait_for_the_shell());
+    }
+
+    /// What the new executable in place waits for is told: the jobs, else
+    /// the shell's work (#560).
+    #[test]
+    fn what_the_restart_waits_for_is_told() {
+        assert_eq!(waiting_for(false, false), Some((tr("update.after_jobs"), false)));
+        assert_eq!(waiting_for(false, true), Some((tr("update.after_jobs"), false)));
+        assert_eq!(waiting_for(true, true), Some((tr("update.after_shell"), false)));
+        assert_ne!(tr("update.after_shell"), tr("update.after_jobs"));
+        assert_eq!(waiting_for(true, false), None);
+    }
+
+    /// A download that could not be put in place is removed, unless the
+    /// executable is not there any more (the swap could not undo its first
+    /// step): it is then left, checked, with the old one, to start FileR
+    /// with. One not downloaded (or not matching) is always removed.
+    #[test]
+    fn a_download_not_put_in_place_is_kept_if_the_executable_is_gone() {
+        use crate::platform::DriveAsks;
+        static ASKS: DriveAsks = DriveAsks::new();
+        let dir = std::env::temp_dir().join(format!("filer-update-put-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join("FileR.exe");
+        let (new, old) = (with_suffix(&exe, ".new"), with_suffix(&exe, ".old"));
+        // Not downloaded: removed, the executable as it was.
+        std::fs::write(&exe, "old").unwrap();
+        std::fs::write(&new, "half").unwrap();
+        assert!(put_in_place(&exe, &new, Err(Error::Mismatch), |_, _| panic!("swapped")).is_err());
+        assert!(!new.exists());
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "old");
+        // Not downloaded, the executable gone (left so by an update before):
+        // removed all the same, not left as if it were the one to start.
+        let away = with_suffix(&exe, ".away");
+        std::fs::rename(&exe, &away).unwrap();
+        std::fs::write(&new, "half").unwrap();
+        assert!(put_in_place(&exe, &new, Err(Error::Mismatch), |_, _| panic!("swapped")).is_err());
+        assert!(!new.exists(), "a download not checked left");
+        std::fs::rename(&away, &exe).unwrap();
+        // Neither renamed into the executable's place (taken by a folder
+        // meanwhile): kept.
+        std::fs::write(&new, "new").unwrap();
+        let put = put_in_place(&exe, &new, Ok(()), |exe, new| {
+            swap_holding(exe, new, ASKS.start(), || {
+                std::fs::create_dir_all(exe.join("taken")).unwrap();
+            })
+        });
+        assert!(put.is_err());
+        assert_eq!(std::fs::read_to_string(&new).unwrap(), "new", "the download removed, the executable gone");
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "old");
+        // Put in place.
+        std::fs::remove_dir_all(&exe).unwrap();
+        std::fs::rename(&old, &exe).unwrap();
+        assert_eq!(put_in_place(&exe, &new, Ok(()), |exe, new| swap_holding(exe, new, ASKS.start(), || {})).ok(), Some(exe.clone()));
+        assert_eq!(std::fs::read_to_string(&exe).unwrap(), "new");
+        assert!(!new.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

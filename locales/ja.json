@@ -469,6 +469,7 @@
   "update.no_release": "公開されたリリースはまだありません。",
   "update.downloading": "FileR {version} をダウンロードしています...",
   "update.after_jobs": "更新の準備ができました。実行中の操作が終わると FileR を再起動します。",
+  "update.after_shell": "更新の準備ができました。右クリックメニューから始めた作業 (ZIP への圧縮など) が終わると FileR を再起動します。",
   "update.no_access": "リリースを読み取れませんでした。リポジトリが非公開の間は、GitHub CLI でサインインしてください (gh auth login)。",
   "update.no_asset": "リリースに FileR.exe またはチェックサムのファイルがありません。",
   "update.mismatch": "ダウンロードしたファイルがチェックサムと一致しないため、破棄しました。",

@@ -469,6 +469,7 @@
   "update.no_release": "No release has been published yet.",
   "update.downloading": "Downloading FileR {version}...",
   "update.after_jobs": "The update is ready. FileR restarts when the running operations finish.",
+  "update.after_shell": "The update is ready. FileR restarts when the work started from the context menu (such as compressing to a ZIP file) finishes.",
   "update.no_access": "Could not read the releases. While the repository is private, sign in with the GitHub CLI (gh auth login).",
   "update.no_asset": "The release has no FileR.exe or checksum file.",
   "update.mismatch": "The download did not match its checksum and was discarded.",

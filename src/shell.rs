@@ -7,6 +7,7 @@ mod link;
 mod menu;
 mod network;
 mod overlay;
+mod process_ref;
 
 pub use dnd::{common_parent, drag_out, drop_on, has_drop_handler};
 pub use image::{item_image, Image};
@@ -14,6 +15,7 @@ pub use link::{create_shortcut, read_shortcut};
 pub use menu::{invoke_error, MenuItem, ShellMenu};
 pub use network::{network_items, network_items_with, open_item, NetItem, NETWORK};
 pub use overlay::Overlays;
+pub use process_ref::{keep_process, process_held, wait_for_the_shell};
 
 use std::path::Path;
 
