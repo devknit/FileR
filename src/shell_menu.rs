@@ -21,6 +21,9 @@ pub enum Target {
 
 enum Job {
     Build { id: u64, hwnd: isize, target: Target, wanted: Arc<AtomicBool> },
+    /// A menu nobody asked for, built and thrown away (`MenuService::warm`);
+    /// not once `wanted` turns false before it starts.
+    Warm { hwnd: isize, target: Target, wanted: Arc<AtomicBool> },
     Invoke { id: u64, hwnd: isize, cmd: u32 },
     Close { id: u64 },
     Probe { hwnd: isize, target: Target, clsids: Vec<String>, cancel: std::sync::Arc<std::sync::atomic::AtomicBool> },
@@ -70,6 +73,8 @@ struct BuildGate {
     next: std::sync::atomic::AtomicU64,
     /// Set once a build was taken as blocked and another one let through.
     took_over: AtomicBool,
+    /// The number of the warm-up's build plus one (0: none), see `stuck`.
+    warm_up: std::sync::atomic::AtomicU64,
 }
 
 /// A build let through the gate; the gate opens again when it is dropped.
@@ -81,9 +86,12 @@ struct Pass<'a> {
 impl BuildGate {
     /// Whether a build was ever taken as blocked: one ran for `after`.
     /// A build let through after it runs in its place at once, so this does
-    /// not rely on seeing the blocked one still running.
+    /// not rely on seeing the blocked one still running. The warm-up (at
+    /// startup, when the machine is busy) is not, for running long alone:
+    /// only once a build asked for took over from it (#565).
     fn stuck(&self, after: Duration) -> bool {
-        self.took_over.load(Ordering::SeqCst) || self.busy.lock().unwrap().is_some_and(|(_, since)| since.elapsed() >= after)
+        let warm_up = self.warm_up.load(Ordering::SeqCst);
+        self.took_over.load(Ordering::SeqCst) || self.busy.lock().unwrap().is_some_and(|(n, since)| n + 1 != warm_up && since.elapsed() >= after)
     }
 
     /// Waits for the build running to end (or to be taken as blocked).
@@ -263,7 +271,7 @@ impl Worker {
                         Job::Build { id, .. } => vec![Reply::Failed { token: *id, error: String::new() }],
                         Job::Invoke { id, .. } => vec![Reply::Failed { token: *id, error: String::new() }, Reply::Invoked { token: *id }],
                         Job::Probe { .. } => vec![Reply::ProbeDone],
-                        Job::Close { .. } => Vec::new(),
+                        Job::Close { .. } | Job::Warm { .. } => Vec::new(),
                     };
                     let answered = Answered(match &job {
                         Job::Build { wanted, .. } => Some(wanted.clone()),
@@ -292,6 +300,16 @@ impl Worker {
                                 // one (#402).
                                 wanted.store(false, Ordering::SeqCst);
                                 ctx.request_repaint();
+                            }
+                            Job::Warm { hwnd, target, wanted } => {
+                                let Some(pass) = gate.enter(STUCK_AFTER, &wanted) else { return };
+                                gate.warm_up.store(pass.number + 1, Ordering::SeqCst);
+                                // Never released: in some extensions the build
+                                // right after a release blocks, and that would
+                                // be the first menu asked for (see `Worker`).
+                                if let Ok(m) = build(&target, hwnd) {
+                                    m.keep_extensions();
+                                }
                             }
                             Job::Invoke { id, hwnd, cmd } => {
                                 if let Some(m) = menus.remove(&id) {
@@ -418,6 +436,8 @@ pub struct MenuService {
     keep: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Stops a running probe (set when a menu is requested).
     probe_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Cleared when a menu is requested: a warm-up not begun is skipped.
+    warming: Arc<AtomicBool>,
     replies_tx: Sender<Reply>,
     replies: Receiver<Reply>,
     ctx: egui::Context,
@@ -444,6 +464,7 @@ impl MenuService {
             pending: HashMap::new(),
             keep,
             probe_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            warming: Arc::new(AtomicBool::new(false)),
             replies_tx,
             replies,
             ctx: ctx.clone(),
@@ -456,6 +477,8 @@ impl MenuService {
         // The probe's current build finishes (well under a second); the rest
         // is skipped so this menu is not held up.
         self.probe_cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Not held up by a warm-up either; this menu starts the loading.
+        self.warming.store(false, Ordering::SeqCst);
         let token = self.next;
         self.next += 1;
         self.pending.insert(token, Pending { hwnd, target, attempts: 0, last: std::time::Instant::now(), wanted: Arc::new(AtomicBool::new(true)) });
@@ -471,6 +494,25 @@ impl MenuService {
         p.last = std::time::Instant::now();
         self.worker.send(Job::Build { id, hwnd: p.hwnd, target: p.target.clone(), wanted: p.wanted.clone() });
         self.attempts.insert(id, (token, self.worker.clone()));
+    }
+
+    /// Builds a menu in the background and throws it away, for the first
+    /// menu asked for to be whole (#565). The first menu a process builds
+    /// starts the shell loading, in the background, the verbs of packaged
+    /// apps (Windows Terminal, PowerToys, WinMerge, Copilot...), the items
+    /// of "Send to" and the libraries of "Include in library"; menus built
+    /// before that is done lack them. Measured: done 0.3 to 0.5 s after the
+    /// first build ended (seconds on a busy machine), for the process (menus
+    /// of files, folders and a folder's empty area alike, on any thread);
+    /// nothing else starts it. The menu is of the temporary folder: a folder
+    /// (only those have "Include in library") of this computer (not of a
+    /// drive that may hang). A menu asked for before the warm-up begins goes
+    /// first, and the warm-up is skipped. The first menu asked for is also
+    /// quicker: the extensions are loaded already.
+    pub fn warm(&mut self, hwnd: isize) {
+        self.warming = Arc::new(AtomicBool::new(true));
+        let dir: PathBuf = std::env::temp_dir().components().collect();
+        self.worker.send(Job::Warm { hwnd, target: Target::Items(vec![dir]), wanted: self.warming.clone() });
     }
 
     /// Finds out, for each context menu handler, which items it adds to the
@@ -624,6 +666,29 @@ mod tests {
         assert!(started.elapsed() >= Duration::from_millis(90));
         drop(stuck);
         assert!(gate.busy.lock().unwrap().is_some_and(|(n, _)| n == took_over.number));
+    }
+
+    #[test]
+    fn a_warm_up_running_long_is_taken_as_blocked_only_once_a_build_takes_over() {
+        let after = Duration::from_millis(100);
+        let wanted = AtomicBool::new(true);
+        // Another build running long is taken as blocked, as before.
+        let gate = BuildGate::default();
+        let slow = gate.enter(after, &wanted).unwrap();
+        std::thread::sleep(after + Duration::from_millis(50));
+        assert!(gate.stuck(after));
+        drop(slow);
+        // The warm-up is not...
+        let gate = BuildGate::default();
+        let warm = gate.enter(after, &wanted).unwrap();
+        gate.warm_up.store(warm.number + 1, Ordering::SeqCst);
+        std::thread::sleep(after + Duration::from_millis(50));
+        assert!(!gate.stuck(after), "taken as blocked alone");
+        // ... until a build asked for takes over from it.
+        let asked = gate.enter(after, &wanted).unwrap();
+        assert!(gate.stuck(after));
+        drop(warm);
+        drop(asked);
     }
 
     #[test]
@@ -870,6 +935,190 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Asks for the menu of `target` and waits for it.
+    fn menu_of(s: &mut MenuService, target: Target) -> Vec<MenuItem> {
+        let token = s.request(0, target);
+        let start = Instant::now();
+        loop {
+            assert!(start.elapsed() < Duration::from_secs(60), "no menu within 60 s");
+            for r in s.poll() {
+                match r {
+                    Reply::Ready { token: t, items } if t == token => {
+                        s.close(token);
+                        return items;
+                    }
+                    Reply::Failed { error, .. } => panic!("{error}"),
+                    _ => {}
+                }
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until every attempt answered and every job is done.
+    fn settle(s: &mut MenuService) {
+        let start = Instant::now();
+        while !s.attempts.is_empty() || !s.worker.idle() || s.replaced.iter().any(|w| !w.idle()) {
+            assert!(start.elapsed() < Duration::from_secs(60), "jobs not done within 60 s");
+            s.poll();
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    fn a_warm_up_not_begun_gives_way_to_a_menu_asked_for() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let ctx = egui::Context::default();
+        let built = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let seen = built.clone();
+        let temp: PathBuf = std::env::temp_dir().components().collect();
+        let warm = temp.clone();
+        let (warming, warm_built) = channel();
+        let warming = Mutex::new(warming);
+        let builder: Builder = Arc::new(move |target: &Target, hwnd: isize| {
+            if let Target::Items(paths) = target {
+                seen.lock().unwrap().push(paths[0].clone());
+                if paths[0] == warm {
+                    // Slow: seen while it builds.
+                    let _ = warming.lock().unwrap().send(());
+                    std::thread::sleep(Duration::from_millis(300));
+                }
+            }
+            build(target, hwnd)
+        });
+        let mut s = MenuService::with_builder(&ctx, builder.clone());
+        let dir = std::env::temp_dir().join(format!("filer_svc_warm_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        // The warm-up waits at the gate held here (a build running); a menu
+        // asked for meanwhile goes first, and the warm-up is skipped.
+        let held = AtomicBool::new(true);
+        let gate = s.gate.clone();
+        let pass = gate.enter(Duration::from_secs(60), &held).unwrap();
+        s.warm(0);
+        std::thread::sleep(Duration::from_millis(200));
+        let target = Target::Items(vec![file.clone()]);
+        let token = s.request(0, target.clone());
+        drop(pass);
+        let start = Instant::now();
+        let mut shown = false;
+        while !shown {
+            assert!(start.elapsed() < Duration::from_secs(60), "no menu within 60 s");
+            shown = s.poll().iter().any(|r| matches!(r, Reply::Ready { token: t, .. } if *t == token));
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.close(token);
+        settle(&mut s);
+        assert_eq!(built.lock().unwrap().first(), Some(&file), "the menu asked for went first");
+        assert!(!built.lock().unwrap().contains(&temp), "the warm-up was skipped");
+        // With no menu asked for, it is built: of the temporary folder. It
+        // is not taken as blocked for running long (a slow startup). With a
+        // service of its own: on a busy machine the shell's build above may
+        // run past `STUCK_AFTER`, and its second attempt take over from it.
+        let mut s = MenuService::with_builder(&ctx, builder);
+        s.warm(0);
+        warm_built.recv_timeout(Duration::from_secs(30)).expect("the warm-up built");
+        assert!(!s.gate.stuck(Duration::ZERO), "taken as blocked");
+        settle(&mut s);
+        assert_eq!(built.lock().unwrap().last(), Some(&temp));
+        assert!(!s.keep.load(Ordering::SeqCst), "menus kept");
+        // The menu asked for next is built as before.
+        assert!(!menu_of(&mut s, target).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The items of a menu, each after the items it is under: `Send to >
+    /// Desktop`.
+    fn tree_of(items: &[MenuItem], above: &str, out: &mut Vec<String>) {
+        for it in items.iter().filter(|i| !i.separator) {
+            let path = format!("{above}{}", it.text);
+            out.push(path.clone());
+            tree_of(&it.submenu, &format!("{path} > "), out);
+        }
+    }
+
+    /// Run alone in a process of its own by
+    /// `the_first_menu_asked_for_in_a_process_is_whole`: asks for the menu
+    /// of the folder `FILER_FIRST_MENU` names `FILER_FIRST_MENU_WAIT`
+    /// seconds after the service starts (warmed up when
+    /// `FILER_FIRST_MENU_WARM` is set), then again as long after, and prints
+    /// both.
+    #[test]
+    #[ignore]
+    fn first_menu_of_a_process() {
+        let Some(dir) = std::env::var_os("FILER_FIRST_MENU").map(PathBuf::from) else { return };
+        let wait = std::env::var("FILER_FIRST_MENU_WAIT").ok().and_then(|s| s.parse().ok()).map_or(Duration::from_secs(12), Duration::from_secs);
+        crate::crash_reporter();
+        let ctx = egui::Context::default();
+        let mut s = MenuService::new(&ctx);
+        if std::env::var_os("FILER_FIRST_MENU_WARM").is_some() {
+            s.warm(0);
+        }
+        settle(&mut s);
+        for label in ["first", "later"] {
+            // For the shell to be done loading, started by the warm-up (for
+            // the first) or by the first (for the later one). Not waited for
+            // in any other way: a menu built to see would start it. Without
+            // the warm-up the first lacks the items however long it waits.
+            std::thread::sleep(wait);
+            let mut tree = Vec::new();
+            tree_of(&menu_of(&mut s, Target::Items(vec![dir.clone()])), "", &mut tree);
+            println!("=== {label}");
+            for line in tree {
+                println!("{line}");
+            }
+        }
+        println!("=== end");
+    }
+
+    /// The first menu a process builds starts the shell loading parts of
+    /// menus in the background (the verbs of packaged apps, "Send to", the
+    /// libraries); a menu built before that is done lacks them. Warmed up
+    /// when the service starts, the first menu asked for has them (#565).
+    /// Without the warm-up it lacks them where there are any to load: the
+    /// later one is asked for after the shell had time to load them. Drives
+    /// aside: those "Send to" lists (removable, or attached by USB) come and
+    /// go with the device, seen in one menu and not in the next.
+    #[test]
+    fn the_first_menu_asked_for_in_a_process_is_whole() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let dir = std::env::temp_dir().join(format!("filer_first_menu_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        let drive = |item: &str| item.strip_suffix(":)").and_then(|t| t.strip_suffix(|c: char| c.is_ascii_alphabetic())).is_some_and(|t| t.ends_with('('));
+        // The items the first menu lacks, waiting `wait` seconds.
+        let run = |wait: u64| -> Result<Vec<String>, String> {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "shell_menu::tests::first_menu_of_a_process", "--nocapture", "--test-threads=1"])
+                .env("FILER_FIRST_MENU", dir.join("folder"))
+                .env("FILER_FIRST_MENU_WARM", "1")
+                .env("FILER_FIRST_MENU_WAIT", wait.to_string())
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| e.to_string())?;
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            let part = |label: &str| text.split(&format!("=== {label}\n")).nth(1).and_then(|t| t.split("\n===").next()).map(|t| t.lines().map(str::to_string).collect::<Vec<_>>());
+            match (out.status.success(), part("first"), part("later")) {
+                (true, Some(first), Some(later)) if !later.is_empty() => Ok(later.into_iter().filter(|item| !drive(item) && !first.contains(item)).collect()),
+                _ => Err(format!("{text}{}", String::from_utf8_lossy(&out.stderr))),
+            }
+        };
+        // The shell's loading takes 0.3 to 0.5 s, up to 10 s on a busy
+        // machine, and longer with thrice as many processes using up the CPU
+        // as there are CPUs: tried again in a new process, waiting longer.
+        let mut lacked = Ok(Vec::new());
+        for wait in [12, 30, 60] {
+            lacked = run(wait);
+            match &lacked {
+                Ok(items) if !items.is_empty() => eprintln!("waited {wait} s: the first menu lacks {items:?}"),
+                _ => break,
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(lacked, Ok(Vec::new()), "the first menu lacks items");
     }
 
     #[test]

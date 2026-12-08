@@ -753,6 +753,8 @@ impl App {
             platform::maximize_hidden(hwnd);
         }
         let mut app = Self::with_context(cc.egui_ctx.clone(), hwnd, opts, state, start);
+        // For the first right click to have the whole menu (#565).
+        app.menus.warm(hwnd);
         if place.1 {
             app.held_hidden = hwnd;
         }
