@@ -100,7 +100,11 @@ impl Probe {
                     let frame = frame_of(&ctx);
                     paths.extend(take_due(&mut known.lock().unwrap(), &root, frame, fresh_for));
                     for p in paths {
+                        // Held off the end of the process (#548); not
+                        // asked once it is ending.
+                        let Some(ask) = crate::platform::path_ask(&p) else { return };
                         let kind = check(&p);
+                        drop(ask);
                         let changed = known.lock().unwrap().get_mut(&p).is_some_and(|k| {
                             let changed = k.kind != Some(kind);
                             k.kind = Some(kind);
@@ -197,6 +201,20 @@ mod tests {
         assert!(!probe.may_be_folder(&file));
         assert_eq!(wait_for(&probe, &dir.join("gone")), Some(Kind::Missing));
         assert!(!probe.may_exist(&dir.join("gone")));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A place is asked with the end of the process held off (a place on
+    /// Google Drive's drive asked as the process ends leaves it behind for
+    /// good, #548).
+    #[test]
+    fn a_place_is_asked_with_the_end_of_the_process_held_off() {
+        let dir = std::env::temp_dir().join(format!("filer_probe_held_off_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let d = dir.clone();
+        let (held, kind) = crate::platform::held_off(&dir, move || wait_for(&Probe::new(&egui::Context::default()), &d));
+        assert!(held, "not held off");
+        assert_eq!(kind, Some(Kind::Folder));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

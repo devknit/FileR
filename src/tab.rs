@@ -519,7 +519,7 @@ fn watch_folder(watched: Arc<(Mutex<Watched>, Condvar)>, tx: Sender<Seen>, ctx: 
             }
             (w.path.clone(), items)
         };
-        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let mtime = fsutil::asked(&path, || std::fs::metadata(&path)).and_then(|m| m.modified()).ok();
         let items = items.then(|| {
             let from = Instant::now();
             let sign = folder_sign(&path);
@@ -573,8 +573,7 @@ fn items_sign(entries: &[Entry]) -> u64 {
 /// without keeping them.
 fn folder_sign(path: &Path) -> Option<u64> {
     let mut sign = 0u64;
-    for entry in std::fs::read_dir(path).ok()? {
-        let Ok(entry) = entry else { continue };
+    for entry in fsutil::items(path).ok()? {
         let Ok(md) = entry.metadata() else { continue };
         sign = sign.wrapping_add(item_sign(&Entry::from_metadata(entry.path(), &md)));
     }
@@ -809,7 +808,7 @@ impl Tab {
             let mtime = if fsutil::is_this_pc(&path) {
                 None
             } else {
-                std::fs::metadata(&path).and_then(|m| m.modified()).ok()
+                fsutil::asked(&path, || std::fs::metadata(&path)).and_then(|m| m.modified()).ok()
             };
             // The network: shown as computers and devices turn up.
             let result = if fsutil::is_network(&path) {
@@ -1178,7 +1177,7 @@ impl Tab {
         std::thread::spawn(move || {
             let mut last = Instant::now();
             let mut batch = Vec::new();
-            for e in walkdir::WalkDir::new(&root).min_depth(2).follow_links(false).into_iter().flatten() {
+            for e in fsutil::walked(&root, walkdir::WalkDir::new(&root).min_depth(2).follow_links(false).into_iter()) {
                 if c.load(Ordering::Relaxed) {
                     return;
                 }
@@ -3216,6 +3215,51 @@ mod tests {
         let listed = t.rows.len();
         drop(t);
         assert_eq!((asked, listed), (0, 1));
+    }
+
+    /// The folder is read and watched with the end of the process held off:
+    /// one on Google Drive's drive asked as the process ends would leave it
+    /// behind for good (#548).
+    #[test]
+    fn the_folder_is_read_and_watched_with_the_end_of_the_process_held_off() {
+        use crate::platform::{asks_held, hold_asks, release_asks};
+        let ctx = egui::Context::default();
+        let base = std::env::temp_dir().join(format!("filer_held_off_tab_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a.txt"), "x").unwrap();
+        let folder = TestFolder(base.clone());
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        // Polled as the app does, until an ask of the folder waits (held).
+        let held_within = |t: &mut Tab| {
+            let start = Instant::now();
+            while asks_held(&base) == 0 && start.elapsed() < Duration::from_secs(5) {
+                t.poll(&opts, true, None);
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            asks_held(&base) > 0
+        };
+        hold_asks(&base);
+        let mut t = {
+            let _guard = crate::test_lock();
+            Tab::new(&ctx, base.clone(), ViewMode::Details)
+        };
+        let read = held_within(&mut t);
+        release_asks(&base);
+        let start = Instant::now();
+        while !(t.settled() && t.rows.len() == 1) && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, true, None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(read, "the folder read without holding the end off");
+        assert_eq!(t.rows.len(), 1);
+        // Watched: asked again (every `CHECK_EVERY`), held off each time.
+        hold_asks(&base);
+        let watched = held_within(&mut t);
+        release_asks(&base);
+        assert!(watched, "the folder watched without holding the end off");
+        drop(t);
+        drop(folder);
     }
 
     #[test]

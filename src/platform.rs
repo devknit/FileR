@@ -376,20 +376,25 @@ pub fn drive_roots() -> Vec<PathBuf> {
 /// Drive's does not let go of one when the process ends, which leaves the
 /// process behind for good, its exe locked, not even `Stop-Process -Force`
 /// ending it (#494). So the process waits for the asks before it ends.
+/// A file or folder on the drive is opened just the same when it is asked
+/// (its kind, its items, its icon): those asks count too (see `path_ask`,
+/// #548).
 pub struct DriveAsks {
     state: std::sync::Mutex<(usize, bool)>,
     done: std::sync::Condvar,
 }
 
-/// One ask of the drives under way (see `drive_ask`).
-pub struct DriveAsk<'a>(&'a DriveAsks);
+/// One ask of the drives under way (see `drive_ask`); one of a name not on
+/// a drive of this PC is not waited for (see `DriveAsks::start_on`).
+pub struct DriveAsk<'a>(Option<&'a DriveAsks>);
 
 impl Drop for DriveAsk<'_> {
     fn drop(&mut self) {
-        let mut s = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(asks) = self.0 else { return };
+        let mut s = asks.state.lock().unwrap_or_else(|e| e.into_inner());
         s.0 -= 1;
         if s.0 == 0 {
-            self.0.done.notify_all();
+            asks.done.notify_all();
         }
     }
 }
@@ -406,7 +411,25 @@ impl DriveAsks {
             return None;
         }
         s.0 += 1;
-        Some(DriveAsk(self))
+        Some(DriveAsk(Some(self)))
+    }
+
+    /// An ask of `path` about to start: held until it ends when `path` is on
+    /// a drive of this PC (see `waited_for`); `None` once ending, wherever
+    /// it is.
+    #[cfg(test)]
+    pub fn start_on(&self, path: &Path) -> Option<DriveAsk<'_>> {
+        self.start_if(waited_for(path))
+    }
+
+    /// An ask about to start, held until it ends if `waited`; `None` once
+    /// ending.
+    fn start_if(&self, waited: bool) -> Option<DriveAsk<'_>> {
+        if waited {
+            return self.start();
+        }
+        let s = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (!s.1).then_some(DriveAsk(None))
     }
 
     /// No ask starts any more; waits up to `timeout` for those under way.
@@ -424,12 +447,11 @@ static DRIVE_ASKS: DriveAsks = DriveAsks::new();
 /// How long the process, ending, waits for the drives being asked.
 const DRIVE_ASKS_AT_EXIT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Holds off the end of the process while a drive is asked (see
-/// `DriveAsks`); `None` once the process is ending: the drive is not asked.
-/// The first ask has the process wait for the asks when it ends: after
-/// `main` returns, while the other threads still run (`ExitProcess` would
-/// stop them in the middle of their asks).
-pub fn drive_ask() -> Option<DriveAsk<'static>> {
+/// The asks of the drives of the process. The first use has the process
+/// wait for the asks when it ends: after `main` returns, while the other
+/// threads still run (`ExitProcess` would stop them in the middle of their
+/// asks).
+fn drive_asks() -> &'static DriveAsks {
     unsafe extern "C" {
         fn atexit(f: extern "C" fn()) -> i32;
     }
@@ -440,7 +462,129 @@ pub fn drive_ask() -> Option<DriveAsk<'static>> {
     AT_EXIT.call_once(|| unsafe {
         atexit(at_exit);
     });
-    DRIVE_ASKS.start()
+    &DRIVE_ASKS
+}
+
+/// Holds off the end of the process while a drive is asked (see
+/// `DriveAsks`); `None` once the process is ending: the drive is not asked.
+pub fn drive_ask() -> Option<DriveAsk<'static>> {
+    drive_asks().start()
+}
+
+/// Holds off the end of the process while `path` is asked (opened: its
+/// kind, its items, its icon), as `drive_ask` does for a drive: off the UI
+/// thread, a file or folder on Google Drive's drive asked as the process
+/// ends leaves it behind just the same (#548). `None` once the process is
+/// ending: `path` is not asked.
+pub fn path_ask(path: &Path) -> Option<DriveAsk<'static>> {
+    PathAsks::new(path).ask()
+}
+
+/// The asks of `path` one after another (the items of a folder, the steps
+/// of a walk), each as `path_ask`: its drive is looked at once.
+pub struct PathAsks {
+    waited: bool,
+    #[cfg(test)]
+    path: PathBuf,
+}
+
+impl PathAsks {
+    pub fn new(path: &Path) -> Self {
+        Self {
+            waited: waited_for(path),
+            #[cfg(test)]
+            path: path.to_path_buf(),
+        }
+    }
+
+    /// The next ask (see `path_ask`).
+    pub fn ask(&self) -> Option<DriveAsk<'static>> {
+        let ask = drive_asks().start_if(self.waited);
+        #[cfg(test)]
+        if ask.is_some() {
+            wait_while_ask_held(&self.path);
+        }
+        ask
+    }
+}
+
+/// Whether the end of the process waits for an ask of `path`: one on a
+/// drive of this PC (`G:\`, `\\?\G:\`, `\\.\G:\`; Google Drive's among
+/// them). One on the network (a share, `\\?\UNC\...`, a network drive) is
+/// not waited for: a server that does not answer takes about 20 seconds
+/// (#474), and its asks do not keep the process from ending. Only the kind
+/// of the drive is asked, which opens nothing.
+fn waited_for(path: &Path) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(Component::Prefix(prefix)) = path.components().next() else { return false };
+    let letter = match prefix.kind() {
+        Prefix::Disk(l) | Prefix::VerbatimDisk(l) => l,
+        Prefix::DeviceNS(ns) => match ns.as_encoded_bytes() {
+            [l, b':'] => *l,
+            _ => return false,
+        },
+        _ => return false,
+    };
+    if !letter.is_ascii_alphabetic() {
+        return false;
+    }
+    let root = [u16::from(letter), u16::from(b':'), u16::from(b'\\'), 0];
+    unsafe { GetDriveTypeW(root.as_ptr()) != DRIVE_REMOTE }
+}
+
+/// Names whose asks wait in `path_ask` (held off the end of the process,
+/// under way) while listed here, in tests, with how many wait.
+#[cfg(test)]
+static HELD_ASKS: std::sync::Mutex<Vec<(PathBuf, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The asks of `path` wait in `path_ask` until `release_asks`, in tests.
+#[cfg(test)]
+pub fn hold_asks(path: &Path) {
+    HELD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).push((path.to_path_buf(), 0));
+}
+
+#[cfg(test)]
+pub fn release_asks(path: &Path) {
+    HELD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(p, _)| p != path);
+}
+
+/// How many asks of `path` (held) wait in `path_ask`, held off the end of
+/// the process, in tests.
+#[cfg(test)]
+pub fn asks_held(path: &Path) -> usize {
+    HELD_ASKS.lock().unwrap_or_else(|e| e.into_inner()).iter().find(|(p, _)| p == path).map_or(0, |(_, n)| *n)
+}
+
+/// Whether `ask`, run on a thread, asks `path` with the end of the process
+/// held off (#548), its asks held until then (or 5 seconds); what it gave.
+#[cfg(test)]
+pub fn held_off<T: Send + 'static>(path: &Path, ask: impl FnOnce() -> T + Send + 'static) -> (bool, T) {
+    use std::time::{Duration, Instant};
+    hold_asks(path);
+    let asking = std::thread::spawn(ask);
+    let start = Instant::now();
+    while asks_held(path) == 0 && start.elapsed() < Duration::from_secs(5) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let held = asks_held(path) > 0;
+    release_asks(path);
+    (held, asking.join().unwrap())
+}
+
+#[cfg(test)]
+fn wait_while_ask_held(path: &Path) {
+    let held = |by: isize| {
+        let mut h = HELD_ASKS.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(e) = h.iter_mut().find(|(p, _)| p == path) else { return false };
+        e.1 = e.1.saturating_add_signed(by);
+        true
+    };
+    if !held(1) {
+        return;
+    }
+    while held(0) {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
 }
 
 /// Waits for the drives being asked before the process ends without
@@ -1409,6 +1553,39 @@ mod tests {
         let start = Instant::now();
         assert!(!STUCK.end(Duration::from_millis(200)));
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// The asks of names on the drives of this PC are waited for as those
+    /// of the drives are; those of the network are not (a server that does
+    /// not answer would hold the end up), and none starts once ending
+    /// (#548).
+    #[test]
+    fn ending_waits_for_the_names_being_asked_on_the_drives_of_this_pc() {
+        use std::time::{Duration, Instant};
+        // The system drive: a drive of this PC on any PC, in every way a
+        // name on it is written.
+        let sys = std::env::var("SystemDrive").unwrap_or_else(|_| "C:".into());
+        let low = sys.to_lowercase();
+        for p in [format!(r"{sys}\Windows"), low.clone(), format!(r"{low}\windows\a.txt"), format!(r"\\?\{sys}\Windows"), format!(r"\\.\{sys}\Windows")] {
+            assert!(waited_for(Path::new(&p)), "{p}");
+        }
+        for p in [r"\\nas\share\a.txt", r"\\nas", r"\\?\UNC\nas\share\a.txt", r"\\.\PhysicalDrive0", "::{20D04FE0-3AEA-1069-A2D8-08002B30309D}", "", "a.txt", "1:\\x"] {
+            assert!(!waited_for(Path::new(p)), "{p}");
+        }
+        static ASKS: DriveAsks = DriveAsks::new();
+        let on_share = ASKS.start_on(Path::new(r"\\nas\share\a.txt")).unwrap();
+        let on_drive = ASKS.start_on(&std::env::temp_dir()).unwrap();
+        let start = Instant::now();
+        let ending = std::thread::spawn(move || (ASKS.end(Duration::from_secs(20)), start.elapsed()));
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!ending.is_finished(), "ended with a name on a drive being asked");
+        drop(on_drive);
+        let (all, took) = ending.join().unwrap();
+        assert!(all, "waited for the one on the share");
+        assert!(took >= Duration::from_millis(250) && took < Duration::from_secs(10), "took {took:?}");
+        drop(on_share);
+        assert!(ASKS.start_on(&std::env::temp_dir()).is_none(), "asked while ending");
+        assert!(ASKS.start_on(Path::new(r"\\nas\share\a.txt")).is_none(), "asked while ending");
     }
 
     #[test]

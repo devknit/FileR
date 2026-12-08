@@ -7,7 +7,7 @@
 //! under way that what it was asked for is no longer wanted.
 
 use std::collections::{HashMap, VecDeque};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
@@ -71,9 +71,11 @@ impl<J: Send + 'static> Drop for OneAtATime<J> {
 
 /// A `OneAtATime` for each drive (or server), made the first time it is
 /// asked for. An asker's last item is the only one wanted, whichever drive
-/// it is on: asking drops what it still waits for on the others.
+/// it is on: asking drops what it still waits for on the others. Each item
+/// is worked on with the end of the process held off (see
+/// `platform::path_ask`, #548); none is once it is ending.
 pub struct Lanes<J: Send + 'static> {
-    lanes: Mutex<HashMap<String, OneAtATime<J>>>,
+    lanes: Mutex<HashMap<String, OneAtATime<(PathBuf, J)>>>,
     work: Arc<dyn Fn(J) + Send + Sync>,
 }
 
@@ -92,7 +94,14 @@ impl<J: Send + 'static> Lanes<J> {
             }
         }
         let work = self.work.clone();
-        lanes.entry(root).or_insert_with(|| OneAtATime::new(move |j| work(j))).ask(from, job);
+        let lane = || {
+            OneAtATime::new(move |(path, j): (PathBuf, J)| {
+                if let Some(_ask) = crate::platform::path_ask(&path) {
+                    work(j);
+                }
+            })
+        };
+        lanes.entry(root).or_insert_with(lane).ask(from, (path.to_path_buf(), job));
     }
 
     /// Drops the item waiting from `from`, on whichever drive.
@@ -256,7 +265,28 @@ mod tests {
 
     /// What waits to be done on the thread of `root`.
     fn waiting<J: Send + Clone + 'static>(lanes: &Lanes<J>, root: &str) -> Vec<(u64, J)> {
-        lanes.lanes.lock().unwrap()[root].next.0.lock().unwrap().0.iter().cloned().collect()
+        lanes.lanes.lock().unwrap()[root].next.0.lock().unwrap().0.iter().map(|(from, (_, j))| (*from, j.clone())).collect()
+    }
+
+    /// Each item is worked on with the end of the process held off: one on
+    /// Google Drive's drive asked as the process ends would leave it behind
+    /// for good (#548).
+    #[test]
+    fn items_are_worked_on_with_the_end_of_the_process_held_off() {
+        use std::path::PathBuf;
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let file = std::env::temp_dir().join(format!("filer_lane_held_off_{}.txt", std::process::id()));
+        let (done_tx, done_rx) = channel::<PathBuf>();
+        let done_tx = Mutex::new(done_tx);
+        let lanes = Lanes::new(move |p: PathBuf| done_tx.lock().unwrap().send(p).unwrap());
+        let f = file.clone();
+        let (held, worked) = crate::platform::held_off(&file, move || {
+            lanes.ask(&f, 1, f.clone());
+            done_rx.recv_timeout(Duration::from_secs(10))
+        });
+        assert!(held, "not held off");
+        assert_eq!(worked, Ok(file));
     }
 
     #[test]

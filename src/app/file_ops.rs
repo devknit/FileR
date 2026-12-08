@@ -535,7 +535,7 @@ impl App {
         let names = |d: &Path| -> Option<HashSet<std::ffi::OsString>> {
             #[cfg(test)]
             fsutil::wait_while_held(d);
-            std::fs::read_dir(d).ok().map(|r| r.flatten().map(|e| e.file_name()).collect())
+            fsutil::items(d).ok().map(|r| r.map(|e| e.file_name()).collect())
         };
         let before = if fsutil::on_network(&dir) {
             self.panel(panel).map(|p| p.tab()).filter(|t| t.path == dir).and_then(|t| t.listed_names())

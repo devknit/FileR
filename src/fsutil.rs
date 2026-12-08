@@ -216,8 +216,8 @@ fn link_drop(lnk: &Path) -> Option<FileDrop> {
     #[cfg(test)]
     wait_while_held(lnk);
     {
-        let l = crate::shell::read_shortcut(lnk)?;
-        if l.target.is_dir() {
+        let l = asked(lnk, || crate::shell::read_shortcut(lnk).ok_or(std::io::ErrorKind::NotFound.into())).ok()?;
+        if asked(&l.target, || Ok(l.target.is_dir())).ok()? {
             return Some(FileDrop::Folder(l.target));
         }
         let ext = l.target.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -234,7 +234,8 @@ pub fn folder_shortcut(path: &Path) -> Option<PathBuf> {
     }
     #[cfg(test)]
     wait_while_held(path);
-    crate::shell::read_shortcut(path).map(|l| l.target).filter(|t| t.is_dir())
+    let target = asked(path, || crate::shell::read_shortcut(path).ok_or(std::io::ErrorKind::NotFound.into())).ok()?.target;
+    asked(&target, || Ok(target.is_dir())).ok()?.then_some(target)
 }
 
 /// Whether `path` is named as a shortcut (.lnk), asking nothing of the file
@@ -431,7 +432,50 @@ fn same_components(a: &Path, b: &Path, or_inside: bool, ask: bool) -> bool {
 pub fn is_folder(path: &Path) -> bool {
     #[cfg(test)]
     wait_while_held(path);
-    is_this_pc(path) || is_network(path) || unc_server(path).is_some() || path.is_dir()
+    is_this_pc(path) || is_network(path) || unc_server(path).is_some() || asked(path, || Ok(path.is_dir())).unwrap_or(false)
+}
+
+/// `ask` of `path`, the end of the process held off meanwhile (see
+/// `platform::path_ask`, #548); not asked once the process is ending.
+pub fn asked<T>(path: &Path, ask: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+    match crate::platform::path_ask(path) {
+        Some(_ask) => ask(),
+        None => Err(ending()),
+    }
+}
+
+fn ending() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::Interrupted, "FileR is ending")
+}
+
+/// The items of the folder `path` as `std::fs::read_dir` gives them (those
+/// it fails on left out), each read as `asked`: none once the process is
+/// ending. The drive is looked at once, the reads counted each.
+pub fn items(path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
+    let asks = crate::platform::PathAsks::new(path);
+    let mut items = match asks.ask() {
+        Some(_ask) => std::fs::read_dir(path)?,
+        None => return Err(ending()),
+    };
+    Ok(std::iter::from_fn(move || loop {
+        let _ask = asks.ask()?;
+        if let Ok(e) = items.next()? {
+            return Some(e);
+        }
+    }))
+}
+
+/// What `walk` (of `root`) finds (those it fails on left out), each step
+/// as `asked`: nothing once the process is ending. The drive is looked at
+/// once, the steps counted each.
+pub fn walked(root: &Path, mut walk: walkdir::IntoIter) -> impl Iterator<Item = walkdir::DirEntry> {
+    let asks = crate::platform::PathAsks::new(root);
+    std::iter::from_fn(move || loop {
+        let _ask = asks.ask()?;
+        if let Ok(e) = walk.next()? {
+            return Some(e);
+        }
+    })
 }
 
 pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
@@ -445,8 +489,7 @@ pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
         return Ok(crate::shell::network_items()?.into_iter().map(Entry::network).collect());
     }
     let mut out = Vec::new();
-    for entry in std::fs::read_dir(path)? {
-        let Ok(entry) = entry else { continue };
+    for entry in items(path)? {
         let Ok(md) = entry.metadata() else { continue };
         out.push(Entry::from_metadata(entry.path(), &md));
     }
@@ -463,9 +506,8 @@ pub fn is_dir_md(md: &std::fs::Metadata) -> bool {
 
 /// Sub-folders of `path`, naturally sorted.
 pub fn list_subdirs(path: &Path, show_hidden: bool) -> Vec<PathBuf> {
-    let mut dirs: Vec<PathBuf> = match std::fs::read_dir(path) {
+    let mut dirs: Vec<PathBuf> = match items(path) {
         Ok(rd) => rd
-            .flatten()
             .filter_map(|e| {
                 let md = e.metadata().ok()?;
                 (is_dir_md(&md) && (show_hidden || !is_hidden(&md))).then(|| e.path())
@@ -1108,6 +1150,52 @@ mod tests {
         };
         assert_eq!(found, Some(std::fs::canonicalize(&target).unwrap()));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A folder is read (its items, its folders, a walk through it, whether
+    /// it is one) with the end of the process held off, as one on Google
+    /// Drive's drive must be: a process ending while it is opened stays
+    /// behind for good (#548).
+    #[test]
+    fn folders_are_read_with_the_end_of_the_process_held_off() {
+        let dir = std::env::temp_dir().join(format!("filer_held_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub").join("a.txt"), "x").unwrap();
+        let d = dir.clone();
+        assert_eq!(crate::platform::held_off(&dir, move || read_dir(&d).map(|v| v.len()).ok()), (true, Some(1)), "items");
+        let d = dir.clone();
+        assert_eq!(crate::platform::held_off(&dir, move || list_subdirs(&d, true)), (true, vec![dir.join("sub")]), "folders");
+        let d = dir.clone();
+        assert_eq!(crate::platform::held_off(&dir, move || is_folder(&d)), (true, true), "a folder");
+        let d = dir.clone();
+        assert_eq!(crate::platform::held_off(&dir, move || walked(&d, walkdir::WalkDir::new(&d).into_iter()).count()), (true, 3), "walked");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Reads the folder `FILER_HELD_OFF_STRESS` names (one on Google Drive's
+    /// drive) on many threads, which go on as the test ends until the
+    /// process is ending: it must end all the same, not stay behind (#548).
+    /// Run alone (`--ignored --exact --nocapture`) from a copy of the test
+    /// executable: a process left behind keeps its file locked until
+    /// Windows restarts. Tells when the test ended (milliseconds since
+    /// 1970), to see how long the process took to end after it.
+    #[test]
+    #[ignore]
+    fn a_process_ending_while_folders_are_read_ends() {
+        let Some(dir) = std::env::var_os("FILER_HELD_OFF_STRESS").map(PathBuf::from) else { return };
+        for _ in 0..42 {
+            let dir = dir.clone();
+            std::thread::spawn(move || loop {
+                let _ = read_dir(&dir);
+                let _ = is_folder(&dir);
+                if asked(&dir, || std::fs::metadata(&dir)).is_err_and(|e| e.kind() == std::io::ErrorKind::Interrupted) {
+                    return;
+                }
+            });
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        println!("test ended at {}", SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_millis());
     }
 
     #[test]
