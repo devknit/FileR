@@ -444,7 +444,8 @@ pub fn asked<T>(path: &Path, ask: impl FnOnce() -> std::io::Result<T>) -> std::i
     }
 }
 
-fn ending() -> std::io::Error {
+/// What is not asked once the process is ending (see `asked`).
+pub fn ending() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::Interrupted, "FileR is ending")
 }
 
@@ -452,7 +453,12 @@ fn ending() -> std::io::Error {
 /// it fails on left out), each read as `asked`: none once the process is
 /// ending. The drive is looked at once, the reads counted each.
 pub fn items(path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
-    let asks = crate::platform::PathAsks::new(path);
+    items_by(crate::platform::PathAsks::new(path), path)
+}
+
+/// `items`, each read one of `asks` (a job's, its sources and target
+/// looked at once for it, #555).
+pub fn items_by(asks: crate::platform::PathAsks, path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
     let mut items = match asks.ask() {
         Some(_ask) => std::fs::read_dir(path)?,
         None => return Err(ending()),
@@ -468,8 +474,12 @@ pub fn items(path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEn
 /// What `walk` (of `root`) finds (those it fails on left out), each step
 /// as `asked`: nothing once the process is ending. The drive is looked at
 /// once, the steps counted each.
-pub fn walked(root: &Path, mut walk: walkdir::IntoIter) -> impl Iterator<Item = walkdir::DirEntry> {
-    let asks = crate::platform::PathAsks::new(root);
+pub fn walked(root: &Path, walk: walkdir::IntoIter) -> impl Iterator<Item = walkdir::DirEntry> {
+    walked_by(crate::platform::PathAsks::new(root), walk)
+}
+
+/// `walked`, each step one of `asks` (a job's, see `items_by`).
+pub fn walked_by(asks: crate::platform::PathAsks, mut walk: walkdir::IntoIter) -> impl Iterator<Item = walkdir::DirEntry> {
     std::iter::from_fn(move || loop {
         let _ask = asks.ask()?;
         if let Ok(e) = walk.next()? {

@@ -5,6 +5,7 @@
 
 use crate::fsutil;
 use crate::i18n::tr;
+use crate::platform::{DriveAsk, PathAsks};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Display;
 use std::ffi::c_void;
@@ -388,6 +389,7 @@ pub fn start(
         copied_to: None,
         items: 0,
         records: unfinished::store(),
+        asks: job_asks(&sources, dest.as_deref()),
     };
     std::thread::spawn(move || {
         // Dropped last, however the job ends.
@@ -409,6 +411,31 @@ pub fn start(
         progress,
         cancel,
     }
+}
+
+/// The asks of a job of `sources` (into `dest`), see `Worker::ask`: its
+/// drives looked at once, which opens nothing.
+fn job_asks(sources: &[PathBuf], dest: Option<&Path>) -> PathAsks {
+    let places = sources.iter().map(PathBuf::as_path).chain(dest);
+    #[cfg(test)]
+    if let Some(asks) = TEST_ASKS.with(std::cell::Cell::get) {
+        return PathAsks::of_any_in(asks, places);
+    }
+    PathAsks::of_any(places)
+}
+
+// The asks the jobs a test starts on its thread take, in place of the
+// process's: those of a process of the test's own, which it ends.
+#[cfg(test)]
+thread_local! {
+    static TEST_ASKS: std::cell::Cell<Option<&'static crate::platform::DriveAsks>> = const { std::cell::Cell::new(None) };
+}
+
+/// The jobs this test starts on its thread take the asks of `asks` (`None`:
+/// those of the process).
+#[cfg(test)]
+pub fn ask_in(asks: Option<&'static crate::platform::DriveAsks>) {
+    TEST_ASKS.with(|a| a.set(asks));
 }
 
 /// Tells a job done as its thread ends, however it ends (#560): a panic (a
@@ -474,11 +501,26 @@ struct Worker {
     items: usize,
     /// Where the job records the folder it writes into (#561).
     records: Option<Arc<unfinished::Store>>,
+    /// The asks of the job's places (see `ask`).
+    asks: PathAsks,
 }
 
 impl Worker {
+    /// Called off: by the user, or by FileR ending, which nothing more is
+    /// begun for (see `ask`): a file being copied stops at once.
     fn cancelled(&self) -> bool {
-        self.cancel.load(Ordering::Relaxed)
+        self.cancel.load(Ordering::Relaxed) || self.asks.ending()
+    }
+
+    /// One ask of the job's places (a file copied, a folder made or read,
+    /// an item removed...), the end of the process held off meanwhile (see
+    /// `platform::PathAsks`): a job's thread ended with its process in the
+    /// middle of one on Google Drive's drive would leave the process behind
+    /// for good (#555). `None` once FileR is ending: nothing more is begun.
+    /// It may be held while the job asks about a clash: FileR ending, that
+    /// is called off at once (`cancelled`).
+    fn ask(&self) -> Option<DriveAsk<'static>> {
+        self.asks.ask()
     }
 
     fn tick(&mut self) {
@@ -644,10 +686,7 @@ impl Worker {
 
     /// Counts a skipped item inside a folder as done.
     fn skip_inside(&mut self, src: &Path) {
-        let bytes: u64 = walkdir::WalkDir::new(src)
-            .follow_links(false)
-            .into_iter()
-            .flatten()
+        let bytes: u64 = fsutil::walked_by(self.asks.clone(), walkdir::WalkDir::new(src).follow_links(false).into_iter())
             .filter(|e| e.file_type().is_file())
             .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
             .sum();
@@ -661,7 +700,7 @@ impl Worker {
         let mut each = Vec::with_capacity(sources.len());
         for s in sources {
             let mut b = 0u64;
-            for e in walkdir::WalkDir::new(s).follow_links(false).into_iter().flatten() {
+            for e in fsutil::walked_by(self.asks.clone(), walkdir::WalkDir::new(s).follow_links(false).into_iter()) {
                 if self.cancelled() {
                     return each;
                 }
@@ -687,7 +726,7 @@ impl Worker {
         // lower case, as `fsutil::same_spelling` compares (all go to `dest`),
         // but in a folder that tells case apart.
         let mut taken: HashMap<String, PathBuf> = HashMap::new();
-        let told_apart = fsutil::case_sensitive(dest);
+        let Some(told_apart) = self.ask().map(|_ask| fsutil::case_sensitive(dest)) else { return };
         let key = |p: &Path| {
             let name = p.file_name().unwrap_or_default().to_string_lossy();
             if told_apart { name.into_owned() } else { name.to_lowercase() }
@@ -697,6 +736,8 @@ impl Worker {
                 return;
             }
             let Some(name) = src.file_name() else { continue };
+            // Where it goes is found out as one ask.
+            let Some(_ask) = self.ask() else { return };
             // The same place spelled otherwise is the same too: merged into
             // itself, a folder would go when the source is removed.
             let same = src.parent().is_some_and(|p| fsutil::same_place(p, dest));
@@ -796,11 +837,12 @@ impl Worker {
         // whole where it is): cut short with its process, the job leaves
         // its targets half written, told where at the next start (#561).
         // Recorded once, not for each file; taken away as the job ends.
-        let _recorded = self
+        let recorded = self
             .records
             .as_ref()
             .filter(|_| !pending.is_empty() && !self.cancelled())
             .map(|r| r.add(unfinished::Record::new(dest, mv, pending.iter().map(|(_, t, ..)| t.as_path()), srcs.iter().map(PathBuf::as_path))));
+        let _recorded = JobRecord(recorded, self.asks.clone());
 
         for ((src, target, replace, each), ids) in pending.into_iter().zip(ids) {
             if self.cancelled() {
@@ -824,7 +866,7 @@ impl Worker {
             // (overwritten or merged into) stays too.
             if self.cancelled() || self.item_cancelled(None) {
                 if let Some(to) = to {
-                    remove_copied(to.iter().map(|(t, folder)| (t.as_path(), *folder)), &[]);
+                    remove_copied(&self.asks, to.iter().map(|(t, folder)| (t.as_path(), *folder)), &[]);
                 }
                 self.drop_rest(&ids);
                 self.finish_busy(&ids);
@@ -836,7 +878,7 @@ impl Worker {
             // A move is done once the source is gone: what was copied of it
             // (what came into it meanwhile, or was skipped, stays).
             if let Some(from) = from.filter(|_| ok && !self.cancelled()) {
-                let left = remove_copied(from.iter().map(|(s, folder)| (s.as_path(), *folder)), &self.kept);
+                let left = remove_copied(&self.asks, from.iter().map(|(s, folder)| (s.as_path(), *folder)), &self.kept);
                 if !left.is_empty() {
                     for (path, e) in left {
                         self.error(&path, e);
@@ -856,6 +898,9 @@ impl Worker {
         if self.cancelled() || self.item_cancelled(None) {
             return false;
         }
+        // A file is copied as one ask; a folder is made and read as one,
+        // and each item in it is another.
+        let Some(ask) = self.ask() else { return false };
         let md = match fs::symlink_metadata(src) {
             Ok(m) => m,
             Err(e) => {
@@ -878,7 +923,7 @@ impl Worker {
             }
             self.record_copied(src, dst, true);
             self.add_item();
-            let rd = match fs::read_dir(src) {
+            let rd = match fsutil::items_by(self.asks.clone(), src) {
                 Ok(rd) => rd,
                 Err(e) => {
                     self.error(src, e);
@@ -893,7 +938,9 @@ impl Worker {
             let mut written: HashSet<String> = HashSet::new();
             let lower = |p: &Path| p.file_name().unwrap_or_default().to_string_lossy().to_lowercase();
             let told_apart = merge && fsutil::case_sensitive(dst);
-            for e in rd.flatten() {
+            drop(ask);
+            for e in rd {
+                let Some(ask) = self.ask() else { return false };
                 let child = e.path();
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
@@ -938,12 +985,19 @@ impl Worker {
                 if merge {
                     written.insert(lower(&target));
                 }
+                drop(ask);
                 if !self.copy_tree(item, &child, &target, child_replace, each) {
                     ok = false;
                 }
             }
+            // Called off, FileR ending among them (what is in it no longer
+            // read): not all of it copied.
+            if self.cancelled() {
+                return false;
+            }
             // Once the folder is filled: writing into it changes its times.
             if !merge {
+                let Some(_ask) = self.ask() else { return false };
                 copy_folder_meta(dst, &md);
             }
             ok
@@ -1170,6 +1224,8 @@ impl Worker {
 
     fn trash(&mut self, sources: &[PathBuf]) {
         self.remove_each(sources, |w, s| {
+            // One ask: the shell moves a folder with what it holds at once.
+            let Some(_ask) = w.ask() else { return };
             if let Err(e) = trash::delete(s) {
                 let (code, text) = match &e {
                     trash::Error::Os { code, description } => (Some(*code as u32), description.clone()),
@@ -1191,8 +1247,12 @@ impl Worker {
 
     fn delete(&mut self, sources: &[PathBuf]) {
         self.remove_each(sources, |w, s| {
-            if let Err(e) = remove_entry(s) {
-                w.error(s, e);
+            // FileR ending, what is left of it stays, as of a job called
+            // off: not an error.
+            if let Err(e) = remove_entry(s, &w.asks) {
+                if !w.asks.ending() {
+                    w.error(s, e);
+                }
             }
         });
     }
@@ -1218,6 +1278,23 @@ impl Worker {
         }
     }
 }
+
+/// The record of a job writing (see `unfinished`), taken away as the job
+/// ends, but for one cut short by FileR ending: what it copied, or was to
+/// take away, is left where it is (its asks refused, see `Worker::ask`),
+/// for the next FileR to tell where (#561). That one is kept in `KEPT`.
+struct JobRecord(Option<unfinished::Recorded>, PathAsks);
+
+impl Drop for JobRecord {
+    fn drop(&mut self) {
+        if let Some(r) = self.0.take().filter(|_| self.1.ending()) {
+            KEPT.lock().unwrap_or_else(PoisonError::into_inner).push(r);
+        }
+    }
+}
+
+/// The records of the jobs cut short by FileR ending (see `JobRecord`).
+static KEPT: Mutex<Vec<unfinished::Recorded>> = Mutex::new(Vec::new());
 
 /// Where an item whose name is taken goes, by the answer to its clash.
 enum Placed {
@@ -1273,8 +1350,8 @@ fn aside(dst: &Path, free: bool) -> PathBuf {
 /// Takes away the file `path` a copy made: a file only (not a folder made
 /// there meanwhile), a read-only one too.
 fn remove_made(path: &Path) {
-    if fs::symlink_metadata(path).is_ok_and(|m| entry_of(&m) == Entry::File) {
-        let _ = remove_entry(path);
+    if let Some(m) = fs::symlink_metadata(path).ok().filter(|m| entry_of(m) == Entry::File) {
+        let _ = remove_item(path, &m);
     }
 }
 
@@ -1395,20 +1472,367 @@ fn merges_into(src: &Path, dst: &Path, item: &Path) -> bool {
 }
 
 /// Removes `path` for good: a folder with what it holds, a link (to a folder
-/// or a file) by itself, a read-only one too.
-fn remove_entry(path: &Path) -> std::io::Result<()> {
-    let md = fs::symlink_metadata(path)?;
-    let entry = entry_of(&md);
-    if entry != Entry::Folder && md.permissions().readonly() {
+/// or a file) by itself, a read-only one too. Asked with `asks` (a job's,
+/// see `Worker::ask`): FileR ending, what is left stays.
+fn remove_entry(path: &Path, asks: &PathAsks) -> std::io::Result<()> {
+    let md = asks.ask().ok_or_else(fsutil::ending).and_then(|_ask| fs::symlink_metadata(path))?;
+    if entry_of(&md) == Entry::Folder {
+        return removal::remove_folder(path, asks);
+    }
+    let _ask = asks.ask().ok_or_else(fsutil::ending)?;
+    remove_item(path, &md)
+}
+
+/// Whether `e` is of a folder not empty.
+fn not_empty(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::DirectoryNotEmpty || e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY as i32)
+}
+
+/// Removes the file or the link to a folder `path` (`md` being of it), a
+/// read-only one too.
+fn remove_item(path: &Path, md: &fs::Metadata) -> std::io::Result<()> {
+    if md.permissions().readonly() {
         let mut p = md.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(false);
         let _ = fs::set_permissions(path, p);
     }
-    match entry {
-        Entry::Folder => fs::remove_dir_all(path),
+    match entry_of(md) {
         Entry::FolderLink => fs::remove_dir(path),
-        Entry::File => fs::remove_file(path),
+        _ => fs::remove_file(path),
+    }
+}
+
+/// A folder removed with what it holds as `fs::remove_dir_all` removes it
+/// (the standard library's `remove_dir_all_iterative`), but able to stop:
+/// one of many files on Google Drive's drive could take longer than the end
+/// of the process waits for it (#555). Each item is opened from the folder
+/// holding it, by its name alone, never through a link: a folder made a
+/// junction meanwhile goes by itself, not what it leads to. Removed at once
+/// (POSIX semantics), read-only ones too; where the file system cannot, as
+/// Windows removes it. What is listed at once (and what is done with it) is
+/// one ask; between the items FileR ending is only looked at.
+mod removal {
+    use crate::fsutil;
+    use crate::platform::PathAsks;
+    use std::borrow::Cow;
+    use std::io;
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use std::path::Path;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
+    use windows_sys::Wdk::Storage::FileSystem::{NtOpenFile, FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT};
+    use windows_sys::Win32::Foundation::{
+        RtlNtStatusToDosError, ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME, ERROR_DIRECTORY, ERROR_DIR_NOT_EMPTY, ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_FUNCTION, ERROR_INVALID_PARAMETER,
+        ERROR_NOT_SUPPORTED, ERROR_NO_MORE_FILES, ERROR_PATH_NOT_FOUND, ERROR_SHARING_VIOLATION, STATUS_DELETE_PENDING, UNICODE_STRING,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileDispositionInfo, FileDispositionInfoEx, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, DELETE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS, FILE_DISPOSITION_INFO,
+        FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, SYNCHRONIZE,
+    };
+    use windows_sys::Win32::System::IO::IO_STATUS_BLOCK;
+
+    /// The bytes of the items listed at once.
+    const LISTED: usize = 16 * 1024;
+    /// How many times an item busy a moment is tried (yielding between).
+    const TRIES: usize = 50;
+    /// `OBJ_DONT_REPARSE`: no link followed on the way to what is opened.
+    const DONT_REPARSE: u32 = 0x1000;
+
+    /// The removal of the folder `path` with what it holds (see `removal`).
+    pub fn remove_folder(path: &Path, asks: &PathAsks) -> io::Result<()> {
+        let top = {
+            let _ask = asks.ask().ok_or_else(fsutil::ending)?;
+            Folder::open(path)?
+        };
+        let mut listed = vec![0u64; LISTED / 8];
+        let mut folders = vec![top];
+        let mut restart = true;
+        'folders: while let Some(dir) = folders.pop() {
+            let _ask = asks.ask().ok_or_else(fsutil::ending)?;
+            if !dir.list(&mut listed, restart)? {
+                // Empty: what was removed may take a moment to be gone.
+                retry(|| dir.remove(&[]), ERROR_DIR_NOT_EMPTY)?;
+                // Closed while asked: removed as Windows removes it (not
+                // POSIX semantics), it goes once no handle is left open.
+                drop(dir);
+                restart = true;
+                continue;
+            }
+            for item in items(&listed) {
+                let (name, folder) = item?;
+                if asks.ending() {
+                    return Err(fsutil::ending());
+                }
+                if folder {
+                    // Emptied first; listed again from its start after.
+                    let Some(sub) = dir.open_folder(&name)? else { continue };
+                    folders.push(dir);
+                    folders.push(sub);
+                    continue 'folders;
+                }
+                retry(|| dir.remove(&name), ERROR_SHARING_VIOLATION)?;
+                #[cfg(test)]
+                {
+                    use std::os::windows::ffi::OsStringExt;
+                    super::test_pause(&dir.path.join(std::ffi::OsString::from_wide(&name)), || asks.ending());
+                }
+            }
+            folders.push(dir);
+            restart = false;
+        }
+        Ok(())
+    }
+
+    /// Runs `f` again (yielding between) while it fails with `busy`, a few
+    /// times: a file a virus scanner or an indexer opened a moment, a folder
+    /// whose items take a moment to be gone.
+    fn retry(mut f: impl FnMut() -> io::Result<()>, busy: u32) -> io::Result<()> {
+        for _ in 1..TRIES {
+            match f() {
+                Err(e) if e.raw_os_error() == Some(busy as i32) => std::thread::yield_now(),
+                r => return r,
+            }
+        }
+        f()
+    }
+
+    /// A folder open to list what it holds and remove it: closed as dropped.
+    struct Folder {
+        handle: OwnedHandle,
+        #[cfg(test)]
+        path: std::path::PathBuf,
+    }
+
+    impl Folder {
+        /// The folder `path` (a link to one by itself).
+        fn open(path: &Path) -> io::Result<Self> {
+            let file = std::fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(path)?;
+            if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY as i32));
+            }
+            Ok(Self {
+                handle: OwnedHandle::from(file),
+                #[cfg(test)]
+                path: path.to_path_buf(),
+            })
+        }
+
+        /// The folder `name` in this one (a link to one by itself); `None`
+        /// if gone.
+        fn open_folder(&self, name: &[u16]) -> io::Result<Option<Self>> {
+            Ok(self.open_in(name, SYNCHRONIZE | FILE_LIST_DIRECTORY, FILE_SYNCHRONOUS_IO_NONALERT)?.map(|handle| Self {
+                handle,
+                #[cfg(test)]
+                path: {
+                    use std::os::windows::ffi::OsStringExt;
+                    self.path.join(std::ffi::OsString::from_wide(name))
+                },
+            }))
+        }
+
+        /// Removes the item `name` in this folder (empty: the folder itself,
+        /// once empty). One gone already, or going, is not an error.
+        fn remove(&self, name: &[u16]) -> io::Result<()> {
+            match self.open_in(name, DELETE, 0)? {
+                Some(item) => remove_open(item),
+                None => Ok(()),
+            }
+        }
+
+        /// Opens the item `name` in this folder (by itself, not where a link
+        /// leads); `None` if gone or going.
+        fn open_in(&self, name: &[u16], access: u32, options: u32) -> io::Result<Option<OwnedHandle>> {
+            // Where `OBJ_DONT_REPARSE` is not known (before Windows 10), opened
+            // without it, `FILE_OPEN_REPARSE_POINT` still opening a link itself.
+            static ATTRIBUTES: AtomicU32 = AtomicU32::new(DONT_REPARSE);
+            // An empty name (the folder itself) points at a 0, not nowhere:
+            // hooks of security products read it without its length (as the
+            // standard library does, rust-lang/rust#143078).
+            static EMPTY: [u16; 1] = [0];
+            let bytes = u16::try_from(std::mem::size_of_val(name)).map_err(|_| io::Error::from_raw_os_error(ERROR_INVALID_PARAMETER as i32))?;
+            let name = if name.is_empty() {
+                UNICODE_STRING { Length: 0, MaximumLength: 2, Buffer: EMPTY.as_ptr().cast_mut() }
+            } else {
+                UNICODE_STRING { Length: bytes, MaximumLength: bytes, Buffer: name.as_ptr().cast_mut() }
+            };
+            let open = |attributes: u32| {
+                let object = OBJECT_ATTRIBUTES {
+                    Length: std::mem::size_of::<OBJECT_ATTRIBUTES>() as u32,
+                    RootDirectory: self.handle.as_raw_handle(),
+                    ObjectName: &name,
+                    Attributes: attributes,
+                    SecurityDescriptor: std::ptr::null(),
+                    SecurityQualityOfService: std::ptr::null(),
+                };
+                let mut handle = std::ptr::null_mut();
+                // SAFETY: `object` and `name` (and the name it points to) live
+                // through the call; the handle, if opened, is owned below.
+                let status = unsafe {
+                    let mut io_status: IO_STATUS_BLOCK = std::mem::zeroed();
+                    NtOpenFile(&mut handle, access, &object, &mut io_status, FILE_SHARE_DELETE | FILE_SHARE_READ | FILE_SHARE_WRITE, FILE_OPEN_REPARSE_POINT | options)
+                };
+                if status >= 0 {
+                    // SAFETY: opened just now, owned by nothing else.
+                    Ok(unsafe { OwnedHandle::from_raw_handle(handle) })
+                } else if status == STATUS_DELETE_PENDING {
+                    Err(STATUS_DELETE_PENDING)
+                } else {
+                    Err(unsafe { RtlNtStatusToDosError(status) } as i32)
+                }
+            };
+            let attributes = ATTRIBUTES.load(Ordering::Relaxed);
+            let mut opened = open(attributes);
+            if matches!(opened, Err(code) if code == ERROR_INVALID_PARAMETER as i32) && attributes == DONT_REPARSE {
+                ATTRIBUTES.store(0, Ordering::Relaxed);
+                opened = open(0);
+            }
+            match opened {
+                Ok(h) => Ok(Some(h)),
+                Err(STATUS_DELETE_PENDING) => Ok(None),
+                Err(code) if [ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, ERROR_BAD_NETPATH, ERROR_BAD_NET_NAME].contains(&(code as u32)) => Ok(None),
+                Err(code) => Err(io::Error::from_raw_os_error(code)),
+            }
+        }
+
+        /// Lists what this folder holds into `listed`, from its start if
+        /// `restart`, else on from what was listed last: whether any was.
+        fn list(&self, listed: &mut [u64], restart: bool) -> io::Result<bool> {
+            let class = if restart { FileIdBothDirectoryRestartInfo } else { FileIdBothDirectoryInfo };
+            // SAFETY: `listed` is writable for the length given.
+            let ok = unsafe { GetFileInformationByHandleEx(self.handle.as_raw_handle(), class, listed.as_mut_ptr().cast(), std::mem::size_of_val(listed) as u32) };
+            if ok != 0 {
+                return Ok(true);
+            }
+            let e = io::Error::last_os_error();
+            if e.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(false)
+            } else {
+                Err(e)
+            }
+        }
+    }
+
+    /// Removes the item open as `item` (with `DELETE`), closing it: gone
+    /// at once, a read-only one too, or as Windows removes it where the file
+    /// system cannot (FAT).
+    fn remove_open(item: OwnedHandle) -> io::Result<()> {
+        let set = |class, info: *const std::ffi::c_void, size: usize| {
+            // SAFETY: `info` points to `size` bytes of the kind `class` takes.
+            unsafe { SetFileInformationByHandle(item.as_raw_handle(), class, info, size as u32) != 0 }
+        };
+        let posix = FILE_DISPOSITION_INFO_EX {
+            Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
+        };
+        if set(FileDispositionInfoEx, (&raw const posix).cast(), std::mem::size_of_val(&posix)) {
+            return Ok(());
+        }
+        let e = io::Error::last_os_error();
+        if ![ERROR_INVALID_PARAMETER, ERROR_NOT_SUPPORTED, ERROR_INVALID_FUNCTION].contains(&(e.raw_os_error().unwrap_or(0) as u32)) {
+            return Err(e);
+        }
+        let plain = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        if set(FileDispositionInfo, (&raw const plain).cast(), std::mem::size_of_val(&plain)) {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+
+    /// The items `Folder::list` put in `listed`: each name, with whether it
+    /// is a folder (a link to one too); `.` and `..` left out. An entry
+    /// that would go past the end of `listed` is an error, the last.
+    fn items(listed: &[u64]) -> impl Iterator<Item = io::Result<(Cow<'_, [u16]>, bool)>> {
+        const HEAD: usize = std::mem::offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+        let start = listed.as_ptr().cast::<u8>();
+        let size = std::mem::size_of_val(listed);
+        let mut at = Some(0usize);
+        std::iter::from_fn(move || loop {
+            let offset = at?;
+            at = None;
+            if offset.checked_add(HEAD).is_none_or(|end| end > size) {
+                return Some(Err(io::Error::from_raw_os_error(ERROR_INVALID_DATA as i32)));
+            }
+            // SAFETY: the head of the entry is in `listed` (just looked at);
+            // read unaligned, as some file systems leave entries.
+            let (next, bytes, attributes, first) = unsafe {
+                let info = start.add(offset).cast::<FILE_ID_BOTH_DIR_INFO>();
+                (
+                    (&raw const (*info).NextEntryOffset).read_unaligned() as usize,
+                    (&raw const (*info).FileNameLength).read_unaligned() as usize,
+                    (&raw const (*info).FileAttributes).read_unaligned(),
+                    (&raw const (*info).FileName).cast::<u16>(),
+                )
+            };
+            if bytes > size - offset - HEAD {
+                return Some(Err(io::Error::from_raw_os_error(ERROR_INVALID_DATA as i32)));
+            }
+            let length = bytes / 2;
+            // SAFETY: the name is in `listed` too (just looked at).
+            let name: Cow<'_, [u16]> = unsafe {
+                if first.is_aligned() {
+                    Cow::Borrowed(std::slice::from_raw_parts(first, length))
+                } else {
+                    Cow::Owned((0..length).map(|i| first.add(i).read_unaligned()).collect())
+                }
+            };
+            // The next entry (none: 0), looked at as it is read.
+            if next != 0 {
+                at = Some(offset.saturating_add(next));
+            }
+            if !matches!(&name[..], [0x2E] | [0x2E, 0x2E]) {
+                return Some(Ok((name, attributes & FILE_ATTRIBUTE_DIRECTORY != 0)));
+            }
+        })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::mem::offset_of;
+
+        /// Puts an entry at `offset` of `listed`: `name`, said to be
+        /// `length` bytes long, the next `next` bytes on.
+        fn put(listed: &mut [u64], offset: usize, next: u32, name: &str, length: u32, attributes: u32) {
+            let size = std::mem::size_of_val(listed);
+            // SAFETY: the bytes of `listed`, borrowed as such.
+            let bytes = unsafe { std::slice::from_raw_parts_mut(listed.as_mut_ptr().cast::<u8>(), size) };
+            let mut field = |at: usize, value: &[u8]| bytes[offset + at..][..value.len()].copy_from_slice(value);
+            field(offset_of!(FILE_ID_BOTH_DIR_INFO, NextEntryOffset), &next.to_le_bytes());
+            field(offset_of!(FILE_ID_BOTH_DIR_INFO, FileAttributes), &attributes.to_le_bytes());
+            field(offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength), &length.to_le_bytes());
+            for (i, c) in name.encode_utf16().enumerate() {
+                field(offset_of!(FILE_ID_BOTH_DIR_INFO, FileName) + 2 * i, &c.to_le_bytes());
+            }
+        }
+
+        fn read(listed: &[u64]) -> Vec<Result<(String, bool), Option<i32>>> {
+            items(listed).map(|r| r.map(|(n, f)| (String::from_utf16_lossy(&n), f)).map_err(|e| e.raw_os_error())).collect()
+        }
+
+        /// What is listed is read up to its end, not past it: an entry
+        /// (its head or its name) going past the end is an error, the last.
+        #[test]
+        fn entries_are_read_within_what_was_listed() {
+            let invalid = Err(Some(ERROR_INVALID_DATA as i32));
+            let mut listed = vec![0u64; 64];
+            put(&mut listed, 0, 128, ".", 2, FILE_ATTRIBUTE_DIRECTORY);
+            put(&mut listed, 128, 128, "a.txt", 10, 0);
+            put(&mut listed, 256, 0, "s", 2, FILE_ATTRIBUTE_DIRECTORY);
+            assert_eq!(read(&listed), [Ok(("a.txt".into(), false)), Ok(("s".into(), true))]);
+            put(&mut listed, 256, 0, "s", 512, FILE_ATTRIBUTE_DIRECTORY);
+            assert_eq!(read(&listed), [Ok(("a.txt".into(), false)), invalid.clone()], "a name past the end");
+            put(&mut listed, 256, 300, "s", 2, FILE_ATTRIBUTE_DIRECTORY);
+            assert_eq!(read(&listed), [Ok(("a.txt".into(), false)), Ok(("s".into(), true)), invalid.clone()], "the next one past the end");
+            put(&mut listed, 256, u32::MAX, "s", 2, FILE_ATTRIBUTE_DIRECTORY);
+            assert_eq!(read(&listed), [Ok(("a.txt".into(), false)), Ok(("s".into(), true)), invalid], "far past the end");
+        }
     }
 }
 
@@ -1441,14 +1865,17 @@ fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
 /// empty, so what came into it meanwhile stays (as Explorer does). Returns
 /// what is left, with why: a folder left as not empty only if it holds more
 /// than `keep` (and the folders holding them) and what is left already.
-fn remove_copied<'a>(entries: impl DoubleEndedIterator<Item = (&'a Path, bool)>, keep: &[PathBuf]) -> Vec<(PathBuf, std::io::Error)> {
+/// Each is one ask of `asks` (a job's, see `Worker::ask`): FileR ending,
+/// the rest stays.
+fn remove_copied<'a>(asks: &PathAsks, entries: impl DoubleEndedIterator<Item = (&'a Path, bool)>, keep: &[PathBuf]) -> Vec<(PathBuf, std::io::Error)> {
     let mut left: Vec<(PathBuf, std::io::Error)> = Vec::new();
     for (path, folder) in entries.rev() {
+        let Some(_ask) = asks.ask() else { break };
         let r = if folder {
             remove_empty_folder(path)
         } else {
             match fs::symlink_metadata(path) {
-                Ok(m) if entry_of(&m) == Entry::File => remove_entry(path),
+                Ok(m) if entry_of(&m) == Entry::File => remove_item(path, &m),
                 _ => fs::remove_file(path),
             }
         };
@@ -1456,8 +1883,7 @@ fn remove_copied<'a>(entries: impl DoubleEndedIterator<Item = (&'a Path, bool)>,
         if e.kind() == std::io::ErrorKind::NotFound {
             continue;
         }
-        let not_empty = e.kind() == std::io::ErrorKind::DirectoryNotEmpty || e.raw_os_error() == Some(ERROR_DIR_NOT_EMPTY as i32);
-        if folder && not_empty {
+        if folder && not_empty(&e) {
             let expected = |c: &Path| keep.iter().any(|k| k.starts_with(c)) || left.iter().any(|(l, _)| l == c);
             if fs::read_dir(path).is_ok_and(|mut d| d.all(|c| c.is_ok_and(|c| expected(&c.path())))) {
                 continue;
@@ -2234,6 +2660,179 @@ mod tests {
         assert!(!src.join("f").exists());
         assert_eq!(records.dests(), Vec::<PathBuf>::new());
         assert_eq!(records.0.writes(), 2);
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// What a job asks of its places (its sources, its target) is asked
+    /// with the end of the process held off: on Google Drive's drive, a
+    /// job's thread ended with its process in the middle of an ask would
+    /// leave the process behind for good (#555). Copies, moves, deletions
+    /// and the Recycle Bin alike.
+    #[test]
+    fn a_job_asks_its_places_with_the_end_of_the_process_held_off() {
+        let base = base("held_off");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        for n in ["a.txt", "b.txt"] {
+            fs::write(src.join(n), n).unwrap();
+        }
+        fs::create_dir(src.join("f")).unwrap();
+        fs::write(src.join("f").join("c.txt"), "c").unwrap();
+        let run = |kind: OpKind, item: PathBuf, dest: Option<PathBuf>| {
+            let i = item.clone();
+            crate::platform::held_off(&item, move || {
+                let job = start(kind, vec![i], dest, egui::Context::default());
+                wait(&job);
+                let errors = job.progress.lock().unwrap().errors.clone();
+                errors
+            })
+        };
+        assert_eq!(run(OpKind::Copy, src.join("a.txt"), Some(dst.clone())), (true, Vec::new()), "copied");
+        assert_eq!(run(OpKind::Move, src.join("b.txt"), Some(dst.clone())), (true, Vec::new()), "moved");
+        assert_eq!(names_in(&dst), ["a.txt", "b.txt"]);
+        assert_eq!(run(OpKind::Delete, src.join("f"), None), (true, Vec::new()), "deleted");
+        assert!(!src.join("f").exists());
+        // Not there: the Recycle Bin is asked all the same (and refuses it).
+        let (held, errors) = run(OpKind::Trash, src.join("gone.txt"), None);
+        assert!(held, "trashed");
+        assert_eq!(errors.len(), 1, "{errors:?}");
+
+        // Not only as it begins: the file being copied is asked, and what a
+        // deletion lists and removes.
+        static ASKED: crate::platform::DriveAsks = crate::platform::DriveAsks::new();
+        ask_in(Some(&ASKED));
+        let ctx = egui::Context::default();
+        let big = src.join("big.bin");
+        fs::write(&big, vec![1u8; 1 << 20]).unwrap();
+        pause(&big, true);
+        let job = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+        under_way(&big);
+        assert_eq!(ASKED.asking(), 1, "the file being copied is asked");
+        pause(&big, false);
+        wait(&job);
+        assert_eq!(ASKED.asking(), 0);
+        let g = src.join("g");
+        fs::create_dir(&g).unwrap();
+        for n in ["a.txt", "b.txt"] {
+            fs::write(g.join(n), n).unwrap();
+        }
+        pause(&g.join("a.txt"), true);
+        let job = start(OpKind::Delete, vec![g.clone()], None, ctx.clone());
+        under_way(&g.join("a.txt"));
+        assert_eq!(ASKED.asking(), 1, "the items being removed are asked");
+        pause(&g.join("a.txt"), false);
+        wait(&job);
+        ask_in(None);
+        assert_eq!(ASKED.asking(), 0);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert!(!g.exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// FileR ending, a job begins nothing more (#555): the file it copies
+    /// stops at once, waited for as it does (see `platform::DriveAsks`), and
+    /// goes; what was to be copied after is not; what it copied stays (not
+    /// taken away), its record with it, for the next FileR to tell where it
+    /// was writing (#561). A move takes nothing away from where it moves
+    /// from; a deletion leaves the rest. None is an error.
+    #[test]
+    fn a_job_stops_as_filer_ends() {
+        use crate::platform::DriveAsks;
+        use std::time::Duration;
+        let base = base("ending");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let first = src.join("a.bin");
+        fs::create_dir(src.join("f")).unwrap();
+        fs::write(src.join("f").join("a.txt"), "a").unwrap();
+        // Written under its name (see `ASIDE_FROM`).
+        fs::write(&first, vec![1u8; ASIDE_FROM as usize - 1]).unwrap();
+        fs::write(src.join("b.txt"), "b").unwrap();
+        let records = Records::new("ending");
+        let ctx = egui::Context::default();
+
+        // Copying: ended as the second item's file is under way.
+        static COPYING: DriveAsks = DriveAsks::new();
+        ask_in(Some(&COPYING));
+        pause(&first, true);
+        let job = start(OpKind::Copy, vec![src.join("f"), first.clone(), src.join("b.txt")], Some(dst.clone()), ctx.clone());
+        under_way(&first);
+        assert_eq!(names_in(&dst), ["a.bin", "f"]);
+        let started = Instant::now();
+        assert!(COPYING.end(Duration::from_secs(10)), "the job's asks ended");
+        assert!(started.elapsed() < Duration::from_secs(3), "took {:?}", started.elapsed());
+        assert_eq!(names_in(&dst), ["f"], "the file under way stopped, and went, before FileR ended");
+        pause(&first, false);
+        wait(&job);
+        assert_eq!(names_in(&dst), ["f"], "nothing more copied");
+        assert_eq!(names_in(&dst.join("f")), ["a.txt"], "what it copied stays");
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(records.dests(), std::slice::from_ref(&dst), "its record stays");
+        KEPT.lock().unwrap().clear();
+        assert_eq!(records.dests(), Vec::<PathBuf>::new());
+
+        // Moving, merged into the folder there (copied, then taken away
+        // from where it moves from): ended as its second file is under way,
+        // nothing is taken away.
+        static MOVING: DriveAsks = DriveAsks::new();
+        ask_in(Some(&MOVING));
+        let m = src.join("m");
+        fs::create_dir(&m).unwrap();
+        fs::create_dir(dst.join("m")).unwrap();
+        fs::write(m.join("a.txt"), "a").unwrap();
+        fs::write(m.join("b.bin"), vec![1u8; 1 << 20]).unwrap();
+        fs::write(m.join("c.txt"), "c").unwrap();
+        pause(&m.join("b.bin"), true);
+        let job = start(OpKind::Move, vec![m.clone()], Some(dst.clone()), ctx.clone());
+        answer(&job, Choice::Overwrite, false);
+        under_way(&m.join("b.bin"));
+        assert!(MOVING.end(Duration::from_secs(10)), "the job's asks ended");
+        pause(&m.join("b.bin"), false);
+        wait(&job);
+        assert_eq!(names_in(&m), ["a.txt", "b.bin", "c.txt"], "nothing taken away from where it moves from");
+        assert_eq!(names_in(&dst.join("m")), ["a.txt"], "what it copied stays, the file under way went");
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(records.dests(), std::slice::from_ref(&dst), "its record stays");
+        KEPT.lock().unwrap().clear();
+
+        // Deleting: ended as it asks for the folder.
+        static DELETING: DriveAsks = DriveAsks::new();
+        ask_in(Some(&DELETING));
+        let f = src.join("f");
+        crate::platform::hold_asks(&f);
+        let job = start(OpKind::Delete, vec![f.clone()], None, ctx.clone());
+        let asked = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            crate::platform::asks_held(&f) > 0
+        });
+        let ending = std::thread::spawn(|| DELETING.end(Duration::from_secs(10)));
+        std::thread::sleep(Duration::from_millis(100));
+        let waited = !ending.is_finished();
+        crate::platform::release_asks(&f);
+        assert!(asked, "asked for the folder");
+        assert!(waited, "ended with the job's ask under way");
+        assert!(ending.join().unwrap(), "the job's asks ended");
+        wait(&job);
+        assert_eq!(names_in(&f), ["a.txt"], "nothing more removed");
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+
+        // Deleting: ended once part of the folder is removed, the rest stays.
+        static DELETING_MORE: DriveAsks = DriveAsks::new();
+        ask_in(Some(&DELETING_MORE));
+        let d = src.join("d");
+        fs::create_dir_all(d.join("s")).unwrap();
+        for n in ["a.txt", "b.txt", "s/c.txt"] {
+            fs::write(d.join(n), n).unwrap();
+        }
+        pause(&d.join("a.txt"), true);
+        let job = start(OpKind::Delete, vec![d.clone()], None, ctx.clone());
+        under_way(&d.join("a.txt"));
+        assert!(DELETING_MORE.end(Duration::from_secs(10)), "the job's asks ended");
+        pause(&d.join("a.txt"), false);
+        wait(&job);
+        ask_in(None);
+        assert_eq!(names_in(&d), ["b.txt", "s"], "removed up to where FileR ended");
+        assert_eq!(names_in(&d.join("s")), ["c.txt"]);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        drop(records);
         fs::remove_dir_all(&base).unwrap();
     }
 
@@ -3314,6 +3913,7 @@ mod tests {
             copied_to: None,
             items: 0,
             records: None,
+            asks: PathAsks::of_any(std::iter::empty()),
         };
         let job = Job { id: 0, kind: OpKind::Delete, count: 3, progress, cancel };
         let sources: Vec<PathBuf> = ["a", "b", "c"].iter().map(PathBuf::from).collect();

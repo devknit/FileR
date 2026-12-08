@@ -142,6 +142,19 @@ fn build(target: &Target, hwnd: isize) -> windows::core::Result<ShellMenu> {
     }
 }
 
+/// The asks of the places of `target`'s menu: it is built (each handler
+/// asked for its items) and its command run with the end of the process
+/// held off (see `platform::PathAsks`). On a thread of FileR's, the menu of
+/// an item on Google Drive's drive would leave FileR behind for good were it
+/// closed meanwhile (#555). None is once FileR is ending. What a handler
+/// goes on doing on threads of its own is not waited for.
+fn asks_of(target: &Target) -> crate::platform::PathAsks {
+    match target {
+        Target::Items(paths) => crate::platform::PathAsks::of_any(paths.iter().map(PathBuf::as_path)),
+        Target::Background(dir) => crate::platform::PathAsks::new(dir),
+    }
+}
+
 /// How menus are built: `build`, or a slower one in tests.
 type Builder = Arc<dyn Fn(&Target, isize) -> windows::core::Result<ShellMenu> + Send + Sync>;
 
@@ -229,7 +242,8 @@ impl Worker {
         #[cfg(test)]
         let seen = thread.clone();
         shell::on_sta(Some(wake.clone()), move || {
-            let mut menus: HashMap<u64, ShellMenu> = HashMap::new();
+            // Each with the asks of its places, for its command.
+            let mut menus: HashMap<u64, (ShellMenu, crate::platform::PathAsks)> = HashMap::new();
             // Menus whose command ran: released once the shell had time to
             // finish (dialogs, clipboard), then the clipboard is flushed.
             let mut finishing: Vec<(std::time::Instant, ShellMenu)> = Vec::new();
@@ -285,10 +299,17 @@ impl Worker {
                                     let _ = replies.send(Reply::Failed { token: id, error: String::new() });
                                     return;
                                 };
-                                let reply = match build(&target, hwnd) {
+                                let asks = asks_of(&target);
+                                let Some(ask) = asks.ask() else {
+                                    let _ = replies.send(Reply::Failed { token: id, error: String::new() });
+                                    return;
+                                };
+                                let built = build(&target, hwnd);
+                                drop(ask);
+                                let reply = match built {
                                     Ok(m) => {
                                         let items = m.items.clone();
-                                        menus.insert(id, m);
+                                        menus.insert(id, (m, asks));
                                         Reply::Ready { token: id, items }
                                     }
                                     Err(e) => Reply::Failed { token: id, error: e.message().to_string() },
@@ -304,6 +325,7 @@ impl Worker {
                             Job::Warm { hwnd, target, wanted } => {
                                 let Some(pass) = gate.enter(STUCK_AFTER, &wanted) else { return };
                                 gate.warm_up.store(pass.number + 1, Ordering::SeqCst);
+                                let Some(_ask) = asks_of(&target).ask() else { return };
                                 // Never released: in some extensions the build
                                 // right after a release blocks, and that would
                                 // be the first menu asked for (see `Worker`).
@@ -312,8 +334,10 @@ impl Worker {
                                 }
                             }
                             Job::Invoke { id, hwnd, cmd } => {
-                                if let Some(m) = menus.remove(&id) {
-                                    if let Some(error) = m.invoke(hwnd, cmd).err().and_then(|e| shell::invoke_error(&e)) {
+                                if let Some((m, asks)) = menus.remove(&id) {
+                                    // FileR ending: not run.
+                                    let invoked = asks.ask().map(|_ask| m.invoke(hwnd, cmd));
+                                    if let Some(error) = invoked.and_then(|r| r.err()).and_then(|e| shell::invoke_error(&e)) {
                                         let _ = replies.send(Reply::Failed { token: id, error });
                                     }
                                     let _ = replies.send(Reply::Invoked { token: id });
@@ -322,7 +346,7 @@ impl Worker {
                                 }
                             }
                             Job::Close { id } => {
-                                if let Some(m) = menus.remove(&id) {
+                                if let Some((m, _)) = menus.remove(&id) {
                                     release(m);
                                 }
                             }
@@ -332,9 +356,11 @@ impl Worker {
                                 // shell initializes the handlers itself, and builds
                                 // stay one at a time on this thread.
                                 let always = AtomicBool::new(true);
+                                let asks = asks_of(&target);
                                 let build = |release: &dyn Fn(ShellMenu)| {
                                     let m = {
                                         let _pass = gate.enter(STUCK_AFTER, &always);
+                                        let _ask = asks.ask()?;
                                         build(&target, hwnd)
                                     };
                                     m.ok().map(|m| {
@@ -345,8 +371,9 @@ impl Worker {
                                 };
                                 if let Some(full) = build(&release) {
                                     for clsid in clsids {
-                                        // A menu the user asked for goes first.
-                                        if cancel.load(std::sync::atomic::Ordering::SeqCst) {
+                                        // A menu the user asked for goes first;
+                                        // FileR ending, none is built.
+                                        if cancel.load(std::sync::atomic::Ordering::SeqCst) || asks.ending() {
                                             break;
                                         }
                                         let Some(cookie) = crate::shell_block::refuse_on_this_thread(&clsid) else { continue };
@@ -384,7 +411,7 @@ impl Worker {
                     // The service is gone: no more work. Commands still
                     // finishing are released as before, then the thread takes
                     // other work (it does not end, see above).
-                    for (_, m) in menus.drain() {
+                    for (_, (m, _)) in menus.drain() {
                         release(m);
                     }
                     if finishing.is_empty() {
@@ -727,6 +754,65 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&dir);
         assert!(s.invoking.is_empty(), "forgotten once the command ended");
+    }
+
+    /// Polls `s` until a reply is as `wanted`: whether one came (30 s at
+    /// most).
+    fn wait_for(s: &mut MenuService, wanted: impl Fn(&Reply) -> bool) -> bool {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(30) {
+            if s.poll().iter().any(&wanted) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        false
+    }
+
+    /// A menu is built (of items or of a folder's empty area), its handlers
+    /// probed and its command run with the end of the process held off: on
+    /// the resident thread, the menu of an item on Google Drive's drive
+    /// would leave FileR behind for good were it closed meanwhile (#555).
+    #[test]
+    fn menus_are_built_and_run_with_the_end_of_the_process_held_off() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("filer_svc_held_off_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "x").unwrap();
+        // Built by one that fails at once: the shell is not asked.
+        let failing: Builder = Arc::new(|_: &Target, _: isize| Err(windows::Win32::Foundation::E_FAIL.into()));
+        for (target, held) in [(Target::Items(vec![file.clone()]), &file), (Target::Background(dir.clone()), &dir)] {
+            let build = failing.clone();
+            let answered = crate::platform::held_off(held, move || {
+                let mut s = MenuService::with_builder(&egui::Context::default(), build);
+                let token = s.request(0, target);
+                wait_for(&mut s, |r| matches!(r, Reply::Failed { token: t, .. } if *t == token))
+            });
+            assert_eq!(answered, (true, true), "built: {}", held.display());
+        }
+        let (build, target) = (failing.clone(), Target::Items(vec![file.clone()]));
+        let probed = crate::platform::held_off(&file, move || {
+            let mut s = MenuService::with_builder(&egui::Context::default(), build);
+            s.probe(0, target, vec!["{00000000-0000-0000-0000-000000000000}".into()]);
+            wait_for(&mut s, |r| matches!(r, Reply::ProbeDone))
+        });
+        assert_eq!(probed, (true, true), "probed");
+        // Run: one of the shell's.
+        let mut s = MenuService::new(&egui::Context::default());
+        let token = s.request(0, Target::Items(vec![file.clone()]));
+        assert!(wait_for(&mut s, |r| matches!(r, Reply::Ready { token: t, .. } if *t == token)), "no menu within 30 s");
+        crate::platform::hold_asks(&file);
+        // No item has this id.
+        s.invoke(token, 0, 0x7FF0);
+        let held = (0..500).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            crate::platform::asks_held(&file) > 0
+        });
+        crate::platform::release_asks(&file);
+        assert!(held, "run");
+        assert!(wait_for(&mut s, |r| matches!(r, Reply::Failed { token: t, .. } if *t == token)), "the failure is reported");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -113,11 +113,17 @@ enum Dropped {
 
 /// What dropping `paths` into `dest` does, asking the file system (whether
 /// `dest` is a folder, the volumes, whether it is inside one of the items)
-/// and making the shortcuts asked for: may wait on the network.
+/// and making the shortcuts asked for: may wait on the network. Each step
+/// is asked with the end of the process held off (see
+/// `platform::PathAsks`): off the UI thread, an item on Google Drive's drive
+/// would leave FileR behind for good were it closed meanwhile (#555).
+/// Nothing is done once FileR is ending.
 fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) -> Dropped {
     #[cfg(test)]
     fsutil::wait_while_held(&dest);
-    if paths.is_empty() || !dest.is_dir() {
+    let asks = platform::PathAsks::of_any(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path)));
+    let asked = |ask: &dyn Fn() -> bool| asks.ask().map(|_ask| ask());
+    if paths.is_empty() || asked(&|| dest.is_dir()) != Some(true) {
         return Dropped::Nothing;
     }
     let op = crate::tab::drop_op_asked(&paths, &dest, mods);
@@ -125,21 +131,29 @@ fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) -> Dropped {
         return Dropped::Nothing;
     }
     if op == crate::tab::DropOp::Link {
-        let failed = paths
-            .iter()
-            .filter_map(|p| {
-                let name = trf("drag.link_name", &[("name", &fsutil::display_name(p))]);
-                let lnk = fsutil::unique_target(&dest, &format!("{name}.lnk"), false);
-                crate::shell::create_shortcut(p, &lnk).err().map(|e| e.message().to_string())
-            })
-            .collect();
+        let mut failed = Vec::new();
+        for p in &paths {
+            let Some(_ask) = asks.ask() else { return Dropped::Nothing };
+            let name = trf("drag.link_name", &[("name", &fsutil::display_name(p))]);
+            let lnk = fsutil::unique_target(&dest, &format!("{name}.lnk"), false);
+            if let Err(e) = crate::shell::create_shortcut(p, &lnk) {
+                failed.push(e.message().to_string());
+            }
+        }
         return Dropped::Linked(failed);
     }
-    if paths.iter().any(|p| fsutil::is_within(&dest, p)) {
-        return Dropped::IntoItself;
+    for p in &paths {
+        match asked(&|| fsutil::is_within(&dest, p)) {
+            Some(false) => {}
+            Some(true) => return Dropped::IntoItself,
+            None => return Dropped::Nothing,
+        }
     }
     let kind = if op == crate::tab::DropOp::Copy { OpKind::Copy } else { OpKind::Move };
-    Dropped::Job(kind, crate::tab::drop_sources(paths, &dest, mods), dest)
+    match asks.ask().map(|_ask| crate::tab::drop_sources(paths, &dest, mods)) {
+        Some(sources) => Dropped::Job(kind, sources, dest),
+        None => Dropped::Nothing,
+    }
 }
 
 impl App {
@@ -596,5 +610,39 @@ impl App {
         }
         let mods = ctx.input(|i| i.modifiers);
         self.drop_paths(dropped, dest, mods);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a drop does is asked with the end of the process held off: off
+    /// the UI thread (on the network), an item on Google Drive's drive
+    /// would leave FileR behind for good were it closed meanwhile (#555).
+    /// Moved, and linked (the shortcut made).
+    #[test]
+    fn a_drop_is_asked_with_the_end_of_the_process_held_off() {
+        let dir = std::env::temp_dir().join(format!("filer_drop_held_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let to = dir.join("to");
+        std::fs::create_dir_all(&to).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let drop_with = |mods: Modifiers| {
+            let (f, t) = (file.clone(), to.clone());
+            platform::held_off(&file, move || {
+                crate::shell::com_init();
+                drop_asked(vec![f], t, mods)
+            })
+        };
+        let (held, dropped) = drop_with(Modifiers::NONE);
+        assert!(held, "moved");
+        assert!(matches!(&dropped, Dropped::Job(OpKind::Move, sources, d) if *sources == [file.clone()] && *d == to));
+        let (held, dropped) = drop_with(Modifiers::ALT);
+        assert!(held, "linked");
+        assert!(matches!(&dropped, Dropped::Linked(failed) if failed.is_empty()));
+        assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "the shortcut made");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
