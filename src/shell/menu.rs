@@ -260,6 +260,9 @@ impl ShellMenu {
         }
     }
 
+    /// Runs command `id` in this process. It may go on on threads of its own
+    /// once this returns (Send to > Compressed (zipped) folder writes the
+    /// zip so): the process waits for it as it ends (`keep_process`, #560).
     pub fn invoke(&self, hwnd: isize, id: u32) -> windows::core::Result<()> {
         let Some(offset) = command_offset(id) else {
             return Err(windows::Win32::Foundation::E_INVALIDARG.into());

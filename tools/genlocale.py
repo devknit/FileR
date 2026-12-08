@@ -445,6 +445,7 @@ t("update.latest", "FileR {version} is the latest version.", "FileR {version} �
 t("update.no_release", "No release has been published yet.", "公開されたリリースはまだありません。")
 t("update.downloading", "Downloading FileR {version}...", "FileR {version} をダウンロードしています...")
 t("update.after_jobs", "The update is ready. FileR restarts when the running operations finish.", "更新の準備ができました。実行中の操作が終わると FileR を再起動します。")
+t("update.after_shell", "The update is ready. FileR restarts when the work started from the context menu (such as compressing to a ZIP file) finishes.", "更新の準備ができました。右クリックメニューから始めた作業 (ZIP への圧縮など) が終わると FileR を再起動します。")
 t("update.no_access", "Could not read the releases. While the repository is private, sign in with the GitHub CLI (gh auth login).", "リリースを読み取れませんでした。リポジトリが非公開の間は、GitHub CLI でサインインしてください (gh auth login)。")
 t("update.no_asset", "The release has no FileR.exe or checksum file.", "リリースに FileR.exe またはチェックサムのファイルがありません。")
 t("update.mismatch", "The download did not match its checksum and was discarded.", "ダウンロードしたファイルがチェックサムと一致しないため、破棄しました。")
