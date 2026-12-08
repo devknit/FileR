@@ -757,7 +757,7 @@ impl App {
     pub fn sidebar_items(&self, sec: &str) -> Vec<SideEntry> {
         let mut all: Vec<SideEntry> = Vec::new();
         if sec == "storage" {
-            for d in self.drives.lock().unwrap().iter() {
+            for d in self.drives.lock().unwrap_or_else(|e| e.into_inner()).iter() {
                 let e = Entry::drive(d);
                 all.push(SideEntry {
                     key: format!("drive:{}", d.root.to_string_lossy().to_lowercase()),
@@ -771,8 +771,8 @@ impl App {
             // Without the drive of Google Drive for desktop (which is listed
             // above once the app runs): an item that offers to install or
             // start the app.
-            if self.gdrive_status.lock().unwrap().drives.is_empty() {
-                let exe = self.gdrive_status.lock().unwrap().exe.clone();
+            if self.gdrive_status.lock().unwrap_or_else(|e| e.into_inner()).drives.is_empty() {
+                let exe = self.gdrive_status.lock().unwrap_or_else(|e| e.into_inner()).exe.clone();
                 let icon = exe.map_or_else(|| crate::shell::NETWORK.to_string(), |e| e.to_string_lossy().into_owned());
                 all.push(SideEntry {
                     key: crate::gdrive_desktop::SIDEBAR_KEY.into(),

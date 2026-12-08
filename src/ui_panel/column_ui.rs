@@ -126,7 +126,7 @@ fn col_slide_id(tab: u64) -> egui::Id {
 
 /// Size of the drive holding `dir`.
 pub(super) fn volume_total(drives: &std::sync::Arc<std::sync::Mutex<Vec<crate::platform::DriveInfo>>>, dir: &Path) -> u64 {
-    let Ok(list) = drives.lock() else { return 0 };
+    let list = drives.lock().unwrap_or_else(|e| e.into_inner());
     list.iter().find(|d| dir.starts_with(&d.root)).map_or(0, |d| d.total)
 }
 

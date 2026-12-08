@@ -114,7 +114,7 @@ impl App {
             // Network places are not asked every frame (a share that is gone
             // would stall the window).
             let recents: Vec<PathBuf> = self.state.recents.iter().filter(|p| fsutil::is_unc(p) || self.probe.may_be_folder(p)).take(12).cloned().collect();
-            let drives = self.drives.lock().unwrap().clone();
+            let drives = self.drives.lock().unwrap_or_else(|e| e.into_inner()).clone();
             let sections: [(&'static str, char, Vec<(PathBuf, String, Option<f32>)>); 3] = [
                 ("sidebar.recents", glyph::RECENT, recents.into_iter().map(|p| (p.clone(), fsutil::display_name(&p), None)).collect()),
                 (

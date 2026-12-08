@@ -1001,7 +1001,7 @@ impl App {
     /// The items of the menu's Google Drive submenu, by the state of Google
     /// Drive for desktop, with what each does.
     fn gdrive_menu(&self) -> (Vec<DItem>, Vec<Option<GdriveAct>>) {
-        let status = self.gdrive_status.lock().unwrap().clone();
+        let status = self.gdrive_status.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut items = Vec::new();
         let mut acts = Vec::new();
         match (status.exe.is_some(), status.running) {

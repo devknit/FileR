@@ -102,6 +102,7 @@ struct Done {
 
 #[derive(Default)]
 struct Queue {
+    /// Used on once a panic poisoned the lock: the jobs are whole (#570).
     items: Mutex<Vec<Job>>,
     cv: Condvar,
 }
@@ -163,12 +164,12 @@ impl FolderStats {
         let ctx = ctx.clone();
         std::thread::spawn(move || loop {
             let job = {
-                let mut items = q.items.lock().unwrap();
+                let mut items = q.items.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if let Some(it) = items.pop() {
                         break it;
                     }
-                    items = q.cv.wait(items).unwrap();
+                    items = q.cv.wait(items).unwrap_or_else(|e| e.into_inner());
                 }
             };
             match serve(job, &generation, &tx, task) {
@@ -266,8 +267,8 @@ impl FolderStats {
     /// The folders waiting to be counted or sized (`m`).
     pub fn waiting(&self, m: Measure) -> usize {
         match m {
-            Measure::Counts => self.counts.items.lock().unwrap().len(),
-            Measure::Size => self.sizes.items.lock().unwrap().len(),
+            Measure::Counts => self.counts.items.lock().unwrap_or_else(|e| e.into_inner()).len(),
+            Measure::Size => self.sizes.items.lock().unwrap_or_else(|e| e.into_inner()).len(),
         }
     }
 
@@ -349,7 +350,7 @@ impl FolderStats {
             known.counting = Some(dropped.clone());
         }
         let queue = if counts { &self.counts } else { &self.sizes };
-        let mut q = queue.items.lock().unwrap();
+        let mut q = queue.items.lock().unwrap_or_else(|e| e.into_inner());
         q.push(Job {
             path: path.to_path_buf(),
             generation: self.generation.now(),
@@ -412,7 +413,7 @@ impl FolderStats {
                 known.size = Work::NotAsked;
             }
         }
-        self.sizes.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
+        self.sizes.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| !j.dropped.load(Ordering::Relaxed));
     }
 
     /// Forgets what a file operation changed, `paths` being the items it
@@ -454,15 +455,15 @@ impl FolderStats {
                 s.dropped.store(true, Ordering::Relaxed);
             }
         }
-        self.counts.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
-        self.sizes.items.lock().unwrap().retain(|j| !j.dropped.load(Ordering::Relaxed));
+        self.counts.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| !j.dropped.load(Ordering::Relaxed));
+        self.sizes.items.lock().unwrap_or_else(|e| e.into_inner()).retain(|j| !j.dropped.load(Ordering::Relaxed));
     }
 
     /// Forgets everything, including what is queued or being worked out.
     pub fn clear(&mut self) {
         self.generation.advance();
-        self.counts.items.lock().unwrap().clear();
-        self.sizes.items.lock().unwrap().clear();
+        self.counts.items.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.sizes.items.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.map.clear();
         self.sizing.clear();
         self.log.clear();
@@ -589,6 +590,37 @@ mod tests {
         stats.get(&path(0), false);
         let queued = stats.counts.items.lock().unwrap().iter().any(|j| j.path == path(0));
         assert!(queued, "asked for again");
+    }
+
+    /// A thread that panics holding a queue leaves it poisoned: folders are
+    /// still asked for and counted, let go of and forgotten (#570).
+    #[test]
+    fn folders_are_still_counted_once_a_panic_poisoned_the_queues() {
+        let mut stats = FolderStats::with_workers(&egui::Context::default(), 1, 0);
+        crate::background::poison(&stats.counts.items);
+        crate::background::poison(&stats.sizes.items);
+        let folder = TestDir::filled("poisoned");
+        let dir = &folder.0;
+        let t0 = Instant::now();
+        let st = loop {
+            stats.poll();
+            if let Some(st) = stats.get(dir, true) {
+                break st;
+            }
+            assert!(t0.elapsed() < Duration::from_secs(10), "never counted");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!((st.dirs, st.files), (1, 1));
+        assert_eq!(stats.waiting(Measure::Size), 1, "the size waits (no one sizes)");
+        stats.keep_below(&[], t0);
+        stats.keep_below(&[], t0 + LET_GO_AFTER);
+        assert_eq!(stats.waiting(Measure::Size), 0, "let go of");
+        stats.get(dir, true);
+        stats.forget_changed(std::slice::from_ref(dir));
+        assert_eq!(stats.waiting(Measure::Size), 0, "forgotten");
+        stats.get(dir, true);
+        stats.clear();
+        assert_eq!((stats.waiting(Measure::Counts), stats.waiting(Measure::Size)), (0, 0), "cleared");
     }
 
     #[test]

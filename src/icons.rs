@@ -93,6 +93,7 @@ impl OverlayBook {
 /// LIFO queue: the most recently requested (= currently visible) items first.
 #[derive(Default)]
 struct Queue {
+    /// Used on once a panic poisoned the lock: the jobs are whole (#570).
     items: Mutex<Vec<Job>>,
     /// Wakes the workers taking from the queue.
     wake: shell::Wake,
@@ -106,7 +107,7 @@ impl Queue {
     /// oldest), which are asked for again when wanted.
     #[must_use]
     fn push(&self, r: Job) -> Vec<Job> {
-        let mut q = self.items.lock().unwrap();
+        let mut q = self.items.lock().unwrap_or_else(|e| e.into_inner());
         q.push(r);
         let dropped = if q.len() > 4000 { q.drain(..2000).collect() } else { Vec::new() };
         // Workers take jobs until the queue is empty: one woken for each
@@ -122,7 +123,7 @@ impl Queue {
         if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
             return None;
         }
-        self.items.lock().unwrap().pop()
+        self.items.lock().unwrap_or_else(|e| e.into_inner()).pop()
     }
 
     fn close(&self) {
@@ -173,7 +174,8 @@ pub struct IconCache {
     limit: usize,
     mode: Thumbnails,
     local: HashMap<String, bool>,
-    /// Overlay state of each path drawn, shared with the overlay worker.
+    /// Overlay state of each path drawn, shared with the overlay worker
+    /// (used on once a panic poisoned the lock, #570).
     overlay_index: Arc<Mutex<OverlayBook>>,
     /// Pixels of the icons asked for with `item_pixels` (`None` until made,
     /// or when there is none).
@@ -250,7 +252,7 @@ impl IconCache {
     /// Moves finished work into the caches. Call once per frame.
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.frame += 1;
-        self.overlay_index.lock().unwrap().frame = self.frame;
+        self.overlay_index.lock().unwrap_or_else(|e| e.into_inner()).frame = self.frame;
         while let Ok(done) = self.rx.try_recv() {
             match done {
                 Done::Image(key, img, let_go) => {
@@ -311,7 +313,7 @@ impl IconCache {
     /// there are more than `OVERLAYS_KEPT` (with some room, so this does not
     /// run every frame). Those on screen now are kept.
     fn trim_overlays(&mut self) {
-        let mut book = self.overlay_index.lock().unwrap();
+        let mut book = self.overlay_index.lock().unwrap_or_else(|e| e.into_inner());
         if book.states.len() <= OVERLAYS_KEPT {
             return;
         }
@@ -422,7 +424,7 @@ impl IconCache {
                     }
                 }
                 Job::OverlayIndex(path) => {
-                    let mut book = self.overlay_index.lock().unwrap();
+                    let mut book = self.overlay_index.lock().unwrap_or_else(|e| e.into_inner());
                     match book.states.get(&path) {
                         Some((0, _, true, _)) => {
                             book.states.remove(&path);
@@ -523,7 +525,7 @@ impl IconCache {
         if e.drive.is_some() {
             return None;
         }
-        let mut book = self.overlay_index.lock().unwrap();
+        let mut book = self.overlay_index.lock().unwrap_or_else(|e| e.into_inner());
         let ttl = book.ttl;
         let (index, ask) = match book.states.get_mut(&e.path) {
             Some((i, at, pending, drawn)) => {
@@ -568,7 +570,7 @@ impl IconCache {
     /// being asked.
     #[cfg(test)]
     pub(crate) fn overlay_state(&self, path: &std::path::Path) -> Option<(u8, bool)> {
-        self.overlay_index.lock().unwrap().states.get(path).map(|s| (s.0, s.2))
+        self.overlay_index.lock().unwrap_or_else(|e| e.into_inner()).states.get(path).map(|s| (s.0, s.2))
     }
 
     /// How many images are asked for and not made yet.
@@ -579,7 +581,7 @@ impl IconCache {
 
     pub fn clear(&mut self) {
         self.textures.clear();
-        self.overlay_index.lock().unwrap().states.clear();
+        self.overlay_index.lock().unwrap_or_else(|e| e.into_inner()).states.clear();
         self.thumb_use.clear();
         self.thumb_bytes = 0;
         self.local.clear();
@@ -661,7 +663,7 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, book: O
                 let job = match queue.pop() {
                     Some(job) => job,
                     None if queue.closed.load(std::sync::atomic::Ordering::SeqCst) => break,
-                    None => match book.as_ref().map(|b| b.lock().unwrap().take_due()) {
+                    None => match book.as_ref().map(|b| b.lock().unwrap_or_else(|e| e.into_inner()).take_due()) {
                         Some(Ok(path)) => Job::OverlayIndex(path),
                         Some(Err(w)) => {
                             wait = Some(w);
@@ -697,7 +699,7 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, book: O
                             Some(i) => i,
                             None => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| overlays.get_or_insert_with(shell::Overlays::load).index_for(&path.to_string_lossy()))).unwrap_or(0),
                         };
-                        if book.as_ref().is_some_and(|b| b.lock().unwrap().answer(&path, i)) {
+                        if book.as_ref().is_some_and(|b| b.lock().unwrap_or_else(|e| e.into_inner()).answer(&path, i)) {
                             ctx.request_repaint();
                         }
                     }
@@ -774,6 +776,40 @@ mod tests {
         let img = cache.item_pixels(&exe, 48).unwrap();
         assert!(img.width > 0 && img.rgba.len() == img.width * img.height * 4);
         assert!(cache.item_icon(&exe, 48).is_some(), "the icon stays drawn");
+    }
+
+    /// A thread that panics holding a queue or the overlays known leaves
+    /// the lock poisoned: icons and overlays are still asked for and made,
+    /// and let go of (#570).
+    #[test]
+    fn icons_and_overlays_are_still_made_once_a_panic_poisoned_their_locks() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        crate::background::poison(&cache.icons.items);
+        crate::background::poison(&cache.overlays.items);
+        crate::background::poison(&cache.overlay_index);
+        let file = std::env::temp_dir().join(format!("filer_icon_poisoned_{}.txt", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        TOLD_OVERLAYS.lock().unwrap().push((file.clone(), 0, 0));
+        let row = Entry::from_metadata(file.clone(), &std::fs::metadata(&file).unwrap());
+        let name = file.to_string_lossy().into_owned();
+        let start = Instant::now();
+        loop {
+            cache.poll(&ctx);
+            let icon = cache.item_icon(&name, 32).is_some();
+            let _ = cache.overlay(&row, 32);
+            if icon && cache.overlay_state(&row.path) == Some((0, false)) {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(20), "never made");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        TOLD_OVERLAYS.lock().unwrap().retain(|t| t.0 != file);
+        cache.clear();
+        assert_eq!(cache.overlay_state(&row.path), None, "let go of");
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// The icon and the overlay of a file are asked with the end of the

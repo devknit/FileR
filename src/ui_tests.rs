@@ -3642,6 +3642,60 @@ fn the_google_drive_submenu_without_room_at_the_right_opens_at_the_left() {
     }
 }
 
+/// A thread that panics holding the drives or the state of Google Drive
+/// for desktop (shared with the thread that looks at them every few
+/// seconds) leaves the lock poisoned: what it holds is still drawn (the
+/// sidebar, the path bar, the Go palette, the Google Drive menu) and taken
+/// up to date, and FileR does not fall over (#570).
+#[test]
+fn drives_poisoned_by_a_panic_are_still_drawn() {
+    use crate::app::Popup;
+    use crate::i18n::tr;
+    use std::sync::{Arc, Mutex};
+    fn count(s: &egui::Shape, text: &str) -> usize {
+        match s {
+            egui::Shape::Text(t) => usize::from(t.galley.text() == text),
+            egui::Shape::Vec(v) => v.iter().map(|s| count(s, text)).sum(),
+            _ => 0,
+        }
+    }
+    let mut h = Harness::new();
+    // Wide enough for the whole path in the path bar.
+    let step = |h: &mut Harness| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(2400.0, 680.0))), time: Some(h.time), ..Default::default() };
+        let app = &mut h.app;
+        h.shapes = h.ctx.run(raw, |ctx| app.frame(ctx)).shapes;
+    };
+    let drawn = |h: &Harness, text: &str| h.shapes.iter().map(|c| count(&c.shape, text)).sum::<usize>();
+    // The drive of the test's folder, by a name of the test's own; in locks
+    // of their own, not those the app's thread keeps up to date.
+    let letter = h.dir.0.to_string_lossy().chars().next().unwrap();
+    let drive = crate::platform::DriveInfo { root: PathBuf::from(format!("{letter}:\\")), letter, label: "Poisoned".into(), kind: crate::platform::DriveKind::Fixed, total: 100 << 30, free: 40 << 30 };
+    let name = format!("Poisoned ({letter}:)");
+    h.app.drives = Arc::new(Mutex::new(vec![drive]));
+    h.app.gdrive_status = Arc::new(Mutex::new(crate::gdrive_desktop::Status::default()));
+    crate::background::poison(&h.app.drives);
+    crate::background::poison(&h.app.gdrive_status);
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert_eq!(drawn(&h, &name), 2, "in the sidebar and the path bar");
+    assert!(h.text_drawn(&tr("place.gdrive")), "the sidebar offers Google Drive for desktop");
+    h.app.overlay.popup = Some(Popup::GoTo { st: Default::default(), collapsed: Default::default(), nav: Default::default() });
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert_eq!(drawn(&h, &name), 3, "in the Go palette too");
+    h.app.overlay.popup = Some(Popup::Hamburger { pos: Pos2::new(10.0, 40.0), sel: 7, sub: Some(0) });
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert!(h.text_drawn(&tr("gdrive.menu_install")), "the Google Drive menu as the state held says");
+    let now = h.app.gdrive_status_now();
+    assert_eq!(*h.app.gdrive_status.lock().unwrap_or_else(|e| e.into_inner()), now, "taken up to date");
+}
+
 #[test]
 fn many_tabs_stay_clear_of_the_window_buttons() {
     let mut h = Harness::new();
