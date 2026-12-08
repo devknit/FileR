@@ -242,12 +242,15 @@ impl App {
             // The list's row height without icons: font size and spacing.
             row_h: (self.font_px() + 9.0 + self.opts.spacing * 8.0).round(),
             width,
-            top: screen.top() + 78.0,
+            // 12 below the tab strip and the toolbar (78 at the default
+            // font size), their buttons clear when they are taller (#544).
+            top: screen.top() + self.title_h() + self.toolbar_h() + 12.0,
             center_x: screen.center().x,
             round: self.opts.round_corners,
             title: None,
             anchor: None,
             inert: false,
+            title_h: self.title_h(),
         }
     }
 

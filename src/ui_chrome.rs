@@ -81,12 +81,13 @@ impl App {
         let mut drop = None;
         let mut shown: Vec<Guide> = Vec::new();
         let mut hit = None;
+        let title_h = self.title_h();
         if let Some((pid, r)) = target {
-            if pos.y < r.top() + TITLE_H {
+            if pos.y < r.top() + title_h {
                 let (start, w, n) = self.strips.get(&pid).copied().unwrap_or((r.left(), 150.0, 0));
                 let i = (((pos.x - start) / (w + 2.0)) + 0.5).floor().clamp(0.0, n as f32) as usize;
                 let x = start + i as f32 * (w + 2.0) - 1.0;
-                zone_rect = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + TITLE_H)));
+                zone_rect = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + title_h)));
                 drop = Some((pid, TabZone::Strip(i)));
             }
             shown = self.tab_guides_of(pid);
@@ -94,7 +95,7 @@ impl App {
                 if let Some(g) = shown.iter().find(|g| g.rect.contains(pos)) {
                     hit = Some(g.zone);
                     let content = self.content_rect();
-                    let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max);
+                    let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + title_h), r.max);
                     let half = |area: Rect, zone: TabZone| match zone {
                         TabZone::Left | TabZone::WindowLeft => Rect::from_min_max(area.min, Pos2::new(area.center().x, area.bottom())),
                         TabZone::Right | TabZone::WindowRight => Rect::from_min_max(Pos2::new(area.center().x, area.top()), area.max),
@@ -114,8 +115,8 @@ impl App {
                 let (start, w, n) = self.strips.get(&pid).copied().unwrap_or((r.left(), 150.0, 0));
                 let i = if pid == drag.panel { drag.index } else { n };
                 let x = start + i as f32 * (w + 2.0) - 1.0;
-                strip_mark = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + TITLE_H)));
-                zone_rect = Some(Rect::from_min_max(Pos2::new(r.left(), r.top() + TITLE_H), r.max).shrink(4.0));
+                strip_mark = Some(Rect::from_min_max(Pos2::new(x - 1.5, r.top() + 6.0), Pos2::new(x + 1.5, r.top() + title_h)));
+                zone_rect = Some(Rect::from_min_max(Pos2::new(r.left(), r.top() + title_h), r.max).shrink(4.0));
                 drop = Some((pid, TabZone::Strip(i)));
             }
         }
@@ -153,10 +154,11 @@ impl App {
         self.panel_rects.iter().map(|(_, r)| *r).reduce(|a, b| a.union(b)).unwrap_or(Rect::NOTHING)
     }
 
-    /// The drop guides of a panel (see `tab_guides`).
+    /// The drop guides of a panel (see `tab_guides`), the upper ones below
+    /// a strip taller with a larger font (#544).
     pub(crate) fn tab_guides_of(&self, panel: u64) -> Vec<Guide> {
         let r = self.panel_rect(panel);
-        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), matches!(self.root, crate::layout::Node::Leaf(_)))
+        tab_guides(r, self.content_rect(), self.root.parent_vertical(panel), matches!(self.root, crate::layout::Node::Leaf(_)), self.title_h() - TITLE_H)
     }
 
     /// The drop guides while a tab is dragged; the hovered one is lit.
@@ -207,8 +209,11 @@ impl App {
         let round = self.opts.round_corners;
         let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("tab_drag_card")));
         let font = FontId::proportional(self.font_px());
-        let card = Rect::from_min_size(pos + Vec2::new(-95.0, 6.0), Vec2::new(190.0, 50.0));
-        let head = Rect::from_min_max(card.min, Pos2::new(card.right(), card.top() + 26.0));
+        // Its name and what the drop does, each a line of the font: taller
+        // with a larger one (#544).
+        let grow = self.line_growth();
+        let card = Rect::from_min_size(pos + Vec2::new(-95.0, 6.0), Vec2::new(190.0, 50.0 + grow * 2.0));
+        let head = Rect::from_min_max(card.min, Pos2::new(card.right(), card.top() + 26.0 + grow));
         painter.rect(card, widgets::radius(round, 4), p.bg, Stroke::new(1.0_f32, p.border), egui::StrokeKind::Inside);
         painter.rect_filled(head.shrink(1.0), widgets::radius(round, 4), p.chrome);
         if let Some(t) = self.icons.item_icon(&icon_source(&path), small_icon_px(ctx.pixels_per_point())) {
@@ -229,6 +234,10 @@ impl App {
         let p = self.pal;
         let round = self.opts.round_corners;
         ui.painter().rect_filled(rect, 0.0, p.chrome);
+        // A strip taller than at the default font size keeps its buttons in
+        // its middle (the window's buttons stay at the top), and their menus
+        // open as far above its bottom as there.
+        let lower = (rect.height() - TITLE_H) / 2.0;
         let mut x = rect.left() + 4.0;
         if left_reserve {
             self.chrome_buttons(ui, Pos2::new(x, rect.top()), true);
@@ -376,7 +385,7 @@ impl App {
         }
         let ui = outer;
         // New tab: after the last tab, or at the strip's end while it scrolls.
-        let plus = Rect::from_min_size(Pos2::new(x.min(strip_left + avail + TAB_GAP) + 4.0, tab_top + 2.0), Vec2::new(28.0, 26.0));
+        let plus = Rect::from_min_size(Pos2::new(x.min(strip_left + avail + TAB_GAP) + 4.0, tab_top + 2.0 + lower), Vec2::new(28.0, 26.0));
         let plus_resp = ui.interact(plus, ui.id().with(("plus", id)), Sense::click());
         paint_icon_button(ui, &p, plus, &plus_resp, glyph::ADD, true, false, round);
         if plus_resp.on_hover_text(tr("cmd.new_tab")).clicked() {
@@ -389,12 +398,12 @@ impl App {
             rx -= CONTROL_W * 3.0;
             self.window_controls(ui, Rect::from_min_max(Pos2::new(rx, rect.top()), Pos2::new(rect.right(), rect.top() + 32.0)));
         }
-        let list_btn = Rect::from_min_size(Pos2::new(rx - 34.0, rect.top() + 5.0), Vec2::new(28.0, 26.0));
+        let list_btn = Rect::from_min_size(Pos2::new(rx - 34.0, rect.top() + 5.0 + lower), Vec2::new(28.0, 26.0));
         let lr = ui.interact(list_btn, ui.id().with(("tablist", id)), Sense::click());
         paint_icon_button(ui, &p, list_btn, &lr, glyph::CHEVRON_DOWN, true, false, round);
         if lr.clicked() {
             self.acts.push(Act::ActivatePanel(id));
-            self.acts.push(Act::Popup(Popup::TabList { panel: id, pos: list_btn.left_bottom(), sel: 0 }));
+            self.acts.push(Act::Popup(Popup::TabList { panel: id, pos: list_btn.left_bottom() + Vec2::new(0.0, lower), sel: 0 }));
         }
 
         // Empty space drags the window.
@@ -420,15 +429,17 @@ impl App {
     fn chrome_buttons(&mut self, ui: &mut Ui, origin: Pos2, compact: bool) {
         let p = self.pal;
         let round = self.opts.round_corners;
-        let menu = Rect::from_min_size(origin + Vec2::new(4.0, 5.0), Vec2::new(28.0, 26.0));
+        // In the middle of the strip, as its other buttons (see `draw_tab_strip`).
+        let lower = (self.title_h() - TITLE_H) / 2.0;
+        let menu = Rect::from_min_size(origin + Vec2::new(4.0, 5.0 + lower), Vec2::new(28.0, 26.0));
         let mr = ui.interact(menu, ui.id().with("hamburger"), Sense::click());
         let open = matches!(self.overlay.popup, Some(Popup::Hamburger { .. }));
         paint_icon_button(ui, &p, menu, &mr, glyph::MENU, true, open, round);
         if mr.clicked() {
-            self.acts.push(Act::Popup(Popup::Hamburger { pos: menu.left_bottom() + Vec2::new(0.0, 2.0), sel: 0, sub: None }));
+            self.acts.push(Act::Popup(Popup::Hamburger { pos: menu.left_bottom() + Vec2::new(0.0, 2.0 + lower), sel: 0, sub: None }));
         }
         let px = if compact { origin.x + 36.0 } else { origin.x + self.sidebar_w - 40.0 };
-        let pane = Rect::from_min_size(Pos2::new(px, origin.y + 5.0), Vec2::new(28.0, 26.0));
+        let pane = Rect::from_min_size(Pos2::new(px, origin.y + 5.0 + lower), Vec2::new(28.0, 26.0));
         let pr = ui.interact(pane, ui.id().with("pane_toggle"), Sense::click());
         paint_icon_button(ui, &p, pane, &pr, glyph::PANE, true, false, round);
         if pr.on_hover_text(tr("cmd.toggle_quick_access")).clicked() {
@@ -487,7 +498,7 @@ impl App {
     }
 
     fn sidebar_resizer(&mut self, ui: &mut Ui, side: Rect) {
-        let r = Rect::from_min_max(Pos2::new(side.right() - 2.0, side.top() + TITLE_H), Pos2::new(side.right() + 3.0, side.bottom()));
+        let r = Rect::from_min_max(Pos2::new(side.right() - 2.0, side.top() + self.title_h()), Pos2::new(side.right() + 3.0, side.bottom()));
         let resp = ui.interact(r, ui.id().with("side_resize"), Sense::drag());
         if resp.dragged_by(PointerButton::Primary) || (resp.hovered() && !resp.dragged()) {
             ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
@@ -533,7 +544,8 @@ impl App {
         let round = self.opts.round_corners;
         ui.painter().rect_filled(side, 0.0, p.chrome);
         self.chrome_buttons(ui, side.min, false);
-        let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + TITLE_H));
+        let title_h = self.title_h();
+        let drag = Rect::from_min_max(Pos2::new(side.left() + 36.0, side.top()), Pos2::new(side.right() - 44.0, side.top() + title_h));
         let dr = ui.interact(drag, ui.id().with("side_drag"), Sense::click_and_drag());
         self.title_rects.push(drag);
         if dr.drag_started_by(PointerButton::Primary) {
@@ -543,8 +555,8 @@ impl App {
             self.acts.push(Act::ToggleMaximize);
         }
 
-        // Filter box
-        let fb = Rect::from_min_size(Pos2::new(side.left() + 8.0, side.top() + TITLE_H), Vec2::new(side.width() - 16.0, 26.0));
+        // Filter box: its line of the font in it at any font size (#544).
+        let fb = Rect::from_min_size(Pos2::new(side.left() + 8.0, side.top() + title_h), Vec2::new(side.width() - 16.0, 26.0 + self.line_growth()));
         ui.painter().rect_filled(fb, widgets::radius(round, 5), p.bg);
         paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, p.text_dim);
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(Rect::from_min_max(Pos2::new(fb.left() + 26.0, fb.top() + 4.0), fb.max - Vec2::new(4.0, 2.0))));
@@ -696,7 +708,9 @@ impl App {
                 continue;
             }
             let tex = self.icons.item_icon(&item.icon, small_icon_px(ui.ctx().pixels_per_point()));
-            let h = if item.used.is_some() { row_h + 8.0 } else { row_h };
+            // A drive's usage bar below its name: its row also grows by as
+            // much as the name's line has grown more than the font (#544).
+            let h = if item.used.is_some() { row_h + 8.0 + (self.line_growth() - self.bar_growth()).max(0.0) } else { row_h };
             let resp = self.place_row(ui, h, tex, &item.label, current == item.path, item.used, 0.0, true);
             let resp = match &item.tip {
                 Some(t) => resp.on_hover_text(t),
@@ -926,12 +940,15 @@ impl App {
         let x = r.left() + 22.0 + indent;
         paint_glyph(ui, Pos2::new(x - 10.0, r.center().y), if open { glyph::CHEVRON_DOWN_SMALL } else { glyph::CHEVRON_RIGHT_SMALL }, 9.0, p.text_dim);
         paint_glyph(ui, Pos2::new(x + 8.0, r.center().y), glyph::FOLDER, 13.0, p.section);
-        let text_r = Rect::from_min_max(Pos2::new(x + 24.0, r.top() + 2.0), Pos2::new(r.right() - 8.0, r.bottom() - 2.0));
+        // 2 in from the row, or the whole line of a large font (#544).
+        let font = FontId::proportional(self.font_px());
+        let half = crate::app::line_h(ui.ctx(), &font).max(r.height() - 4.0) / 2.0;
+        let text_r = Rect::from_min_max(Pos2::new(x + 24.0, r.center().y - half), Pos2::new(r.right() - 8.0, r.center().y + half));
         let renaming = self.bm_renaming.as_ref().is_some_and(|(a, _, _)| a == at);
         if renaming {
             self.bm_rename_field(ui, at, text_r);
         } else {
-            widgets::paint_truncated(ui, text_r, widgets::simple_job(name, FontId::proportional(self.font_px()), p.text), false);
+            widgets::paint_truncated(ui, text_r, widgets::simple_job(name, font, p.text), false);
             // A click chooses the folder (F2 renames it); it opens or closes
             // as an item opens (see `side_open`), as a section's header does.
             if resp.clicked() || resp.secondary_clicked() {
@@ -1221,10 +1238,14 @@ impl App {
         if resp.dnd_hover_payload::<DragPaths>().is_some() {
             ui.painter().rect_stroke(inner, widgets::radius(self.opts.round_corners, 5), Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Inside);
         }
-        let cy = if bar.is_some() { r.top() + h * 0.4 } else { r.center().y };
+        // The name: 18 high, or the whole line of a large font (#544), not
+        // above the row (over a drive's usage bar).
+        let font = FontId::proportional(self.font_px());
+        let line = crate::app::line_h(ui.ctx(), &font).max(18.0);
+        let cy = if bar.is_some() { r.top() + (h * 0.4).max(line / 2.0) } else { r.center().y };
         image(ui, tex, Pos2::new(r.left() + 30.0 + indent, cy), 16.0);
-        let tr_ = Rect::from_min_max(Pos2::new(r.left() + 46.0 + indent, cy - 9.0), Pos2::new(r.right() - 8.0, cy + 9.0));
-        widgets::paint_truncated(ui, tr_, widgets::simple_job(label, FontId::proportional(self.font_px()), p.text), false);
+        let tr_ = Rect::from_min_max(Pos2::new(r.left() + 46.0 + indent, cy - line / 2.0), Pos2::new(r.right() - 8.0, cy + line / 2.0));
+        widgets::paint_truncated(ui, tr_, widgets::simple_job(label, font, p.text), false);
         if let Some(frac) = bar {
             let br = Rect::from_min_size(Pos2::new(r.left() + 46.0 + indent, r.bottom() - 9.0), Vec2::new((r.width() - 80.0).clamp(40.0, 110.0), 4.0));
             ui.painter().rect_filled(br, CornerRadius::same(1), p.control);
@@ -1304,7 +1325,11 @@ pub(crate) struct Guide {
 /// - on each side at the edge of the window, a guide for a new panel along
 ///   that whole side of the window;
 /// - on each side next to another panel, a slot on the border between them.
-pub(crate) fn tab_guides(panel: Rect, content: Rect, parent_vertical: Option<bool>, alone: bool) -> Vec<Guide> {
+///
+/// Those at the top are `grow` lower, as far below the strip (taller by
+/// `grow` with a larger font) as at the default font size: a point over the
+/// strip drops the tab in the strip, not on the guide (#544).
+pub(crate) fn tab_guides(panel: Rect, content: Rect, parent_vertical: Option<bool>, alone: bool, grow: f32) -> Vec<Guide> {
     use crate::tab::TabZone;
     let g = |zone, rect| Guide { zone, rect, between: false };
     let c = panel.center();
@@ -1315,7 +1340,7 @@ pub(crate) fn tab_guides(panel: Rect, content: Rect, parent_vertical: Option<boo
         let off = 6.0 + side.x / 2.0;
         out.push(g(TabZone::Left, Rect::from_center_size(Pos2::new(c.x - off, c.y), side)));
         out.push(g(TabZone::Right, Rect::from_center_size(Pos2::new(c.x + off, c.y), side)));
-        out.push(g(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top() + 26.0 + edge.y / 2.0), edge)));
+        out.push(g(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top() + grow + 26.0 + edge.y / 2.0), edge)));
         out.push(g(TabZone::Bottom, Rect::from_center_size(Pos2::new(c.x, panel.bottom() - 8.0 - edge.y / 2.0), edge)));
         return out;
     }
@@ -1346,9 +1371,9 @@ pub(crate) fn tab_guides(panel: Rect, content: Rect, parent_vertical: Option<boo
         out.push(between(TabZone::Right, Rect::from_center_size(Pos2::new(panel.right(), c.y), slot_v)));
     }
     if near(panel.top(), content.top()) {
-        out.push(g(TabZone::WindowTop, Rect::from_center_size(Pos2::new(cc.x, content.top() + 20.0 + edge.y / 2.0), edge)));
+        out.push(g(TabZone::WindowTop, Rect::from_center_size(Pos2::new(cc.x, content.top() + grow + 20.0 + edge.y / 2.0), edge)));
     } else {
-        out.push(between(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top()), slot_h)));
+        out.push(between(TabZone::Top, Rect::from_center_size(Pos2::new(c.x, panel.top() + grow), slot_h)));
     }
     if near(panel.bottom(), content.bottom()) {
         out.push(g(TabZone::WindowBottom, Rect::from_center_size(Pos2::new(cc.x, content.bottom() - 8.0 - edge.y / 2.0), edge)));

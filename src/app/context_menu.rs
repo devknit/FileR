@@ -34,7 +34,7 @@ impl App {
             .ctx
             .input(|i| i.pointer.hover_pos())
             .filter(|p| rect.contains(*p))
-            .unwrap_or(Pos2::new(rect.left() + 160.0, TITLE_H));
+            .unwrap_or(Pos2::new(rect.left() + 160.0, rect.top() + self.title_h()));
         if let Some((old, _, _, _, _)) = self.pending_menu.take() {
             self.menus.close(old);
         }

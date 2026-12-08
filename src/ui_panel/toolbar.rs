@@ -49,12 +49,17 @@ impl App {
 
         self.draw_crumbs(ui, pi, crumbs);
 
+        // A toolbar taller than at the default font size (#538) keeps ⋮ in
+        // its middle: its menu opens as far above the toolbar's bottom as
+        // there, not over it (#544), as the history's does (below the row of
+        // buttons, as high as the toolbar).
+        let lower = (r.height() - crate::app::TOOLBAR_H) / 2.0;
         let mr = ui.interact(more_rect, ui.id().with(("more", id)), Sense::click());
         paint_icon_button(ui, &p, more_rect, &mr, '\u{0}', true, false, round);
         widgets::paint_more(ui, more_rect.center(), p.text);
         if mr.clicked() {
             self.acts.push(Act::ActivatePanel(id));
-            self.acts.push(Act::Popup(Popup::PanelMenu { panel: id, pos: more_rect.left_bottom(), sel: 0 }));
+            self.acts.push(Act::Popup(Popup::PanelMenu { panel: id, pos: more_rect.left_bottom() + Vec2::new(0.0, lower), sel: 0 }));
         }
     }
 

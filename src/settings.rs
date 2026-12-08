@@ -137,7 +137,9 @@ pub enum Startup {
 #[serde(default)]
 pub struct Options {
     pub language: String,
+    #[serde(deserialize_with = "font_size_in_range")]
     pub font_size: f32,
+    #[serde(deserialize_with = "inspector_font_size_in_range")]
     pub inspector_font_size: f32,
     /// Opening the inspector widens the window by it (lengthens, below the
     /// listing) instead of narrowing the panel; closing it narrows the
@@ -223,6 +225,25 @@ fn lenient_key_bindings<'de, D: serde::Deserializer<'de>>(d: D) -> Result<std::c
         }
     }
     Ok(out)
+}
+
+/// The font sizes the options offer (and Ctrl+Plus / Minus go between).
+pub const FONT_SIZES: std::ops::RangeInclusive<f32> = 7.0..=20.0;
+
+/// The inspector's font sizes the options offer.
+pub const INSPECTOR_FONT_SIZES: std::ops::RangeInclusive<f32> = 7.0..=24.0;
+
+/// The font size as written, brought into `FONT_SIZES`: one written by
+/// hand beyond them would cut the text of the bars, tabs and fields, which
+/// grow only as far as the largest needs (#544).
+fn font_size_in_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(f32::deserialize(d)?.clamp(*FONT_SIZES.start(), *FONT_SIZES.end()))
+}
+
+/// The inspector's font size as written, brought into
+/// `INSPECTOR_FONT_SIZES` as the font size is (#544).
+fn inspector_font_size_in_range<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(f32::deserialize(d)?.clamp(*INSPECTOR_FONT_SIZES.start(), *INSPECTOR_FONT_SIZES.end()))
 }
 
 impl Default for Options {
@@ -779,6 +800,35 @@ mod tests {
         // Options saved before there were key bindings.
         let o: Options = serde_json::from_str(r#"{"font_size": 12.0}"#).unwrap();
         assert!(o.key_bindings.is_empty());
+    }
+
+    /// A font size written by hand beyond the ones the options offer is read
+    /// as the nearest of them (#544), the inspector's too, the other options
+    /// as written; saved so with the next change saved.
+    #[test]
+    fn a_font_size_written_beyond_the_ones_offered_is_read_as_the_nearest() {
+        for (written, read) in [("30", 20.0), ("20.5", 20.0), ("20", 20.0), ("12.5", 12.5), ("7", 7.0), ("6.5", 7.0), ("0", 7.0), ("-3", 7.0)] {
+            let o: Options = serde_json::from_str(&format!(r#"{{"font_size": {written}, "show_hidden": false}}"#)).unwrap();
+            assert_eq!((o.font_size, o.show_hidden), (read, false), "{written}");
+        }
+        // The inspector's go up to 24.
+        for (written, read) in [("40", 24.0), ("24.5", 24.0), ("24", 24.0), ("21", 21.0), ("12.5", 12.5), ("7", 7.0), ("6.5", 7.0), ("-3", 7.0)] {
+            let o: Options = serde_json::from_str(&format!(r#"{{"inspector_font_size": {written}, "show_hidden": false}}"#)).unwrap();
+            assert_eq!((o.inspector_font_size, o.show_hidden), (read, false), "inspector {written}");
+        }
+        // Read at startup (up to date: not saved then)...
+        let name = "i544_font_size.json";
+        write_config(name, r#"{"font_size": 30.0, "inspector_font_size": 40.0, "show_hidden": false, "options_version": 1}"#.into());
+        let base = load_saving(name);
+        assert_eq!((base.font_size, base.inspector_font_size, base.show_hidden), (20.0, 24.0, false));
+        assert!(read_config(name).unwrap().contains("30.0") && read_config(name).unwrap().contains("40.0"), "the file as it was");
+        // ...and saved with another option changed.
+        let mine = Options { show_system: true, ..base.clone() };
+        save_merged(name, &mine, |disk| merge_changes(disk, &mine, &base), |o| save_json(name, o)).unwrap();
+        let saved: Options = load_json(name);
+        assert_eq!((saved.font_size, saved.inspector_font_size, saved.show_system), (20.0, 24.0, true));
+        let text = read_config(name).unwrap();
+        assert!(text.contains("\"font_size\": 20.0") && text.contains("\"inspector_font_size\": 24.0"), "{text}");
     }
 
     #[test]

@@ -372,6 +372,67 @@ fn guides_of_a_window_with_one_panel_are_those_of_a_panel_alone() {
     assert_eq!(zones, vec![TabZone::Bottom, TabZone::Left, TabZone::Right, TabZone::Top]);
 }
 
+/// The drop guides at the top of a panel (a split above it alone, a new
+/// panel along the window's top, the slot between two panels one above the
+/// other) stay as far below the tab strip, taller with a larger font, as at
+/// the default font size (#544): the tab dragged into what of a guide is
+/// below the strip goes where the guide says, not into the strip.
+#[test]
+fn the_drop_guides_below_the_tab_strip_are_in_reach_at_any_font_size() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    // How high each guide is below the strip, at 10 pt.
+    let mut at_default = std::collections::HashMap::new();
+    for layout in ["alone", "one above the other"] {
+        if layout != "alone" {
+            let (from, to) = (h.tab_center(first, 0), h.guide(first, TabZone::Bottom));
+            h.drag(from, to);
+            assert_eq!(h.layout(), vec![2, 1], "split");
+        }
+        let mut ids = Vec::new();
+        h.app.root.leaves(&mut ids);
+        for size in [10, 20, 14] {
+            h.app.opts.font_size = size as f32;
+            for _ in 0..3 {
+                h.step(Vec::new());
+            }
+            // A tab of the first panel dragged over the part below its
+            // panel's strip of each guide at the top of a panel.
+            let from = h.tab_center(ids[0], 0);
+            h.move_to(from);
+            h.button(true);
+            for k in 1..=6 {
+                h.move_to(from + Vec2::new(0.0, 15.0 * k as f32));
+            }
+            for (n, &id) in ids.iter().enumerate() {
+                let r = h.app.panel_rect(id);
+                let body = Rect::from_min_max(Pos2::new(r.left(), r.top() + h.app.title_h()), r.max);
+                let top: Vec<_> = h.app.tab_guides_of(id).into_iter().filter(|g| matches!(g.zone, TabZone::Top | TabZone::WindowTop)).collect();
+                assert_eq!(top.len(), 1, "{layout}, panel {n}: a guide at the top {top:?}");
+                for g in top {
+                    let reach = g.rect.intersect(body);
+                    let high = reach.height().max(0.0);
+                    let at = format!("{layout}, {size} pt, panel {n}, {:?} {:?} (below the strip: {body:?})", g.zone, g.rect);
+                    let d = *at_default.entry((layout, n, format!("{:?}", g.zone))).or_insert(high);
+                    assert!(high > 0.0 && (high - d).abs() < 0.01, "{at}: {high} high below the strip, {d} at 10 pt");
+                    h.move_to(reach.center());
+                    assert_eq!(h.app.wins.tab_drop, Some((id, g.zone)), "{at}: dropped at {:?}", reach.center());
+                }
+            }
+            h.app.cancel_tab_drag(&h.ctx);
+            h.button(false);
+            for _ in 0..3 {
+                h.step(Vec::new());
+            }
+        }
+    }
+    assert_eq!(h.layout(), vec![2, 1], "no drop");
+}
+
 #[test]
 fn drag_tab_within_strip_reorders() {
     let mut h = Harness::new();
@@ -2962,7 +3023,7 @@ fn the_text_of_a_panels_bars_is_not_cut_at_any_font_size() {
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
     h.wait_listed(id, 1);
-    assert_eq!((h.app.toolbar_h(), h.app.header_h(), h.app.bottom_h()), (TOOLBAR_H, HEADER_H, BOTTOM_H), "as they were at the default size");
+    assert_eq!((h.app.title_h(), h.app.toolbar_h(), h.app.header_h(), h.app.bottom_h()), (TITLE_H, TOOLBAR_H, HEADER_H, BOTTOM_H), "as they were at the default size");
     // Each text drawn: (text, its line, its glyphs, where it is cut).
     fn texts(s: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect, Rect)>) {
         match s {
@@ -2981,7 +3042,7 @@ fn the_text_of_a_panels_bars_is_not_cut_at_any_font_size() {
                 h.step(Vec::new());
             }
             let r = h.app.panel_rect(id);
-            let toolbar = Rect::from_min_size(Pos2::new(r.left(), r.top() + TITLE_H), Vec2::new(r.width(), h.app.toolbar_h()));
+            let toolbar = Rect::from_min_size(Pos2::new(r.left(), r.top() + h.app.title_h()), Vec2::new(r.width(), h.app.toolbar_h()));
             let header = Rect::from_min_size(toolbar.left_bottom(), Vec2::new(r.width(), h.app.header_h()));
             let bottom = Rect::from_min_max(Pos2::new(r.left(), r.bottom() - h.app.bottom_h()), r.max);
             let bars = [("toolbar", toolbar), ("header", header), ("bottom bar", bottom)];
@@ -3007,7 +3068,313 @@ fn the_text_of_a_panels_bars_is_not_cut_at_any_font_size() {
             assert!(seen.iter().all(|n| *n > 0), "{lang} at {ppp}, {size} pt: texts in the toolbar, the header and the bottom bar {seen:?}");
         }
     }
+    crate::i18n::set_language("en");
     assert!(cut.is_empty(), "{} cut:\n{}", cut.len(), cut.join("\n"));
+}
+
+/// The text of the tabs (in the strip and dragged), the sidebar (its filter
+/// and rows), a job's list of items and the inspector's footer is cut at no
+/// font size, nor out of the field, row or bar it is in (#544): these grow
+/// with the font, as the panel's bars do (#538).
+#[test]
+fn the_text_of_the_tabs_sidebar_job_list_and_inspector_footer_is_not_cut_at_any_font_size() {
+    use crate::bookmarks::{Bm, Link};
+    use crate::i18n::{tr, trf};
+    use crate::ui_chrome::SideKey;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    let mut h = Harness::new();
+    // Letters below the line and CJK, in the tab, a bookmark, a bookmark
+    // folder and the job's items.
+    let name = "Hgjpqy 国語 们话 한국";
+    let dir = h.dir.0.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), "Hgjpqy").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    // The bookmarks above the places, in sight at 20 pt too.
+    h.app.state.sidebar.order = ["recents", "storage", "bookmarks", "places"].map(String::from).to_vec();
+    h.app.bm_tree_mut().push(Bm::Path(Link::new(dir.clone())));
+    h.app.bm_tree_mut().push(Bm::Folder { name: name.into(), items: Vec::new(), open: false });
+    h.settle_sidebar();
+    // The inspector below the listing (the job's bar keeps its room in the
+    // bottom bar), showing the text with its filter.
+    h.app.panel_mut(id).unwrap().tab_mut().set_cursor(0);
+    h.app.panel_mut(id).unwrap().toggle_inspector(true);
+    assert!(step_for(&mut h, 5.0, |h| h.app.panel(id).unwrap().inspector.as_ref().is_some_and(|i| i.shown() == "Hgjpqy")), "the text is shown");
+    // A job's list of items: one under way, one waiting, one done.
+    let item = |k: usize, done: u64, active: bool| crate::ops::Busy { path: dir.join(format!("{name} {k}.txt")), role: crate::ops::Role::CopyFrom, failed: false, total: 10, done, active, item: k, cancel: false };
+    let progress = crate::ops::Progress { busy: vec![item(0, 5, true), item(1, 0, true), item(2, 10, false)], ..Default::default() };
+    h.app.jobs.push(crate::ops::Job { id: 544, kind: crate::ops::OpKind::Copy, count: 3, progress: Arc::new(Mutex::new(progress)), cancel: Arc::new(AtomicBool::new(false)) });
+    h.app.job_list = Some(544);
+    // Each text drawn: (text, its line, its glyphs, where it is cut).
+    fn texts(s: &egui::Shape, clip: Rect, out: &mut Vec<(String, Rect, Rect, Rect)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), t.galley.mesh_bounds.translate(t.pos.to_vec2()), clip)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts(s, clip, out)),
+            _ => {}
+        }
+    }
+    // Each area filled (fields, bars, rows).
+    fn fills(s: &egui::Shape, out: &mut Vec<Rect>) {
+        match s {
+            egui::Shape::Rect(r) if r.fill.a() > 0 => out.push(r.rect),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| fills(s, out)),
+            _ => {}
+        }
+    }
+    let kinds = ["tab", "sidebar filter", "bookmark", "sidebar row", "inspector footer", "job item", "dragged tab"];
+    let mut cut = Vec::new();
+    // Compact as well: the sidebar's rows are lower.
+    for (ppp, lang, spacing) in [(1.0, "en", 0.5), (1.25, "en", 0.5), (1.25, "ja", 0.5), (1.0, "ja", 0.5), (1.0, "en", 0.0), (1.25, "ja", 0.0)] {
+        h.ctx.set_pixels_per_point(ppp);
+        crate::i18n::set_language(lang);
+        h.app.opts.spacing = spacing;
+        let (side_hint, insp_hint, insp_lines) = (tr("sidebar.filter"), trf("inspector.filter_lines", &[("count", &1)]), trf("inspector.lines", &[("count", &1)]));
+        let (done, drop) = (tr("busy.done"), tr("drag.move"));
+        for size in 7..=20 {
+            h.app.opts.font_size = size as f32;
+            for _ in 0..3 {
+                h.step(Vec::new());
+            }
+            let r = h.app.panel_rect(id);
+            let screen = h.ctx.screen_rect();
+            let drawn = |h: &Harness| {
+                let (mut all, mut filled) = (Vec::new(), Vec::new());
+                for c in &h.shapes {
+                    texts(&c.shape, c.clip_rect, &mut all);
+                    fills(&c.shape, &mut filled);
+                }
+                (all, filled)
+            };
+            let (mut all, filled) = drawn(&h);
+            // The tab dragged out of the strip (away from the guides in the
+            // middle): its card, with its name and what the drop does.
+            let (from, to) = (h.tab_center(id, 0), Pos2::new(r.left() + 120.0, r.top() + 220.0));
+            h.move_to(from);
+            h.button(true);
+            for k in 1..=6 {
+                h.move_to(from + (to - from) * (k as f32 / 6.0));
+            }
+            let (on_card, card_fills) = drawn(&h);
+            h.app.cancel_tab_drag(&h.ctx);
+            h.button(false);
+            // The job's list again (the press closed it).
+            h.app.job_list = Some(544);
+            h.step(Vec::new());
+            let near = |line: Rect| (line.center().x - to.x).abs() < 95.0 && line.center().y > to.y && line.center().y < to.y + 120.0;
+            let on_card: Vec<_> = on_card.into_iter().filter(|(text, line, ..)| (text == name || *text == drop) && near(*line)).collect();
+            all.extend(on_card.iter().cloned());
+            // The field or bar a text is in: the smallest area filled around
+            // the middle of its line (`within`: around another's too).
+            let smallest = |filled: &[Rect], at: Pos2, within: Option<Pos2>| filled.iter().filter(|f| f.contains(at) && within.is_none_or(|w| f.contains(w))).min_by(|a, b| a.area().total_cmp(&b.area())).copied();
+            let field = |line: Rect| smallest(&filled, line.center(), None);
+            // The card's head holds its name, the rest what the drop does.
+            let (title, label) = (on_card.iter().find(|t| t.0 == name).map(|t| t.1), on_card.iter().find(|t| t.0 == drop).map(|t| t.1));
+            let head = title.and_then(|t| smallest(&card_fills, t.center(), None));
+            let card = title.zip(label).and_then(|(t, l)| smallest(&card_fills, t.center(), Some(l.center())));
+            let mut seen = [0; 7];
+            for (text, line, ink, clip) in all {
+                // The sidebar's rows in sight (the rows below are cut by the window).
+                let row = h.app.side_rows.iter().find(|s| s.rect.contains(line.center()) && s.rect.bottom() <= screen.bottom());
+                let dragged = on_card.iter().any(|t| t.1 == line && t.0 == text);
+                let (k, area) = if dragged && text == name {
+                    (6, head.unwrap_or(clip))
+                } else if dragged {
+                    (6, card.zip(head).map_or(clip, |(c, hd)| Rect::from_min_max(Pos2::new(c.left(), hd.bottom()), c.max)))
+                } else if text == name && line.center().y < r.top() + crate::app::TITLE_H {
+                    (0, clip)
+                } else if text == side_hint {
+                    (1, field(line).unwrap_or(clip))
+                } else if text == insp_hint || text == insp_lines {
+                    (4, field(line).unwrap_or(clip))
+                } else if (text.starts_with(name) && text.ends_with(".txt")) || text == "50%" || text == done {
+                    (5, field(line).unwrap_or(clip))
+                } else if let Some(row) = row {
+                    (if matches!(row.key, SideKey::Bm(_)) { 2 } else { 3 }, row.rect)
+                } else {
+                    continue;
+                };
+                seen[k] += 1;
+                let room = area.intersect(clip);
+                let at = format!("{lang} at {ppp} ({spacing} spacing), {size} pt, {} {text:?}", kinds[k]);
+                if line.top() < room.top() - 0.01 || line.bottom() > room.bottom() + 0.01 {
+                    cut.push(format!("{at}: its line {line:?} is cut to {room:?}"));
+                }
+                // The glyphs' images may reach a pixel further.
+                let px = 1.0 / ppp + 0.01;
+                if ink.is_positive() && (ink.top() < room.top() - px || ink.bottom() > room.bottom() + px) {
+                    cut.push(format!("{at}: its glyphs {ink:?} are cut to {room:?}"));
+                }
+                // Nor do they reach a drive's usage bar, below its name.
+                if let Some(bar) = row.filter(|_| k == 3).and_then(|s| filled.iter().find(|f| f.height() < 5.0 && s.rect.contains_rect(**f))) {
+                    if ink.bottom() > bar.top() + px {
+                        cut.push(format!("{at}: its glyphs {ink:?} reach the usage bar {bar:?}"));
+                    }
+                }
+            }
+            assert!(seen.iter().all(|n| *n > 0), "{lang} at {ppp} ({spacing} spacing), {size} pt: texts seen {:?}", kinds.iter().zip(seen).collect::<Vec<_>>());
+            assert_eq!(seen[6], 2, "{lang} at {ppp}, {size} pt: the dragged tab's name and what the drop does");
+        }
+    }
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    crate::i18n::set_language("en");
+    assert!(cut.is_empty(), "{} cut:\n{}", cut.len(), cut.join("\n"));
+}
+
+/// The menus of the buttons in the tab strip, the sidebar's top and the
+/// toolbar open as far above the strip's or the toolbar's bottom at any
+/// font size as at the default one, as do the palette below the toolbar and
+/// a job's list above the bottom bar (#544): the buttons stay in the middle
+/// of the taller bars (#538), the menus do not cover them.
+#[test]
+fn the_menus_of_the_buttons_in_the_bars_keep_their_place_at_any_font_size() {
+    use crate::app::Popup;
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    // A folder gone into: the history's button is on.
+    let sub = h.dir.0.join("sub");
+    std::fs::create_dir_all(&sub).unwrap();
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(sub.clone());
+    h.wait_listed(id, 0);
+    // A job's list of items, open.
+    let item = |k: usize| crate::ops::Busy { path: sub.join(format!("{k}.txt")), role: crate::ops::Role::CopyFrom, failed: false, total: 10, done: 5, active: true, item: k, cancel: false };
+    let progress = crate::ops::Progress { busy: vec![item(0), item(1), item(2)], ..Default::default() };
+    h.app.jobs.push(crate::ops::Job { id: 544, kind: crate::ops::OpKind::Copy, count: 3, progress: Arc::new(Mutex::new(progress)), cancel: Arc::new(AtomicBool::new(false)) });
+    let mut at_default = None;
+    for size in [10, 7, 14, 20, 17, 10] {
+        h.app.opts.font_size = size as f32;
+        // The job's list open (a click elsewhere closes it).
+        h.app.job_list = Some(544);
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        let r = h.app.panel_rect(id);
+        let strip = r.top() + h.app.title_h();
+        let toolbar = strip + h.app.toolbar_h();
+        // The job's list ends as far above (or below) the bottom bar's top.
+        let list = h.ctx.memory(|m| m.area_rect(egui::Id::new(("job_items", 544u64)))).expect("the job's list");
+        let mut gaps = vec![("job list", r.bottom() - h.app.bottom_h() - list.bottom())];
+        // Each button (in the middle of its bar) and the bottom of its bar.
+        let buttons = [
+            ("history", Pos2::new(r.left() + 6.0 + 3.0 * 30.0 + 14.0, (strip + toolbar) / 2.0), toolbar),
+            ("panel menu", Pos2::new(r.right() - 20.0, (strip + toolbar) / 2.0), toolbar),
+            ("tab list", Pos2::new(r.right() - 46.0 * 3.0 - 20.0, (r.top() + strip) / 2.0), strip),
+            ("main menu", Pos2::new(18.0, (r.top() + strip) / 2.0), strip),
+        ];
+        let opened = |h: &Harness| match h.app.overlay.popup {
+            Some(Popup::History { pos, .. } | Popup::PanelMenu { pos, .. } | Popup::TabList { pos, .. } | Popup::Hamburger { pos, .. } | Popup::TabMenu { pos, .. }) => Some(pos),
+            _ => None,
+        };
+        for (name, at, bar) in buttons {
+            h.click(at);
+            let pos = opened(&h).unwrap_or_else(|| panic!("{size} pt: the {name} did not open"));
+            gaps.push((name, bar - pos.y));
+            h.app.overlay.popup = None;
+            h.step(Vec::new());
+        }
+        // From the keys: the tab's menu (below the strip).
+        h.app.exec(Cmd::TabMenu);
+        h.step(Vec::new());
+        gaps.push(("tab menu", strip - opened(&h).expect("the tab's menu").y));
+        h.app.overlay.popup = None;
+        h.step(Vec::new());
+        // The palette of commands, below the toolbar.
+        h.key(egui::Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+        assert!(matches!(h.app.overlay.popup, Some(Popup::Commands { .. })), "{size} pt: the palette opens");
+        let palette = h.ctx.memory(|m| m.area_rect(egui::Id::new(("palette", "commands")))).expect("the palette");
+        gaps.push(("palette", toolbar - palette.top()));
+        h.app.overlay.popup = None;
+        h.step(Vec::new());
+        match &at_default {
+            None => at_default = Some(gaps),
+            Some(d) => assert_eq!(&gaps, d, "{size} pt (the menus' distances above the bars' bottoms, as at 10 pt)"),
+        }
+    }
+    h.app.jobs.clear();
+    h.step(Vec::new());
+}
+
+/// A press on the tab strip (the window's title bar: it moves the window)
+/// leaves the palette open, in all of a strip taller with a larger font too
+/// (#544); one below it, outside the palette, closes it.
+#[test]
+fn a_press_on_the_tab_strip_leaves_the_palette_open_at_any_font_size() {
+    use crate::app::{Popup, TITLE_H};
+    use egui::Key;
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    for size in [10, 20, 14] {
+        h.app.opts.font_size = size as f32;
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        let r = h.app.panel_rect(id);
+        let strip = h.app.title_h();
+        assert_eq!(strip > TITLE_H, size > 10, "{size} pt: the strip is {strip} high");
+        // Between the new tab's button and the list of tabs: the strip's
+        // empty part, away from the palette. Below the strip, the listing
+        // right of the palette.
+        let (x, right) = (r.right() - 250.0, r.right() - 100.0);
+        for (at, open) in [(Pos2::new(x, r.top() + 4.0), true), (Pos2::new(x, r.top() + strip - 3.0), true), (Pos2::new(right, r.top() + strip + h.app.toolbar_h() + 200.0), false)] {
+            h.key(Key::P, Modifiers::CTRL | Modifiers::SHIFT);
+            assert!(matches!(h.app.overlay.popup, Some(Popup::Commands { .. })), "{size} pt: the palette opens");
+            let palette = h.ctx.memory(|m| m.area_rect(egui::Id::new(("palette", "commands")))).expect("the palette");
+            assert!(!palette.contains(at), "{size} pt: {at:?} is in the palette {palette:?}");
+            h.click(at);
+            assert_eq!(matches!(h.app.overlay.popup, Some(Popup::Commands { .. })), open, "{size} pt: a press at {at:?} (the strip ends at {})", r.top() + strip);
+            h.app.overlay.popup = None;
+            h.step(Vec::new());
+        }
+    }
+}
+
+/// A job's list of items stays in a low window at any font size, its first
+/// item in sight: it holds no more rows than the window does (#544), where
+/// a list higher than the window would run past its top, out of reach.
+#[test]
+fn a_jobs_list_of_items_stays_in_a_low_window_at_any_font_size() {
+    use std::sync::{atomic::AtomicBool, Arc, Mutex};
+    let mut h = Harness::new();
+    // More items than the 12 rows the list holds.
+    let dir = h.dir.0.clone();
+    let item = |k: usize| crate::ops::Busy { path: dir.join(format!("item {k}.txt")), role: crate::ops::Role::CopyFrom, failed: false, total: 10, done: 5, active: true, item: k, cancel: false };
+    let progress = crate::ops::Progress { busy: (0..15).map(item).collect(), ..Default::default() };
+    h.app.jobs.push(crate::ops::Job { id: 544, kind: crate::ops::OpKind::Copy, count: 15, progress: Arc::new(Mutex::new(progress)), cancel: Arc::new(AtomicBool::new(false)) });
+    // A frame of a window `high` high, what it drew kept.
+    let step = |h: &mut Harness, high: f32| {
+        h.time += 1.0 / 60.0;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, high))), time: Some(h.time), ..Default::default() };
+        let app = &mut h.app;
+        h.shapes = h.ctx.run(raw, |ctx| app.frame(ctx)).shapes;
+    };
+    fn first_item(s: &egui::Shape, out: &mut Vec<Rect>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == "item 0.txt" => out.push(t.galley.rect.translate(t.pos.to_vec2())),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| first_item(s, out)),
+            _ => {}
+        }
+    }
+    // Down to the lowest a window goes (320), and back.
+    for size in [10, 11, 20] {
+        h.app.opts.font_size = size as f32;
+        for high in [680.0, 400.0, 320.0, 680.0] {
+            h.app.job_list = Some(544);
+            for _ in 0..3 {
+                step(&mut h, high);
+            }
+            let screen = h.ctx.screen_rect();
+            let list = h.ctx.memory(|m| m.area_rect(egui::Id::new(("job_items", 544u64)))).expect("the job's list");
+            assert!(list.top() >= screen.top() - 0.01 && list.bottom() <= screen.bottom() + 0.01, "{size} pt in a window {high} high: the list {list:?}");
+            let mut seen = Vec::new();
+            h.shapes.iter().for_each(|c| first_item(&c.shape, &mut seen));
+            assert!(seen.iter().any(|t| t.top() >= list.top() && t.bottom() <= list.bottom()), "{size} pt in a window {high} high: the first item {seen:?} in the list {list:?}");
+        }
+    }
+    h.app.jobs.clear();
+    h.step(Vec::new());
 }
 
 #[test]
@@ -5186,7 +5553,7 @@ fn inspector_in_a_split_window_at_125_percent_narrows_it_back_exactly() {
 
 #[test]
 fn growth_for_the_inspector_keeps_the_listing_and_the_window_kept_is_as_before() {
-    use crate::app::{growth_for, grown_rect, inspector_extent, ungrow, Grown, INSPECTOR_MAX, INSPECTOR_MIN, INSPECTOR_MIN_W};
+    use crate::app::{growth_for, grown_rect, inspector_extent, ungrow, Grown, INSPECTOR_MAX, INSPECTOR_MIN, INSPECTOR_MIN_W, TITLE_H};
     for listing in [200.0, 300.0, 640.0, 777.0, 1500.0] {
         for share in [INSPECTOR_MIN, 0.3, 0.42, 0.5, 0.77, INSPECTOR_MAX] {
             let d = growth_for(listing, share, INSPECTOR_MIN_W);
@@ -5215,18 +5582,18 @@ fn growth_for_the_inspector_keeps_the_listing_and_the_window_kept_is_as_before()
     let g = Grown { below: false, before: (0, 0, 1000, 600), after: (0, 0, 1600, 600), share: 0.4, ratios: vec![(Vec::new(), 0.5, 0.6)], put: crate::app::Put::Window, closing: false, prior: None };
     let shares = (0.4, 0.45);
     let mut root = split();
-    assert_eq!(ungrow((0, 0, 1600, 600), &mut root, &rects, &[(2, &g)], shares, 1.0), (0, 0, 1000, 600));
+    assert_eq!(ungrow((0, 0, 1600, 600), &mut root, &rects, &[(2, &g)], shares, 1.0, TITLE_H), (0, 0, 1000, 600));
     assert_eq!(ratio(&root), 0.5);
     let mut root = split();
-    assert_eq!(ungrow((300, 200, 1900, 800), &mut root, &rects, &[(2, &g)], shares, 1.0), (300, 200, 1300, 800), "moved");
+    assert_eq!(ungrow((300, 200, 1900, 800), &mut root, &rects, &[(2, &g)], shares, 1.0, TITLE_H), (300, 200, 1300, 800), "moved");
     assert_eq!(ratio(&root), 0.5);
     // Sized since (the window, or the inspector's share): narrowed by the
     // inspector's size now (0.3 of the panel's 1000 points: 300).
     let mut root = split();
-    assert_eq!(ungrow((0, 0, 1600, 600), &mut root, &rects, &[(2, &g)], (0.3, 0.45), 1.0), (0, 0, 1300, 600));
+    assert_eq!(ungrow((0, 0, 1600, 600), &mut root, &rects, &[(2, &g)], (0.3, 0.45), 1.0, TITLE_H), (0, 0, 1300, 600));
     assert!((ratio(&root) - 600.0 / 1300.0).abs() < 0.001, "{}", ratio(&root));
     let mut root = split();
-    assert_eq!(ungrow((0, 0, 1700, 600), &mut root, &rects, &[(2, &g)], shares, 1.25), (0, 0, 1200, 600), "400 points at 125%");
+    assert_eq!(ungrow((0, 0, 1700, 600), &mut root, &rects, &[(2, &g)], shares, 1.25, TITLE_H), (0, 0, 1200, 600), "400 points at 125%");
 }
 
 impl Harness {
@@ -7698,6 +8065,43 @@ fn a_context_menu_built_for_a_window_left_meanwhile_is_not_shown() {
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(h.app.overlay.popup.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Without the pointer over the panel (the menu key), the shell's menu
+/// opens near the panel's top left, below its own strip: in a panel below
+/// another too, and with a strip taller with a larger font (#544).
+#[test]
+fn the_menu_key_opens_the_context_menu_below_the_panels_own_strip() {
+    use crate::tab::TabZone;
+    let mut h = Harness::new();
+    h.app.exec(Cmd::NewTab);
+    h.step(Vec::new());
+    let first = h.app.panels[0].id;
+    let (from, to) = (h.tab_center(first, 0), h.guide(first, TabZone::Bottom));
+    h.drag(from, to);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (upper, lower) = (ids[0], ids[1]);
+    // Both in a folder (the menu of This PC's background is none).
+    let dir = h.dir.0.clone();
+    for id in ids {
+        h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(id, 0);
+    }
+    for size in [10, 20] {
+        h.app.opts.font_size = size as f32;
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        for (name, id, other) in [("upper", upper, lower), ("lower", lower, upper)] {
+            let (r, o) = (h.app.panel_rect(id), h.app.panel_rect(other));
+            h.move_to(o.center());
+            h.app.open_context_menu(id, true);
+            let (token, anchor, ..) = h.app.pending_menu.take().expect("the menu asked for");
+            h.app.menus.close(token);
+            assert_eq!(anchor, Pos2::new(r.left() + 160.0, r.top() + h.app.title_h()), "{size} pt, the {name} panel {r:?}");
+        }
+    }
 }
 
 /// A frame of the main window with it not in front (another app, a window

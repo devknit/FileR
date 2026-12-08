@@ -193,6 +193,10 @@ pub struct Spec<'a> {
     pub anchor: Option<Pos2>,
     /// Another popup on top owns the input (a dropdown of an option).
     pub inert: bool,
+    /// The height of the window's tab strips (its title bar), taller with a
+    /// larger font (#544): a press there moves the window, it does not close
+    /// the palette.
+    pub title_h: f32,
 }
 
 /// A row's height: `row_h` (from the font size and the spacing option, as
@@ -487,7 +491,7 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
     // A press outside closes the palette -- but not one that moves or
     // resizes the window (title bar, window edges), as in File Pilot.
     let screen = ctx.screen_rect();
-    let window_chrome = |pos: Pos2| pos.y < screen.top() + crate::app::TITLE_H || !screen.shrink(6.0).contains(pos);
+    let window_chrome = |pos: Pos2| pos.y < screen.top() + spec.title_h || !screen.shrink(6.0).contains(pos);
     // A press in the menu of the query field (right click) is not outside.
     let clicked_outside = !inert
         && !crate::widgets::edit_menu_open(ctx)

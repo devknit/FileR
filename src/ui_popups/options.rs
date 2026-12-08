@@ -367,8 +367,8 @@ impl App {
                 o_.language = codes[step_choice(codes.len(), at, d)].clone();
                 i18n::set_language(&o_.language);
             }
-            Opt::FontSize => o_.font_size = (o_.font_size + d as f32).clamp(7.0, 20.0),
-            Opt::InspectorFontSize => o_.inspector_font_size = (o_.inspector_font_size + d as f32).clamp(7.0, 24.0),
+            Opt::FontSize => o_.font_size = (o_.font_size + d as f32).clamp(*crate::settings::FONT_SIZES.start(), *crate::settings::FONT_SIZES.end()),
+            Opt::InspectorFontSize => o_.inspector_font_size = (o_.inspector_font_size + d as f32).clamp(*crate::settings::INSPECTOR_FONT_SIZES.start(), *crate::settings::INSPECTOR_FONT_SIZES.end()),
             Opt::Spacing => o_.spacing = value.unwrap_or((o_.spacing + 0.1 * d as f32).clamp(0.0, 1.0)),
             Opt::InactiveDim => o_.inactive_dim = value.unwrap_or((o_.inactive_dim + 0.1 * d as f32).clamp(0.0, 1.0)),
             Opt::ColorScheme => {
