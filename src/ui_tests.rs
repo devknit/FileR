@@ -5098,6 +5098,14 @@ impl Harness {
         self.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))))
     }
 
+    /// Steps a moment: a dialog just come up unasked (or in place of
+    /// another) takes clicks then, and Enter (#575).
+    fn settle_dialog(&mut self) {
+        for _ in 0..40 {
+            self.step(Vec::new());
+        }
+    }
+
     /// The last frame stepped drew `text` (as one piece).
     fn text_drawn(&self, text: &str) -> bool {
         self.text_rect(text).is_some()
@@ -5435,12 +5443,325 @@ fn the_recycle_bin_asking_as_filer_closes_is_not_answered_by_enter_again() {
             h.key(Key::Enter, Modifiers::NONE);
         }
         assert!(step_for(&mut h, 1.0, |h| h.dialog_shown("confirm")), "asked now {asked_now}: asked about what the Recycle Bin refused");
-        // Enter pressed again.
+        // Enter pressed again: just as it comes up, not taken (#575); a
+        // moment later, on Cancel.
+        h.key(Key::Enter, Modifiers::NONE);
+        assert!(h.dialog_shown("confirm") && !h.quit_sent(), "asked now {asked_now}: still asked");
+        h.settle_dialog();
         h.key(Key::Enter, Modifiers::NONE);
         assert!(step_for(&mut h, 5.0, |h| h.quit_sent()), "asked now {asked_now}: closed");
         assert!(refused.exists(), "asked now {asked_now}: not deleted for good");
         assert!(h.app.jobs.is_empty(), "asked now {asked_now}: no deletion begun");
     }
+}
+
+/// What the Recycle Bin refused, asked about once FileR goes back to
+/// waiting to close ("Keep Waiting" clicked, the question waiting behind):
+/// a click on its "OK" just as it comes up (the button clicked twice)
+/// answers nothing, whatever the font size; a moment later, a click
+/// answers (#575).
+#[test]
+fn the_recycle_bin_asking_as_filer_closes_is_not_answered_by_a_click_meant_for_before() {
+    use crate::i18n::tr;
+    use egui::{Key, ViewportId};
+    for size in [7, 10, 14, 20] {
+        let mut h = Harness::new();
+        h.app.opts.font_size = size as f32;
+        let refused = h.dir.0.join("big.bin");
+        std::fs::write(&refused, b"x").unwrap();
+        let (progress, _) = job_running(&mut h);
+        h.app.jobs[0].kind = crate::ops::OpKind::Trash;
+        h.step(Vec::new());
+        h.commands.clear();
+        h.app.ask_close(ViewportId::ROOT);
+        h.after_gather();
+        // Close When Done, then Close Now: asked whether to.
+        h.key(Key::Enter, Modifiers::NONE);
+        h.key(Key::ArrowLeft, Modifiers::NONE);
+        h.key(Key::Enter, Modifiers::NONE);
+        {
+            let mut p = progress.lock().unwrap();
+            p.not_trashed.push((refused.clone(), "0x80270000".into()));
+            p.finished = true;
+        }
+        assert!(step_for(&mut h, 2.0, |h| h.app.jobs.is_empty()), "{size}pt");
+        h.settle_dialog();
+        assert!(h.dialog_shown("jobs_close") && !h.dialog_shown("confirm"), "{size}pt: the Recycle Bin's question behind");
+        let back = h.text_rect(&tr("close_jobs.back")).expect("asked whether to close now");
+        h.click(back.center());
+        assert!(h.dialog_shown("confirm"), "{size}pt: the Recycle Bin's question comes up");
+        let ok = h.text_rect(&tr("common.ok")).expect("asked");
+        h.click(ok.center());
+        assert!(h.dialog_shown("confirm"), "{size}pt: the second click answers nothing");
+        assert!(refused.exists() && h.app.jobs.is_empty(), "{size}pt: not deleted for good");
+        h.settle_dialog();
+        h.click(ok.center());
+        assert!(step_for(&mut h, 5.0, |h| h.quit_sent()), "{size}pt: a moment later, a click answers, and FileR closes");
+        assert!(!refused.exists(), "{size}pt: deleted for good, as answered");
+    }
+}
+
+/// What the Recycle Bin refused is asked about as its job ends, at a moment
+/// not chosen: a click on "OK" or Enter (meant for a row, say) just as the
+/// question comes up answers nothing; nor as it comes up in place of the
+/// question about the same files (answered, the Recycle Bin refusing them
+/// at once). A moment later, they answer (#575).
+#[test]
+fn what_the_recycle_bin_refused_is_not_answered_by_a_click_or_key_meant_for_before() {
+    use crate::app::Confirm;
+    use crate::i18n::tr;
+    use egui::Key;
+    for how in ["click", "Enter"] {
+        for after in ["the job", "the question"] {
+            let mut h = Harness::new();
+            let refused = h.dir.0.join("big.bin");
+            std::fs::write(&refused, b"x").unwrap();
+            let refusal = Confirm { paths: vec![refused.clone()], permanent: true, bookmark: None, not_trashed: Some("0x80270000".into()) };
+            if after == "the job" {
+                let (progress, _) = job_running(&mut h);
+                h.app.jobs[0].kind = crate::ops::OpKind::Trash;
+                h.step(Vec::new());
+                {
+                    let mut p = progress.lock().unwrap();
+                    p.not_trashed.push((refused.clone(), "0x80270000".into()));
+                    p.finished = true;
+                }
+                assert!(step_for(&mut h, 2.0, |h| h.dialog_shown("confirm")), "{how} after {after}: asked");
+                h.step(Vec::new());
+            } else {
+                // Asked a while ago whether to move it to the Recycle Bin:
+                // the next frame asks whether to delete it for good.
+                h.app.open_confirm(Confirm { paths: vec![refused.clone()], permanent: false, bookmark: None, not_trashed: None });
+                h.settle_dialog();
+                h.app.overlay.confirm = Some(refusal);
+                // Placed to fit what it asks on the frame after.
+                h.step(Vec::new());
+                h.step(Vec::new());
+            }
+            let ok = h.text_rect(&tr("common.ok")).expect("asked");
+            let answer = |h: &mut Harness| match how {
+                "click" => h.click(ok.center()),
+                _ => h.key(Key::Enter, Modifiers::NONE),
+            };
+            answer(&mut h);
+            h.step(Vec::new());
+            assert!(h.dialog_shown("confirm"), "{how} after {after}: answers nothing");
+            assert!(refused.exists() && h.app.jobs.is_empty(), "{how} after {after}: not deleted for good");
+            h.settle_dialog();
+            answer(&mut h);
+            assert!(step_for(&mut h, 5.0, |_| !refused.exists()), "{how} after {after}: a moment later, it answers");
+        }
+    }
+}
+
+/// Asked whether to delete for good (Shift+Delete, the menu): a click on
+/// "OK" or Enter just as the question comes up answers it at once, as ever
+/// (#575).
+#[test]
+fn a_question_asked_takes_a_click_or_enter_at_once() {
+    use crate::app::Confirm;
+    use crate::i18n::tr;
+    use egui::Key;
+    for how in ["click", "Enter"] {
+        let mut h = Harness::new();
+        let file = h.dir.0.join("a.txt");
+        std::fs::write(&file, b"x").unwrap();
+        h.app.open_confirm(Confirm { paths: vec![file.clone()], permanent: true, bookmark: None, not_trashed: None });
+        h.step(Vec::new());
+        h.step(Vec::new());
+        assert!(h.dialog_shown("confirm"), "{how}: asked");
+        match how {
+            "click" => h.click(h.text_rect(&tr("common.ok")).expect("asked").center()),
+            _ => h.key(Key::Enter, Modifiers::NONE),
+        }
+        assert!(!h.dialog_shown("confirm"), "{how}: answered at once");
+        assert!(step_for(&mut h, 5.0, |_| !file.exists()), "{how}: deleted, as answered");
+    }
+}
+
+/// The copies cut short, told as their records are read after FileR
+/// starts, at a moment not chosen: a click (on "Close", forgetting them) or
+/// Enter just as it comes up answers nothing; a moment later, a click
+/// answers. Shown again once a job's question in front of it is answered:
+/// a click just then (the answer clicked twice) answers nothing; a moment
+/// later, a click answers (#575).
+#[test]
+fn a_dialog_shown_again_is_not_answered_by_a_click_meant_for_the_one_in_front() {
+    use crate::i18n::tr;
+    use crate::ops::unfinished::{self, Record};
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    let (records, kept, other) = (h.dir.0.join("records"), h.dir.0.join("kept"), h.dir.0.join("other"));
+    for d in [&records, &kept, &other] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let jobs = vec![
+        Record { dest: kept.clone(), moving: false, names: vec!["a.txt".into()], count: 1, from: Vec::new() },
+        Record { dest: other.clone(), moving: false, names: vec!["b.txt".into()], count: 1, from: Vec::new() },
+    ];
+    std::fs::write(records.join("1-2.json"), serde_json::json!({ "pid": 1, "started": 2, "jobs": jobs }).to_string()).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(unfinished::find_in(&records, |_, _| false)).unwrap();
+    h.app.overlay.unfinished_look = Some(rx);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.dialog_shown("unfinished"), "told");
+    let tabs = h.app.active().tabs.len();
+    h.click(h.text_rect(&tr("unfinished.close")).expect("told").center());
+    assert!(h.app.overlay.unfinished.is_some() && h.dialog_shown("unfinished"), "a click just as it comes up does not forget them");
+    assert!(records.join("1-2.json").exists(), "the records kept");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(h.app.active().tabs.len(), tabs, "nor does Enter answer");
+    h.settle_dialog();
+    h.click(h.text_rect(&tr("unfinished.open")).expect("told").center());
+    assert_eq!(h.app.active().tabs.len(), tabs + 1, "a moment later, a click answers");
+    // A job asks about a name: in front of it.
+    let target = h.dir.0.join("a.txt");
+    let clash = Clash { target, src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() });
+    h.settle_dialog();
+    assert!(h.dialog_shown("clash") && !h.dialog_shown("unfinished"), "the job asks in front");
+    h.click(h.text_rect(&tr("clash.keep_both")).expect("asked").center());
+    assert!(h.dialog_shown("unfinished"), "told again");
+    let open = h.text_rect(&tr("unfinished.open")).expect("told again").center();
+    h.click(open);
+    assert_eq!(h.app.active().tabs.len(), tabs + 1, "the second click answers nothing");
+    h.settle_dialog();
+    h.click(open);
+    assert_eq!(h.app.active().tabs.len(), tabs + 2, "a moment later, a click answers");
+    h.app.jobs.clear();
+    h.key(Key::Escape, Modifiers::NONE);
+}
+
+/// A job asking about a name already in the target folder, at a moment not
+/// chosen: a click on "Overwrite" or on "The same for the rest", or Enter
+/// (meant for a row, say), just as the question comes up answers nothing;
+/// nor as the next question comes up in its place (answered with a click
+/// twice). A moment later, they answer (#575).
+#[test]
+fn a_name_already_there_is_not_answered_by_a_click_or_key_meant_for_before() {
+    use crate::i18n::tr;
+    use crate::ops::{Choice, Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::{Arc, Mutex};
+    for how in ["click", "Enter"] {
+        let mut h = Harness::new();
+        let dir = h.dir.0.clone();
+        let clash = |name: &str| Clash { target: dir.join(name), src_dir: false, target_dir: false, more: true, alone: false, src_file: None, target_file: None, chosen: None };
+        let progress = Arc::new(Mutex::new(Progress { clash: Some(clash("a.txt")), ..Default::default() }));
+        h.app.jobs.push(Job { id: u64::MAX, kind: OpKind::Copy, count: 3, progress: progress.clone(), cancel: Default::default() });
+        h.step(Vec::new());
+        h.step(Vec::new());
+        assert!(h.dialog_shown("clash"), "{how}: asked");
+        let (overwrite, all) = (h.text_rect(&tr("clash.overwrite")).expect("asked"), h.text_rect(&tr("clash.all")).expect("asked"));
+        let answered = |progress: &Arc<Mutex<Progress>>| progress.lock().unwrap().answer.take();
+        let answer = |h: &mut Harness| match how {
+            "click" => h.click(overwrite.center()),
+            _ => h.key(Key::Enter, Modifiers::NONE),
+        };
+        answer(&mut h);
+        if how == "click" {
+            h.click(all.center());
+            assert!(!h.app.overlay.clash_all, "{how}: not ticked");
+        }
+        assert!(h.dialog_shown("clash") && answered(&progress).is_none(), "{how}: answers nothing as it comes up");
+        h.settle_dialog();
+        // Answered; the next question comes up on the next frame.
+        match how {
+            "click" => {
+                h.move_to(overwrite.center());
+                h.button(true);
+                h.button(false);
+            }
+            _ => {
+                h.step(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE }]);
+                h.step(vec![Event::Key { key: Key::Enter, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE }]);
+            }
+        }
+        assert_eq!(answered(&progress), Some((Choice::Overwrite, false)), "{how}: a moment later, it answers");
+        progress.lock().unwrap().clash = Some(clash("b.txt"));
+        h.step(Vec::new());
+        assert!(h.dialog_shown("clash"), "{how}: asked about the next");
+        answer(&mut h);
+        assert!(h.dialog_shown("clash") && answered(&progress).is_none(), "{how}: the next answers nothing as it comes up");
+        h.settle_dialog();
+        answer(&mut h);
+        assert_eq!(answered(&progress), Some((Choice::Overwrite, false)), "{how}: the next, a moment later");
+        h.app.jobs.clear();
+    }
+}
+
+/// Escape just as a name already there is asked (meant for the filter,
+/// say) does not cancel the job, nor reach the listing behind; a moment
+/// later, it cancels the job, the listing still not taking it (#575).
+#[test]
+fn a_name_already_there_is_not_cancelled_by_escape_meant_for_before() {
+    use crate::ops::{Clash, Job, OpKind, Progress};
+    use egui::Key;
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::sync::{Arc, Mutex};
+    let mut h = Harness::new();
+    h.app.tab_mut().set_filter("a".into());
+    h.app.filter_focus = false;
+    let clash = Clash { target: h.dir.0.join("a.txt"), src_dir: false, target_dir: false, more: false, alone: false, src_file: None, target_file: None, chosen: None };
+    let progress = Arc::new(Mutex::new(Progress { clash: Some(clash), ..Default::default() }));
+    let job = Job { id: u64::MAX, kind: OpKind::Copy, count: 2, progress, cancel: Default::default() };
+    let cancel = job.cancel.clone();
+    h.app.jobs.push(job);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.dialog_shown("clash"), "asked");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.dialog_shown("clash") && !cancel.load(Relaxed), "Escape just as it comes up does not cancel the job");
+    assert_eq!(h.app.tab().filter, "a", "nor does it reach the listing");
+    h.settle_dialog();
+    assert_eq!(h.app.tab().filter, "a");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(cancel.load(Relaxed), "a moment later, it cancels the job");
+    assert_eq!(h.app.tab().filter, "a", "the dialog takes it");
+    h.app.jobs.clear();
+    h.step(Vec::new());
+    h.key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.tab().filter, "", "the dialog gone, Escape clears the filter");
+}
+
+/// Waiting to close once the jobs are done, the dialog saying so comes up
+/// again once what a job asked is answered (a name already there): a click
+/// just then (the answer clicked twice) does not cancel the jobs; a moment
+/// later, a click answers (#575).
+#[test]
+fn filer_waiting_to_close_is_not_answered_by_a_click_meant_for_what_a_job_asked() {
+    use crate::i18n::tr;
+    use crate::overlay::CloseStage;
+    use egui::{Key, ViewportId};
+    use std::sync::atomic::Ordering::Relaxed;
+    let stage = |h: &Harness| h.app.overlay.jobs_close.as_ref().map(|c| c.stage);
+    let mut h = Harness::new();
+    let (progress, cancel) = job_running(&mut h);
+    h.step(Vec::new());
+    h.app.ask_close(ViewportId::ROOT);
+    h.after_gather();
+    h.key(Key::Enter, Modifiers::NONE);
+    h.settle_dialog();
+    let cancel_at = h.text_rect(&tr("close_jobs.cancel")).expect("told it waits").center();
+    let target = h.dir.0.join("a.txt");
+    progress.lock().unwrap().clash = Some(crate::ops::Clash { target, src_dir: false, target_dir: false, more: false, alone: true, src_file: None, target_file: None, chosen: None });
+    h.settle_dialog();
+    assert!(h.dialog_shown("clash") && !h.dialog_shown("jobs_close"), "the job asks");
+    let keep = h.text_rect(&tr("clash.keep_both")).expect("asked");
+    h.click(keep.center());
+    assert!(h.dialog_shown("jobs_close"), "told it waits again");
+    h.click(cancel_at);
+    assert_eq!(stage(&h), Some(CloseStage::Waiting), "the second click answers nothing");
+    assert!(!cancel.load(Relaxed), "not cancelled");
+    h.settle_dialog();
+    h.click(cancel_at);
+    assert_eq!(stage(&h), Some(CloseStage::Cancelling), "a moment later, a click answers");
+    assert!(cancel.load(Relaxed));
+    h.app.jobs.clear();
 }
 
 /// "Close Now" clicked twice:the second click answers nothing, whatever
@@ -5539,7 +5860,8 @@ fn closing_while_a_copy_asks_about_a_name_waits_for_the_answer_or_cancels_it() {
                 h.step(Vec::new());
             }
             assert!(!h.quit_sent(), "not while the copy asks");
-            // Both kept.
+            // Both kept, a moment later.
+            h.settle_dialog();
             h.key(Key::ArrowRight, Modifiers::NONE);
             h.key(Key::Enter, Modifiers::NONE);
         } else {
@@ -5616,7 +5938,9 @@ fn closing_once_the_jobs_are_done_tells_their_errors_and_waits_for_their_questio
         }
         assert!(!h.quit_sent(), "{answer}: not closed while it asks");
         assert_eq!(h.app.brought_forward, [ViewportId::ROOT], "{answer}: brought to the front, once");
-        // The focus on Cancel, as FileR closes (#560).
+        // The focus on Cancel, as FileR closes (#560); answered a moment
+        // later (#575).
+        h.settle_dialog();
         if answer == "ok" {
             h.key(Key::ArrowLeft, Modifiers::NONE);
             h.key(Key::Enter, Modifiers::NONE);
@@ -5675,7 +5999,8 @@ fn a_job_whose_thread_panics_ends_as_filer_waits_to_close() {
         h.after_gather();
         h.key(Key::Enter, Modifiers::NONE);
         assert!(h.dialog_shown("clash"), "held {held}: the copy asks again");
-        // Both kept: the copy goes on, and panics.
+        // Both kept, a moment later: the copy goes on, and panics.
+        h.settle_dialog();
         h.key(Key::ArrowRight, Modifiers::NONE);
         h.key(Key::Enter, Modifiers::NONE);
         let ended = step_for(&mut h, 5.0, |h| h.app.jobs.is_empty());
@@ -5828,7 +6153,8 @@ fn something_begun_as_filer_closes_keeps_it_open() {
         assert!(h.app.jobs.iter().filter(|j| j.id != u64::MAX).all(|j| !j.cancel.load(Relaxed)), "{begun}, {answer}: the new one not cancelled");
         if begun == "drop" {
             assert!(step_for(&mut h, 5.0, |h| h.dialog_shown("clash")), "{begun}, {answer}: the new copy asks");
-            // Both kept.
+            // Both kept, a moment later.
+            h.settle_dialog();
             h.key(Key::ArrowRight, Modifiers::NONE);
             h.key(Key::Enter, Modifiers::NONE);
             assert!(step_for(&mut h, 5.0, |_| dst.join("a (2).txt").exists()), "{begun}, {answer}: copied");
@@ -6255,6 +6581,7 @@ fn filer_closing_does_not_restart_for_an_update() {
     assert!(step_for(&mut h, 2.0, |h| h.dialog_shown("confirm")));
     assert!(h.app.jobs.is_empty() && !h.app.may_restart_for_update(), "waiting for the answer, no job running");
     // Answered: FileR ends.
+    h.settle_dialog();
     h.commands.clear();
     h.key(Key::Escape, Modifiers::NONE);
     assert!(step_for(&mut h, 1.0, |h| h.quit_sent()));
@@ -9840,7 +10167,9 @@ fn only_the_dialog_in_front_takes_the_keys() {
     let shown = |h: &Harness, id: &str| h.ctx.memory(|m| m.areas().visible_last_frame(&LayerId::new(Order::Foreground, Id::new(id))));
     assert!(shown(&h, "clash"));
     assert!(!shown(&h, "gdrive_prompt"), "one dialog at a time");
-    // The keys go to the one shown, its focus kept from frame to frame.
+    // The keys go to the one shown, its focus kept from frame to frame
+    // (Enter a moment after it came up).
+    h.settle_dialog();
     h.key(Key::ArrowRight, Modifiers::NONE);
     h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
@@ -9901,6 +10230,7 @@ fn the_copies_cut_short_are_told_until_closed() {
     // Opened in a new tab (the focus starts on the first place's "Open"),
     // the dialog staying.
     let tabs = h.app.active().tabs.len();
+    h.settle_dialog();
     h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(h.app.active().tabs.len(), tabs + 1);
     assert_eq!(h.app.tab().path, kept, "the first place opens");
@@ -9966,7 +10296,9 @@ fn the_copies_cut_short_are_told_until_closed() {
 }
 
 /// Records that do not read alone: told as maybe cut short, the title as
-/// the message, with nothing to open; closed, forgotten (#561).
+/// the message, with nothing to open; closed, forgotten (#561). Enter (the
+/// focus on "Close") or Escape just as it comes up does not forget them; a
+/// moment later, Escape does (#575).
 #[test]
 fn the_copies_maybe_cut_short_are_told_as_maybe() {
     use crate::i18n::tr;
@@ -9986,6 +10318,11 @@ fn the_copies_maybe_cut_short_are_told_as_maybe() {
     assert!(h.text_drawn(&tr("unfinished.title_unknown")) && !h.text_drawn(&tr("unfinished.title")), "the title says maybe too");
     assert!(h.text_drawn(&tr("unfinished.unknown_only")) && !h.text_drawn(&tr("unfinished.message")));
     assert!(!h.text_drawn(&tr("unfinished.open")) && !h.text_drawn(&tr("unfinished.unknown")), "nothing to open");
+    h.key(Key::Enter, Modifiers::NONE);
+    assert!(h.app.overlay.unfinished.is_some() && broken.exists(), "Enter just as it comes up does not forget them");
+    h.key(Key::Escape, Modifiers::NONE);
+    assert!(h.app.overlay.unfinished.is_some() && broken.exists(), "nor does Escape");
+    h.settle_dialog();
     h.key(Key::Escape, Modifiers::NONE);
     assert!(h.app.overlay.unfinished.is_none() && !h.dialog_shown("unfinished"));
     let start = std::time::Instant::now();
@@ -10055,6 +10392,7 @@ fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
     h.step(Vec::new());
     assert!(h.app.overlay.popup.is_none(), "the palette closes");
     assert!(shown(&h, "clash"));
+    h.settle_dialog();
     h.key(Key::ArrowRight, Modifiers::NONE);
     h.key(Key::Enter, Modifiers::NONE);
     assert_eq!(progress.lock().unwrap().answer, Some((Choice::KeepBoth, false)));
@@ -10069,6 +10407,7 @@ fn a_dialog_asking_closes_the_palette_and_keeps_others_from_opening() {
     h.step(Vec::new());
     assert!(h.app.overlay.popup.is_none(), "nor from a click");
     assert!(shown(&h, "clash"));
+    h.settle_dialog();
     h.key(Key::Escape, Modifiers::NONE);
     assert!(h.app.jobs[0].cancel.load(std::sync::atomic::Ordering::Relaxed), "the question took Escape");
     assert!(progress.lock().unwrap().answer.is_none());
@@ -10102,6 +10441,7 @@ fn a_bookmark_being_edited_comes_back_as_typed_after_a_dialog() {
     ask(&mut h);
     h.step(Vec::new());
     assert!(h.app.overlay.popup.is_none());
+    h.settle_dialog();
     h.key(Key::Enter, Modifiers::NONE);
     assert!(h.app.jobs[0].clash().is_none(), "the question answered");
     h.app.jobs.clear();
@@ -10202,6 +10542,7 @@ fn no_menu_opens_behind_a_dialog_asking() {
     let r = h.app.side_rows.iter().find(|r| r.key == SideKey::Bm(vec![0])).map(|r| r.rect).unwrap();
     h.click(r.center());
     assert_eq!(h.app.side_cursor, None, "the click does not reach the sidebar");
+    h.settle_dialog();
     h.key(Key::Enter, Modifiers::NONE);
     assert!(progress.lock().unwrap().answer.is_some(), "the question still takes the keys");
     h.app.jobs.clear();
