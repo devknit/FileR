@@ -6496,6 +6496,54 @@ fn an_update_does_not_restart_before_a_window_asked_for_is_told_open() {
     assert!(h.app.may_restart_for_update(), "told");
 }
 
+/// FileR does not restart for an update put in place while a shortcut
+/// opened is read off the UI thread (always, at least until the next
+/// frame): it would end before opening what it leads to (#578). Opened, it
+/// may.
+#[test]
+fn an_update_does_not_restart_before_a_shortcut_opened_is_read() {
+    let mut h = Harness::new();
+    let d = LinkDirs::new(&mut h, "lnk_restart");
+    h.step(Vec::new());
+    assert!(h.app.may_restart_for_update(), "nothing asked");
+    d.hold();
+    h.app.open_file(&d.lnk);
+    h.step(Vec::new());
+    assert!(!h.app.may_restart_for_update(), "the shortcut not read yet");
+    d.release();
+    let start = std::time::Instant::now();
+    while !d.shows(&h, "dest") && start.elapsed() < std::time::Duration::from_secs(5) {
+        LinkDirs::wait(&mut h, 0.02);
+    }
+    assert!(d.shows(&h, "dest"), "into the folder it leads to");
+    assert!(h.app.may_restart_for_update(), "opened");
+}
+
+/// As FileR restarts for an update, the new version started, the windows
+/// other FileRs asked for meanwhile (the UI held up saving and starting it,
+/// their senders maybe told they were taken) are opened, saved for the new
+/// version to open, and their senders told so. FileR takes no more: one
+/// asking then is refused at once, and asks the new version (#578).
+#[test]
+fn as_an_update_restarts_filer_the_windows_asked_for_meanwhile_are_opened_and_saved() {
+    use std::sync::mpsc::TryRecvError;
+    let mut h = Harness::new();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.take_requests_from(rx);
+    let asked = h.dir.0.join("asked_restart_578");
+    std::fs::create_dir_all(&asked).unwrap();
+    h.step(Vec::new());
+    let told = ask_for(&tx, &asked);
+    h.app.take_last_requests();
+    assert!(h.app.panels.iter().any(|p| p.tabs.iter().any(|t| t.path == asked)), "opened");
+    let saved = serde_json::to_string(&h.app.state.windows).unwrap();
+    assert!(saved.contains("asked_restart_578"), "saved for the new version: {saved}");
+    assert_eq!(told.try_recv(), Ok(()), "told");
+    let (later, refused) = crate::instance::Asked::sent(crate::instance::Request::NewWindow);
+    assert!(tx.send(later).is_err(), "taken after the new version started");
+    assert_eq!(refused.try_recv(), Err(TryRecvError::Disconnected), "refused at once");
+}
+
 /// Asked to close again with no job running, FileR closes at once though
 /// it waits (Restart Manager asking, say): the jobs done with errors told,
 /// or the Recycle Bin's refusals asked about (left as they were: nothing
