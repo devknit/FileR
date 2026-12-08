@@ -700,6 +700,12 @@ impl App {
         self.window_gone(self.wins.list[i].vid);
         let st = self.wins.list.remove(i).st;
         self.keep_bm_rename(st.bm_renaming);
+        // What moved to the main window (the dialogs and the message shown
+        // in this one, a bookmark's rename) is drawn on its next frame,
+        // asked for here: the windows closed are removed once the main one
+        // is drawn (see `show_windows`), in a frame no input may follow
+        // (the one that takes the requests to close once gathered) (#557).
+        self.ctx.request_repaint_of(ViewportId::ROOT);
     }
 
     /// Window `vid` goes: the dialogs shown in it move to the main window
