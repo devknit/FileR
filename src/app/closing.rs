@@ -14,6 +14,12 @@ impl App {
         // window is told; Windows ends FileR itself (#540).
         if crate::event_target::take_session_end() {
             self.save_all();
+            self.session_ending = true;
+            // Saved with the windows: told at once (see
+            // `take_instance_requests`).
+            for a in std::mem::take(&mut self.asked_untold) {
+                a.done();
+            }
         }
         // The question shown answered: the next window waiting is asked
         // about (as a request of its own, gathered as any other), one at a
@@ -181,12 +187,58 @@ impl App {
     /// Something new begun as FileR closes (a window opened as another
     /// FileR asked, a job started: a drop taken with a dialog open, say):
     /// FileR stays open, as told in window `at`, and the jobs go on (#553).
-    /// Waiting for the jobs, it would end what was just begun with it.
+    /// Waiting for the jobs, it would end what was just begun with it. So
+    /// it does once told to end (a job begun after, in any window, on that
+    /// frame or the next, the last: files dropped, what was asked of a
+    /// drive answered), the close asked of the main window cancelled on
+    /// that last frame once every window is drawn (`settle_ending`, #569).
+    /// Not when it closes as Windows asked once it said the session ends
+    /// (Restart Manager closing its windows): it is to end for Windows,
+    /// which waits for it (as Windows shuts down, FileR does not close
+    /// itself, ended by Windows). A window asked for meanwhile does not call
+    /// it off (see `take_instance_requests`): FileR would stay open with
+    /// all its windows, asked to close.
     pub(crate) fn call_off_close(&mut self, at: egui::ViewportId) {
-        if self.overlay.jobs_close.take().is_some() {
+        let ending = self.quitting && !self.quit_called_off && !self.session_ending;
+        if self.overlay.jobs_close.take().is_some() || ending {
+            self.quit_called_off |= ending;
             self.overlay.toast(tr("close_jobs.called_off"), false, at);
             self.ctx.request_repaint_of(egui::ViewportId::ROOT);
         }
+    }
+
+    /// FileR told to end, once every window is drawn on the main window's
+    /// frame (`ctx`: its own): on the frame eframe asks the main window to
+    /// close (the last, closing after it), the closing called off since
+    /// (`call_off_close`) is cancelled, and FileR goes on, opening the
+    /// windows asked for meanwhile, their senders told on the next frame;
+    /// not called off, it refuses them, for the other FileRs to open them
+    /// themselves once it is gone (#569). Until that frame they wait:
+    /// something begun on it may still call the closing off, FileR staying
+    /// open then, which takes no more requests once it refused one.
+    pub(crate) fn settle_ending(&mut self, ctx: &Context) {
+        if !ctx.input(|i| i.viewport().close_requested()) {
+            return;
+        }
+        if self.quit_called_off {
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::CancelClose);
+            self.quit_called_off = false;
+            self.quitting = false;
+        }
+        if self.quitting {
+            self.asked_untold.clear();
+            self.asked_waiting.clear();
+            return;
+        }
+        let waiting = std::mem::take(&mut self.asked_waiting);
+        if waiting.is_empty() {
+            return;
+        }
+        for a in &waiting {
+            self.open_as_asked(&a.request);
+        }
+        self.asked_untold.extend(waiting);
+        ctx.request_repaint_of(egui::ViewportId::ROOT);
     }
 
     /// The answer to the dialog about the jobs running as FileR closes (see
@@ -273,6 +325,7 @@ impl App {
     fn quit_now(&mut self, ctx: &Context) {
         self.save_all();
         self.quitting = true;
+        self.quit_called_off = false;
         ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Close);
     }
 }
