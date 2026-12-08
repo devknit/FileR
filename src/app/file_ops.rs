@@ -421,6 +421,7 @@ impl App {
     pub fn start_job(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
         if !sources.is_empty() {
             self.jobs.push(ops::start(kind, sources, dest, self.ctx.clone()));
+            self.hold_session_end();
         }
     }
 

@@ -104,6 +104,28 @@ impl App {
         }
     }
 
+    /// Keeps Windows from shutting down or signing out while a job runs
+    /// (Restart Manager from closing FileR too), saying what it does: on
+    /// the main window, there as long as FileR is (#543). Once the jobs are
+    /// done, it may end again.
+    pub(crate) fn hold_session_end(&self) {
+        crate::event_target::hold_end(self.hwnd_of(0), self.end_held_for());
+    }
+
+    /// What keeps the session from ending: what the jobs running do (one
+    /// kind of job, or several); none running, nothing.
+    fn end_held_for(&self) -> Option<String> {
+        let kind = self.jobs.first()?.kind;
+        let key = match kind {
+            _ if self.jobs.iter().any(|j| j.kind != kind) => "job.shutdown.several",
+            OpKind::Copy => "job.shutdown.copy",
+            OpKind::Move => "job.shutdown.move",
+            OpKind::Trash => "job.shutdown.trash",
+            OpKind::Delete => "job.shutdown.delete",
+        };
+        Some(tr(key))
+    }
+
     /// Saves every window and ends FileR.
     pub fn quit(&mut self, ctx: &Context) {
         self.save_all();
