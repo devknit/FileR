@@ -329,7 +329,7 @@ impl App {
         let mut rest = a.pending.iter().filter(|p| due(p.asked, p.at)).map(|p| (Teller::Pending(p.id), p.told.clone(), p.window)).collect::<Vec<_>>();
         let want = place.or_else(|| rest.pop());
         if let Some(at) = next {
-            self.ctx.request_repaint_after_for(at - now, egui::ViewportId::ROOT);
+            self.ctx.request_repaint_after_for(crate::repaint::once_due(at - now), egui::ViewportId::ROOT);
         }
         let a = &mut self.asked;
         if want.as_ref().map(|w| w.0) == a.telling {

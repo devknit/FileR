@@ -26,7 +26,7 @@ impl App {
         }
         let Some(since) = self.pending_since else { return };
         if since.elapsed() < CLOSE_GATHER {
-            ctx.request_repaint_after(CLOSE_GATHER.saturating_sub(since.elapsed()));
+            ctx.request_repaint_after(crate::repaint::once_due(CLOSE_GATHER.saturating_sub(since.elapsed())));
             return;
         }
         self.pending_since = None;
