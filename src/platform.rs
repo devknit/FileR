@@ -106,20 +106,27 @@ pub fn init_process() {
 /// target's context menu with every extension, and an ignored one can then
 /// be loaded on a thread of the shell's own and hang (OrbisNeighborhoodx64.dll).
 pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
-    // Tests open items too (a double click): never start another application.
-    if cfg!(test) {
-        return Ok(());
-    }
     // A shell item that is not a file (a device in Network).
     if path.to_string_lossy().starts_with("::") {
+        // Tests open items too (a double click): never start another
+        // application.
+        if cfg!(test) {
+            return Ok(());
+        }
         return crate::shell::open_item(path);
     }
-    let link = path
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
-        .then(|| crate::shell::read_shortcut(path))
-        .flatten()
-        .filter(|l| l.target.exists());
+    // The shortcut, where it leads and the file are opened with the end of
+    // the process held off (see `path_ask`): opened on a thread of FileR's,
+    // a file on Google Drive's drive would leave FileR behind for good were
+    // it closed meanwhile (#555). Not opened once FileR is ending.
+    let ending = || "FileR is ending".to_string();
+    let link = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
+        let _ask = path_ask(path).ok_or_else(ending)?;
+        crate::shell::read_shortcut(path)
+    } else {
+        None
+    };
+    let link = link.filter(|l| path_ask(&l.target).is_some_and(|_ask| l.target.exists()));
     let (target, args, dir, show, verb) = match link {
         Some(l) => {
             let dir = l.directory.or_else(|| l.target.parent().map(Path::to_path_buf));
@@ -127,6 +134,15 @@ pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
         }
         None => (path.to_path_buf(), String::new(), path.parent().map(Path::to_path_buf), SW_SHOWNORMAL, "open"),
     };
+    // Held while the shell opens them (the file's kind, where it came
+    // from, the program for it, the folder it starts in).
+    let held: Option<Vec<DriveAsk>> = [Some(path), Some(target.as_path()), dir.as_deref()].into_iter().flatten().map(path_ask).collect();
+    let Some(_held) = held else { return Err(ending()) };
+    // Tests open items too (a double click): never start another
+    // application.
+    if cfg!(test) {
+        return Ok(());
+    }
     let args = join_args(&args, extra);
     let file = wide(target);
     let verb = wide(verb);
@@ -1586,6 +1602,35 @@ mod tests {
         drop(on_share);
         assert!(ASKS.start_on(&std::env::temp_dir()).is_none(), "asked while ending");
         assert!(ASKS.start_on(Path::new(r"\\nas\share\a.txt")).is_none(), "asked while ending");
+    }
+
+    /// What a file is opened with is asked with the end of the process held
+    /// off: the file, a shortcut read and where it leads. Opened on a thread
+    /// of FileR's, one on Google Drive's drive would leave FileR behind for
+    /// good were it closed meanwhile (#555). (No program starts in tests.)
+    #[test]
+    fn files_are_opened_with_the_end_of_the_process_held_off() {
+        let dir = std::env::temp_dir().join(format!("filer_open_held_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (file, lnk) = (dir.join("a.txt"), dir.join("to a.lnk"));
+        std::fs::write(&file, "x").unwrap();
+        crate::shell::com_init();
+        crate::shell::create_shortcut(&file, &lnk).unwrap();
+        // Where it leads as it is read (the temporary folder may come in its
+        // short form, the shortcut's target in its long one).
+        let target = crate::shell::read_shortcut(&lnk).expect("a shortcut").target;
+        let f = file.clone();
+        assert_eq!(held_off(&file, move || shell_open(&f, "")), (true, Ok(())), "a file");
+        for (held, what) in [(&lnk, "a shortcut read"), (&target, "where it leads")] {
+            let l = lnk.clone();
+            let opened = held_off(held, move || {
+                crate::shell::com_init();
+                shell_open(&l, "")
+            });
+            assert_eq!(opened, (true, Ok(())), "{what}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
