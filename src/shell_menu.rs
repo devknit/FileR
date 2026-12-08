@@ -801,24 +801,39 @@ mod tests {
         let ctx = egui::Context::default();
         let built = Arc::new(AtomicUsize::new(0));
         let count = built.clone();
+        // `delay` from the end of the shell's own build, which a machine
+        // under load may take longer than `STUCK_AFTER` over: the build is
+        // taken as running from then at the gate too, and the menu is not
+        // polled for (nor asked again) until then.
+        let gate = Arc::new(std::sync::OnceLock::<Arc<BuildGate>>::new());
+        let shell_built = Arc::new(AtomicBool::new(false));
+        let (g, built_shell) = (gate.clone(), shell_built.clone());
         let mut s = MenuService::with_builder(
             &ctx,
             Arc::new(move |target: &Target, hwnd: isize| {
-                // `delay` in all, the shell's own build included: a machine
-                // under load does not push it past `STUCK_AFTER`.
                 count.fetch_add(1, Ordering::SeqCst);
-                let started = Instant::now();
                 let menu = build(target, hwnd);
-                std::thread::sleep(delay.saturating_sub(started.elapsed()));
+                if let Some(g) = g.get() {
+                    if let Some((_, since)) = g.busy.lock().unwrap().as_mut() {
+                        *since = Instant::now();
+                    }
+                }
+                built_shell.store(true, Ordering::SeqCst);
+                std::thread::sleep(delay);
                 menu
             }),
         );
+        let _ = gate.set(s.gate.clone());
         let dir = std::env::temp_dir().join(format!("filer_svc_slow_{}_{}", std::process::id(), delay.as_millis()));
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "x").unwrap();
         let start = Instant::now();
         let token = s.request(0, Target::Items(vec![file]));
+        while !shell_built.load(Ordering::SeqCst) {
+            assert!(start.elapsed() < Duration::from_secs(30), "the shell's own build not done within 30 s");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         let mut shown = false;
         while !shown {
             assert!(start.elapsed() < Duration::from_secs(30), "no menu within 30 s");

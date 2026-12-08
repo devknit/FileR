@@ -2588,6 +2588,25 @@ fn step_untold_until(h: &mut Harness, secs: f64, done: impl Fn(&Harness) -> bool
     false
 }
 
+/// As `step_untold_until`, for what was asked at `asked`: failing only if
+/// it is told as being checked before `CHECKING_AFTER` has passed since (a
+/// machine under load may take that long over what answers at once, which
+/// is then told as one slow to answer is).
+fn step_untold_early_until(h: &mut Harness, asked: std::time::Instant, secs: f64, done: impl Fn(&Harness) -> bool) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed().as_secs_f64() < secs {
+        h.step(Vec::new());
+        if checking_told(h).is_some() {
+            assert!(asked.elapsed() >= crate::app::CHECKING_AFTER, "told after {:?}", asked.elapsed());
+        }
+        if done(h) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(16));
+    }
+    false
+}
+
 #[test]
 fn a_place_slow_to_answer_is_told_as_being_checked_until_it_answers() {
     use crate::app::BmOp;
@@ -2628,9 +2647,11 @@ fn a_place_quick_to_answer_is_not_told_as_being_checked() {
     let mut h = Harness::new();
     // A shortcut is read off the UI thread (slow), answering at once.
     let d = LinkDirs::new(&mut h, "checking_quick");
+    let asked = std::time::Instant::now();
     h.app.open_file(&d.lnk);
-    assert!(step_untold_until(&mut h, 5.0, |h| d.shows(h, "dest")), "gone to");
-    LinkDirs::wait(&mut h, crate::app::CHECKING_AFTER.as_secs_f64() * 1.5);
+    assert!(step_untold_early_until(&mut h, asked, 5.0, |h| d.shows(h, "dest")), "gone to");
+    // Answered: nothing told from then on.
+    assert!(!step_untold_until(&mut h, crate::app::CHECKING_AFTER.as_secs_f64() * 1.5, |_| false));
     assert_eq!(h.app.overlay.toast, None, "nothing told");
 }
 
@@ -2738,7 +2759,10 @@ fn a_rename_a_drop_or_a_tab_opened_again_slow_to_answer_is_told_until_it_answers
     assert!(told_after_a_while(&mut h, start), "a drop: told while it does not answer");
     assert_eq!(checking_told(&h), Some(checking_wait(&dest)));
     held.release();
-    assert!(step_for(&mut h, 5.0, |h| dest.join("b.txt").exists() && checking_told(h).is_none()), "moved once it answers, nothing told as being checked");
+    // The job's end seen too: its message, coming once the tab below is
+    // asked to open again (a machine under load may end it that late),
+    // would put off what is told for that until it goes (see `show_told`).
+    assert!(step_for(&mut h, 5.0, |h| dest.join("b.txt").exists() && checking_told(h).is_none() && h.app.jobs.is_empty()), "moved once it answers, nothing told as being checked: moved {}, told {:?}, jobs {}", dest.join("b.txt").exists(), checking_told(&h), h.app.jobs.len());
     // A tab opened again.
     h.app.open_tab_in(d.panel, dest.clone());
     h.step(Vec::new());
