@@ -26,6 +26,7 @@ mod palette;
 mod persist;
 mod platform;
 mod probe;
+mod repaint;
 mod settings;
 mod shell;
 mod shell_block;

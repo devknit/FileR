@@ -142,7 +142,7 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
     let wait = crate::platform::double_click_time();
     if clicked_again && cx.active && cx.mods.is_none() && !cx.opts.single_click_open && tab.renaming.is_none() {
         cx.pointer.pending_rename = Some((path.to_path_buf(), now + wait));
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait));
+        ui.ctx().request_repaint_after(crate::repaint::once_due(std::time::Duration::from_secs_f64(wait)));
         return;
     }
     let Some((p, due)) = &cx.pointer.pending_rename else { return };
@@ -156,8 +156,12 @@ fn slow_click_rename(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, path: &std::path::Pat
     } else if now >= *due {
         cx.pointer.pending_rename = None;
         tab.start_rename();
+        // The row was drawn before renaming started, and nothing else (no
+        // input: the pointer may be still) asks for the frame to draw the
+        // field in (#552).
+        ui.ctx().request_repaint();
     } else {
-        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(due - now));
+        ui.ctx().request_repaint_after(crate::repaint::once_due(std::time::Duration::from_secs_f64(due - now)));
     }
 }
 

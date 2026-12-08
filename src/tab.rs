@@ -1332,7 +1332,7 @@ impl Tab {
             && !self.building
             && match self.counts_at.map(|at| at.elapsed()) {
                 Some(gone) if gone < RECOUNT_EVERY => {
-                    self.ctx.request_repaint_after(RECOUNT_EVERY - gone);
+                    self.ctx.request_repaint_after(crate::repaint::once_due(RECOUNT_EVERY - gone));
                     false
                 }
                 _ => true,

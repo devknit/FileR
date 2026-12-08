@@ -399,7 +399,7 @@ impl FolderStats {
             }
         }
         if let Some(w) = wait {
-            self.ctx.request_repaint_after(w);
+            self.ctx.request_repaint_after(crate::repaint::once_due(w));
         }
         if let_go.is_empty() {
             return;
@@ -777,6 +777,33 @@ mod tests {
         stats.keep_below(&[new], t0 + LET_GO_AFTER * 13);
         assert!(stats.sizes.items.lock().unwrap().is_empty());
         assert_eq!(stats.map[&deep].size, Work::NotAsked);
+    }
+
+    /// The frame asked for to let a walk go comes once it is time, not a
+    /// frame's time before (egui takes `predicted_dt` off the delay asked
+    /// for): drawn before, it asked for the next at once (#547).
+    #[test]
+    fn the_frame_asked_for_to_let_a_walk_go_comes_once_it_is_time() {
+        let ctx = egui::Context::default();
+        let mut stats = FolderStats::with_workers(&ctx, 0, 0);
+        let (old, new) = (Path::new(r"C:\old"), Path::new(r"C:\new"));
+        let t0 = Instant::now();
+        stats.get(&old.join("big"), true);
+        stats.keep_below(&[old], t0);
+        // The frames egui asks for at once as it starts drawn first.
+        for _ in 0..5 {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        // Away from it: a frame asked for as it is to be let go.
+        for gone in [Duration::ZERO, LET_GO_AFTER / 2, LET_GO_AFTER * 9 / 10, LET_GO_AFTER * 99 / 100] {
+            let out = ctx.run(egui::RawInput::default(), |_| stats.keep_below(&[new], t0 + gone));
+            let delay = out.viewport_output[&egui::ViewportId::ROOT].repaint_delay;
+            let left = LET_GO_AFTER - gone;
+            assert!(delay >= left && delay <= left + crate::repaint::FRAME_LATE, "away for {gone:?}: the next frame is asked for in {delay:?}");
+        }
+        assert_eq!(stats.sizes.items.lock().unwrap().len(), 1, "still wanted");
+        stats.keep_below(&[new], t0 + LET_GO_AFTER);
+        assert!(stats.sizes.items.lock().unwrap().is_empty(), "let go once it is time");
     }
 
     #[test]

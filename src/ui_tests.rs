@@ -1845,6 +1845,125 @@ fn a_slow_second_click_on_the_selected_item_starts_renaming() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Renaming by a slow click starts on the frame asked for once the
+/// double-click time has passed, not a frame's time before (egui takes
+/// `predicted_dt` off the delay asked for): drawn before, it asked for the
+/// next at once, again and again until then (#547).
+#[test]
+fn a_slow_click_asks_for_one_frame_as_its_renaming_starts() {
+    use std::time::Duration;
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_slowclick_frame_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let first = Pos2::new(r.left() + 120.0, top + h.app.row_h(16.0) * 0.5);
+    h.click(first);
+    for _ in 0..60 {
+        h.step(Vec::new());
+    }
+    h.move_to(first);
+    h.button(true);
+    h.button(false);
+    let clicked = h.time;
+    // Frames of the windows drawn as eframe draws them: each as the one
+    // before asked for it (asked for at once, a few milliseconds later,
+    // once that is drawn).
+    let frame = |h: &mut Harness, time: f64| {
+        h.time = time;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(time), ..Default::default() };
+        let app = &mut h.app;
+        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    let mut t = clicked + 1.0 / 60.0;
+    let mut early = Vec::new();
+    let mut started = None;
+    for _ in 0..300 {
+        let wait = frame(&mut h, t);
+        if h.app.tab().renaming.is_some() {
+            started = Some(t - clicked);
+            break;
+        }
+        assert!(wait < Duration::from_secs(5), "no frame asked for the renaming to start: {wait:?}");
+        // The frames the click itself asks for (at once) aside.
+        if t - clicked > 0.1 && wait < Duration::from_millis(20) {
+            early.push((t - clicked, wait));
+        }
+        t += wait.as_secs_f64().max(0.002);
+    }
+    let due = crate::platform::double_click_time();
+    let started = started.expect("renaming started");
+    // A frame asked for at once is drawn twice: one asked for by what works
+    // in the background (the places of the sidebar answering late) is let
+    // be, not frame after frame before it is time.
+    assert!(early.len() <= 2, "frames drawn before it was time asked for the next at once: {early:?}");
+    assert!(started >= due && started <= due + crate::repaint::FRAME_LATE.as_secs_f64() + 1.0 / 60.0, "renaming started {started:.3} s after the click, the double-click time being {due:.3} s");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Renaming started by a slow click, in a frame no input asked for (the
+/// pointer still), after the row was drawn: the frame asks for the next at
+/// once, and the field is drawn in it, not when the pointer moves (#552).
+#[test]
+fn the_rename_field_is_drawn_in_the_frame_after_a_slow_click_starts_renaming() {
+    use std::time::Duration;
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_slowclick_field_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("a")).unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    let r = h.app.panel_rect(id);
+    let top = r.top() + crate::app::TITLE_H + crate::app::TOOLBAR_H + crate::app::HEADER_H;
+    let row = Rect::from_min_size(Pos2::new(r.left(), top), Vec2::new(r.width(), h.app.row_h(16.0)));
+    let first = Pos2::new(r.left() + 120.0, row.center().y);
+    h.click(first);
+    for _ in 0..60 {
+        h.step(Vec::new());
+    }
+    h.move_to(first);
+    h.button(true);
+    h.button(false);
+    let field = egui::Id::new(("rename", h.app.tab().id));
+    // Frames of the windows drawn as eframe draws them, with no input: the
+    // frame asked for next, and where the field was seen on the row (read
+    // in the frame: after it, egui reads the one before first). The field
+    // is drawn unseen, with the keys, while its item is not (see
+    // `rename_field`).
+    let frame = |h: &mut Harness, time: f64| {
+        h.time = time;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(time), ..Default::default() };
+        let app = &mut h.app;
+        let mut seen = None;
+        let out = h.ctx.run(raw, |ctx| {
+            app.frame_with_windows(ctx);
+            seen = ctx.read_response(field).map(|resp| resp.interact_rect).filter(|f| f.is_positive() && row.intersects(*f));
+        });
+        (out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, seen)
+    };
+    let mut t = h.time + 1.0 / 60.0;
+    let (mut wait, mut seen) = (Duration::MAX, None);
+    for _ in 0..300 {
+        (wait, seen) = frame(&mut h, t);
+        if h.app.tab().renaming.is_some() {
+            break;
+        }
+        t += wait.as_secs_f64().max(0.002);
+    }
+    assert!(h.app.tab().renaming.is_some(), "renaming started");
+    assert_eq!(seen, None, "the row was drawn before renaming started: the field is not seen in that frame");
+    assert_eq!(wait, Duration::ZERO, "the frame renaming starts in asks for the next at once");
+    let (_, seen) = frame(&mut h, t + 0.002);
+    assert!(seen.is_some(), "the field is drawn on the row in the next frame (the row {row:?})");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(field), "and has the keys");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn arrows_as_a_slow_click_rename_starts_do_not_move_to_another_item() {
     let mut h = Harness::new();
@@ -6445,9 +6564,61 @@ fn the_inspector_caret_asks_for_no_frame_in_a_window_in_the_background() {
         }
     };
     let blinking = settle(&mut h, true);
-    assert!(blinking <= std::time::Duration::from_millis(500), "the caret blinks with a frame in {blinking:?}");
+    assert!(blinking <= std::time::Duration::from_millis(500) + crate::repaint::FRAME_LATE, "the caret blinks with a frame in {blinking:?}");
     let background = settle(&mut h, false);
     assert_eq!(background, std::time::Duration::MAX, "in the background, the next frame is asked for in {background:?}");
+    assert!(h.app.insp_focus, "the inspector keeps the keys");
+}
+
+/// The caret's frame is asked for once it is to blink, not a frame's time
+/// before (egui takes `predicted_dt` off the delay asked for): drawn
+/// before, it asked for the next at once, again and again until it
+/// blinked: 8 to 10 frames a second for a caret blinking twice (#547).
+#[test]
+fn the_inspector_caret_draws_one_frame_each_time_it_blinks() {
+    use egui::Key;
+    use std::time::Duration;
+    let mut h = Harness::new();
+    h.app.icons.ask_no_frame_to_retry();
+    let _dir = TestDir(file_in_inspector(&mut h, "blink_once.txt", "alpha beta"));
+    h.key(Key::Tab, Modifiers::NONE);
+    h.key(Key::ArrowDown, Modifiers::NONE);
+    assert!(h.app.insp_focus);
+    // A frame of the windows drawn at `time`: the delay it asks for the
+    // next.
+    let frame = |h: &mut Harness, time: f64| {
+        h.time = time;
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(time), ..Default::default() };
+        let app = &mut h.app;
+        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    };
+    // The frames asked for at once (by the keys) drawn first.
+    let start = std::time::Instant::now();
+    loop {
+        let next = h.time + 1.0 / 60.0;
+        if !frame(&mut h, next).is_zero() || start.elapsed() > Duration::from_secs(5) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // Then drawn as eframe draws them: each as the one before asked for it
+    // (asked for at once, a few milliseconds later, once that is drawn).
+    let mut t = h.time;
+    let end = t + 3.0;
+    let mut waits = Vec::new();
+    while t < end && waits.len() < 300 {
+        let wait = frame(&mut h, t);
+        assert!(wait <= Duration::from_millis(500) + crate::repaint::FRAME_LATE, "the caret blinks with a frame in {wait:?}");
+        t += wait.as_secs_f64().max(0.002);
+        waits.push(wait);
+    }
+    // Blinking twice a second: 6 times in 3 seconds, a frame each time. A
+    // frame asked for at once is drawn twice: one asked for by what works
+    // in the background (the places of the sidebar answering late) is let
+    // be, not one at each blink.
+    let at_once = waits.iter().filter(|w| **w < Duration::from_millis(20)).count();
+    assert!((5..=7).contains(&(waits.len() - at_once)), "{} frames drawn in 3 s for the caret, asking for the next in {waits:?}", waits.len());
+    assert!(at_once <= 4, "{at_once} frames asked for the next at once, in {waits:?}");
     assert!(h.app.insp_focus, "the inspector keeps the keys");
 }
 

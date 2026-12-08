@@ -828,7 +828,7 @@ impl Inspector {
                 self.retry_at = None;
                 again = true;
             } else {
-                ctx.request_repaint_after(at - now);
+                ctx.request_repaint_after(crate::repaint::once_due(at - now));
             }
         }
         let listed = stamp_of(e);
@@ -1133,7 +1133,7 @@ impl Inspector {
                 if since.elapsed() >= LOADING_SHOWN_AFTER {
                     bui.painter().text(body.center(), Align2::CENTER_CENTER, tr("palette.loading"), FontId::proportional(12.0), p.text_dim);
                 } else {
-                    bui.ctx().request_repaint_after(LOADING_SHOWN_AFTER - since.elapsed());
+                    bui.ctx().request_repaint_after(crate::repaint::once_due(LOADING_SHOWN_AFTER.saturating_sub(since.elapsed())));
                 }
             }
             Content::Binary => {
@@ -1365,7 +1365,7 @@ fn caret_shown(ui: &Ui, focused: bool, since: f64) -> bool {
     }
     let phase = (ui.input(|i| i.time) - since).max(0.0) % 1.0;
     let wait = if phase < 0.5 { 0.5 - phase } else { 1.0 - phase };
-    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(wait.max(0.01)));
+    ui.ctx().request_repaint_after(crate::repaint::once_due(std::time::Duration::from_secs_f64(wait.max(0.01))));
     phase < 0.5
 }
 

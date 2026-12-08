@@ -1947,7 +1947,7 @@ impl App {
         let mut wait: Option<Duration> = None;
         let mut within = |d: Duration| wait = Some(wait.map_or(d, |w| w.min(d)));
         if let Some(ends) = self.overlay.toast_ends() {
-            within(ends.saturating_duration_since(Instant::now()) + Duration::from_millis(50));
+            within(crate::repaint::once_due(ends.saturating_duration_since(Instant::now())));
         }
         let reading = self.panels.iter().filter_map(|p| p.tabs.get(p.active)).any(|t| t.rows.is_empty() && t.is_loading());
         if !self.jobs.is_empty() {
@@ -2052,7 +2052,7 @@ impl App {
                 self.pending_closes.push(vid);
             }
             self.pending_since.get_or_insert_with(Instant::now);
-            ctx.request_repaint_after_for(CLOSE_GATHER, egui::ViewportId::ROOT);
+            ctx.request_repaint_after_for(crate::repaint::once_due(CLOSE_GATHER), egui::ViewportId::ROOT);
         }
         // Options changed in this window are saved on the next frame (at
         // its start, see `frame`), not once something else is drawn.
