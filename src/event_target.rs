@@ -44,6 +44,13 @@
 //! be on the window that answers). The user ending the session all the
 //! same (`ENDSESSION_CRITICAL`), the windows are told `WM_ENDSESSION`
 //! (ending) despite the answer, and FileR saves as above.
+//!
+//! Ended so, FileR does not return from `main`, which waits for the asks of
+//! the drives under way (a process ending while one opens a name on Google
+//! Drive's drive is left behind for good, #494, #548): so once it saved, the
+//! first `WM_ENDSESSION` (ending) ends the asks before it is answered (see
+//! `platform::end_drive_asks`): those under way are waited for, and none
+//! starts after (#555).
 
 use std::cell::{Cell, RefCell};
 use std::ptr::{null, null_mut};
@@ -73,6 +80,22 @@ type Windows = fn() -> Vec<isize>;
 /// (one not shown yet still closes).
 static APP_WINDOWS: Windows = || crate::platform::thread_windows(true);
 
+/// What ends the asks of the drives as the session ends (see the module).
+type EndAsks = fn();
+
+/// Ends the process's asks (`platform::end_drive_asks`). In tests, which
+/// share the process's, it is only counted (`ASKS_ENDED`).
+#[cfg(not(test))]
+static APP_ASKS: EndAsks = crate::platform::end_drive_asks;
+#[cfg(test)]
+static APP_ASKS: EndAsks = || {
+    ASKS_ENDED.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+};
+
+/// The times `APP_ASKS` ended the asks, in tests.
+#[cfg(test)]
+static ASKS_ENDED: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// Where the session's end is, for the thread (see the module).
 #[derive(Clone, Copy, PartialEq)]
 enum End {
@@ -89,6 +112,9 @@ thread_local! {
     /// The windows drawn for FileR to save as the session ends, once
     /// watched (`watch_session_end`).
     static DRAWN: Cell<Option<Windows>> = const { Cell::new(None) };
+    /// What ends the asks of the drives as the session ends, once watched,
+    /// until it did (`end_asks`).
+    static ASKS: Cell<Option<EndAsks>> = const { Cell::new(None) };
     /// The window keeping the session from ending, and why (`hold_end`).
     static HELD: RefCell<Option<(isize, String)>> = const { RefCell::new(None) };
 }
@@ -97,7 +123,7 @@ thread_local! {
 /// winit has made it: on the UI thread, as the app is made. Has FileR save
 /// as the session ends, too. Whether there was one.
 pub fn guard() -> bool {
-    watch_session_end(APP_WINDOWS);
+    watch_session_end(APP_WINDOWS, APP_ASKS);
     thread_window(CLASS).is_some_and(|hwnd| guard_window(hwnd, &APP_WINDOWS))
 }
 
@@ -166,15 +192,17 @@ unsafe extern "system" fn refuse_the_end(hwnd: HWND, msg: u32, wparam: usize, lp
 }
 
 /// Has the windows `windows` gives drawn for FileR to save as the session
-/// ends (see the module): sees what is sent to each window of the calling
-/// thread, before the window does. Once for a thread. Whether it sees.
-fn watch_session_end(windows: Windows) -> bool {
+/// ends, and the asks of the drives ended by `asks` once it saved (see the
+/// module): sees what is sent to each window of the calling thread, before
+/// the window does. Once for a thread. Whether it sees.
+fn watch_session_end(windows: Windows, asks: EndAsks) -> bool {
     if DRAWN.with(|d| d.get()).is_some() {
         return true;
     }
     let watching = unsafe { !SetWindowsHookExW(WH_CALLWNDPROC, Some(on_sent), null_mut(), GetCurrentThreadId()).is_null() };
     if watching {
         DRAWN.with(|d| d.set(Some(windows)));
+        ASKS.with(|a| a.set(Some(asks)));
     }
     watching
 }
@@ -188,11 +216,24 @@ unsafe extern "system" fn on_sent(code: i32, wparam: WPARAM, lparam: LPARAM) -> 
             // chooses): an end to come, to be saved for, even if FileR saved
             // for one before.
             WM_QUERYENDSESSION => END.with(|e| e.set(End::None)),
-            WM_ENDSESSION if sent.wParam != 0 => save_for_end(),
+            WM_ENDSESSION if sent.wParam != 0 => {
+                save_for_end();
+                end_asks();
+            }
             _ => {}
         }
     }
     CallNextHookEx(null_mut(), code, wparam, lparam)
+}
+
+/// The session ends: the asks of the drives are ended (those under way
+/// waited for, see `platform::DriveAsks`) before the window told answers,
+/// FileR being ended at any moment after. Once: they do not start again,
+/// and one that does not end would hold each window told up.
+fn end_asks() {
+    if let Some(end) = ASKS.with(|a| a.take()) {
+        end();
+    }
 }
 
 /// The session ends: the windows watched are drawn at once, until a frame
@@ -267,6 +308,10 @@ mod tests {
     }
 
     static TEST_WINDOWS: Windows = || APP.with(|a| a.borrow().clone());
+
+    /// Ends no asks of the drives as the session ends: for the tests that
+    /// do not look at them.
+    static NO_ASKS: EndAsks = || {};
 
     /// A hidden top-level window of the calling thread (a STATIC one: its
     /// `WM_CLOSE` destroys it, as winit's does).
@@ -392,7 +437,7 @@ mod tests {
             let target = window();
             let (hidden, main) = (window(), main_window(Some(frame_saves)));
             APP.with(|w| *w.borrow_mut() = vec![hidden, main]);
-            let watching = watch_session_end(TEST_WINDOWS);
+            let watching = watch_session_end(TEST_WINDOWS, NO_ASKS);
             tx.send((target, hidden, main, unsafe { GetCurrentThreadId() })).unwrap();
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             unsafe {
@@ -435,6 +480,111 @@ mod tests {
         assert!(ui.join().unwrap(), "not watching");
         let expected = [("asked whether it may end", vec![1, 1, 1], 0), ("not ending after all", vec![], 0), ("the first window told answered", vec![], 1), ("each window told", vec![], 1), ("closed by Restart Manager", vec![], 2)];
         assert_eq!(told, expected, "(what was told, the answers, the saves so far)");
+    }
+
+    /// What happened as the session ended, in order, in the test below
+    /// alone.
+    static ENDING: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
+
+    /// The asks of the drives of the test below alone.
+    static ENDING_ASKS: crate::platform::DriveAsks = crate::platform::DriveAsks::new();
+
+    fn happened(what: &'static str) {
+        ENDING.lock().unwrap_or_else(|e| e.into_inner()).push(what);
+    }
+
+    fn has_happened(what: &str) -> bool {
+        ENDING.lock().unwrap_or_else(|e| e.into_inner()).contains(&what)
+    }
+
+    /// Ends the asks of the test below, as `platform::end_drive_asks` does.
+    static END_ENDING_ASKS: EndAsks = || {
+        happened("the asks are ended");
+        ENDING_ASKS.end(Duration::from_secs(5));
+    };
+
+    unsafe extern "system" fn frame_saves_first(hwnd: HWND, msg: u32, wparam: usize, lparam: isize, _: usize, _: usize) -> isize {
+        match msg {
+            WM_PAINT if take_session_end() => happened("saved"),
+            WM_NCDESTROY => {
+                RemoveWindowSubclass(hwnd, Some(frame_saves_first), 1);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+
+    /// As the session ends, FileR is ended without returning from `main`,
+    /// which waits for the asks of the drives under way (#555): told by
+    /// another thread (as by Windows) that the session ends, a window of the
+    /// UI thread answers only once FileR saved and the asks under way have
+    /// ended, and none starts after. Asked whether it may end, or told it
+    /// does not after all, the asks go on. They are ended once, whichever
+    /// windows are told.
+    #[test]
+    fn the_session_ending_waits_for_the_asks_of_the_drives_before_it_is_answered() {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ui = std::thread::spawn(move || {
+            let target = window();
+            let (hidden, main) = (window(), main_window(Some(frame_saves_first)));
+            APP.with(|w| *w.borrow_mut() = vec![hidden, main]);
+            let watching = watch_session_end(TEST_WINDOWS, END_ENDING_ASKS);
+            tx.send((target, hidden, main, unsafe { GetCurrentThreadId() })).unwrap();
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            unsafe {
+                while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+            for h in [target, hidden, main] {
+                unsafe {
+                    DestroyWindow(h as HWND);
+                }
+            }
+            watching
+        });
+        let (target, hidden, main, thread) = rx.recv().unwrap();
+        // An ask under way on another thread (as one of a folder on Google
+        // Drive's drive): it ends a while after the asks are ended (or
+        // after 5 s, if they never are).
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let asking = std::thread::spawn(move || {
+            let ask = ENDING_ASKS.start().expect("an ask");
+            started_tx.send(()).unwrap();
+            wait_for(|| has_happened("the asks are ended"));
+            std::thread::sleep(Duration::from_millis(100));
+            happened("the ask under way ended");
+            drop(ask);
+        });
+        started.recv().unwrap();
+        let send = |hwnd: isize, msg: u32, wparam: usize| unsafe { SendMessageW(hwnd as HWND, msg, wparam, 0) };
+        let starts = || ENDING_ASKS.start().is_some();
+        let windows = [main, hidden, target];
+        let mut told = Vec::new();
+        for w in windows {
+            send(w, WM_QUERYENDSESSION, 0);
+        }
+        told.push(("asked whether it may end", starts()));
+        for w in windows {
+            send(w, WM_ENDSESSION, 0);
+        }
+        told.push(("not ending after all", starts()));
+        send(main, WM_ENDSESSION, 1);
+        happened("answered");
+        told.push(("the first window told answered", starts()));
+        send(hidden, WM_ENDSESSION, 1);
+        send(target, WM_ENDSESSION, 1);
+        told.push(("each window told", starts()));
+        asking.join().unwrap();
+        unsafe {
+            PostThreadMessageW(thread, WM_QUIT, 0, 0);
+        }
+        assert!(ui.join().unwrap(), "not watching");
+        let expected = [("asked whether it may end", true), ("not ending after all", true), ("the first window told answered", false), ("each window told", false)];
+        assert_eq!(told, expected, "(what was told, whether an ask starts after)");
+        let ending = ENDING.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        assert_eq!(ending, ["saved", "the asks are ended", "the ask under way ended", "answered"], "what happened, in order");
     }
 
     /// The frames that took the save for the session's end (`frame_holds`),
@@ -488,7 +638,7 @@ mod tests {
             let target = window();
             let (other, main) = (window(), main_window(Some(frame_holds)));
             APP.with(|w| *w.borrow_mut() = vec![other, main]);
-            let watching = watch_session_end(TEST_WINDOWS) && guard_window(target, &TEST_WINDOWS);
+            let watching = watch_session_end(TEST_WINDOWS, NO_ASKS) && guard_window(target, &TEST_WINDOWS);
             tx.send((target, other, main, unsafe { GetCurrentThreadId() })).unwrap();
             let mut msg: MSG = unsafe { std::mem::zeroed() };
             unsafe {
@@ -672,9 +822,10 @@ mod tests {
     /// with its event loop. As the session ends (#540), told by another
     /// thread (as by Windows) while winit waits for messages, winit runs a
     /// frame of its window inside the message: the save is taken before it
-    /// is answered. Told in the middle of a frame (a loop of its own), it
-    /// runs none within that one, and the save is taken on the next. A job
-    /// running (#543), its window, held by a frame, refuses the end. winit
+    /// is answered, and the asks of the drives are ended (once, #555). Told
+    /// in the middle of a frame (a loop of its own), it runs none within
+    /// that one, and the save is taken on the next. A job running (#543),
+    /// its window, held by a frame, refuses the end. winit
     /// makes one event loop a process (on Windows, the flag it keeps is
     /// never put back): no other test makes one.
     #[test]
@@ -756,5 +907,6 @@ mod tests {
         ];
         assert_eq!(seen, expected, "(told, answered, saves so far)");
         assert_eq!(reasons, [JOBS[1].map(str::to_string), None], "the reasons set");
+        assert_eq!(ASKS_ENDED.load(Ordering::SeqCst), 1, "the asks of the drives ended once, as the session ended (#555)");
     }
 }
