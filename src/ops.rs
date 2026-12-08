@@ -12,7 +12,7 @@ use std::fs::{self, OpenOptions};
 use std::os::windows::fs::{FileTimesExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::Storage::FileSystem::{CopyFileExW, SetFileAttributesW, FILE_FLAG_BACKUP_SEMANTICS, FILE_WRITE_ATTRIBUTES};
@@ -232,6 +232,29 @@ fn test_held_aside(src: &Path, tmp: &Path) {
     });
 }
 
+// Files whose copy panics as it is about to start (as a bug in the job
+// would), with whether it holds the job's progress then (poisoning it).
+#[cfg(test)]
+static TEST_PANIC_IN: Mutex<Vec<(PathBuf, bool)>> = Mutex::new(Vec::new());
+
+#[cfg(test)]
+fn test_panic(src: &Path, progress: &Mutex<Progress>) {
+    let Some(held) = TEST_PANIC_IN.lock().unwrap().iter().find(|(p, _)| p == src).map(|(_, held)| *held) else { return };
+    let _held = held.then(|| progress.lock().unwrap());
+    panic!("a test's panic copying {}", src.display());
+}
+
+/// Makes the copy of `file` panic (see `TEST_PANIC_IN`), holding the job's
+/// progress or not (`None`: not to panic).
+#[cfg(test)]
+pub fn panic_in(file: &Path, held: Option<bool>) {
+    let mut p = TEST_PANIC_IN.lock().unwrap();
+    p.retain(|(f, _)| f != file);
+    if let Some(held) = held {
+        p.push((file.to_path_buf(), held));
+    }
+}
+
 // Sources whose move finds a file (`true`: a folder holding one) made at
 // the path paired with it, just before it is moved (each once, in turn): as
 // if another program had made it meanwhile.
@@ -261,9 +284,16 @@ pub struct Job {
 }
 
 impl Job {
+    /// The job's progress, as its thread left it: one that panicked holding
+    /// it (poisoned) too (see `Done`), not to panic in turn (the UI asks it
+    /// every frame).
+    pub fn lock(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// The items this job works on, with how far along each is.
     pub fn busy(&self) -> Vec<(PathBuf, f32, Role)> {
-        let p = self.progress.lock().unwrap();
+        let p = self.lock();
         p.busy.iter().filter(|b| b.active && !b.cancel).map(|b| (b.path.clone(), b.fraction(), b.role)).collect()
     }
 
@@ -271,7 +301,7 @@ impl Job {
     /// Every item of the job (by its source), in order, finished ones too
     /// (the list keeps its rows where they are).
     pub fn items(&self) -> Vec<JobItem> {
-        let p = self.progress.lock().unwrap();
+        let p = self.lock();
         let mut seen = std::collections::HashSet::new();
         p.busy
             .iter()
@@ -297,7 +327,7 @@ impl Job {
     /// something inside a folder being copied). Returns whether this job
     /// had it.
     pub fn cancel_item(&self, path: &Path) -> bool {
-        let mut p = self.progress.lock().unwrap();
+        let mut p = self.lock();
         let items: Vec<usize> = p.busy.iter().filter(|b| b.active && (b.path == path || path.starts_with(&b.path))).map(|b| b.item).collect();
         for b in p.busy.iter_mut() {
             if items.contains(&b.item) {
@@ -309,20 +339,20 @@ impl Job {
 
     /// The name the job is waiting on, if any.
     pub fn clash(&self) -> Option<Clash> {
-        self.progress.lock().unwrap().clash.clone()
+        self.lock().clash.clone()
     }
 
     /// Answers the clash the job waits on; `all` answers the ones that
     /// follow too.
     pub fn answer(&self, choice: Choice, all: bool) {
-        let mut p = self.progress.lock().unwrap();
+        let mut p = self.lock();
         if p.clash.take().is_some() {
             p.answer = Some((choice, all));
         }
     }
 
     pub fn fraction(&self) -> f32 {
-        let p = self.progress.lock().unwrap();
+        let p = self.lock();
         if p.total_bytes > 0 {
             p.done_bytes as f32 / p.total_bytes as f32
         } else if p.total_items > 0 {
@@ -342,6 +372,7 @@ pub fn start(
     let progress = Arc::new(Mutex::new(Progress::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let count = sources.len();
+    let done = Done { progress: progress.clone(), ctx: ctx.clone(), panicked: tr("job.panicked") };
     let mut worker = Worker {
         progress: progress.clone(),
         cancel: cancel.clone(),
@@ -356,6 +387,8 @@ pub fn start(
         items: 0,
     };
     std::thread::spawn(move || {
+        // Dropped last, however the job ends.
+        let _done = done;
         match kind {
             OpKind::Copy | OpKind::Move => {
                 if let Some(dest) = dest {
@@ -365,8 +398,6 @@ pub fn start(
             OpKind::Trash => worker.trash(&sources),
             OpKind::Delete => worker.delete(&sources),
         }
-        worker.progress.lock().unwrap().finished = true;
-        worker.ctx.request_repaint();
     });
     Job {
         id: NEXT_JOB.fetch_add(1, Ordering::Relaxed),
@@ -374,6 +405,43 @@ pub fn start(
         count,
         progress,
         cancel,
+    }
+}
+
+/// Tells a job done as its thread ends, however it ends (#560): a panic (a
+/// bug) too, told as an error, or the job would run on for good, FileR
+/// waiting for it (to close once the jobs are done, to restart for an
+/// update, to let Windows shut down). Dropped once what the job held is let
+/// go (a name taken for a file written aside, see `Writing`).
+struct Done {
+    progress: Arc<Mutex<Progress>>,
+    ctx: egui::Context,
+    /// What a panic is told as (looked up beforehand, not while unwinding).
+    panicked: String,
+}
+
+impl Drop for Done {
+    fn drop(&mut self) {
+        // Poisoned by the panic, if the job held it then: as it was left.
+        let mut p = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        if std::thread::panicking() {
+            let panicked = std::mem::take(&mut self.panicked);
+            let error = if p.current.is_empty() { panicked } else { format!("{}: {panicked}", p.current) };
+            p.errors.push(error);
+            p.clash = None;
+            // What it had not done is not done: it takes operations again.
+            for b in p.busy.iter_mut().filter(|b| b.active) {
+                b.active = false;
+                b.failed = true;
+            }
+        }
+        p.finished = true;
+        // Cleared before it is let go, so whoever sees it finished sees it
+        // whole. Taken as the thread panics, the guard does not poison it
+        // again as it drops.
+        self.progress.clear_poison();
+        drop(p);
+        self.ctx.request_repaint();
     }
 }
 
@@ -1050,6 +1118,8 @@ impl Worker {
         while !(self.cancelled() || self.item_cancelled(None)) && TEST_HOLD.lock().unwrap().iter().any(|h| h == src) {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
+        #[cfg(test)]
+        test_panic(src, &self.progress);
         if self.cancelled() || self.item_cancelled(None) {
             return Err(NotCopied { err: None, made: false });
         }
@@ -1213,9 +1283,16 @@ const ASIDE_FROM: u64 = 32 << 20;
 /// it: another job asks about it, or finds another.
 static WRITING: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
 
+/// `WRITING`, as a job that panicked holding it left it (see `Done`): a
+/// `Writing` dropped as that job's thread unwinds lets go of its name, and
+/// the other jobs go on.
+fn writing_names() -> MutexGuard<'static, Vec<(PathBuf, PathBuf)>> {
+    WRITING.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// Where the file to be named `path` is written aside, if a job does.
 fn writing(path: &Path) -> Option<PathBuf> {
-    WRITING.lock().unwrap().iter().find(|(p, _)| fsutil::same_spelling(p, path)).map(|(_, at)| at.clone())
+    writing_names().iter().find(|(p, _)| fsutil::same_spelling(p, path)).map(|(_, at)| at.clone())
 }
 
 /// A name taken for a file written aside (see `WRITING`), until dropped.
@@ -1228,7 +1305,7 @@ impl Writing {
         if fs::symlink_metadata(dst).is_ok() {
             return None;
         }
-        let mut w = WRITING.lock().unwrap();
+        let mut w = writing_names();
         if w.iter().any(|(p, _)| fsutil::same_spelling(p, dst)) {
             return None;
         }
@@ -1238,7 +1315,7 @@ impl Writing {
 
     /// The file is written at `at`.
     fn at(&self, at: &Path) {
-        if let Some(w) = WRITING.lock().unwrap().iter_mut().find(|(p, _)| *p == self.0) {
+        if let Some(w) = writing_names().iter_mut().find(|(p, _)| *p == self.0) {
             w.1 = at.to_path_buf();
         }
     }
@@ -1246,7 +1323,7 @@ impl Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        let mut w = WRITING.lock().unwrap();
+        let mut w = writing_names();
         if let Some(i) = w.iter().position(|(p, _)| *p == self.0) {
             w.remove(i);
         }
@@ -1782,6 +1859,49 @@ mod tests {
         hold(&src.join("big.bin"), false);
         assert_eq!(fs::read_to_string(dst.join("f").join("other.txt")).unwrap(), "o");
         assert_eq!(fs::read_dir(dst.join("f")).unwrap().count(), 1, "the rest copied is not left");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// A job whose thread panics (a bug) is done all the same, with an
+    /// error, whether it held its progress then (poisoned) or not: FileR
+    /// waits for no job that never ends (closing once they are done, an
+    /// update's restart, Windows kept from shutting down). What the UI asks
+    /// of the job still answers; the name it took for a file written aside
+    /// is let go, and another copy takes it (#560).
+    #[test]
+    fn a_job_whose_thread_panics_is_done_with_an_error() {
+        let base = base("panic");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let big = src.join("big.bin");
+        fs::write(src.join("a.txt"), "a").unwrap();
+        fs::write(&big, vec![1u8; ASIDE_FROM as usize]).unwrap();
+        let ctx = egui::Context::default();
+        for held in [false, true] {
+            panic_in(&big, Some(held));
+            let job = start(OpKind::Copy, vec![src.join("a.txt"), big.clone()], Some(dst.clone()), ctx.clone());
+            let done = (0..500).any(|_| {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                job.lock().finished
+            });
+            panic_in(&big, None);
+            assert!(done, "held {held}: the job is done");
+            assert!(!job.progress.is_poisoned(), "held {held}: its progress is not left poisoned");
+            let errors = job.progress.lock().unwrap().errors.clone();
+            assert_eq!(errors, [format!("big.bin: {}", tr("job.panicked"))], "held {held}");
+            assert!(writing(&dst.join("big.bin")).is_none(), "held {held}: the name taken is let go");
+            assert!(job.busy().is_empty(), "held {held}: no item is left busy");
+            let states: Vec<ItemState> = job.items().iter().map(|i| i.state).collect();
+            assert_eq!(states, [ItemState::Done, ItemState::Failed], "held {held}");
+            assert!(job.clash().is_none() && job.fraction() < 1.0, "held {held}");
+            assert_eq!(names_in(&dst), ["a.txt"], "held {held}");
+            // Another copy goes on as ever, to the name let go.
+            let again = start(OpKind::Copy, vec![big.clone()], Some(dst.clone()), ctx.clone());
+            wait(&again);
+            assert!(again.progress.lock().unwrap().errors.is_empty(), "held {held}");
+            assert_eq!(names_in(&dst), ["a.txt", "big.bin"], "held {held}");
+            fs::remove_file(dst.join("a.txt")).unwrap();
+            fs::remove_file(dst.join("big.bin")).unwrap();
+        }
         fs::remove_dir_all(&base).unwrap();
     }
 

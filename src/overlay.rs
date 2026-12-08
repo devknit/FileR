@@ -20,16 +20,29 @@ pub struct JobsClose {
     pub window: ViewportId,
     /// What went wrong in the jobs done meanwhile (cancelled ones aside).
     pub errors: Vec<String>,
-    /// When the dialog of that stage was first drawn (egui's time): a
-    /// click on it a moment later was meant for the one before (a button
+    /// Asked whether to close now (`CloseAnswer::Now`), not waiting for the
+    /// jobs (nor for their cleaning up), over the dialog of `stage` (#560).
+    pub now_asked: bool,
+    /// Asked whether to close now with only deleting running (to the
+    /// Recycle Bin or for good): it says so, whatever runs or asks after
+    /// (the jobs done meanwhile, what the Recycle Bin refused).
+    pub now_deleting: bool,
+    /// When the dialog shown (see `dialog`) was first drawn (egui's time):
+    /// a click on it a moment later was meant for the one before (a button
     /// clicked twice), not for what came under the pointer.
-    pub shown: Option<(CloseStage, f64)>,
+    pub shown: Option<((CloseStage, bool), f64)>,
 }
 
 impl JobsClose {
     /// Asked in `window`, nothing gone wrong yet.
     pub fn asked(window: ViewportId) -> Self {
-        Self { stage: CloseStage::Asked, window, errors: Vec::new(), shown: None }
+        Self { stage: CloseStage::Asked, window, errors: Vec::new(), now_asked: false, now_deleting: false, shown: None }
+    }
+
+    /// The dialog shown: that of the stage, or the one asking whether to
+    /// close now.
+    pub fn dialog(&self) -> (CloseStage, bool) {
+        (self.stage, self.now_asked)
     }
 }
 
@@ -45,6 +58,9 @@ pub enum CloseStage {
     Cancelling,
     /// Done, with errors: told, and asked again whether to close.
     Failed,
+    /// Closing now, as confirmed (#560): the jobs told to stop, not waited
+    /// for. FileR ends on the main window's next frame.
+    Ending,
 }
 
 /// What is chosen in the dialog about closing FileR while jobs run.
@@ -58,6 +74,14 @@ pub enum CloseAnswer {
     Close,
     /// Not close: they go on.
     Keep,
+    /// Close now, not waiting for them (nor for their cleaning up): asked
+    /// first, as what they did halfway is left (#560).
+    Now,
+    /// Close now, as asked whether to: they are told to stop (not to begin
+    /// more), and not waited for.
+    NowConfirmed,
+    /// Not close now: back to waiting.
+    Back,
 }
 
 #[derive(Default)]
