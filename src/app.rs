@@ -643,6 +643,10 @@ pub struct App {
     /// only what changed since goes over the files (another FileR may have
     /// saved its own changes, a bookmark say, meanwhile).
     persist: crate::persist::Persist,
+    /// The windows brought to the front as FileR closes (see
+    /// `bring_forward`), for the tests: their windows are not real ones.
+    #[cfg(test)]
+    pub(crate) brought_forward: Vec<egui::ViewportId>,
 }
 
 /// The height of a line of `font` as egui lays it out (to whole pixels).
@@ -717,6 +721,9 @@ pub enum Dialog {
     Confirm,
     /// A name already in the target folder.
     Clash,
+    /// Asking what to do with the jobs running as FileR closes, or telling
+    /// it waits for them (see `overlay::JobsClose`).
+    Jobs,
     Update,
     Gdrive,
 }
@@ -899,6 +906,8 @@ impl App {
             ctx,
             hwnd,
             persist: crate::persist::Persist::new(&opts, &state),
+            #[cfg(test)]
+            brought_forward: Vec::new(),
             opts,
             state,
             pal,
@@ -1173,6 +1182,7 @@ impl App {
         self.poll_menus();
         self.poll_asked();
         self.poll_jobs();
+        self.close_after_jobs();
         // Once the jobs done are taken out: let go of on this frame (another
         // may not come soon).
         self.hold_session_end();
@@ -1182,7 +1192,13 @@ impl App {
 
     fn poll_jobs(&mut self) {
         let here = self.here();
+        let clash_shown = self.overlay.clash_vid.is_some();
         self.overlay.clash_asked(self.jobs.iter().any(|j| j.clash().is_some()), here);
+        // FileR closing once the jobs are done: what they ask is seen (the
+        // window maybe minimized), or it would wait unseen.
+        if let (false, Some(v), Some(_)) = (clash_shown, self.overlay.clash_vid, &self.overlay.jobs_close) {
+            self.bring_forward(v);
+        }
         let mut finished = Vec::new();
         // What the jobs done changed.
         let mut changed = Vec::new();
@@ -1204,6 +1220,16 @@ impl App {
             return;
         }
         for (kind, count, errors, not_trashed, cancelled, called_off, skipped) in finished {
+            // FileR closing once the jobs are done: what went wrong is told
+            // first (see `close_after_jobs`).
+            let closing = self.overlay.jobs_close.as_mut().filter(|c| c.stage != crate::overlay::CloseStage::Cancelling);
+            if let Some(c) = closing {
+                c.errors.extend(errors.iter().cloned());
+                // Not asked about (another question shows): told as errors.
+                if self.overlay.confirm.is_some() {
+                    c.errors.extend(not_trashed.iter().map(|(p, why)| format!("{}: {why}", p.display())));
+                }
+            }
             // What the Recycle Bin refused: delete permanently instead? (as
             // Explorer asks)
             if let Some((_, why)) = not_trashed.first() {
@@ -1211,6 +1237,9 @@ impl App {
                 let paths: Vec<PathBuf> = not_trashed.into_iter().map(|(p, _)| p).collect();
                 if self.overlay.confirm.is_none() {
                     self.open_confirm(Confirm { paths, permanent: true, bookmark: None, not_trashed: Some(why) });
+                    if let (Some(v), Some(_)) = (self.overlay.confirm_vid, &self.overlay.jobs_close) {
+                        self.bring_forward(v);
+                    }
                     continue;
                 }
                 let first = format!("{}: {why}", paths[0].display());
@@ -1340,21 +1369,37 @@ impl App {
 
     /// Handles what FileRs started later asked of this one.
     fn take_instance_requests(&mut self) {
-        use crate::instance::Request;
         let Some(rx) = &self.instance_rx else { return };
         let asked: Vec<crate::instance::Asked> = rx.try_iter().collect();
         for a in asked {
-            let path = match &a.request {
-                Request::NewWindow => self.new_window_path(),
-                Request::Open(path) => path.clone(),
-            };
-            self.open_window(path);
+            self.open_as_asked(&a.request);
             a.done();
         }
     }
 
+    /// Opens the window another FileR asked for. FileR closing (waiting for
+    /// its jobs), it stays open for it (#553): the window would close with
+    /// it, and would take nothing, behind the dialog shown in another.
+    pub(crate) fn open_as_asked(&mut self, request: &crate::instance::Request) {
+        use crate::instance::Request;
+        let path = match request {
+            Request::NewWindow => self.new_window_path(),
+            Request::Open(path) => path.clone(),
+        };
+        let vid = self.open_window(path);
+        self.call_off_close(vid);
+    }
+
+    /// FileR may restart for the update put in place: no job runs, and it
+    /// is not closing (asking about the jobs, waiting for them or for what
+    /// they asked, or ending now: it would open again, closed as asked). It
+    /// starts the new version the next time (#553).
+    pub(crate) fn may_restart_for_update(&self) -> bool {
+        self.jobs.is_empty() && self.overlay.jobs_close.is_none() && !self.quitting
+    }
+
     fn poll_update(&mut self) {
-        if let Some(exe) = self.updater.restart_due(self.jobs.is_empty()) {
+        if let Some(exe) = self.updater.restart_due(self.may_restart_for_update()) {
             self.save_all();
             match std::process::Command::new(&exe).arg(crate::instance::WAIT_PID_ARG).arg(std::process::id().to_string()).spawn() {
                 Ok(_) => {
@@ -1522,14 +1567,22 @@ impl App {
     /// The dialog shown of those asking (in its own window): one at a time,
     /// as each takes Enter and Escape and keeps its button's focus, so the
     /// keys go to the one seen. The others wait, not drawn. A popup shows
-    /// only with none of them (see `close_popup_under_dialog`).
+    /// only with none of them (see `close_popup_under_dialog`). FileR
+    /// closing while jobs run asks what to do with them before anything
+    /// else (but a window's locked tabs); then, closing once they are done,
+    /// it waits behind what they ask (a name already there).
     pub(crate) fn front_dialog(&self) -> Option<Dialog> {
+        let jobs_asked = self.overlay.jobs_close.as_ref().map(|c| c.stage == crate::overlay::CloseStage::Asked);
         if self.overlay.close_prompt.is_some() {
             Some(Dialog::Close)
+        } else if jobs_asked == Some(true) {
+            Some(Dialog::Jobs)
         } else if self.overlay.confirm.is_some() {
             Some(Dialog::Confirm)
         } else if self.overlay.clash_vid.is_some() {
             Some(Dialog::Clash)
+        } else if jobs_asked == Some(false) {
+            Some(Dialog::Jobs)
         } else if self.updater.offer.is_some() {
             Some(Dialog::Update)
         } else if self.overlay.gdrive_prompt.is_some() {
@@ -2042,6 +2095,9 @@ impl App {
         self.open_redirects();
         if self.front_dialog() == Some(Dialog::Close) && self.overlay.close_prompt == Some(vid) {
             self.draw_close_prompt(ctx);
+        }
+        if self.front_dialog() == Some(Dialog::Jobs) && self.overlay.jobs_close.as_ref().is_some_and(|c| c.window == vid) {
+            self.draw_jobs_close(ctx);
         }
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.quitting {

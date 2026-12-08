@@ -1,7 +1,8 @@
 //! What shows over the panels of a window: a popup (a palette, a menu, a
 //! dropdown), a confirmation, the question about a name already in the
-//! target folder, the dialogs about Google Drive and about closing a window
-//! with locked tabs, and a message; each in the window it opened in.
+//! target folder, the dialogs about Google Drive, about closing a window
+//! with locked tabs and about closing FileR while jobs run, and a message;
+//! each in the window it opened in.
 
 use crate::app::{Confirm, GdrivePrompt, Popup};
 use egui::ViewportId;
@@ -9,6 +10,55 @@ use std::time::{Duration, Instant};
 
 /// A message shows this long.
 pub(crate) const TOAST_FOR: Duration = Duration::from_secs(6);
+
+/// FileR asked to close while jobs run (#553): a copy ended halfway leaves
+/// its target half written. Asked in its window what to do with them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JobsClose {
+    pub stage: CloseStage,
+    /// The window the dialog shows in.
+    pub window: ViewportId,
+    /// What went wrong in the jobs done meanwhile (cancelled ones aside).
+    pub errors: Vec<String>,
+    /// When the dialog of that stage was first drawn (egui's time): a
+    /// click on it a moment later was meant for the one before (a button
+    /// clicked twice), not for what came under the pointer.
+    pub shown: Option<(CloseStage, f64)>,
+}
+
+impl JobsClose {
+    /// Asked in `window`, nothing gone wrong yet.
+    pub fn asked(window: ViewportId) -> Self {
+        Self { stage: CloseStage::Asked, window, errors: Vec::new(), shown: None }
+    }
+}
+
+/// Where FileR closing while jobs run stands (see `JobsClose`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum CloseStage {
+    /// Asked whether to close once the jobs are done, to cancel them and
+    /// close, or not to close.
+    Asked,
+    /// Closing once they are done (and what they ask is answered).
+    Waiting,
+    /// Cancelled: closing once they have cleaned up what they wrote.
+    Cancelling,
+    /// Done, with errors: told, and asked again whether to close.
+    Failed,
+}
+
+/// What is chosen in the dialog about closing FileR while jobs run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CloseAnswer {
+    /// Close once the jobs are done.
+    Wait,
+    /// Cancel them, and close once they have cleaned up.
+    Cancel,
+    /// Close (they are done, with errors).
+    Close,
+    /// Not close: they go on.
+    Keep,
+}
 
 #[derive(Default)]
 pub struct Overlay {
@@ -39,6 +89,8 @@ pub struct Overlay {
     /// A window with locked tabs asked to close while other windows are
     /// open: asks (in that window) whether to carry the tabs over.
     pub close_prompt: Option<ViewportId>,
+    /// FileR asked to close while jobs run (see `JobsClose`).
+    pub jobs_close: Option<JobsClose>,
     /// The button of a dialog with the keyboard focus: the dialog, the
     /// button, and the frame it was last drawn in.
     pub dialog_focus: Option<(egui::Id, usize, u64)>,
@@ -149,7 +201,8 @@ impl Overlay {
 
     /// Window `vid` goes: what shows in it moves to the main window, but a
     /// popup (a menu of that window, say) closes: returned, to release
-    /// what it holds. So does the question about closing that window.
+    /// what it holds. So does the question about closing that window (not
+    /// the one about closing FileR).
     pub fn window_gone(&mut self, vid: ViewportId) -> Option<Popup> {
         let mut closed = None;
         if self.popup_vid == Some(vid) {
@@ -161,7 +214,7 @@ impl Overlay {
                 *v = Some(ViewportId::ROOT);
             }
         }
-        if let Some((_, v)) = &mut self.gdrive_prompt {
+        for v in [self.gdrive_prompt.as_mut().map(|(_, v)| v), self.jobs_close.as_mut().map(|c| &mut c.window)].into_iter().flatten() {
             if *v == vid {
                 *v = ViewportId::ROOT;
             }
@@ -282,10 +335,13 @@ mod tests {
         let mut o = Overlay::default();
         o.toast("x".into(), false, a);
         o.clash_asked(true, a);
+        o.jobs_close = Some(super::JobsClose::asked(a));
         o.window_gone(b);
         assert!(o.toast_in(a) && o.clash_in(a), "another window going changes nothing");
+        assert_eq!(o.jobs_close.as_ref().map(|c| c.window), Some(a));
         o.window_gone(a);
         assert!(o.toast_in(ViewportId::ROOT) && o.clash_in(ViewportId::ROOT));
         assert!(!o.toast_in(a) && !o.clash_in(a));
+        assert_eq!(o.jobs_close.as_ref().map(|c| c.window), Some(ViewportId::ROOT), "FileR closing is still asked about");
     }
 }
