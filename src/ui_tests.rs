@@ -5579,6 +5579,56 @@ fn a_question_asked_takes_a_click_or_enter_at_once() {
     }
 }
 
+/// A deletion called off while a folder is being deleted is told as a copy
+/// called off is (#581): the whole job, as called off; that item alone, as
+/// what was done of the rest, with how many were called off. Neither is an
+/// error. The deletion stops there, what is left of the folder staying (a
+/// copy takes away what it copied of it).
+#[test]
+fn a_deletion_called_off_is_told_as_a_copy_called_off_is() {
+    use crate::i18n::{tr, trf};
+    use crate::ops::OpKind;
+    let names = |p: &std::path::Path| {
+        let mut n: Vec<String> = std::fs::read_dir(p).map(|r| r.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+        n.sort();
+        n
+    };
+    for (kind, done) in [(OpKind::Copy, "job.copied"), (OpKind::Delete, "job.deleted")] {
+        for whole in [true, false] {
+            let mut h = Harness::new();
+            let (d, dst, next) = (h.dir.0.join("d"), h.dir.0.join("dst"), h.dir.0.join("x.txt"));
+            std::fs::create_dir_all(&d).unwrap();
+            std::fs::create_dir_all(&dst).unwrap();
+            for n in ["a.bin", "b.bin", "c.bin"] {
+                std::fs::write(d.join(n), vec![1u8; 1 << 20]).unwrap();
+            }
+            std::fs::write(&next, b"x").unwrap();
+            // Copied or removed: the second file of the folder waits.
+            let at = d.join("b.bin");
+            crate::ops::pause_in(&at, true);
+            h.app.start_job(kind, vec![d.clone(), next.clone()], (kind == OpKind::Copy).then(|| dst.clone()));
+            let under_way = step_for(&mut h, 5.0, |_| crate::ops::paused_in(&at));
+            if whole {
+                h.app.jobs[0].cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                assert!(h.app.jobs[0].cancel_item(&d), "{kind:?}");
+            }
+            crate::ops::pause_in(&at, false);
+            let ended = step_for(&mut h, 5.0, |h| h.app.jobs.is_empty());
+            assert!(under_way && ended, "{kind:?}, whole {whole}: under way {under_way}, ended {ended}");
+            let told = if whole { tr("job.cancelled") } else { trf(done, &[("count", &1)]) + &trf("job.and_cancelled", &[("count", &1)]) };
+            assert_eq!(h.app.overlay.toast.as_ref().map(|t| (t.0.clone(), t.1)), Some((told, false)), "{kind:?}, whole {whole}");
+            if kind == OpKind::Copy {
+                assert_eq!(names(&d), ["a.bin", "b.bin", "c.bin"], "whole {whole}: copied from");
+                assert_eq!(names(&dst), if whole { Vec::new() } else { vec!["x.txt".to_string()] }, "whole {whole}: what was copied of it taken away");
+            } else {
+                assert_eq!(names(&d), ["c.bin"], "whole {whole}: stopped after the file under way");
+                assert_eq!(next.exists(), whole, "whole {whole}: the next one deleted, but for the whole job called off");
+            }
+        }
+    }
+}
+
 /// The copies cut short, told as their records are read after FileR
 /// starts, at a moment not chosen: a click (on "Close", forgetting them) or
 /// Enter just as it comes up answers nothing; a moment later, a click
