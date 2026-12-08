@@ -7856,6 +7856,37 @@ fn a_new_item_whose_name_is_cancelled_stays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The file the shell's New menu makes is looked for with the end of the
+/// process held off: a folder on Google Drive's drive read as the process
+/// ends would leave it behind for good (#548).
+#[test]
+fn a_new_file_is_looked_for_with_the_end_of_the_process_held_off() {
+    use crate::platform::{asks_held, hold_asks, release_asks};
+    let mut h = Harness::new();
+    crate::i18n::init(None);
+    let dir = std::env::temp_dir().join(format!("filer_new_held_off_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The panel shows another folder: only the looking reads this one (a
+    // tab watching it would read it too).
+    let id = h.app.panels[0].id;
+    assert_ne!(h.app.panel(id).unwrap().tab().path, dir);
+    // Looked for every 100 ms on a thread of its own: each read held.
+    h.app.watch_new_file(id, dir.clone(), ".txt");
+    hold_asks(&dir);
+    let start = std::time::Instant::now();
+    while asks_held(&dir) == 0 && start.elapsed() < std::time::Duration::from_secs(5) {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let held = asks_held(&dir) > 0;
+    release_asks(&dir);
+    // Found: the looking ends.
+    std::fs::write(dir.join("New Text Document.txt"), b"").unwrap();
+    step_for(&mut h, 1.0, |_| false);
+    assert!(held, "looked for without holding the end off");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn space_shows_the_inspector_on_the_right_and_shift_space_below() {
     use egui::Key;

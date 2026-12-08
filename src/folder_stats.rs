@@ -492,8 +492,8 @@ fn serve(job: Job, generation: &Generation, tx: &Sender<Done>, task: Task) -> Re
 
 fn count(path: &Path, _stale: &dyn Fn() -> bool) -> Option<Found> {
     let (mut dirs, mut files) = (0, 0);
-    if let Ok(rd) = std::fs::read_dir(path) {
-        for e in rd.flatten() {
+    if let Ok(rd) = fsutil::items(path) {
+        for e in rd {
             match e.metadata() {
                 Ok(m) if fsutil::is_dir_md(&m) => dirs += 1,
                 Ok(_) => files += 1,
@@ -509,7 +509,7 @@ fn size(path: &Path, stale: &dyn Fn() -> bool) -> Option<Found> {
         return Some(Found::Size(None));
     }
     let mut total = 0u64;
-    for e in walkdir::WalkDir::new(path).follow_links(false).into_iter().flatten() {
+    for e in fsutil::walked(path, walkdir::WalkDir::new(path).follow_links(false).into_iter()) {
         if stale() {
             return None;
         }
@@ -608,6 +608,18 @@ mod tests {
         assert!(st.sizing);
         assert_eq!(st.size, None);
         assert_eq!(stats.sizes.items.lock().unwrap().len(), 1, "not asked for twice");
+    }
+
+    /// A folder is counted and sized with the end of the process held off:
+    /// one on Google Drive's drive asked as the process ends would leave it
+    /// behind for good (#548).
+    #[test]
+    fn folders_are_counted_and_sized_with_the_end_of_the_process_held_off() {
+        let folder = TestDir::filled("held_off");
+        let dir = folder.0.clone();
+        assert_eq!(crate::platform::held_off(&folder.0, move || count(&dir, &|| false)), (true, Some(Found::Counts(1, 1))), "counted");
+        let dir = folder.0.clone();
+        assert_eq!(crate::platform::held_off(&folder.0, move || size(&dir, &|| false)), (true, Some(Found::Size(Some(8)))), "sized");
     }
 
     #[test]

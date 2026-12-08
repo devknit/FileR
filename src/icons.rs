@@ -670,6 +670,13 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, book: O
                         None => break,
                     },
                 };
+                // Asked with the end of the process held off (#548); not
+                // once it is ending.
+                let asked = match &job {
+                    Job::Image { source, .. } => Path::new(source),
+                    Job::OverlayIndex(path) => path,
+                };
+                let Some(ask) = crate::platform::path_ask(asked) else { break };
                 match job {
                     Job::Image { key, source, thumb, let_go } => {
                         // A job that panics (a thumbnail handler falling over
@@ -695,6 +702,7 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, book: O
                         }
                     }
                 }
+                drop(ask);
                 shell::pump_messages();
             }
             if gone || queue.closed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -766,6 +774,48 @@ mod tests {
         let img = cache.item_pixels(&exe, 48).unwrap();
         assert!(img.width > 0 && img.rgba.len() == img.width * img.height * 4);
         assert!(cache.item_icon(&exe, 48).is_some(), "the icon stays drawn");
+    }
+
+    /// The icon and the overlay of a file are asked with the end of the
+    /// process held off: one on Google Drive's drive asked as the process
+    /// ends would leave it behind for good (#548).
+    #[test]
+    fn icons_and_overlays_are_asked_with_the_end_of_the_process_held_off() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        let file = std::env::temp_dir().join(format!("filer_icon_held_off_{}.txt", std::process::id()));
+        std::fs::write(&file, "x").unwrap();
+        // Asks with a cache of its own (on the thread of `held_off`) until
+        // `until` holds (or 10 seconds); whether it did.
+        fn asked(until: impl Fn(&mut IconCache) -> bool + Send + 'static) -> bool {
+            shell::com_init();
+            let ctx = egui::Context::default();
+            let mut cache = IconCache::new(&ctx);
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                cache.poll(&ctx);
+                if until(&mut cache) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            false
+        }
+        let name = file.to_string_lossy().into_owned();
+        let (held, made) = crate::platform::held_off(&file, move || asked(move |c| c.item_icon(&name, 32).is_some()));
+        assert!(held, "the icon not held off");
+        assert!(made, "the icon never made");
+        TOLD_OVERLAYS.lock().unwrap().push((file.clone(), 0, 0));
+        let row = Entry::from_metadata(file.clone(), &std::fs::metadata(&file).unwrap());
+        let (held, answered) = crate::platform::held_off(&file, move || {
+            asked(move |c| {
+                let _ = c.overlay(&row, 32);
+                c.overlay_state(&row.path) == Some((0, false))
+            })
+        });
+        TOLD_OVERLAYS.lock().unwrap().retain(|t| t.0 != file);
+        assert!(held, "the overlay not held off");
+        assert!(answered, "the overlay never answered");
+        std::fs::remove_file(&file).unwrap();
     }
 
     #[test]
