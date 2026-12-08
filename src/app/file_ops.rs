@@ -22,12 +22,33 @@ pub struct Asked {
     last_pending: u64,
     /// Which of those is told (the message held), while it is.
     telling: Option<Teller>,
+    /// How many of what was asked off the UI thread are not finished (not
+    /// answered, or the answer not taken): an update does not restart
+    /// FileR meanwhile (see `App::may_restart_for_update`).
+    unfinished: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl Default for Asked {
     fn default() -> Self {
         let (tx, rx) = std::sync::mpsc::channel();
-        Self { tx, rx, last: 0, waiting: None, pending: Vec::new(), last_pending: 0, telling: None }
+        Self { tx, rx, last: 0, waiting: None, pending: Vec::new(), last_pending: 0, telling: None, unfinished: Default::default() }
+    }
+}
+
+/// One of `Asked::unfinished`, until finished or let go of (not done, or
+/// the ask cut short).
+struct Unfinished(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+
+impl Unfinished {
+    fn new(count: &std::sync::Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self(count.clone())
+    }
+}
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -372,12 +393,22 @@ impl App {
         }
         let asking = Asking { window: self.wins.list[self.wins.cur].vid, place, pending };
         let (tx, ctx) = (self.asked.tx.clone(), self.ctx.clone());
+        let unfinished = Unfinished::new(&self.asked.unfinished);
         crate::shell::spawn_sta(Duration::ZERO, move || {
             let v = ask();
-            let finish: Finish = Box::new(move |s: &mut App| finish(s, v));
+            let finish: Finish = Box::new(move |s: &mut App| {
+                finish(s, v);
+                drop(unfinished);
+            });
             let _ = tx.send((asking, finish));
             ctx.request_repaint();
         });
+    }
+
+    /// Whether what was asked off the UI thread is not finished yet (see
+    /// `Asked::unfinished`).
+    pub(crate) fn asking(&self) -> bool {
+        self.asked.unfinished.load(std::sync::atomic::Ordering::SeqCst) > 0
     }
 
     /// Finishes what was asked (see `ask_then`) once answered, in the

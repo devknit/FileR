@@ -154,14 +154,18 @@ pub fn app_icon() -> std::sync::Arc<egui::IconData> {
 fn main() -> eframe::Result {
     platform::init_process();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
-    let (request, wait) = instance::parse_args(&args, fsutil::is_folder);
-    if let Some(pid) = wait {
-        instance::wait_for_exit(pid, 15_000);
-    }
+    let (request, wait, handed) = instance::parse_args(&args, fsutil::is_folder);
+    // Restarting after an update: the pipe handed over (see
+    // `instance::PIPE_ARG`), served once the old version has ended.
+    let handed = if handed { instance::handed_pipe() } else { None };
+    let ended = wait.is_none_or(|pid| instance::wait_for_exit(pid, 15_000));
+    let mut server = handed.and_then(|h| instance::take_over(h, ended));
     // A FileR already running takes the request (brings its window forward,
     // opens a new window) instead of a second one opening the same session.
-    let mut server = None;
     for _ in 0..5 {
+        if server.is_some() {
+            break;
+        }
         server = instance::claim();
         if server.is_some() {
             break;

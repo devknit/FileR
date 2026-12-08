@@ -559,6 +559,9 @@ pub struct App {
     drag_cancelled: bool,
     /// Requests of FileRs started later (bring forward, new window, open).
     instance_rx: Option<std::sync::mpsc::Receiver<crate::instance::Asked>>,
+    /// The pipe they come over, handed over to the new version as an
+    /// update restarts FileR (see `poll_update`).
+    serving: Option<crate::instance::Serving>,
     /// Those handled (their windows opened), their senders told so on the
     /// main window's next frame, or refused should FileR end meanwhile
     /// (see `take_instance_requests`).
@@ -780,7 +783,7 @@ impl App {
         if let Some(server) = server {
             let (tx, rx) = std::sync::mpsc::channel();
             let ctx = cc.egui_ctx.clone();
-            server.serve(tx, move || ctx.request_repaint());
+            app.serving = Some(server.serve(tx, move || ctx.request_repaint()));
             app.instance_rx = Some(rx);
         }
         if app.opts.check_updates {
@@ -968,6 +971,7 @@ impl App {
             swallowed_buttons: 0,
             drag_cancelled: false,
             instance_rx: None,
+            serving: None,
             asked_untold: Vec::new(),
             asked_waiting: Vec::new(),
             explorer_menu_applied: None,
@@ -1467,17 +1471,47 @@ impl App {
     /// starts the new version the next time (#553). Nor before the FileRs
     /// whose windows it opened are told so (on the next frame): refused as
     /// it ends, they would open them themselves as the new version starts,
-    /// which opens them again, saved (#569).
+    /// which opens them again, saved (#569). Nor while what was asked off
+    /// the UI thread is not finished (a shortcut opened, read): it would
+    /// end before opening it (#578).
     pub(crate) fn may_restart_for_update(&self) -> bool {
-        self.jobs.is_empty() && self.overlay.jobs_close.is_none() && !self.quitting && self.asked_untold.is_empty()
+        self.jobs.is_empty() && self.overlay.jobs_close.is_none() && !self.quitting && self.asked_untold.is_empty() && !self.asking()
+    }
+
+    /// Takes no more requests of FileRs started later, as FileR restarts for
+    /// an update (the new version started). Those that came meanwhile (the
+    /// UI held up saving and starting it, up to a second for an executable
+    /// just written: their senders may have been told they were taken) are
+    /// opened, and saved with the windows for the new version to open, then
+    /// their senders told so; those that come after are refused at once,
+    /// and ask the new version (#578).
+    pub(crate) fn take_last_requests(&mut self) {
+        let Some(rx) = self.instance_rx.take() else { return };
+        let asked: Vec<crate::instance::Asked> = rx.try_iter().collect();
+        drop(rx);
+        if asked.is_empty() {
+            return;
+        }
+        for a in &asked {
+            self.open_as_asked(&a.request);
+        }
+        self.save_all();
+        asked.into_iter().for_each(crate::instance::Asked::done);
     }
 
     fn poll_update(&mut self) {
         if let Some(exe) = self.updater.restart_due(self.may_restart_for_update()) {
             self.save_all();
-            match std::process::Command::new(&exe).arg(crate::instance::WAIT_PID_ARG).arg(std::process::id().to_string()).spawn() {
-                Ok(_) => {
+            // The new version takes the pipe over: the FileRs asking as this
+            // one ends wait for it, refused (this one takes no more
+            // requests), instead of one becoming the running FileR (#578).
+            match crate::instance::start_taking_over(&exe, self.serving.as_ref()) {
+                Ok(()) => {
+                    self.take_last_requests();
                     platform::hide_thread_windows();
+                    if let Some(serving) = &self.serving {
+                        serving.wait_idle(Duration::from_secs(1));
+                    }
                     platform::end_drive_asks();
                     std::process::exit(0)
                 }
