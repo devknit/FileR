@@ -5,6 +5,10 @@
 //! drive that does not answer holds up only its own items and asking again
 //! and again does not start a thread each time. `Generation` tells work
 //! under way that what it was asked for is no longer wanted.
+//!
+//! The locks the UI shares with the threads are used on once a panic
+//! poisoned them: what they hold is whole (each change under them is one
+//! step), and the UI would fall over with them otherwise (#570).
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -26,7 +30,7 @@ impl<J: Send + 'static> OneAtATime<J> {
         std::thread::spawn(move || loop {
             let job = {
                 let (lock, wake) = &*shared;
-                let mut slot = lock.lock().unwrap();
+                let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
                 loop {
                     if slot.1 {
                         return;
@@ -34,7 +38,7 @@ impl<J: Send + 'static> OneAtATime<J> {
                     if let Some((_, job)) = slot.0.pop_front() {
                         break job;
                     }
-                    slot = wake.wait(slot).unwrap();
+                    slot = wake.wait(slot).unwrap_or_else(|e| e.into_inner());
                 }
             };
             // An item that panics (a decoder falling over a broken image)
@@ -47,7 +51,7 @@ impl<J: Send + 'static> OneAtATime<J> {
 
     pub fn ask(&self, from: u64, job: J) {
         {
-            let mut slot = self.next.0.lock().unwrap();
+            let mut slot = self.next.0.lock().unwrap_or_else(|e| e.into_inner());
             match slot.0.iter_mut().find(|(f, _)| *f == from) {
                 Some(waiting) => waiting.1 = job,
                 None => slot.0.push_back((from, job)),
@@ -58,13 +62,13 @@ impl<J: Send + 'static> OneAtATime<J> {
 
     /// Drops the item waiting from `from`, if any.
     pub fn forget(&self, from: u64) {
-        self.next.0.lock().unwrap().0.retain(|(f, _)| *f != from);
+        self.next.0.lock().unwrap_or_else(|e| e.into_inner()).0.retain(|(f, _)| *f != from);
     }
 }
 
 impl<J: Send + 'static> Drop for OneAtATime<J> {
     fn drop(&mut self) {
-        self.next.0.lock().unwrap().1 = true;
+        self.next.0.lock().unwrap_or_else(|e| e.into_inner()).1 = true;
         self.next.1.notify_one();
     }
 }
@@ -87,7 +91,7 @@ impl<J: Send + 'static> Lanes<J> {
     /// Asks for `job`, about `path`, on the thread of its drive.
     pub fn ask(&self, path: &Path, from: u64, job: J) {
         let root = root_of(path);
-        let mut lanes = self.lanes.lock().unwrap();
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
         for (r, lane) in lanes.iter() {
             if *r != root {
                 lane.forget(from);
@@ -106,10 +110,20 @@ impl<J: Send + 'static> Lanes<J> {
 
     /// Drops the item waiting from `from`, on whichever drive.
     pub fn forget(&self, from: u64) {
-        for lane in self.lanes.lock().unwrap().values() {
+        for lane in self.lanes.lock().unwrap_or_else(|e| e.into_inner()).values() {
             lane.forget(from);
         }
     }
+}
+
+/// Leaves `m` poisoned, as a thread that panics holding it does.
+#[cfg(test)]
+pub(crate) fn poison<T>(m: &Mutex<T>) {
+    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _held = m.lock();
+        panic!("a thread panics holding the lock");
+    }));
+    assert!(m.is_poisoned());
 }
 
 /// The drive ("C:") or server ("\\nas") a path is on, lower case.
@@ -235,6 +249,28 @@ mod tests {
             work.ask(n as u64, (n, tx));
             assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(n), "the next ones are decoded");
         }
+    }
+
+    /// A thread that panics holding the drives' threads or the items one
+    /// waits with leaves the lock poisoned: asking, forgetting and letting
+    /// go go on, and the items are still worked on (#570).
+    #[test]
+    fn items_are_still_worked_on_once_a_panic_poisoned_their_locks() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (done_tx, done_rx) = channel();
+        let done_tx = Mutex::new(done_tx);
+        let lanes = Lanes::new(move |n: u32| done_tx.lock().unwrap().send(n).unwrap());
+        lanes.ask(Path::new(r"C:\Work\a.txt"), 1, 1);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(1));
+        poison(&lanes.lanes);
+        poison(&lanes.lanes.lock().unwrap_or_else(|e| e.into_inner())["c:"].next.0);
+        lanes.ask(Path::new(r"C:\Work\b.txt"), 1, 2);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(2), "worked on");
+        lanes.ask(Path::new(r"D:\Work\c.txt"), 2, 3);
+        assert_eq!(done_rx.recv_timeout(Duration::from_secs(10)), Ok(3), "on another drive too");
+        lanes.forget(1);
+        drop(lanes);
     }
 
     #[test]

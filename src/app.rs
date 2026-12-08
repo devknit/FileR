@@ -507,6 +507,9 @@ pub struct App {
     /// What was asked of the file system off the UI thread (a shortcut's
     /// target, a folder's being there, a drop), to finish once it answers.
     asked: file_ops::Asked,
+    /// The drives, looked at every few seconds on a thread of their own.
+    /// Read on once a panic poisoned the lock: it holds a whole list (only
+    /// compared and replaced under it, #570).
     pub drives: Arc<Mutex<Vec<DriveInfo>>>,
     /// What places drawn every frame are (folder, file, gone).
     pub probe: crate::probe::Probe,
@@ -618,7 +621,7 @@ pub struct App {
     /// The update check and download, and the release offered.
     pub updater: crate::update::Updater,
     /// Google Drive for desktop: installed, running (looked at with the
-    /// drives).
+    /// drives, and read on once poisoned as they are).
     pub gdrive_status: Arc<Mutex<crate::gdrive_desktop::Status>>,
     /// A bookmark being edited when a dialog came: the bookmark as it was,
     /// what was typed, and the window; opened again once the dialogs go.
@@ -866,13 +869,13 @@ impl App {
                     let list = platform::list_drives();
                     let status = crate::gdrive_desktop::status(&list);
                     let mut changed = {
-                        let mut kept = gdrive_status.lock().unwrap();
+                        let mut kept = gdrive_status.lock().unwrap_or_else(|e| e.into_inner());
                         let changed = *kept != status;
                         *kept = status;
                         changed
                     };
                     {
-                        let mut kept = drives.lock().unwrap();
+                        let mut kept = drives.lock().unwrap_or_else(|e| e.into_inner());
                         changed |= !drives_shown_alike(&kept, &list);
                         *kept = list;
                     }
@@ -1339,9 +1342,9 @@ impl App {
     /// up to five seconds old: just after the app quits it can still look
     /// running).
     pub(crate) fn gdrive_status_now(&mut self) -> crate::gdrive_desktop::Status {
-        let drives = self.drives.lock().unwrap().clone();
+        let drives = self.drives.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let status = crate::gdrive_desktop::status(&drives);
-        *self.gdrive_status.lock().unwrap() = status.clone();
+        *self.gdrive_status.lock().unwrap_or_else(|e| e.into_inner()) = status.clone();
         status
     }
 

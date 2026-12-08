@@ -297,6 +297,8 @@ struct TreeRead {
 
 /// Background recursive listing used by "include subfolders".
 struct Walk {
+    /// Found and not taken yet (used on once a panic poisoned the lock,
+    /// #570).
     results: Arc<Mutex<Vec<Arc<Entry>>>>,
     done: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
@@ -478,7 +480,7 @@ struct Watched {
 
 /// A tab's watch of its folder: one thread for as long as the tab stays
 /// on the folder, shown or not (see `watch_folder`); it ends once this
-/// goes.
+/// goes. Its lock is used on once a panic poisoned it (#570).
 struct Watch(Arc<(Mutex<Watched>, Condvar)>);
 
 impl Drop for Watch {
@@ -498,16 +500,16 @@ fn watch_folder(watched: Arc<(Mutex<Watched>, Condvar)>, tx: Sender<Seen>, ctx: 
     let (lock, wake) = &*watched;
     loop {
         let (path, items) = {
-            let mut w = lock.lock().unwrap();
+            let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 let now = Instant::now();
                 if w.gone {
                     return;
                 } else if w.paused {
-                    w = wake.wait(w).unwrap();
+                    w = wake.wait(w).unwrap_or_else(|e| e.into_inner());
                 } else if now < w.due {
                     let wait = w.due - now;
-                    w = wake.wait_timeout(w, wait).unwrap().0;
+                    w = wake.wait_timeout(w, wait).unwrap_or_else(|e| e.into_inner()).0;
                 } else {
                     break;
                 }
@@ -526,7 +528,7 @@ fn watch_folder(watched: Arc<(Mutex<Watched>, Condvar)>, tx: Sender<Seen>, ctx: 
             (sign, from.elapsed())
         });
         let changed = {
-            let mut w = lock.lock().unwrap();
+            let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
             if w.gone {
                 return;
             }
@@ -745,7 +747,7 @@ impl Tab {
     /// or built, nor found by the walk and not taken yet (it is done once
     /// its last items are put by, before they are taken).
     pub fn settled(&self) -> bool {
-        !self.is_loading() && !self.dirty && !self.grown && !self.recounted && self.walk.as_ref().is_none_or(|w| w.done.load(Ordering::Acquire) && w.results.lock().unwrap().is_empty())
+        !self.is_loading() && !self.dirty && !self.grown && !self.recounted && self.walk.as_ref().is_none_or(|w| w.done.load(Ordering::Acquire) && w.results.lock().unwrap_or_else(|e| e.into_inner()).is_empty())
     }
 
     /// The walk is being made again behind the items found before.
@@ -1185,12 +1187,12 @@ impl Tab {
                     batch.push(Arc::new(Entry::from_metadata(e.path().to_path_buf(), &md)));
                 }
                 if last.elapsed() > Duration::from_millis(200) {
-                    r.lock().unwrap().append(&mut batch);
+                    r.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
                     ctx.request_repaint();
                     last = Instant::now();
                 }
             }
-            r.lock().unwrap().append(&mut batch);
+            r.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);
             d.store(true, Ordering::Release);
             ctx.request_repaint();
         });
@@ -1206,7 +1208,7 @@ impl Tab {
     fn take_next_walk(&mut self) {
         if self.next_walk.as_ref().is_some_and(|n| n.done.load(Ordering::Acquire)) {
             let mut n = self.next_walk.take().unwrap();
-            let batch = std::mem::take(&mut *n.results.lock().unwrap());
+            let batch = std::mem::take(&mut *n.results.lock().unwrap_or_else(|e| e.into_inner()));
             n.found = vec![Arc::new(batch)];
             if !self.sel.set.is_empty() {
                 let found: HashSet<&PathBuf> = n.found.iter().flat_map(|c| c.iter()).map(|e| &e.path).collect();
@@ -1252,7 +1254,7 @@ impl Tab {
         // What the walk found so far joins the listing.
         if let Some(w) = &mut self.walk {
             let done = w.done.load(Ordering::Acquire);
-            let batch = std::mem::take(&mut *w.results.lock().unwrap());
+            let batch = std::mem::take(&mut *w.results.lock().unwrap_or_else(|e| e.into_inner()));
             if !batch.is_empty() {
                 w.found.push(Arc::new(batch));
                 self.grown = true;
@@ -1365,7 +1367,7 @@ impl Tab {
         let paused = !watch || self.loading.is_some() || self.renaming.is_some();
         if let Some(Watch(shared)) = &self.watched {
             let (lock, wake) = &**shared;
-            let mut w = lock.lock().unwrap();
+            let mut w = lock.lock().unwrap_or_else(|e| e.into_inner());
             if w.told != told {
                 w.told = told;
                 (w.mtime, w.sign, w.last_sign, w.sign_every) = told;
@@ -3215,6 +3217,34 @@ mod tests {
         let listed = t.rows.len();
         drop(t);
         assert_eq!((asked, listed), (0, 1));
+    }
+
+    /// A thread that panics holding the watch of a tab or what its walk
+    /// found leaves the lock poisoned: the tab is still watched and walked,
+    /// and polled (#570).
+    #[test]
+    fn a_tab_is_still_watched_and_walked_once_a_panic_poisoned_their_locks() {
+        let ctx = egui::Context::default();
+        let (mut t, folder) = watched_tab(&ctx, "poisoned");
+        let opts = ListOptions { show_hidden: false, show_system: false, folder_sizes: true };
+        crate::background::poison(&t.watched.as_ref().unwrap().0 .0);
+        std::fs::create_dir_all(folder.join("sub")).unwrap();
+        std::fs::write(folder.join("sub").join("b.txt"), "x").unwrap();
+        let start = Instant::now();
+        while t.rows.len() != 2 && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, true, None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(t.rows.len(), 2, "the folder made is seen");
+        t.toggle_subfolders();
+        crate::background::poison(&t.walk.as_ref().unwrap().results);
+        let start = Instant::now();
+        while !t.settled() && start.elapsed() < Duration::from_secs(5) {
+            t.poll(&opts, true, None);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(t.index_of(&folder.join("sub").join("b.txt")).is_some(), "what the walk found is listed");
+        drop(t);
     }
 
     /// The folder is read and watched with the end of the process held off:

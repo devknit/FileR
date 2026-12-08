@@ -34,6 +34,8 @@ struct Known {
 type Check = Arc<dyn Fn(&Path) -> Kind + Send + Sync>;
 
 pub struct Probe {
+    /// What is known of each path, shared with the drives' threads (used
+    /// on once a panic poisoned the lock, #570).
     known: Arc<Mutex<HashMap<PathBuf, Known>>>,
     queues: Mutex<HashMap<String, Sender<PathBuf>>>,
     ctx: egui::Context,
@@ -56,7 +58,7 @@ impl Probe {
     /// drawn), drawn or not.
     pub fn kind(&self, path: &Path) -> Option<Kind> {
         let frame = frame_of(&self.ctx);
-        let mut known = self.known.lock().unwrap();
+        let mut known = self.known.lock().unwrap_or_else(|e| e.into_inner());
         let k = known.entry(path.to_path_buf()).or_default();
         k.drawn = frame;
         let stale = k.checked.is_none_or(|t| t.elapsed() > self.fresh_for);
@@ -98,14 +100,14 @@ impl Probe {
                         Err(RecvTimeoutError::Disconnected) => return,
                     };
                     let frame = frame_of(&ctx);
-                    paths.extend(take_due(&mut known.lock().unwrap(), &root, frame, fresh_for));
+                    paths.extend(take_due(&mut known.lock().unwrap_or_else(|e| e.into_inner()), &root, frame, fresh_for));
                     for p in paths {
                         // Held off the end of the process (#548); not
                         // asked once it is ending.
                         let Some(ask) = crate::platform::path_ask(&p) else { return };
                         let kind = check(&p);
                         drop(ask);
-                        let changed = known.lock().unwrap().get_mut(&p).is_some_and(|k| {
+                        let changed = known.lock().unwrap_or_else(|e| e.into_inner()).get_mut(&p).is_some_and(|k| {
                             let changed = k.kind != Some(kind);
                             k.kind = Some(kind);
                             k.checked = Some(Instant::now());
@@ -117,7 +119,7 @@ impl Probe {
                         }
                     }
                     let frame = frame_of(&ctx);
-                    wait = next_due(&known.lock().unwrap(), &root, frame, fresh_for);
+                    wait = next_due(&known.lock().unwrap_or_else(|e| e.into_inner()), &root, frame, fresh_for);
                 }
             });
             tx
@@ -202,6 +204,15 @@ mod tests {
         assert_eq!(wait_for(&probe, &dir.join("gone")), Some(Kind::Missing));
         assert!(!probe.may_exist(&dir.join("gone")));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A thread that panics holding what is known leaves it poisoned: paths
+    /// are still asked, and their answers taken (#570).
+    #[test]
+    fn paths_are_still_found_out_once_a_panic_poisoned_what_is_known() {
+        let probe = Probe::with(&egui::Context::default(), Duration::from_secs(60), Arc::new(|_: &Path| Kind::File));
+        crate::background::poison(&probe.known);
+        assert_eq!(wait_for(&probe, Path::new(r"C:\Work\a.txt")), Some(Kind::File));
     }
 
     /// A place is asked with the end of the process held off (a place on

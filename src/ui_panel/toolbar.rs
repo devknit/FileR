@@ -67,7 +67,7 @@ impl App {
         let p = self.pal;
         let id = self.panels[pi].id;
         let t = self.panels[pi].tab();
-        let drives = self.drives.lock().map(|d| d.clone()).unwrap_or_default();
+        let drives = self.drives.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let segs = crumb_segments(&t.path, t.crumb_tail.as_deref(), self.opts.path_breadcrumbs, &drives);
         let font = FontId::proportional(self.font_px());
         let sep_w = 18.0;
