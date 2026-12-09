@@ -9,16 +9,21 @@
 //! there does, as a drag in FileR shows it (`tab::drop_op`): into the
 //! folder of the panel under the pointer, as the window's last frame drew
 //! it (`DropPlaces`), with the keys held; the volumes as found out so far,
-//! nothing asked meanwhile (#599). Where that is not known (no frame drawn
-//! yet), and for what the source does not allow, it shows a copy, as winit
-//! did; one without files, nothing. Each frame, the window is made to take
-//! no files the File Manager's way, as winit makes it take them
-//! (`refuse_dropped_files`): OLE would show a copy for what the target
+//! nothing asked meanwhile (#599). Over a folder's item in a listing, into
+//! that folder, the item tinted; over one of the items dragged, or one
+//! being worked on, nothing (#604): as a drag in FileR has it
+//! (`ui_panel::interact::item_drop`), the items as the frames drawn while
+//! the drag is over the window drew them. Where that is not known (no
+//! frame drawn yet), and for what the source does not allow, it shows a
+//! copy, as winit did; one without files, nothing. Each frame, the window
+//! is made to take no files the File Manager's way, as winit makes it take
+//! them (`refuse_dropped_files`): OLE would show a copy for what the target
 //! shows as nothing. The rest is as winit had it: the effects the source
 //! allowed go back from `Drop` as they came; the drag image is left to the
 //! source (no `IDropTargetHelper`). The paths, the keys held as the button
 //! was let go and where go to the window's frame (`DropInbox`), which drops
-//! them as before (`App::handle_os_drop`): into the panel there.
+//! them as before (`App::handle_os_drop`): into the panel there, or the
+//! folder of the item there.
 //!
 //! 7-Zip extracts what is dragged out of an archive into a temporary folder
 //! of its own as the target first asks for the paths (in `Drop`), and
@@ -94,36 +99,108 @@ pub fn ole_init() {
 }
 
 /// What was dropped on a window: the paths, the modifier keys held as the
-/// button was let go and where (screen pixels), and the folders holding
-/// them, if they are held (see `Held`).
+/// button was let go and where (screen pixels), the folders holding them,
+/// if they are held (see `Held`), and the folder of the item they were
+/// dropped on, if a folder's (else the panel's, see `DropOn`).
 pub struct OsDrop {
     pub paths: Vec<PathBuf>,
     pub mods: egui::Modifiers,
     pub at: (i32, i32),
     pub held: Option<Held>,
+    pub into: Option<PathBuf>,
 }
 
 /// Where a drop on a window goes, as its last frame drew it (see
-/// `App::os_dropped`): into the folder of the panel under the pointer,
-/// else of the active one. The panels in points, and the pixels of one.
+/// `App::os_dropped`): into the folder of the item under the pointer
+/// (`items`), else of the panel under it, else of the active one. The
+/// panels and the items in points, and the pixels of one.
 #[derive(Clone, Default, PartialEq, Debug)]
 pub struct DropPlaces {
     pub ppp: f32,
     pub panels: Vec<(egui::Rect, PathBuf)>,
     pub active: PathBuf,
+    pub items: Vec<DropItem>,
+}
+
+/// An item of a listing that takes a drop otherwise than its panel, as a
+/// drag in FileR has it (`ui_panel::interact::item_drop`): a folder's,
+/// into it; one being worked on (`busy`), nothing. Where it takes the
+/// pointer (clipped to its listing), as drawn by a frame while a drag from
+/// another program was over the window (see `OsDragFrame`): none else.
+#[derive(Clone, PartialEq, Debug)]
+pub struct DropItem {
+    pub rect: egui::Rect,
+    pub path: PathBuf,
+    pub busy: bool,
+}
+
+/// What a drop at a point of a window goes into (see `DropPlaces::on`).
+#[derive(Clone, PartialEq, Debug)]
+enum DropOn {
+    /// The folder of the panel there (the active one's elsewhere).
+    Panel(PathBuf),
+    /// The folder of the item there, and its middle (points of the
+    /// window).
+    Item(PathBuf, egui::Pos2),
+    /// Nothing: the item there is one of those dragged, or being worked on.
+    Nothing,
 }
 
 impl DropPlaces {
-    /// The folder a drop at `at` (pixels of the window) goes into.
-    fn dest(&self, at: (i32, i32)) -> &Path {
+    /// Where a drop at `at` (pixels of the window) of `dragged` goes.
+    fn on(&self, at: (i32, i32), dragged: &[PathBuf]) -> DropOn {
         let ppp = if self.ppp > 0.0 { self.ppp } else { 1.0 };
         let pos = egui::pos2(at.0 as f32 / ppp, at.1 as f32 / ppp);
-        self.panels.iter().find(|(r, _)| r.contains(pos)).map_or(&self.active, |(_, p)| p)
+        match self.items.iter().find(|i| i.rect.contains(pos)) {
+            Some(i) if i.busy || dragged.contains(&i.path) => DropOn::Nothing,
+            Some(i) => DropOn::Item(i.path.clone(), i.rect.center()),
+            None => DropOn::Panel(self.panels.iter().find(|(r, _)| r.contains(pos)).map_or(&self.active, |(_, p)| p).clone()),
+        }
     }
 }
 
-/// The drops on an app's windows, by window, each taken by its frame; and
-/// where a drop goes on each (`DropPlaces`).
+/// A drag from another program over a window, as its drop target last saw
+/// it: the folder's item it goes into, if any, by its path and its middle
+/// as drawn (points of the window): the same while the pointer moves over
+/// it, the window not drawn again for each move. Its frames tint that item
+/// (see `OsDragFrame`).
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct OsDrag {
+    pub into: Option<(egui::Pos2, PathBuf)>,
+}
+
+/// What a frame drawn while a drag from another program is over its window
+/// gathers (see `DropInbox::dragged_over`): the items that take a drop
+/// otherwise than their panel (`DropItem`), as drawn, the one the drag goes
+/// into to tint.
+#[derive(Default)]
+pub struct OsDragFrame {
+    pub into: Option<(egui::Pos2, PathBuf)>,
+    pub items: Vec<DropItem>,
+}
+
+impl OsDragFrame {
+    /// Item `path` (a folder's, if `is_dir`; being worked on, if `busy`),
+    /// taking the pointer at `rect` (clipped to its listing), as drawn:
+    /// noted if it takes a drop otherwise than its panel. Whether the drag
+    /// goes into it.
+    pub fn note(&mut self, rect: egui::Rect, path: &Path, is_dir: bool, busy: bool) -> bool {
+        if (is_dir || busy) && rect.is_positive() {
+            self.items.push(DropItem { rect, path: path.to_path_buf(), busy });
+        }
+        self.goes_into(rect, path)
+    }
+
+    /// Whether the drag goes into item `path`, taking the pointer at `rect`
+    /// (the same folder may be listed in two panels).
+    pub fn goes_into(&self, rect: egui::Rect, path: &Path) -> bool {
+        self.into.as_ref().is_some_and(|(at, p)| p == path && rect.contains(*at))
+    }
+}
+
+/// The drops on an app's windows, by window, each taken by its frame;
+/// where a drop goes on each (`DropPlaces`); and the drags from other
+/// programs over them (`OsDrag`).
 #[derive(Clone, Default)]
 pub struct DropInbox(Arc<Inbox>);
 
@@ -131,6 +208,7 @@ pub struct DropInbox(Arc<Inbox>);
 struct Inbox {
     drops: Mutex<Vec<(isize, OsDrop)>>,
     places: Mutex<Vec<(isize, DropPlaces)>>,
+    over: Mutex<Vec<(isize, OsDrag)>>,
 }
 
 impl DropInbox {
@@ -148,21 +226,27 @@ impl DropInbox {
 
     /// Where a drop on window `hwnd` goes, as its frame drew it: `panels`
     /// (each where it is, in points, and the folder it shows), `active`'s
-    /// folder elsewhere, `ppp` pixels a point. Kept as it is when the same
-    /// (each frame draws it): nothing made anew. The window takes no files
-    /// the File Manager's way (`refuse_dropped_files`).
-    pub fn set_places<'a>(&self, hwnd: isize, ppp: f32, panels: impl Iterator<Item = (egui::Rect, &'a Path)> + Clone, active: &Path) {
+    /// folder elsewhere, `ppp` pixels a point, and the `items` that take a
+    /// drop otherwise (none unless a drag from another program is over the
+    /// window). Kept as it is when the same (each frame draws it): nothing
+    /// made anew. The window takes no files the File Manager's way
+    /// (`refuse_dropped_files`).
+    pub fn set_places<'a>(&self, hwnd: isize, ppp: f32, panels: impl Iterator<Item = (egui::Rect, &'a Path)> + Clone, active: &Path, items: Vec<DropItem>) {
         refuse_dropped_files(hwnd);
         let mut all = self.0.places.lock().unwrap_or_else(PoisonError::into_inner);
         let same = |p: &DropPlaces| {
             let mut now = panels.clone();
             p.ppp == ppp && p.active == active && p.panels.iter().all(|(r, d)| now.next().is_some_and(|(nr, nd)| *r == nr && d == nd)) && now.next().is_none()
         };
-        let places = || DropPlaces { ppp, panels: panels.clone().map(|(r, d)| (r, d.to_path_buf())).collect(), active: active.to_path_buf() };
+        let places = |items| DropPlaces { ppp, panels: panels.clone().map(|(r, d)| (r, d.to_path_buf())).collect(), active: active.to_path_buf(), items };
         match all.iter_mut().find(|(h, _)| *h == hwnd) {
-            Some((_, p)) if same(p) => {}
-            Some((_, p)) => *p = places(),
-            None => all.push((hwnd, places())),
+            Some((_, p)) if same(p) => {
+                if p.items != items {
+                    p.items = items;
+                }
+            }
+            Some((_, p)) => *p = places(items),
+            None => all.push((hwnd, places(items))),
         }
     }
 
@@ -171,14 +255,58 @@ impl DropInbox {
     pub fn forget(&self, hwnd: isize) {
         drop(self.take(hwnd));
         self.0.places.lock().unwrap_or_else(PoisonError::into_inner).retain(|(h, _)| *h != hwnd);
+        self.0.over.lock().unwrap_or_else(PoisonError::into_inner).retain(|(h, _)| *h != hwnd);
     }
 
-    /// The folder a drop on window `hwnd` at `pt` (screen pixels) goes
-    /// into, if a frame of it told: nothing is asked of the file system.
-    fn dest(&self, hwnd: isize, pt: POINTL) -> Option<PathBuf> {
+    /// Where a drop of `dragged` on window `hwnd` at `pt` (screen pixels)
+    /// goes, if a frame of it told: nothing is asked of the file system.
+    fn on(&self, hwnd: isize, pt: POINTL, dragged: &[PathBuf]) -> Option<DropOn> {
         let all = self.0.places.lock().unwrap_or_else(PoisonError::into_inner);
         let places = all.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| p)?;
-        Some(places.dest(crate::platform::screen_to_client(hwnd, pt.x, pt.y)).to_path_buf())
+        Some(places.on(crate::platform::screen_to_client(hwnd, pt.x, pt.y), dragged))
+    }
+
+    /// The drag from another program over window `hwnd`, if one is: for
+    /// its frame to gather the items it may go into (see `OsDragFrame`).
+    pub fn dragged_over(&self, hwnd: isize) -> Option<OsDrag> {
+        let all = self.0.over.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().find(|(h, _)| *h == hwnd).map(|(_, d)| d.clone())
+    }
+
+    /// The drag over window `hwnd` (`None`: none, the items gathered for
+    /// it forgotten): whether that changed.
+    fn set_over(&self, hwnd: isize, drag: Option<OsDrag>) -> bool {
+        let mut all = self.0.over.lock().unwrap_or_else(PoisonError::into_inner);
+        let at = all.iter().position(|(h, _)| *h == hwnd);
+        match (at, drag) {
+            (Some(i), Some(d)) if all[i].1 == d => false,
+            (Some(i), Some(d)) => {
+                all[i].1 = d;
+                true
+            }
+            (None, Some(d)) => {
+                all.push((hwnd, d));
+                true
+            }
+            (Some(i), None) => {
+                all.remove(i);
+                drop(all);
+                let mut places = self.0.places.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some((_, p)) = places.iter_mut().find(|(h, _)| *h == hwnd) {
+                    p.items.clear();
+                }
+                true
+            }
+            (None, None) => false,
+        }
+    }
+
+    /// The items that take a drop on window `hwnd` otherwise than their
+    /// panel, as its frames gathered them (see `set_places`).
+    #[cfg(test)]
+    pub fn items_of(&self, hwnd: isize) -> Vec<DropItem> {
+        let all = self.0.places.lock().unwrap_or_else(PoisonError::into_inner);
+        all.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| p.items.clone()).unwrap_or_default()
     }
 
     /// The folders of the drops not taken yet.
@@ -231,11 +359,17 @@ struct DropTarget {
 /// A drag over a window, as it came in.
 struct Drag {
     data: IDataObject,
-    /// One item of each folder of those dragged (what `tab::drop_op` asks
-    /// about); none without files.
-    items: Option<Vec<PathBuf>>,
+    /// The paths of its files (what an item is told to be dragged by);
+    /// none without files.
+    paths: Option<Vec<PathBuf>>,
+    /// One item of each folder of those (what `tab::drop_op` asks about).
+    items: Vec<PathBuf>,
     /// 7-Zip's flags for it (none: 0), asked once needed (see `shown`).
     seven_zip: OnceCell<u32>,
+    /// Where it was last shown to go (see `show`): where it drops, the
+    /// frames drawn since (the items gathered, the listing changed) not
+    /// sending it elsewhere unseen.
+    on: Option<DropOn>,
 }
 
 impl Drag {
@@ -249,24 +383,70 @@ impl DropTarget {
         Self { hwnd, inbox: inbox.clone(), ctx: ctx.clone(), viewport, drag: RefCell::new(None) }
     }
 
+    /// The window's frame drawn again (by the main window's, which draws
+    /// the others).
+    fn repaint(&self) {
+        self.ctx.request_repaint_of(egui::ViewportId::ROOT);
+        if self.viewport != egui::ViewportId::ROOT {
+            self.ctx.request_repaint_of(self.viewport);
+        }
+    }
+
+    /// Where the drag with files over the window goes at `pt` (see
+    /// `DropInbox::on`), if a frame told.
+    fn on(&self, pt: POINTL) -> Option<DropOn> {
+        let drag = self.drag.borrow();
+        let paths = drag.as_ref().and_then(|d| d.paths.as_ref())?;
+        self.inbox.on(self.hwnd, pt, paths)
+    }
+
+    /// Shows over the window what the drag at `pt` does (see `shown`), and
+    /// tells its frame which item it goes into, drawn again to tint it once
+    /// that changes.
     fn show(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let on = self.on(*pt);
+        if let Some(d) = self.drag.borrow_mut().as_mut() {
+            d.on = on.clone();
+        }
+        let into = match &on {
+            Some(DropOn::Item(p, middle)) => Some((*middle, p.clone())),
+            _ => None,
+        };
+        let files = self.drag.borrow().as_ref().is_some_and(|d| d.paths.is_some());
+        if files && self.inbox.set_over(self.hwnd, Some(OsDrag { into })) {
+            self.repaint();
+        }
         if !effect.is_null() {
-            unsafe { *effect = self.shown(keys.0, *pt, *effect) };
+            unsafe { *effect = self.shown(keys.0, on, *effect) };
         }
         Ok(())
     }
 
-    /// What the drag shows over the window with `keys` at `pt`, the source
-    /// allowing `allowed`: what dropping it there does, as a drag in FileR
-    /// shows it (`tab::drop_op`: the volumes as found out so far, on
-    /// threads of their own, from their roots until then). 7-Zip's
-    /// temporary files, held before they drop (see `received`), are never
-    /// in the folder they drop into, nor linked to: what it is asked only
-    /// for the keys of a link, or over the folder the items are in.
-    fn shown(&self, keys: u32, pt: POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+    /// The drag is no longer over the window: its frame drawn again, to
+    /// tint no item.
+    fn leave(&self) {
+        self.drag.take();
+        if self.inbox.set_over(self.hwnd, None) {
+            self.repaint();
+        }
+    }
+
+    /// What the drag shows over the window with `keys`, going `on` (see
+    /// `on`), the source allowing `allowed`: what dropping it there does,
+    /// as a drag in FileR shows it (`tab::drop_op`: the volumes as found
+    /// out so far, on threads of their own, from their roots until then).
+    /// 7-Zip's temporary files, held before they drop (see `received`), are
+    /// never in the folder they drop into, nor linked to: what it is asked
+    /// only for the keys of a link, or over the folder the items are in.
+    fn shown(&self, keys: u32, on: Option<DropOn>, allowed: DROPEFFECT) -> DROPEFFECT {
         let drag = self.drag.borrow();
-        let Some((drag, items)) = drag.as_ref().and_then(|d| d.items.as_ref().map(|i| (d, i))) else { return DROPEFFECT_NONE };
-        let Some(dest) = self.inbox.dest(self.hwnd, pt).filter(|_| !items.is_empty()) else { return DROPEFFECT_COPY };
+        let Some(drag) = drag.as_ref().filter(|d| d.paths.is_some()) else { return DROPEFFECT_NONE };
+        let items = &drag.items;
+        let dest = match on.filter(|_| !items.is_empty()) {
+            None => return DROPEFFECT_COPY,
+            Some(DropOn::Nothing) => return DROPEFFECT_NONE,
+            Some(DropOn::Panel(dest) | DropOn::Item(dest, _)) => dest,
+        };
         if crate::fsutil::is_this_pc(&dest) || crate::fsutil::unc_server(&dest).is_some() {
             return DROPEFFECT_NONE;
         }
@@ -301,17 +481,18 @@ fn effect_of(op: DropOp, allowed: DROPEFFECT) -> DROPEFFECT {
 }
 
 /// One item of each folder of `paths`, in their order.
-fn one_of_each_folder(paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    let first: Vec<bool> = {
-        let mut folders = std::collections::HashSet::new();
-        paths.iter().map(|p| folders.insert(p.parent())).collect()
-    };
-    paths.into_iter().zip(first).filter_map(|(p, first)| first.then_some(p)).collect()
+fn one_of_each_folder(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let mut folders = std::collections::HashSet::new();
+    paths.iter().filter(|p| folders.insert(p.parent())).cloned().collect()
 }
 
 impl IDropTarget_Impl for DropTarget_Impl {
     fn DragEnter(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let drag = data.map(|d| Drag { data: d.clone(), items: unsafe { hdrop_paths(d) }.map(one_of_each_folder), seven_zip: OnceCell::new() });
+        let drag = data.map(|d| {
+            let paths = unsafe { hdrop_paths(d) };
+            let items = paths.as_deref().map(one_of_each_folder).unwrap_or_default();
+            Drag { data: d.clone(), paths, items, seven_zip: OnceCell::new(), on: None }
+        });
         *self.drag.borrow_mut() = drag;
         self.show(keys, pt, effect)
     }
@@ -321,13 +502,21 @@ impl IDropTarget_Impl for DropTarget_Impl {
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
-        self.drag.take();
+        self.leave();
         Ok(())
     }
 
+    /// Dropped where the drag showed (see `show`), not where the frames
+    /// drawn since would send it: over an item that takes nothing, nothing
+    /// is read nor held.
     fn Drop(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
-        self.drag.take();
-        let dropped = data.and_then(|d| received(d, keys.0, *pt));
+        let on = self.drag.borrow().as_ref().and_then(|d| d.on.clone());
+        self.leave();
+        let dropped = match on {
+            Some(DropOn::Nothing) => None,
+            Some(DropOn::Item(into, _)) => data.and_then(|d| received(d, keys.0, *pt, Some(into))),
+            _ => data.and_then(|d| received(d, keys.0, *pt, None)),
+        };
         if !effect.is_null() {
             // FileR moves what it moves itself, once `Drop` returns (an
             // optimized move): a source told of a move would remove what
@@ -336,27 +525,25 @@ impl IDropTarget_Impl for DropTarget_Impl {
         }
         if let Some(dropped) = dropped {
             self.inbox.put(self.hwnd, dropped);
-            self.ctx.request_repaint_of(egui::ViewportId::ROOT);
-            if self.viewport != egui::ViewportId::ROOT {
-                self.ctx.request_repaint_of(self.viewport);
-            }
+            self.repaint();
         }
         Ok(())
     }
 }
 
-/// What `data`, dropped with `keys` at `pt`, drops: its files, held first
-/// when they are 7-Zip's temporary ones. Those are not linked to (the
-/// shortcuts would lead to what goes once dropped; 7-Zip allows a copy or
-/// a move only): with the keys for a link, they go as with none.
-fn received(data: &IDataObject, keys: u32, pt: POINTL) -> Option<OsDrop> {
+/// What `data`, dropped with `keys` at `pt` (`into` the folder of the item
+/// there, if a folder's), drops: its files, held first when they are
+/// 7-Zip's temporary ones. Those are not linked to (the shortcuts would
+/// lead to what goes once dropped; 7-Zip allows a copy or a move only):
+/// with the keys for a link, they go as with none.
+fn received(data: &IDataObject, keys: u32, pt: POINTL, into: Option<PathBuf>) -> Option<OsDrop> {
     let paths = unsafe { hdrop_paths(data) }.filter(|p| !p.is_empty())?;
     let mut mods = mods_of(keys);
     let (paths, held) = if unsafe { flags_7zip(data) }.is_some_and(temp_files_dropped) { hold(paths) } else { (paths, None) };
     if held.is_some() && (mods.alt || (mods.ctrl && mods.shift)) {
         mods = egui::Modifiers::NONE;
     }
-    Some(OsDrop { paths, mods, at: (pt.x, pt.y), held })
+    Some(OsDrop { paths, mods, at: (pt.x, pt.y), held, into })
 }
 
 /// The modifier keys of a drop's `keys` (`MK_*`).
@@ -778,6 +965,36 @@ pub fn test_drag(target: &IDropTarget, data: &IDataObject, at: &[(u32, (i32, i32
     shown
 }
 
+/// A step of a drag over a drop target, as `DoDragDrop` takes it: coming
+/// in, over, dropped (each with the keys held, at a point of the screen),
+/// or away.
+#[cfg(test)]
+pub enum Step {
+    Enter(u32, (i32, i32)),
+    Over(u32, (i32, i32)),
+    Drop(u32, (i32, i32)),
+    Leave,
+}
+
+/// Takes `step` of a drag of `data` over `target`, the source allowing
+/// `allowed`: the effect shown (or given back, dropped). For a test to
+/// draw frames between the steps, as Windows does.
+#[cfg(test)]
+pub fn test_step(target: &IDropTarget, data: &IDataObject, step: Step, allowed: u32) -> u32 {
+    use windows::Win32::System::SystemServices::MK_LBUTTON;
+    let held = |keys: u32| MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0);
+    let mut effect = DROPEFFECT(allowed);
+    unsafe {
+        match step {
+            Step::Enter(keys, (x, y)) => target.DragEnter(data, held(keys), POINTL { x, y }, &mut effect).unwrap(),
+            Step::Over(keys, (x, y)) => target.DragOver(held(keys), POINTL { x, y }, &mut effect).unwrap(),
+            Step::Drop(keys, (x, y)) => target.Drop(data, MODIFIERKEYS_FLAGS(keys), POINTL { x, y }, &mut effect).unwrap(),
+            Step::Leave => target.DragLeave().unwrap(),
+        }
+    }
+    effect.0
+}
+
 /// A drop source's data object for tests: its files (`CF_HDROP`), and
 /// 7-Zip's transfer with `flags`, as 7-Zip has it; what it is asked noted.
 #[cfg(test)]
@@ -993,7 +1210,7 @@ mod tests {
         let takes_files = || unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_ACCEPTFILES != 0;
         assert!(takes_files(), "as winit makes it");
         let inbox = DropInbox::default();
-        let frame = || inbox.set_places(h as isize, 1.0, std::iter::once((egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0)), Path::new(r"C:\a"))), Path::new(r"C:\a"));
+        let frame = || inbox.set_places(h as isize, 1.0, std::iter::once((egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0)), Path::new(r"C:\a"))), Path::new(r"C:\a"), Vec::new());
         frame();
         assert!(!takes_files(), "taken off as a frame is drawn");
         // winit puts it back as it changes the window's styles (shown,
@@ -1357,7 +1574,7 @@ mod tests {
         let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
         let shown = |keys: u32, at: (i32, i32), allowed: u32| test_drag(&target, &data, &[(keys, at)], allowed);
         assert_eq!(shown(0, (150, 50), all), [DROPEFFECT_COPY.0; 2], "no frame drawn: as before");
-        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, into.as_path()), (third, Path::new(""))].into_iter(), &into);
+        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, into.as_path()), (third, Path::new(""))].into_iter(), &into, Vec::new());
         let (over_into, over_from, over_pc, elsewhere) = ((300, 100), (100, 100), (500, 100), (100, 300));
         let ctrl_shift = MK_CONTROL.0 | MK_SHIFT.0;
         for (keys, at, effect, what) in [
@@ -1376,11 +1593,11 @@ mod tests {
         assert_eq!(shown(MK_ALT, over_into, (DROPEFFECT_COPY | DROPEFFECT_MOVE).0), [DROPEFFECT_COPY.0; 2], "a link not allowed: as before");
         // A computer on the network (its shared folders listed) takes no
         // drop, as This PC.
-        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, Path::new(r"\\server"))].into_iter(), &into);
+        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, Path::new(r"\\server"))].into_iter(), &into, Vec::new());
         for keys in [0, MK_CONTROL.0, MK_SHIFT.0, MK_ALT] {
             assert_eq!(shown(keys, over_into, all), [DROPEFFECT_NONE.0; 2], "{keys:#x}: a computer on the network");
         }
-        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, into.as_path()), (third, Path::new(""))].into_iter(), &into);
+        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, into.as_path()), (third, Path::new(""))].into_iter(), &into, Vec::new());
         // The keys as they change over the window.
         let moves = [(0, over_into), (MK_CONTROL.0, over_into), (MK_SHIFT.0, over_from), (0, over_from), (MK_ALT, elsewhere)];
         assert_eq!(test_drag(&target, &data, &moves, all), [DROPEFFECT_MOVE.0, DROPEFFECT_MOVE.0, DROPEFFECT_COPY.0, DROPEFFECT_NONE.0, DROPEFFECT_NONE.0, DROPEFFECT_LINK.0]);
@@ -1402,7 +1619,7 @@ mod tests {
         let slow = dir.0.join("slow");
         std::fs::create_dir_all(&slow).unwrap();
         crate::fsutil::HELD_PATHS.lock().unwrap().push(slow.clone());
-        inbox.set_places(0, 2.0, [(right, slow.as_path())].into_iter(), &slow);
+        inbox.set_places(0, 2.0, [(right, slow.as_path())].into_iter(), &slow, Vec::new());
         let start = std::time::Instant::now();
         let while_held = test_drag(&target, &data, &[(0, over_into)], all);
         let took = start.elapsed();
@@ -1426,7 +1643,7 @@ mod tests {
         let inbox = DropInbox::default();
         let target = test_target(&inbox, &ctx);
         let (left, right) = (egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)), egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(100.0, 100.0)));
-        inbox.set_places(0, 1.0, [(left, dir.0.as_path()), (right, into.as_path())].into_iter(), &into);
+        inbox.set_places(0, 1.0, [(left, dir.0.as_path()), (right, into.as_path())].into_iter(), &into, Vec::new());
         let (over_into, over_its_folder) = ((150, 50), (50, 50));
         // Before the drop, 7-Zip gives the folder it extracts into.
         let (data, asked) = Data::of(vec![seven.clone()], Some(SEVEN_ZIP_TEMP | NAMES_ARE_PARENT));
@@ -1440,5 +1657,189 @@ mod tests {
             assert_eq!(test_drag(&target, &data, &[(keys, at)], all), [effect.0; 2], "{what}");
         }
         assert_eq!(asked.borrow().iter().filter(|a| a.contains("7-Zip")).count(), 6, "asked once a drag, for the keys of a link or over its folder");
+    }
+
+    /// An item of a listing, as a frame gathers it (see `OsDragFrame`).
+    fn item(rect: egui::Rect, path: &Path, busy: bool) -> DropItem {
+        DropItem { rect, path: path.to_path_buf(), busy }
+    }
+
+    /// A frame drawn while a drag from another program is over the window
+    /// gathers the folders' items and those being worked on, where they
+    /// take the pointer; not the files, nor an item out of view. The one the
+    /// drag goes into is told by its path and the pointer (#604).
+    #[test]
+    fn a_frame_gathers_the_items_a_drag_may_go_into() {
+        let (a, sub, file, busy) = (Path::new(r"C:\d\a"), Path::new(r"C:\d\sub"), Path::new(r"C:\d\b.txt"), Path::new(r"C:\d\c.txt"));
+        let mut f = OsDragFrame { into: Some((egui::pos2(50.0, 30.0), sub.to_path_buf())), items: Vec::new() };
+        let row = |y: f32| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(100.0, 20.0));
+        assert!(!f.note(row(0.0), a, true, false), "another folder");
+        assert!(f.note(row(20.0), sub, true, false), "the one it goes into");
+        assert!(!f.note(row(40.0), file, false, false), "a file");
+        assert!(!f.note(row(60.0), busy, false, true), "a file being worked on");
+        assert!(!f.note(row(20.0).intersect(row(100.0)), Path::new(r"C:\d\out"), true, false), "out of view");
+        assert!(!f.note(row(0.0).translate(egui::vec2(200.0, 0.0)), sub, true, false), "the same folder in another panel");
+        assert_eq!(f.items, [item(row(0.0), a, false), item(row(20.0), sub, false), item(row(60.0), busy, true), item(row(0.0).translate(egui::vec2(200.0, 0.0)), sub, false)]);
+    }
+
+    /// Over a folder's item, as the frames drawn while the drag is over the
+    /// window gathered it, the drag shows what dropping it into that folder
+    /// does, and the drop goes into it; the frames are told which item, to
+    /// tint it. Over one of the items dragged (a folder into itself) and
+    /// over one being worked on, nothing: nothing read nor held, as a drag
+    /// in FileR has it. Elsewhere, as before: into the panel's folder. What
+    /// was gathered is forgotten once the drag leaves or drops. Before,
+    /// into the panel's folder over any item (#604).
+    #[test]
+    fn a_drag_over_a_folders_item_goes_into_it() {
+        crate::shell::com_init();
+        let dir = Dir::new("drag_item");
+        let (shown, own) = (dir.0.join("shown"), dir.0.join("own"));
+        let (sub, busy, dot, x) = (shown.join("sub"), shown.join("busy"), shown.join("d."), own.join("x"));
+        for d in [&sub, &busy, &dot, &x] {
+            std::fs::create_dir_all(verbatim(d)).unwrap();
+        }
+        std::fs::write(shown.join("a.txt"), "a").unwrap();
+        let ctx = egui::Context::default();
+        let inbox = DropInbox::default();
+        let target = test_target(&inbox, &ctx);
+        let (left, right) = (egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)), egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(100.0, 100.0)));
+        let row = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(100.0, 20.0));
+        // As a frame draws them: `own` on the left, its folder x listed;
+        // `shown` on the right, sub, busy (being worked on) and d. listed,
+        // a.txt below them (a file: not gathered). 2 pixels a point.
+        let frame = || {
+            let items = vec![item(row(0.0, 0.0), &x, false), item(row(100.0, 0.0), &sub, false), item(row(100.0, 20.0), &busy, true), item(row(100.0, 40.0), &dot, false)];
+            inbox.set_places(0, 2.0, [(left, own.as_path()), (right, shown.as_path())].into_iter(), &shown, items);
+        };
+        let (over_x, over_sub, over_busy, over_dot, over_file) = ((100, 20), (300, 20), (300, 60), (300, 100), (300, 140));
+        let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+        let (data, _) = Data::of(vec![shown.join("a.txt")], None);
+        let (data_x, asked_x) = Data::of(vec![x.clone()], None);
+        for (data, keys, at, effect, what) in [
+            (&data, 0, over_sub, DROPEFFECT_MOVE, "into sub"),
+            (&data, MK_CONTROL.0, over_sub, DROPEFFECT_COPY, "into sub, Ctrl"),
+            (&data, MK_ALT, over_sub, DROPEFFECT_LINK, "into sub, Alt"),
+            (&data, 0, over_dot, DROPEFFECT_MOVE, "into d."),
+            (&data, 0, over_file, DROPEFFECT_NONE, "over a file: into the panel's folder, the one it is in"),
+            (&data, MK_CONTROL.0, over_file, DROPEFFECT_COPY, "over a file: into the panel's folder, Ctrl"),
+            (&data, MK_CONTROL.0, over_busy, DROPEFFECT_NONE, "being worked on"),
+            (&data_x, MK_CONTROL.0, over_x, DROPEFFECT_NONE, "into itself"),
+            (&data_x, MK_CONTROL.0, (100, 180), DROPEFFECT_COPY, "past the items: into the panel's folder, Ctrl"),
+        ] {
+            frame();
+            assert_eq!(test_drag(&target, data, &[(keys, at)], all), [effect.0; 2], "{what}");
+        }
+        // The frames are told the item it goes into while it is over it (by
+        // its middle: the same as the pointer moves over it, nothing to draw
+        // again); what they gathered is forgotten as it leaves.
+        frame();
+        test_step(&target, &data, Step::Enter(0, over_file), all);
+        assert_eq!(inbox.dragged_over(0), Some(OsDrag { into: None }), "over no item");
+        test_step(&target, &data, Step::Over(0, over_sub), all);
+        let into_sub = Some(OsDrag { into: Some((egui::pos2(150.0, 10.0), sub.clone())) });
+        assert_eq!(inbox.dragged_over(0), into_sub);
+        test_step(&target, &data, Step::Over(MK_CONTROL.0, (390, 36)), all);
+        assert_eq!(inbox.dragged_over(0), into_sub, "the pointer moved over sub, Ctrl");
+        test_step(&target, &data, Step::Over(MK_CONTROL.0, over_busy), all);
+        assert_eq!(inbox.dragged_over(0), Some(OsDrag { into: None }), "being worked on");
+        test_step(&target, &data, Step::Leave, all);
+        assert_eq!((inbox.dragged_over(0), inbox.items_of(0)), (None, Vec::new()), "forgotten as it leaves");
+        // Dropped into the folder of the item, as shown; past the items,
+        // into the panel's (the drop not told of another).
+        for (keys, at, effect, into) in [(0, over_sub, DROPEFFECT_MOVE, Some(&sub)), (0, over_dot, DROPEFFECT_MOVE, Some(&dot)), (MK_CONTROL.0, over_file, DROPEFFECT_COPY, None)] {
+            frame();
+            assert_eq!(test_drop(&target, &data, keys, at, all), (effect.0, DROPEFFECT_COPY.0), "{into:?}");
+            let dropped = inbox.take(0);
+            assert_eq!(dropped.iter().map(|d| d.into.as_ref()).collect::<Vec<_>>(), [into], "{into:?}");
+            assert_eq!((inbox.dragged_over(0), inbox.items_of(0)), (None, Vec::new()), "{into:?}: forgotten as it drops");
+        }
+        // Into itself, and into one being worked on: nothing dropped, the
+        // paths read only as the drag came in.
+        frame();
+        asked_x.borrow_mut().clear();
+        assert_eq!(test_drop(&target, &data_x, MK_CONTROL.0, over_x, all), (DROPEFFECT_NONE.0, DROPEFFECT_NONE.0), "into itself");
+        assert_eq!(*asked_x.borrow(), ["GetData CF_HDROP"], "read as it came in alone");
+        frame();
+        assert_eq!(test_drop(&target, &data, MK_CONTROL.0, over_busy, all), (DROPEFFECT_NONE.0, DROPEFFECT_NONE.0), "being worked on");
+        assert!(inbox.take(0).is_empty(), "nothing dropped");
+    }
+
+    /// A drop goes where the drag last showed, not where the frames drawn
+    /// since would send it: come in over a folder's item before a frame
+    /// gathered it, the drag shows the panel's folder, and drops there
+    /// (no move over it since); shown over sub, the listing changed under
+    /// it (another folder there now), it drops into sub. Before, where the
+    /// last frame had it, unseen (#604).
+    #[test]
+    fn a_drop_goes_where_the_drag_last_showed() {
+        crate::shell::com_init();
+        let (dir, from) = (Dir::new("drop_as_shown"), Dir::new("drop_as_shown_from"));
+        let (sub, other) = (dir.0.join("sub"), dir.0.join("other"));
+        for d in [&sub, &other] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(from.0.join("a.txt"), "a").unwrap();
+        let ctx = egui::Context::default();
+        let inbox = DropInbox::default();
+        let target = test_target(&inbox, &ctx);
+        let panel = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+        let row = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 20.0));
+        let frame = |items: Vec<DropItem>| inbox.set_places(0, 1.0, [(panel, dir.0.as_path())].into_iter(), &dir.0, items);
+        let (data, _) = Data::of(vec![from.0.join("a.txt")], None);
+        let into = |inbox: &DropInbox| inbox.take(0).into_iter().map(|d| d.into).collect::<Vec<_>>();
+        frame(Vec::new());
+        test_step(&target, &data, Step::Enter(MK_CONTROL.0, (10, 10)), 7);
+        frame(vec![item(row, &sub, false)]);
+        test_step(&target, &data, Step::Drop(MK_CONTROL.0, (10, 10)), 7);
+        assert_eq!(into(&inbox), [None], "into the panel's folder, as shown");
+        frame(vec![item(row, &sub, false)]);
+        test_step(&target, &data, Step::Enter(MK_CONTROL.0, (10, 10)), 7);
+        frame(vec![item(row, &other, false)]);
+        test_step(&target, &data, Step::Drop(MK_CONTROL.0, (10, 10)), 7);
+        assert_eq!(into(&inbox), [Some(sub.clone())], "into sub, as shown");
+    }
+
+    /// 7-Zip's temporary files over a folder's item: into it, never linked
+    /// to (#599), held as they drop; over the item of the folder 7-Zip
+    /// names before the drop (the one it extracts them into), nothing, as
+    /// over any item dragged (#604).
+    #[test]
+    fn the_drag_of_7zips_temporary_files_over_a_folders_item_shows_no_link() {
+        crate::shell::com_init();
+        let dir = Dir::new("drag_7z_item");
+        let (seven, into) = (dir.0.join("7zE12345678"), dir.0.join("into"));
+        std::fs::create_dir_all(&seven).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let ctx = egui::Context::default();
+        let inbox = DropInbox::default();
+        let target = test_target(&inbox, &ctx);
+        let panel = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0));
+        let row = |y: f32| egui::Rect::from_min_size(egui::pos2(0.0, y), egui::vec2(200.0, 20.0));
+        let frame = || inbox.set_places(0, 1.0, std::iter::once((panel, dir.0.as_path())), &dir.0, vec![item(row(0.0), &seven, false), item(row(20.0), &into, false)]);
+        let (over_seven, over_into) = ((50, 10), (50, 30));
+        let (data, _) = Data::of(vec![seven.clone()], Some(SEVEN_ZIP_TEMP | NAMES_ARE_PARENT));
+        let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+        for (keys, at, effect, what) in [
+            (MK_ALT, over_into, DROPEFFECT_MOVE, "Alt: as none"),
+            (MK_CONTROL.0 | MK_SHIFT.0, over_into, DROPEFFECT_MOVE, "Ctrl+Shift: as none"),
+            (MK_CONTROL.0, over_into, DROPEFFECT_COPY, "Ctrl"),
+            (MK_CONTROL.0, over_seven, DROPEFFECT_NONE, "the folder it extracts into"),
+        ] {
+            frame();
+            assert_eq!(test_drag(&target, &data, &[(keys, at)], all), [effect.0; 2], "{what}");
+        }
+        let temp = Dir::new("7zE_item");
+        std::fs::write(temp.0.join("small.txt"), "small").unwrap();
+        let (data, _) = Data::of(vec![temp.0.join("small.txt")], Some(SEVEN_ZIP_TEMP));
+        frame();
+        assert_eq!(test_drop(&target, &data, MK_ALT, over_into, (DROPEFFECT_COPY | DROPEFFECT_MOVE).0), (DROPEFFECT_MOVE.0, DROPEFFECT_COPY.0));
+        let mut dropped = inbox.take(0);
+        assert_eq!(dropped.len(), 1);
+        let d = dropped.remove(0);
+        assert_eq!((d.into.as_ref(), d.mods), (Some(&into), egui::Modifiers::NONE), "into it, as with no keys");
+        let held = d.held.expect("held");
+        assert_eq!(d.paths, [held.dir().join("small.txt")]);
+        held.remove_now();
     }
 }

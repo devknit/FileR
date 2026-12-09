@@ -99,6 +99,9 @@ struct Ctx<'a> {
     mods: Modifiers,
     ppp: f32,
     pointer: &'a mut Pointer,
+    /// While a drag from another program is over the window: the items it
+    /// may go into, gathered as drawn (see `interact::item_interact`).
+    os: Option<&'a mut crate::shell::OsDragFrame>,
 }
 
 impl App {
@@ -281,7 +284,7 @@ impl App {
         self.swap_columns(swap_id);
         let volume_total = volume_total(&self.drives, &self.panels[pi].tab().path);
         let menu_open = matches!(self.overlay.popup, Some(Popup::ColumnMenu { panel, .. }) if panel == self.panels[pi].id);
-        let App { panels, icons, stats, acts, opts, cut_set, col_w, col_order, pal, .. } = self;
+        let App { panels, icons, stats, acts, opts, cut_set, col_w, col_order, pal, os_drag, .. } = self;
         let panel: &mut Panel = &mut panels[pi];
         let panel_id = panel.id;
         let Panel { tabs, active: tab_i, pointer, .. } = &mut *panel;
@@ -309,6 +312,7 @@ impl App {
             mods,
             ppp,
             pointer,
+            os: os_drag.as_mut(),
         };
         let mut lui = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("list", panel_id)).layout(egui::Layout::top_down(egui::Align::Min)));
         lui.set_clip_rect(area);
