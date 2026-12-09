@@ -298,6 +298,7 @@
   "error.drop_refused": "「{name}」はドロップした項目を受け付けませんでした",
   "error.drop_on": "「{name}」にドロップできませんでした: {error}",
   "error.shell_name": "「{name}」は名前の末尾がピリオドか空白のため、Windows では別の項目として扱われます。Windows には渡しませんでした。先に名前を変えてください",
+  "error.missing_as_named": "「{path}」は見つかりませんでした。末尾がピリオドか空白の名前は、Windows のように省かずに、そのままの名前で探します",
   "order.folders_first": "フォルダーが先、ファイルが後",
   "order.files_first": "ファイルが先、フォルダーが後",
   "order.mixed": "ファイルとフォルダーを混在",

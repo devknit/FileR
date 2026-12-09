@@ -355,8 +355,38 @@ fn verb_cmd(verb: &str) -> Option<Cmd> {
         "properties" => Some(Cmd::Properties),
         // New > Folder in the empty area: made and named by FileR.
         "NewFolder" => Some(Cmd::NewFolder),
-        _ => None,
+        // An item of FileR's own (`own_menu`).
+        _ => verb.strip_prefix(OWN_VERB).and_then(commands::by_id).map(|i| i.cmd),
     }
+}
+
+/// What the verb of an item of FileR's own begins with, followed by its
+/// command's id (see `own_menu`): no verb of the shell's does.
+pub(crate) const OWN_VERB: &str = "FileR:";
+
+/// The context menu of items the shell is not handed (or of the empty area
+/// of a folder it is not, `background`): `x.`, which it would take for `x`
+/// (#592). FileR's own commands alone, named as they are, renaming among
+/// them (#596).
+pub(crate) fn own_menu(background: bool) -> Vec<MenuItem> {
+    let item = |cmd: Option<Cmd>| {
+        let id = cmd.map(|c| commands::info(c).id);
+        MenuItem {
+            id: 0,
+            text: id.map(|id| tr(&format!("cmd.{id}"))).unwrap_or_default(),
+            enabled: cmd.is_some(),
+            separator: cmd.is_none(),
+            verb: id.map(|id| format!("{OWN_VERB}{id}")).unwrap_or_default(),
+            submenu: Vec::new(),
+            icon: None,
+        }
+    };
+    let cmds: &[Option<Cmd>] = if background {
+        &[Some(Cmd::Paste), Some(Cmd::NewFolder), None, Some(Cmd::CopyPath)]
+    } else {
+        &[Some(Cmd::Cut), Some(Cmd::Copy), Some(Cmd::CopyPath), None, Some(Cmd::Rename), Some(Cmd::Delete)]
+    };
+    cmds.iter().map(|&cmd| item(cmd)).collect()
 }
 
 /// Key chips shown next to a shell menu item, as File Pilot does.

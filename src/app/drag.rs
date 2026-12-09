@@ -55,15 +55,16 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
-            if !outside {
-                self.handoff_pending = Some(ctx.viewport_id());
+            // Not handed to other programs: they would take `x` for `x.`
+            // (#592). The drag stays FileR's, told why, to go on once back
+            // in the window (#596), as one handed and brought back does.
+            if !self.shell_may_take(paths.iter().map(PathBuf::as_path)) {
+                self.drag_returned = true;
                 ctx.request_repaint();
                 return;
             }
-            // Not handed to other programs: they would take `x` for `x.`
-            // (#592). Within FileR, the drag goes on as before.
-            if !self.shell_may_take(paths.iter().map(PathBuf::as_path)) {
-                self.end_left_drag(ctx);
+            if !outside {
+                self.handoff_pending = Some(ctx.viewport_id());
                 ctx.request_repaint();
                 return;
             }

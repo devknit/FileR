@@ -8,16 +8,29 @@ use super::*;
 /// failed.
 pub type Dropped = (PathBuf, Result<Option<u32>, String>);
 
+/// The token of a context menu of FileR's own items alone, with no menu of
+/// the shell's behind it (none is ever given this one).
+pub const OWN_MENU: u64 = 0;
+
 impl App {
-    /// Whether `paths` may be handed to the shell (its menus, Properties,
-    /// opening, a drag out, a drop on a file, Explorer, the terminal). One
-    /// it would take for another item is not (`x` for `x.`, with or without
-    /// `\\?\`: `fsutil::win32_alters`, #592), and the user told why.
+    /// Whether the shell was handed what `r` is of (its menus, Properties,
+    /// opening, a drag out, a drop on a file, Explorer, the terminal); the
+    /// user told why not (see `platform::NotHanded`).
+    pub(crate) fn handed(&mut self, r: Result<(), platform::NotHanded>) -> bool {
+        match r {
+            Ok(()) => true,
+            Err(platform::NotHanded(name)) => {
+                self.toast(trf("error.shell_name", &[("name", &name)]), true);
+                false
+            }
+        }
+    }
+
+    /// Whether `paths` may be handed to the shell: one it would take for
+    /// another item is not (`x` for `x.`, with or without `\\?\`, #592),
+    /// and the user told why.
     pub(crate) fn shell_may_take<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
-        let Some(name) = paths.into_iter().find_map(fsutil::altered_name) else { return true };
-        let name = name.to_string_lossy().into_owned();
-        self.toast(trf("error.shell_name", &[("name", &name)]), true);
-        false
+        self.handed(platform::shell_takes(paths))
     }
 
     pub fn open_context_menu(&mut self, panel: u64, background: bool) {
@@ -28,7 +41,15 @@ impl App {
         }
         let paths = if background { Vec::new() } else { self.tab().targets() };
         let handed = if background { std::slice::from_ref(&dir) } else { paths.as_slice() };
+        // The shell would take one for another item: FileR's own items
+        // alone, renaming it among them, as the user is told to (#596).
         if !self.shell_may_take(handed.iter().map(PathBuf::as_path)) {
+            let anchor = self.menu_anchor(panel);
+            if let Some((old, _, _, _, _)) = self.pending_menu.take() {
+                self.menus.close(old);
+            }
+            let items = crate::ui_popups::own_menu(background);
+            self.open_popup(Popup::Context { st: PaletteState::default(), token: OWN_MENU, items, stack: Vec::new(), paths, anchor, icons: HashMap::new() });
             return;
         }
         let target = if background {
@@ -41,15 +62,7 @@ impl App {
         } else {
             Target::Items(paths.clone())
         };
-        // At the pointer (File Pilot opens it at the pointer's x, just below
-        // the title bar); without a pointer over the panel (the menu key),
-        // near the panel's top left.
-        let rect = self.panel_rect(panel);
-        let anchor = self
-            .ctx
-            .input(|i| i.pointer.hover_pos())
-            .filter(|p| rect.contains(*p))
-            .unwrap_or(Pos2::new(rect.left() + 160.0, rect.top() + self.title_h()));
+        let anchor = self.menu_anchor(panel);
         if let Some((old, _, _, _, _)) = self.pending_menu.take() {
             self.menus.close(old);
         }
@@ -57,12 +70,27 @@ impl App {
         self.pending_menu = Some((token, anchor, paths, Instant::now(), self.wins.list[self.wins.cur].vid));
     }
 
+    /// Where a context menu of `panel` opens: at the pointer (File Pilot
+    /// opens it at the pointer's x, just below the title bar); without a
+    /// pointer over the panel (the menu key), near the panel's top left.
+    fn menu_anchor(&self, panel: u64) -> Pos2 {
+        let rect = self.panel_rect(panel);
+        self.ctx
+            .input(|i| i.pointer.hover_pos())
+            .filter(|p| rect.contains(*p))
+            .unwrap_or(Pos2::new(rect.left() + 160.0, rect.top() + self.title_h()))
+    }
+
     /// Opens menus the shell worker has finished building.
     pub(super) fn poll_menus(&mut self) {
         while let Ok((path, r)) = self.opened.1.try_recv() {
             match r {
                 Ok(()) => self.state.touch_recent(&path),
-                Err(e) => self.toast(trf("error.open", &[("error", &e)]), true),
+                Err(platform::Unopened::NotHanded(n)) => {
+                    self.handed(Err(n));
+                }
+                Err(platform::Unopened::Missing) => self.toast(trf("error.missing_as_named", &[("path", &path.display())]), true),
+                Err(platform::Unopened::Failed(e)) => self.toast(trf("error.open", &[("error", &e)]), true),
             }
         }
         // A file that refused a drop says so, and is no recent. One dropped
@@ -186,7 +214,9 @@ impl App {
     }
 
     /// Looks up which items each (not ignored) context menu handler adds to
-    /// the menu of the selected item, the first file, or the folder itself.
+    /// the menu of the selected item, the first file, or the folder itself:
+    /// the first of them the shell is handed (not `x.`, of which it gives
+    /// no menu, #596); else of the temporary folder's empty area.
     pub fn probe_extensions(&mut self) {
         let Some(scan) = self.ext_scan.clone() else { return };
         let ignored = self.ignored_dlls();
@@ -201,10 +231,12 @@ impl App {
         if fsutil::is_this_pc(&t.path) {
             return;
         }
-        let file = t.targets().first().cloned().or_else(|| t.rows.iter().find(|r| !r.e.is_dir).map(|r| r.e.path.clone()));
+        let takes = |p: &Path| platform::shell_takes([p]).is_ok();
+        let file = t.targets().into_iter().find(|p| takes(p)).or_else(|| t.rows.iter().find(|r| !r.e.is_dir && takes(&r.e.path)).map(|r| r.e.path.clone()));
+        let folder = Some(t.path.clone()).filter(|p| takes(p)).unwrap_or_else(|| std::env::temp_dir().components().collect());
         let (target, name) = match file {
             Some(f) => (Target::Items(vec![f.clone()]), fsutil::display_name(&f)),
-            None => (Target::Background(t.path.clone()), fsutil::display_name(&t.path)),
+            None => (Target::Background(folder.clone()), fsutil::display_name(&folder)),
         };
         self.ext_sample = Some(name);
         self.ext_probing = true;

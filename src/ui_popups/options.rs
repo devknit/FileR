@@ -386,7 +386,8 @@ impl App {
                 if let Some(d) = crate::settings::config_dir() {
                     let dir = d.join("themes");
                     crate::scheme::prepare_folder(&dir);
-                    crate::platform::open_in_explorer(&dir);
+                    let r = crate::platform::open_in_explorer(&dir);
+                    self.handed(r);
                 }
             }
             _ => {}

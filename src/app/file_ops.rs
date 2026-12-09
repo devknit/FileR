@@ -445,20 +445,15 @@ impl App {
         self.tell_waiting();
     }
 
-    /// Opens a file as `open_file` does, with command-line arguments.
+    /// Opens a file as `open_file` does, with command-line arguments. One
+    /// the shell would take for another is not, told why once answered
+    /// (`platform::shell_open`). Tests never start the user's programs
+    /// (`shell_open` does not there).
     pub fn open_file_with(&mut self, path: &Path, args: &str) {
-        if !self.shell_may_take([path]) {
-            return;
-        }
         let tx = self.opened.0.clone();
         let ctx = self.ctx.clone();
         let path = path.to_path_buf();
         let args = args.to_string();
-        // Tests never start the user's programs: the file counts as opened.
-        if cfg!(test) {
-            let _ = tx.send((path, Ok(())));
-            return;
-        }
         crate::shell::spawn_sta(Duration::from_secs(2), move || {
             let r = platform::shell_open(&path, &args);
             let _ = tx.send((path, r));

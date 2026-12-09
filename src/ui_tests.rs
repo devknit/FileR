@@ -10736,8 +10736,8 @@ fn make_exactly(dir: &std::path::Path, items: &[&str]) {
 /// The shell takes a name ending in a dot or a space (or a folder's above
 /// it) for another item: `x.` for `x`, with or without `\\?\` (#592). Such
 /// an item is not handed to it, but told why: its menu (that of its empty
-/// area, opened in it), Properties and opening it. The item without the dot
-/// is, as before.
+/// area, opened in it: FileR's own items alone, #596), Properties and
+/// opening it. The item without the dot is, as before.
 #[test]
 fn an_item_the_shell_takes_for_another_is_not_handed_to_it() {
     let mut h = Harness::new();
@@ -10749,6 +10749,10 @@ fn an_item_the_shell_takes_for_another_is_not_handed_to_it() {
     let told = |h: &mut Harness, name: &str| {
         let toast = h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
         assert_eq!(toast, Some((crate::i18n::trf("error.shell_name", &[("name", &name)]), true)), "{name}");
+        // A menu of FileR's own alone, if one was opened.
+        if let Some(crate::app::Popup::Context { token, .. }) = h.app.overlay.popup.take() {
+            assert_eq!(token, crate::app::OWN_MENU, "{name}");
+        }
     };
     let choose = |h: &mut Harness, name: &str| {
         let t = h.app.tab_mut();
@@ -10951,4 +10955,167 @@ fn the_keys_of_a_drop_from_another_program_count() {
     assert!(dest.join("moved.txt").exists() && !from.0.join("moved.txt").exists(), "none moves");
     assert!(!dest.join("linked.txt").exists() && from.0.join("linked.txt").exists(), "Alt does not move");
     assert_eq!(links(&dest), 1, "Alt makes a shortcut");
+}
+
+/// The menu of an item the shell would take for another (`x.`, #592) is
+/// FileR's own items alone: cutting, copying, copying the path, renaming
+/// (as the user is told to do first), deleting; that of the empty area in
+/// it, pasting, a new folder and copying the path (#596). Before, no menu
+/// came. They run as FileR's commands. `x` has the shell's, as before.
+#[test]
+fn the_menu_of_an_item_the_shell_takes_for_another_has_filers_own_items() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["x\\", "x.\\", "x.\\in.txt"]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let menu = |h: &Harness| match &h.app.overlay.popup {
+        Some(crate::app::Popup::Context { token, items, .. }) => Some((*token, items.iter().map(|i| i.verb.clone()).collect::<Vec<_>>())),
+        _ => None,
+    };
+    let own = |ids: &[&str]| -> Option<(u64, Vec<String>)> {
+        Some((crate::app::OWN_MENU, ids.iter().map(|id| if id.is_empty() { String::new() } else { format!("{}{id}", crate::ui_popups::OWN_VERB) }).collect()))
+    };
+    let choose = |h: &mut Harness, name: &str| {
+        let t = h.app.tab_mut();
+        t.sel.set.clear();
+        t.sel.set.insert(dir.join(name));
+    };
+    choose(&mut h, "x.");
+    h.app.exec(Cmd::ContextMenu);
+    assert!(h.app.pending_menu.is_none(), "the shell asked for a menu of x.");
+    assert_eq!(menu(&h), own(&["cut", "copy", "copy_path", "", "rename", "delete"]));
+    // The first item, run as FileR's: x. cut for FileR alone (#592).
+    h.key(egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(menu(&h), None, "still open");
+    assert_eq!(h.app.clipboard, Some((vec![dir.join("x.")], true)));
+    // Renaming, found by its name.
+    h.app.exec(Cmd::ContextMenu);
+    h.step(Vec::new());
+    h.step(vec![Event::Text(crate::i18n::tr("cmd.rename"))]);
+    h.key(egui::Key::Enter, Modifiers::NONE);
+    assert_eq!(menu(&h), None, "still open");
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.path.clone()), Some(dir.join("x.")), "not renaming x.");
+    h.app.tab_mut().renaming = None;
+    // The empty area of x.
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.join("x."));
+    h.wait_listed(id, 1);
+    h.app.tab_mut().sel.set.clear();
+    h.app.exec(Cmd::ContextMenu);
+    assert!(h.app.pending_menu.is_none(), "the shell asked for a menu of x.'s empty area");
+    assert_eq!(menu(&h), own(&["paste", "new_folder", "", "copy_path"]));
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    assert_eq!(menu(&h), None);
+    // x as before.
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    choose(&mut h, "x");
+    h.app.exec(Cmd::ContextMenu);
+    assert_eq!(menu(&h), None);
+    let (token, ..) = h.app.pending_menu.take().expect("the menu of x asked for");
+    h.app.menus.close(token);
+}
+
+/// A path typed with a name ending in a dot that is not there (`w.` where
+/// `w` is) is told as not found, not as one to rename first: there is
+/// nothing to rename (#596). One that is there is told to be renamed
+/// first, as before (#592).
+#[test]
+fn a_typed_name_ending_in_a_dot_that_is_not_there_is_told_as_not_found() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["w\\", "w\\in.txt", "f.txt."]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    // As the address bar (the GoTo palette) goes to what was typed.
+    let told = |h: &mut Harness, typed: PathBuf| {
+        h.app.when_folder(typed, |s, p| s.tab_mut().navigate(p), |s, p| s.open_file(&p));
+        assert!(step_for(h, 5.0, |h| h.app.overlay.toast.is_some()), "nothing told");
+        h.app.overlay.toast.take().map(|(m, e, _)| (m, e))
+    };
+    let w = dir.join("w.");
+    assert_eq!(told(&mut h, w.clone()), Some((crate::i18n::trf("error.missing_as_named", &[("path", &w.display())]), true)));
+    assert_eq!(h.app.tab().path, dir, "gone into w");
+    let f = dir.join("f.txt.");
+    assert_eq!(told(&mut h, f), Some((crate::i18n::trf("error.shell_name", &[("name", &"f.txt.")]), true)));
+}
+
+/// Items other programs would take for others (`dragme.`, #592) are not
+/// handed to them as the drag leaves the window: the drag stays FileR's,
+/// told why, and goes on back in the window, as one handed and brought back
+/// does (#596). Before, it ended as soon as the pointer left the window.
+/// The button is held for the test (`TEST_PRIMARY_DOWN`): the user's mouse
+/// is not pressed, nor anything handed to Windows' drag and drop.
+#[test]
+fn a_drag_of_an_item_other_programs_would_take_for_another_stays_in_filer() {
+    use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
+    let win = crate::platform::ButtonTestWindow::new();
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["into\\", "dragme."]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    h.app.hwnd = win.0;
+    crate::platform::TEST_PRIMARY_DOWN.with(|d| d.set(Some(true)));
+    let r = h.app.panel_rect(id);
+    let top = r.top() + TITLE_H + TOOLBAR_H + HEADER_H;
+    let row_h = h.app.row_h(16.0);
+    let pitch = row_h + h.ctx.style().spacing.item_spacing.y;
+    // The folder first, then the file.
+    let folder = Pos2::new(r.left() + 120.0, top + row_h / 2.0);
+    let file = Pos2::new(r.left() + 120.0, top + pitch + row_h / 2.0);
+    h.move_to(file);
+    h.button(true);
+    for k in 1..=12 {
+        h.move_to(file + Vec2::new(0.0, 6.0 * k as f32));
+    }
+    let dragged = egui::DragAndDrop::has_any_payload(&h.ctx);
+    let outside = Pos2::new(r.left() + 120.0, 760.0);
+    for _ in 0..4 {
+        h.move_to(outside);
+    }
+    let kept = egui::DragAndDrop::has_any_payload(&h.ctx);
+    let toast = h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
+    for k in 1..=12 {
+        h.move_to(outside + (folder - outside) * (k as f32 / 12.0));
+    }
+    let back = egui::DragAndDrop::has_any_payload(&h.ctx);
+    h.button(false);
+    crate::platform::TEST_PRIMARY_DOWN.with(|d| d.set(None));
+    let moved = crate::fsutil::verbatim(&dir.join("into").join("dragme.")).into_owned();
+    let dropped = step_for(&mut h, 10.0, |h| h.app.jobs.is_empty() && moved.exists());
+    h.app.hwnd = 0;
+    drop(h);
+    drop(win);
+    assert!(dragged, "not dragged");
+    assert!(kept, "the drag ended as it left the window");
+    assert_eq!(toast, Some((crate::i18n::trf("error.shell_name", &[("name", &"dragme.")]), true)));
+    assert!(back, "the drag did not go on back in the window");
+    assert!(dropped, "not moved into the folder");
+}
+
+/// The extensions are probed on an item the shell is handed: of `x.` it
+/// gives no menu (#592), so the next file (`y.txt`); in a folder it is not
+/// handed (`d.`), the temporary folder's empty area (#596). Before, the
+/// probe was of `x.` and found nothing.
+#[test]
+fn extensions_are_probed_on_an_item_the_shell_is_handed() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["d.\\", "d.\\in.txt", "x.", "y.txt"]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    h.app.ext_scan = Some(std::sync::Arc::new(Vec::new()));
+    h.app.tab_mut().sel.set.insert(dir.join("x."));
+    h.app.probe_extensions();
+    assert_eq!(h.app.ext_sample.as_deref(), Some("y.txt"));
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.join("d."));
+    h.wait_listed(id, 1);
+    h.app.probe_extensions();
+    let temp: PathBuf = std::env::temp_dir().components().collect();
+    assert_eq!(h.app.ext_sample, Some(crate::fsutil::display_name(&temp)));
 }
