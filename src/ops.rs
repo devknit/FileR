@@ -1311,6 +1311,8 @@ impl Worker {
             // A name ending in a dot or a space: the shell would put another
             // item in the Recycle Bin for it (`x` for `x.`, #583). Refused as
             // a name the shell does not take, to be deleted for good if asked.
+            // So too a device's name alone (`CON`, `nul`), which the shell
+            // takes no item by (it fails with ERROR_BAD_DEVICE, #608).
             if fsutil::win32_alters(s) {
                 match fs::symlink_metadata(fsutil::verbatim(s)) {
                     Ok(_) => w.progress.lock().unwrap().not_trashed.push((s.to_path_buf(), format!("0x{ERROR_INVALID_NAME_HRESULT:08X}"))),
@@ -4147,6 +4149,60 @@ mod tests {
         wait(&job);
         assert!(job.progress.lock().unwrap().errors.is_empty());
         assert_eq!(names_in(&src), ["x"]);
+        fs::remove_dir_all(fsutil::verbatim(&base)).unwrap();
+    }
+
+    #[test]
+    fn items_named_as_devices_are_copied_moved_and_deleted_themselves() {
+        // Win32 takes the last `nul` of a path for the device NUL (Windows
+        // 11; older Windows `CON` and `CON.txt` too, #608). A job hands each
+        // path whole (#583): each item is itself.
+        let base = base("device_names");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let at = |p: PathBuf| fsutil::verbatim(&p).into_owned();
+        for d in ["CON", r"d\nul"] {
+            fs::create_dir_all(at(src.join(d))).unwrap();
+        }
+        for (f, text) in [("nul", "nul file"), ("CON.txt", "CON.txt"), ("nul.tar.gz", "gz"), (r"CON\in.txt", "in CON"), (r"d\nul\in.txt", "in nul")] {
+            fs::write(at(src.join(f)), text).unwrap();
+        }
+        let read = |p: PathBuf| fs::read_to_string(at(p)).ok();
+        let ctx = egui::Context::default();
+        let done = |job: &Job| {
+            wait(job);
+            let errors = job.progress.lock().unwrap().errors.clone();
+            assert!(errors.is_empty(), "{errors:?}");
+        };
+        done(&start(OpKind::Copy, vec![src.join("CON"), src.join("nul"), src.join("CON.txt"), src.join("d")], Some(dst.clone()), ctx.clone()));
+        assert_eq!(names_in(&dst), ["CON", "CON.txt", "d", "nul"]);
+        assert_eq!(
+            [read(dst.join("nul")), read(dst.join(r"CON\in.txt")), read(dst.join("CON.txt")), read(dst.join(r"d\nul\in.txt"))],
+            [Some("nul file".into()), Some("in CON".into()), Some("CON.txt".into()), Some("in nul".into())]
+        );
+        // Moved, within the volume (renamed).
+        for m in ["m1", "m2"] {
+            fs::create_dir(dst.join(m)).unwrap();
+        }
+        done(&start(OpKind::Move, vec![src.join("nul"), src.join("nul.tar.gz")], Some(dst.join("m1")), ctx.clone()));
+        done(&start(OpKind::Move, vec![src.join("d").join("nul")], Some(dst.join("m2")), ctx.clone()));
+        assert_eq!(names_in(&src), ["CON", "CON.txt", "d"]);
+        assert_eq!(names_in(&src.join("d")), Vec::<String>::new());
+        assert_eq!([read(dst.join(r"m1\nul")), read(dst.join(r"m1\nul.tar.gz")), read(dst.join(r"m2\nul\in.txt"))], [Some("nul file".into()), Some("gz".into()), Some("in nul".into())]);
+        // Deleted for good.
+        done(&start(OpKind::Delete, vec![dst.join("nul"), dst.join("CON"), dst.join(r"d\nul")], None, ctx.clone()));
+        assert_eq!(names_in(&dst), ["CON.txt", "d", "m1", "m2"]);
+        assert_eq!(names_in(&dst.join("d")), Vec::<String>::new());
+        // Not put in the Recycle Bin, which takes no item by a device's name
+        // alone (the shell fails with ERROR_BAD_DEVICE): offered to be
+        // deleted for good instead, as one ending in a dot is.
+        let job = start(OpKind::Trash, vec![src.join("CON"), dst.join(r"m1\nul"), dst.join(r"m2\nul\in.txt")], None, ctx);
+        wait(&job);
+        let p = job.progress.lock().unwrap();
+        let refused = |p: PathBuf| (p, "0x8007007B".to_string());
+        assert_eq!(p.not_trashed, [refused(src.join("CON")), refused(dst.join(r"m1\nul")), refused(dst.join(r"m2\nul\in.txt"))]);
+        assert!(p.errors.is_empty(), "{:?}", p.errors);
+        drop(p);
+        assert_eq!([read(src.join(r"CON\in.txt")), read(dst.join(r"m1\nul")), read(dst.join(r"m2\nul\in.txt"))], [Some("in CON".into()), Some("nul file".into()), Some("in nul".into())]);
         fs::remove_dir_all(fsutil::verbatim(&base)).unwrap();
     }
 

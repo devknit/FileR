@@ -1016,6 +1016,42 @@ mod tests {
         }
     }
 
+    /// Nor of an item named as a device alone (`CON`, `nul`) or one inside
+    /// a folder so named: the shell takes no item by such a name (#608),
+    /// and before none showed an icon, and a kind's one asked of it was not
+    /// made. It shows that of its kind, made by the kind's name alone. One
+    /// with an extension (`CON.txt`) is asked of as any other.
+    #[test]
+    fn an_item_named_as_a_device_shows_the_icon_of_its_kind() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let folder = Entry::share(PathBuf::from(r"C:\nowhere\CON"));
+        let mut file = Entry::share(PathBuf::from(r"C:\nowhere\nul"));
+        file.is_dir = false;
+        file.ext = String::new();
+        let mut inside = Entry::share(PathBuf::from(r"C:\nowhere\CON\a.zq608"));
+        inside.is_dir = false;
+        inside.ext = "zq608".into();
+        let start = Instant::now();
+        while [cache.entry_large_icon(&folder, 96), cache.entry_icon(&file, 32), cache.entry_icon(&inside, 32)].iter().any(Option::is_none) {
+            assert!(start.elapsed() < Duration::from_secs(20), "no icon of its kind: asked {:?}", cache.asked());
+            std::thread::sleep(Duration::from_millis(20));
+            cache.poll(&ctx);
+        }
+        assert!(cache.asked().iter().all(|(k, _)| matches!(k, IconKey::Kind(_))), "{:?}", cache.asked());
+        assert!(cache.entry_thumb(&file, 96).is_none());
+        assert!(cache.overlay(&inside, 32).is_none());
+        assert!(cache.item_icon(r"C:\nowhere\nul", 32).is_none());
+        assert!(cache.overlay_index.lock().unwrap().states.is_empty(), "overlays asked");
+        let mut named = Entry::share(PathBuf::from(r"C:\nowhere\CON.txt"));
+        named.is_dir = false;
+        named.ext = "txt".into();
+        assert!(cache.entry_icon(&named, 32).is_none());
+        assert_eq!(cache.asked().last(), Some(&(IconKey::Ext("txt".into()), 32)), "CON.txt asked of as any other");
+    }
+
     #[test]
     fn an_items_own_image_on_the_network_is_not_asked_again() {
         let _guard = crate::test_lock();

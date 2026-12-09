@@ -35,6 +35,20 @@ fn unfinished_items(place: &crate::ops::unfinished::Place) -> String {
     trf(if place.moving { "unfinished.moving" } else { "unfinished.copying" }, &[("names", &names)])
 }
 
+/// Why the Recycle Bin did not take `paths` (`code` the first's): in words
+/// when FileR did not hand the first to it for its name, a device's (`nul`)
+/// or one ending in a dot or a space (`x.`, see `fsutil::win32_alters`,
+/// #583, #608); else its code.
+fn not_trashed_why(paths: &[PathBuf], code: &str) -> String {
+    match paths.first().and_then(|p| fsutil::altered_name(p)) {
+        Some(name) => {
+            let key = if fsutil::device_alone(name) { "confirm.not_trashed_device" } else { "confirm.not_trashed_trailing" };
+            trf(key, &[("name", &name.to_string_lossy())])
+        }
+        None => trf("confirm.not_trashed_code", &[("code", &code)]),
+    }
+}
+
 impl App {
     // ------------------------------------------------------------ dialogs
 
@@ -146,7 +160,7 @@ impl App {
             trf(if c.permanent { "confirm.delete_many" } else { "confirm.trash_many" }, &[("count", &c.paths.len())])
         };
         let permanent = c.permanent;
-        let why = c.not_trashed.clone();
+        let why = c.not_trashed.as_deref().map(|code| not_trashed_why(&c.paths, code));
         // Asked whether to delete for good what the Recycle Bin refused, in
         // place of the question about the same files (answered, the Recycle
         // Bin refusing at once): a question of its own, just come up (#575).
@@ -163,7 +177,7 @@ impl App {
         let result = self
             .button_dialog(ctx, "confirm", key, &tr("confirm.title"), &msg, &buttons, default, settle, |ui| {
                 if let Some(why) = &why {
-                    ui.colored_label(p.text_dim, trf("confirm.not_trashed_code", &[("code", why)]));
+                    ui.colored_label(p.text_dim, why);
                 }
                 if permanent {
                     ui.colored_label(p.danger, tr("confirm.irreversible"));

@@ -466,6 +466,44 @@ mod tests {
         std::fs::remove_dir_all(whole(&dir)).unwrap();
     }
 
+    /// Nor one named as a device alone (`CON`, `nul`), nor one inside a
+    /// folder so named: the shell takes no item by such a name (it fails
+    /// with ERROR_BAD_DEVICE, in any folder of the path), and what it is
+    /// handed by other programs (`nul` dropped in Explorer) it takes for
+    /// copied while copying nothing (#608). Refused as a name it does not
+    /// take, before it is asked. With an extension (`CON.txt`), the shell
+    /// takes the item (Windows 11): handed as before.
+    #[test]
+    fn the_shell_is_handed_no_name_kept_for_a_device_alone() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        com_init();
+        let dir = std::env::temp_dir().join(format!("filer-shell-device-names-{}", std::process::id()));
+        let whole = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
+        let _ = std::fs::remove_dir_all(whole(&dir));
+        let (con, nul, con_txt) = (dir.join("CON"), dir.join("nul"), dir.join("CON.txt"));
+        std::fs::create_dir_all(whole(&con)).unwrap();
+        std::fs::write(whole(&con.join("in.txt")), "in CON").unwrap();
+        std::fs::write(whole(&nul), "nul").unwrap();
+        std::fs::write(whole(&con_txt), "CON.txt").unwrap();
+        let invalid_name = windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_NAME.0);
+        let refused = |r: windows::core::Result<()>, what: &str| assert_eq!(r.map_err(|e| e.code()), Err(invalid_name), "{what}");
+        refused(crate::shell::ShellMenu::for_items(0, &[nul.clone()]).map(|m| m.keep_extensions()), "the menu of nul");
+        refused(crate::shell::ShellMenu::for_items(0, &[con.clone()]).map(|m| m.keep_extensions()), "the menu of CON");
+        refused(crate::shell::ShellMenu::for_items(0, &[con.join("in.txt")]).map(|m| m.keep_extensions()), "the menu of an item in CON");
+        refused(crate::shell::ShellMenu::for_background(0, &con).map(|m| m.keep_extensions()), "the menu of CON's empty area");
+        refused(unsafe { data_object(HWND::default(), &[nul.clone()]) }.map(|_| ()), "a drag out of nul");
+        refused(unsafe { data_object(HWND::default(), &[con_txt.clone(), con.join("in.txt")]) }.map(|_| ()), "a drag out of items of folders, one in CON");
+        // A text file takes no drop: nothing is run.
+        refused(drop_on(&con_txt, &[nul.clone()], false, false, false).map(|_| ()), "a drop of nul");
+        assert!(crate::shell::item_image(&nul.to_string_lossy(), 32, false).is_none(), "an icon of nul");
+        // With an extension, as before.
+        crate::shell::ShellMenu::for_items(0, &[con_txt.clone()]).expect("the menu of CON.txt").keep_extensions();
+        assert!(unsafe { data_object(HWND::default(), &[con_txt.clone()]) }.is_ok(), "a drag out of CON.txt");
+        assert!(crate::shell::item_image(&con_txt.to_string_lossy(), 32, false).is_some(), "an icon of CON.txt");
+        assert_eq!(std::fs::read_to_string(whole(&nul)).unwrap(), "nul");
+        std::fs::remove_dir_all(whole(&dir)).unwrap();
+    }
+
     /// A drop target that answers as told and notes what it is called with.
     #[windows::core::implement(windows::Win32::System::Ole::IDropTarget)]
     struct Target {

@@ -2101,6 +2101,29 @@ mod tests {
         assert_eq!(drop_op(&ctx, &file, &dest, none), DropOp::Move);
     }
 
+    /// An item named as a device (`nul`, made otherwise) is on the volume
+    /// of the folder it is in, as one dropped into a folder so named: Win32
+    /// took a path ending in `nul` for the device NUL, of a "volume"
+    /// `\\.\nul\` of its own, and such a drop copied within a drive (#608).
+    #[test]
+    fn a_drop_of_or_into_an_item_named_as_a_device_moves_within_its_volume() {
+        let none = egui::Modifiers::NONE;
+        let dir = std::env::temp_dir().join(format!("filer_drop_device_{}", std::process::id()));
+        let at = |rel: &str| crate::fsutil::verbatim(&dir.join(rel)).into_owned();
+        let _ = std::fs::remove_dir_all(at(""));
+        for d in ["into", r"q\nul"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        for f in ["nul", "a.txt"] {
+            std::fs::write(at(f), f).unwrap();
+        }
+        let q_nul = dir.join("q").join("nul");
+        assert_eq!(drop_op_asked(&[dir.join("nul")], &dir.join("into"), none), DropOp::Move, "nul into a folder beside it");
+        assert_eq!(drop_op_asked(&[dir.join("a.txt")], &q_nul, none), DropOp::Move, "into the folder nul");
+        assert_eq!(drop_op_asked(&[q_nul.clone()], &dir.join("into"), none), DropOp::Move, "the folder nul");
+        std::fs::remove_dir_all(at("")).unwrap();
+    }
+
     /// Run only where a folder can be made to tell case apart.
     #[test]
     fn drops_from_a_into_capital_a_move_where_the_folder_tells_them_apart() {

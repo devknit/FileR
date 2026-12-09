@@ -5554,6 +5554,38 @@ fn what_the_recycle_bin_refused_is_not_answered_by_a_click_or_key_meant_for_befo
     }
 }
 
+/// Asked whether to delete for good what FileR did not hand to the Recycle
+/// Bin for its name, a device's (`nul`, in `CON`) or one ending in a dot
+/// (`x.`): told why in words, not by the code alone (#608). What the
+/// Recycle Bin refused itself is told by its code, as before.
+#[test]
+fn why_an_item_was_not_handed_to_the_recycle_bin_is_told_in_words() {
+    use crate::app::Confirm;
+    use crate::i18n::trf;
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    let device = |name: &str| trf("confirm.not_trashed_device", &[("name", &name)]);
+    let trailing = |name: &str| trf("confirm.not_trashed_trailing", &[("name", &name)]);
+    let code = |code: &str| trf("confirm.not_trashed_code", &[("code", &code)]);
+    for (path, refused, told) in [
+        ("nul", "0x8007007B", device("nul")),
+        ("CON\\in.txt", "0x8007007B", device("CON")),
+        ("x.", "0x8007007B", trailing("x.")),
+        ("big.bin", "0x80270000", code("0x80270000")),
+    ] {
+        h.app.overlay.confirm = Some(Confirm { paths: vec![dir.join(path)], permanent: true, bookmark: None, not_trashed: Some(refused.into()) });
+        h.step(Vec::new());
+        h.step(Vec::new());
+        assert!(h.dialog_shown("confirm"), "{path}: asked");
+        assert!(h.text_drawn(&told), "{path}: {told:?} not told");
+        if told != code(refused) {
+            assert!(!h.text_drawn(&code(refused)), "{path}: told by the code");
+        }
+        h.app.overlay.confirm = None;
+        h.step(Vec::new());
+    }
+}
+
 /// Asked whether to delete for good (Shift+Delete, the menu): a click on
 /// "OK" or Enter just as the question comes up answers it at once, as ever
 /// (#575).
@@ -11496,19 +11528,115 @@ fn a_typed_name_ending_in_a_dot_that_is_not_there_is_told_as_not_found() {
     assert_eq!(told(&mut h, f), Some((crate::i18n::trf("error.shell_name", &[("name", &"f.txt.")]), true)));
 }
 
+/// An item named as a device alone (`nul`, `CON`, made otherwise) is not
+/// handed to the shell, nor one in a folder so named (#608): the shell takes
+/// no item by such a name (its menu does not come, Properties of `nul` show
+/// the device's), and other programs take `nul` for the device NUL. As for
+/// a name ending in a dot (#592, #596): FileR's own menu, told why, copied
+/// for FileR alone and pasted itself. A folder so named typed is gone into
+/// (Win32 took `nul` for the device, no folder); one not there is told as
+/// not found. One with an extension (`CON.txt`) is handed as before.
+#[test]
+fn an_item_named_as_a_device_is_not_handed_to_the_shell() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["CON\\", "CON\\in.txt", "nul", "CON.txt", "q\\", "q\\nul\\", "q\\nul\\in.txt", "e\\", "old.txt"]);
+    let on_clipboard = || crate::platform::TEST_CLIPBOARD.with(|c| c.borrow().clone());
+    crate::platform::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = Some((vec![dir.join("old.txt")], false)));
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 6);
+    let device = |name: &str| Some((crate::i18n::trf("error.shell_device_name", &[("name", &name)]), true));
+    let toast = |h: &mut Harness| h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
+    let own_menu = |h: &mut Harness| matches!(h.app.overlay.popup.take(), Some(crate::app::Popup::Context { token: crate::app::OWN_MENU, .. }));
+    let choose = |h: &mut Harness, name: &str| {
+        let t = h.app.tab_mut();
+        t.sel.set.clear();
+        t.sel.set.insert(dir.join(name));
+        assert_eq!(h.app.tab().targets(), [dir.join(name)]);
+    };
+    choose(&mut h, "nul");
+    h.app.open_context_menu(id, false);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for nul");
+    assert_eq!(toast(&mut h), device("nul"));
+    assert!(own_menu(&mut h), "FileR's own menu");
+    h.app.exec(Cmd::Properties);
+    assert_eq!(toast(&mut h), device("nul"), "Properties");
+    h.app.open_file(&dir.join("nul"));
+    assert!(step_for(&mut h, 5.0, |h| h.app.overlay.toast.is_some() || h.app.state.recents.contains(&dir.join("nul"))));
+    assert_eq!(toast(&mut h), device("nul"), "opened");
+    // Copied for FileR alone, pasted itself; the system clipboard emptied.
+    h.app.exec(Cmd::Copy);
+    assert_eq!(toast(&mut h), Some((crate::i18n::trf("status.copied_in_filer_device", &[("count", &1), ("name", &"nul")]), true)));
+    assert_eq!(on_clipboard(), None, "on the system clipboard");
+    assert_eq!(h.app.clipboard, Some((vec![dir.join("nul")], false)));
+    // CON.txt as before.
+    choose(&mut h, "CON.txt");
+    h.app.open_context_menu(id, false);
+    let (token, ..) = h.app.pending_menu.take().expect("the menu of CON.txt asked for");
+    h.app.menus.close(token);
+    assert_eq!(toast(&mut h), None);
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.join("e"));
+    h.wait_listed(id, 0);
+    h.app.exec(Cmd::Paste);
+    let pasted = crate::fsutil::verbatim(&dir.join("e").join("nul")).into_owned();
+    assert!(step_for(&mut h, 10.0, |h| h.app.jobs.is_empty() && pasted.exists()), "pasted");
+    assert_eq!(std::fs::read_to_string(&pasted).unwrap(), "nul", "nul itself");
+    // In CON: its empty area, an item in it, cut for FileR alone.
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.join("CON"));
+    h.wait_listed(id, 1);
+    h.app.tab_mut().sel.set.clear();
+    h.app.open_context_menu(id, true);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for CON's empty area");
+    assert_eq!(toast(&mut h), device("CON"));
+    assert!(own_menu(&mut h), "FileR's own menu of CON's empty area");
+    choose(&mut h, "CON\\in.txt");
+    h.app.open_context_menu(id, false);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for an item in CON");
+    assert_eq!(toast(&mut h), device("CON"));
+    assert!(own_menu(&mut h));
+    h.app.exec(Cmd::Cut);
+    assert_eq!(toast(&mut h), Some((crate::i18n::trf("status.cut_in_filer_device", &[("count", &1), ("name", &"CON")]), true)));
+    // Typed, as the address bar goes to it.
+    let q_nul = dir.join("q").join("nul");
+    h.app.when_folder(q_nul.clone(), |s, p| s.tab_mut().navigate(p), |s, p| s.open_file(&p));
+    assert!(step_for(&mut h, 5.0, |h| h.app.tab().path == q_nul || h.app.overlay.toast.is_some()), "nothing done");
+    let told = toast(&mut h);
+    assert_eq!(h.app.tab().path, q_nul, "not gone into the folder nul: {told:?}");
+    h.wait_listed(id, 1);
+    let missing = dir.join("q").join("con");
+    h.app.when_folder(missing.clone(), |s, p| s.tab_mut().navigate(p), |s, p| s.open_file(&p));
+    assert!(step_for(&mut h, 5.0, |h| h.app.overlay.toast.is_some()), "nothing told");
+    assert_eq!(toast(&mut h), Some((crate::i18n::trf("error.missing_device_named", &[("path", &missing.display())]), true)));
+    assert_eq!(h.app.tab().path, q_nul);
+}
+
 /// Items other programs would take for others (`dragme.`, #592) are not
 /// handed to them as the drag leaves the window: the drag stays FileR's,
 /// told why, and goes on back in the window, as one handed and brought back
 /// does (#596). Before, it ended as soon as the pointer left the window.
 /// The button is held for the test (`TEST_PRIMARY_DOWN`): the user's mouse
-/// is not pressed, nor anything handed to Windows' drag and drop.
+/// is not pressed, nor anything handed to Windows' drag and drop. So too
+/// one named as a device alone (`nul`): other programs take the device NUL
+/// for it, and the shell no item (#608); before, the drag failed as it left
+/// the window. Moved, as within a volume: the volume of `nul` was asked of
+/// Win32 as the device NUL's, and it was copied.
 #[test]
 fn a_drag_of_an_item_other_programs_would_take_for_another_stays_in_filer() {
+    for (name, why) in [("dragme.", "error.shell_name"), ("nul", "error.shell_device_name")] {
+        drag_stays_in_filer(name, why);
+    }
+}
+
+/// A drag of the file `name` out of the window and back onto a folder (see
+/// `a_drag_of_an_item_other_programs_would_take_for_another_stays_in_filer`),
+/// told why with the text `why`.
+fn drag_stays_in_filer(name: &str, why: &str) {
     use crate::app::{HEADER_H, TITLE_H, TOOLBAR_H};
     let win = crate::platform::ButtonTestWindow::new();
     let mut h = Harness::new();
     let dir = h.dir.0.clone();
-    make_exactly(&dir, &["into\\", "dragme."]);
+    make_exactly(&dir, &["into\\", name]);
     let id = h.app.panels[0].id;
     h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
     h.wait_listed(id, 2);
@@ -11539,16 +11667,18 @@ fn a_drag_of_an_item_other_programs_would_take_for_another_stays_in_filer() {
     let back = egui::DragAndDrop::has_any_payload(&h.ctx);
     h.button(false);
     crate::platform::TEST_PRIMARY_DOWN.with(|d| d.set(None));
-    let moved = crate::fsutil::verbatim(&dir.join("into").join("dragme.")).into_owned();
+    let moved = crate::fsutil::verbatim(&dir.join("into").join(name)).into_owned();
     let dropped = step_for(&mut h, 10.0, |h| h.app.jobs.is_empty() && moved.exists());
+    let left = crate::fsutil::verbatim(&dir.join(name)).exists();
     h.app.hwnd = 0;
     drop(h);
     drop(win);
-    assert!(dragged, "not dragged");
-    assert!(kept, "the drag ended as it left the window");
-    assert_eq!(toast, Some((crate::i18n::trf("error.shell_name", &[("name", &"dragme.")]), true)));
-    assert!(back, "the drag did not go on back in the window");
-    assert!(dropped, "not moved into the folder");
+    assert!(dragged, "{name}: not dragged");
+    assert!(kept, "{name}: the drag ended as it left the window");
+    assert_eq!(toast, Some((crate::i18n::trf(why, &[("name", &name)]), true)), "{name}");
+    assert!(back, "{name}: the drag did not go on back in the window");
+    assert!(dropped, "{name}: not moved into the folder");
+    assert!(!left, "{name}: copied, not moved: left where it was");
 }
 
 /// The extensions are probed on an item the shell is handed: of `x.` it

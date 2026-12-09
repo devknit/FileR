@@ -263,7 +263,9 @@ impl Drop for Pidls {
 /// What the shell is not given a path for: one with a name ending in a dot
 /// or a space (`fsutil::win32_alters`). It takes `x.` for `x`, and `\\?\`
 /// it refuses: a menu, a drag or a drop of it would act on `x`, the menu
-/// of its empty area make or paste in `x` (#583, #592).
+/// of its empty area make or paste in `x` (#583, #592). Nor one with a
+/// device's name alone (`CON`, `nul`), which it takes no item by: refused
+/// as the others, before it fails with ERROR_BAD_DEVICE (#608).
 fn invalid_name() -> windows::core::Error {
     windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_NAME.0).into()
 }
