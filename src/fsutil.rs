@@ -358,7 +358,7 @@ pub fn case_sensitive(dir: &Path) -> bool {
     use windows_sys::Win32::Storage::FileSystem::{FileCaseSensitiveInfo, GetFileInformationByHandleEx, FILE_FLAG_BACKUP_SEMANTICS};
     const FILE_READ_ATTRIBUTES: u32 = 0x80;
     const FILE_CS_FLAG_CASE_SENSITIVE_DIR: u32 = 0x1;
-    let open = |d: &Path| std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(d);
+    let open = |d: &Path| std::fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(d));
     let Some(f) = dir.ancestors().find_map(|d| open(d).ok()) else {
         return in_wsl(dir);
     };
@@ -389,11 +389,12 @@ fn in_wsl(path: &Path) -> bool {
 /// `a` and `b` as the file system has them (the item `b` within its real
 /// folder, when `item_b`), or as they are when either cannot be had.
 fn real_pair(a: &Path, b: &Path, item_b: bool) -> (PathBuf, PathBuf) {
-    let real_a = std::fs::canonicalize(a).ok();
+    let real = |p: &Path| std::fs::canonicalize(verbatim(p)).ok();
+    let real_a = real(a);
     let real_b = if item_b {
-        b.parent().zip(b.file_name()).and_then(|(dir, name)| std::fs::canonicalize(dir).ok().map(|d| d.join(name)))
+        b.parent().zip(b.file_name()).and_then(|(dir, name)| real(dir).map(|d| d.join(name)))
     } else {
-        std::fs::canonicalize(b).ok()
+        real(b)
     };
     match (real_a, real_b) {
         (Some(a), Some(b)) => (a, b),
@@ -771,7 +772,7 @@ pub fn unique_target(dir: &Path, name: &str, is_dir: bool) -> PathBuf {
 /// `unique_target`, also passing over the paths `taken` says are to be
 /// used (by items not yet copied).
 pub fn unique_target_but(dir: &Path, name: &str, is_dir: bool, taken: impl Fn(&Path) -> bool) -> PathBuf {
-    let free = |p: &Path| std::fs::symlink_metadata(p).is_err() && !taken(p);
+    let free = |p: &Path| std::fs::symlink_metadata(verbatim(p)).is_err() && !taken(p);
     let first = dir.join(name);
     if free(&first) {
         return first;
@@ -804,26 +805,81 @@ pub fn unique_target_but(dir: &Path, name: &str, is_dir: bool, taken: impl Fn(&P
 /// On another drive, `ERROR_NOT_SAME_DEVICE` (it is not copied).
 pub fn rename_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
     use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
-    if unsafe { MoveFileExW(long_wide(from).as_ptr(), long_wide(to).as_ptr(), 0) } == 0 {
+    if unsafe { MoveFileExW(verbatim_wide(from).as_ptr(), verbatim_wide(to).as_ptr(), 0) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
 }
 
-/// `path` for the wide-string Win32 calls; a long one with `\\?\` in front.
-pub fn long_wide(path: &Path) -> Vec<u16> {
+/// `path` for the wide-string Win32 calls, whole (see `verbatim`).
+pub fn verbatim_wide(path: &Path) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;
-    let slash = u16::from(b'\\');
-    let wide: Vec<u16> = path.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { slash } else { c }).collect();
-    let verbatim = wide.starts_with(&[slash, slash]) && wide.get(2).is_some_and(|&c| c == u16::from(b'?') || c == u16::from(b'.'));
-    let (prefix, skip) = if wide.len() < 248 || !path.is_absolute() || verbatim {
-        ("", 0)
-    } else if wide.starts_with(&[slash, slash]) {
-        (r"\\?\UNC", 1)
-    } else {
-        (r"\\?\", 0)
+    verbatim(path).as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+/// `path` as Windows is to take it, name for name: `\\?\C:\...` (a share's
+/// `\\?\UNC\server\share\...`), of any length. Without it, Win32 takes the
+/// dot or the space ending a name away (and the dot ending a folder's), and
+/// `x.` (made by WSL, or out of a zip from elsewhere) would be `x`, another
+/// item, deleted or written over in its place (#583). Only the spelling is
+/// changed, nothing asked (it costs a copy of the path): `/` made `\`, `.`
+/// and `..` taken away as Win32 takes them. A path not whole (relative,
+/// `C:x`), or one with `\\?\` or `\\.\` already, is as it is.
+pub fn verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    const SEP: u16 = b'\\' as u16;
+    const DOT: u16 = b'.' as u16;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().map(|c| if c == u16::from(b'/') { SEP } else { c }).collect();
+    let letter = |c: u16| u8::try_from(c).is_ok_and(|c| c.is_ascii_alphabetic());
+    let (mut whole, rest): (Vec<u16>, &[u16]) = match wide.as_slice() {
+        [SEP, SEP, c, SEP, ..] if *c == u16::from(b'?') || *c == DOT => return path.into(),
+        [d, c, SEP, rest @ ..] if letter(*d) && *c == u16::from(b':') => (r"\\?\".encode_utf16().chain([*d, *c, SEP]).collect(), rest),
+        [SEP, SEP, rest @ ..] => {
+            let mut parts = rest.splitn(3, |&c| c == SEP);
+            match (parts.next(), parts.next()) {
+                (Some(server), Some(share)) if !server.is_empty() && !share.is_empty() => {
+                    let mut whole: Vec<u16> = r"\\?\UNC\".encode_utf16().collect();
+                    whole.extend_from_slice(server);
+                    whole.push(SEP);
+                    whole.extend_from_slice(share);
+                    whole.push(SEP);
+                    (whole, parts.next().unwrap_or_default())
+                }
+                _ => return path.into(),
+            }
+        }
+        _ => return path.into(),
     };
-    prefix.encode_utf16().chain(wide[skip..].iter().copied()).chain(Some(0)).collect()
+    let mut names: Vec<&[u16]> = Vec::new();
+    for name in rest.split(|&c| c == SEP) {
+        match name {
+            [] | [DOT] => {}
+            [DOT, DOT] => {
+                names.pop();
+            }
+            name => names.push(name),
+        }
+    }
+    for (i, name) in names.iter().enumerate() {
+        if i > 0 {
+            whole.push(SEP);
+        }
+        whole.extend_from_slice(name);
+    }
+    PathBuf::from(std::ffi::OsString::from_wide(&whole)).into()
+}
+
+/// Whether the shell takes `path` for another: a name in it ends in a dot
+/// or a space (Win32 drops them from the last name, see `verbatim`; the
+/// shell from every name). The shell does, whatever it is given: `\\?\` it
+/// refuses, and even the item it lists itself as `x.` it deletes or puts in
+/// the Recycle Bin as `x` (#583).
+pub fn win32_alters(path: &Path) -> bool {
+    use std::os::windows::ffi::OsStrExt;
+    path.components().any(|c| match c {
+        std::path::Component::Normal(name) => name.encode_wide().last().is_some_and(|c| c == u16::from(b'.') || c == u16::from(b' ')),
+        _ => false,
+    })
 }
 
 /// Returns the i18n key of the problem when `name` is not a valid file name.
@@ -1108,6 +1164,63 @@ mod tests {
             eprintln!("a folder telling case apart could not be made: not tried");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn paths_are_made_whole_by_their_spelling_alone() {
+        let whole = |p: &str| verbatim(Path::new(p)).to_string_lossy().into_owned();
+        assert_eq!(whole(r"C:\a\x."), r"\\?\C:\a\x.");
+        assert_eq!(whole(r"c:\a\x "), r"\\?\c:\a\x ");
+        assert_eq!(whole(r"C:\"), r"\\?\C:\");
+        assert_eq!(whole(r"C:/a/./b//c/../x."), r"\\?\C:\a\b\x.", "`/`, `.` and `..` as Win32 takes them");
+        assert_eq!(whole(r"C:\a\..\..\x"), r"\\?\C:\x", "not above the drive");
+        assert_eq!(whole(r"C:\a\d.\"), r"\\?\C:\a\d.");
+        assert_eq!(whole(r"\\nas\share\x."), r"\\?\UNC\nas\share\x.");
+        assert_eq!(whole(r"\\nas\share"), r"\\?\UNC\nas\share\");
+        assert_eq!(whole(r"\\nas\share\..\x"), r"\\?\UNC\nas\share\x", "not above the share");
+        // Not whole, or whole already: as they are.
+        for p in [r"\\?\C:\a\x.", r"\\?\UNC\nas\share\x", r"\\.\pipe\x", r"a\x.", r"C:a", r"\a", r"\\nas", r"\\nas\", ""] {
+            assert_eq!(whole(p), p);
+            assert!(matches!(verbatim(Path::new(p)), std::borrow::Cow::Borrowed(_)), "{p}");
+        }
+        // Long or not, given `\\?\` once.
+        let long = format!(r"C:\{}\x.txt", "d".repeat(300));
+        assert_eq!(whole(&long), format!(r"\\?\{long}"));
+        assert_eq!(verbatim_wide(Path::new(&long)), format!("\\\\?\\{long}\0").encode_utf16().collect::<Vec<_>>());
+        // Names Win32 would change.
+        assert!(win32_alters(Path::new(r"C:\a\x.")) && win32_alters(Path::new(r"C:\a\x ")) && win32_alters(Path::new(r"C:\d.\x")));
+        assert!(win32_alters(Path::new(r"\\?\C:\a\x.")));
+        assert!(!win32_alters(Path::new(r"C:\a\x.txt")) && !win32_alters(Path::new(r"C:\a\.git")) && !win32_alters(Path::new(r"C:\a\.\x")));
+    }
+
+    #[test]
+    fn a_name_ending_in_a_dot_or_a_space_is_that_item() {
+        // `x.` and `x` side by side (#583), made and removed whole: without
+        // `\\?\`, Win32 takes `x.` for `x`.
+        let dir = std::env::temp_dir().join(format!("filer_dot_names_{}", std::process::id()));
+        let at = |name: &str| verbatim(&dir.join(name)).into_owned();
+        let _ = std::fs::remove_dir_all(at(""));
+        let make = |name: &str| {
+            std::fs::create_dir_all(at(name)).unwrap();
+            std::fs::write(at(name).join("is.txt"), name).unwrap();
+        };
+        make("x");
+        make("y");
+        // Free while `x` is there.
+        assert_eq!(unique_target(&dir, "x.", true), dir.join("x."));
+        assert_eq!(unique_target(&dir, "y ", true), dir.join("y "));
+        make("x.");
+        make("y ");
+        // Another place than `x`, not in it.
+        assert!(same_place(&dir.join("x."), &dir.join("x.")) && !same_place(&dir.join("x."), &dir.join("x")));
+        assert!(!is_within(&dir.join("x."), &dir.join("x")));
+        // Renamed itself.
+        let is = |name: &str| std::fs::read_to_string(at(name).join("is.txt")).ok();
+        rename_no_replace(&dir.join("x."), &dir.join("z")).unwrap();
+        rename_no_replace(&dir.join("y "), &dir.join("w")).unwrap();
+        assert_eq!([is("x"), is("z"), is("y"), is("w")], [Some("x".into()), Some("x.".into()), Some("y".into()), Some("y ".into())]);
+        assert_eq!([is("x."), is("y ")], [None, None]);
+        std::fs::remove_dir_all(at("")).unwrap();
     }
 
     #[test]

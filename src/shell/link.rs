@@ -54,6 +54,13 @@ pub fn read_shortcut(lnk: &Path) -> Option<Shortcut> {
 pub fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     use windows::Win32::System::Com::IPersistFile;
     use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    // The shell takes a name ending in a dot or a space for another (see
+    // `fsutil::win32_alters`): the shortcut would be saved over one of the
+    // name without them (in `d` for `d.`), found free under the name given
+    // (`fsutil::unique_target`), or lead to another item (#583).
+    if crate::fsutil::win32_alters(target) || crate::fsutil::win32_alters(lnk) {
+        return Err(windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_NAME.0).into());
+    }
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let t = wide(target);
