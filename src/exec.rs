@@ -90,7 +90,7 @@ impl App {
                     return;
                 }
                 let target = fsutil::unique_target(&dir, &tr("newfolder.name"), true);
-                match std::fs::create_dir(&target) {
+                match std::fs::create_dir(fsutil::verbatim(&target)) {
                     Ok(()) => self.tab_mut().reload_and_select(target, true),
                     Err(e) => self.toast(trf("error.create_folder", &[("error", &e)]), true),
                 }

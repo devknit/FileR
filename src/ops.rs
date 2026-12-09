@@ -683,8 +683,8 @@ impl Worker {
     fn resolve_as(&mut self, src: &Path, target: &Path, chosen: Option<&Path>, each: bool, more: bool, alone: bool) -> Option<Choice> {
         let more = more && chosen.is_none();
         let existing = chosen.unwrap_or(target);
-        let is_dir = |p: &Path| fs::symlink_metadata(p).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
-        let file = |p: &Path| fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| (m.len(), m.modified().ok()));
+        let is_dir = |p: &Path| fs::symlink_metadata(fsutil::verbatim(p)).map(|m| fsutil::is_dir_md(&m)).unwrap_or(false);
+        let file = |p: &Path| fs::metadata(fsutil::verbatim(p)).ok().filter(|m| m.is_file()).map(|m| (m.len(), m.modified().ok()));
         let clash = Clash {
             target: target.to_path_buf(),
             src_dir: is_dir(src),
@@ -739,7 +739,7 @@ impl Worker {
 
     /// Counts a skipped item inside a folder as done.
     fn skip_inside(&mut self, src: &Path) {
-        let bytes: u64 = fsutil::walked_by(self.asks.clone(), walkdir::WalkDir::new(src).follow_links(false).into_iter())
+        let bytes: u64 = fsutil::walked_by(self.asks.clone(), walkdir::WalkDir::new(fsutil::verbatim(src)).follow_links(false).into_iter())
             .filter(|e| e.file_type().is_file())
             .map(|e| e.metadata().map(|m| m.len()).unwrap_or(0))
             .sum();
@@ -753,7 +753,7 @@ impl Worker {
         let mut each = Vec::with_capacity(sources.len());
         for s in sources {
             let mut b = 0u64;
-            for e in fsutil::walked_by(self.asks.clone(), walkdir::WalkDir::new(s).follow_links(false).into_iter()) {
+            for e in fsutil::walked_by(self.asks.clone(), walkdir::WalkDir::new(fsutil::verbatim(s)).follow_links(false).into_iter()) {
                 if self.cancelled() {
                     return each;
                 }
@@ -798,12 +798,12 @@ impl Worker {
                 continue;
             }
             // Given by a short (8.3) name, a folder is seen by its long one.
-            let real = fs::symlink_metadata(src).ok().filter(|m| entry_of(m) == Entry::Folder).and_then(|_| fs::canonicalize(src).ok());
+            let real = fs::symlink_metadata(fsutil::verbatim(src)).ok().filter(|m| entry_of(m) == Entry::Folder).and_then(|_| fs::canonicalize(fsutil::verbatim(src)).ok());
             if fsutil::is_within(dest, src) || real.is_some_and(|r| fsutil::is_within(dest, &r)) {
                 self.error(src, tr("error.into_itself"));
                 continue;
             }
-            let is_dir = fs::symlink_metadata(src)
+            let is_dir = fs::symlink_metadata(fsutil::verbatim(src))
                 .map(|m| fsutil::is_dir_md(&m))
                 .unwrap_or(false);
             let first = dest.join(name);
@@ -819,7 +819,7 @@ impl Worker {
             // another name is found.
             let (mut kept_both, mut taken_meanwhile) = (false, 0);
             let target = loop {
-                let target = if kept_both || same || (before.is_none() && fs::symlink_metadata(&first).is_err() && writing(&first).is_none()) {
+                let target = if kept_both || same || (before.is_none() && fs::symlink_metadata(fsutil::verbatim(&first)).is_err() && writing(&first).is_none()) {
                     unique(&taken)
                 } else {
                     let more = is_dir || n + 1 < sources.len();
@@ -954,7 +954,7 @@ impl Worker {
         // A file is copied as one ask; a folder is made and read as one,
         // and each item in it is another.
         let Some(ask) = self.ask() else { return false };
-        let md = match fs::symlink_metadata(src) {
+        let md = match fs::symlink_metadata(fsutil::verbatim(src)) {
             Ok(m) => m,
             Err(e) => {
                 self.error(src, e);
@@ -967,16 +967,16 @@ impl Worker {
             return false;
         }
         if entry_of(&md) == Entry::Folder {
-            let merge = replace && fs::symlink_metadata(dst).is_ok_and(|m| entry_of(&m) == Entry::Folder);
+            let merge = replace && fs::symlink_metadata(fsutil::verbatim(dst)).is_ok_and(|m| entry_of(&m) == Entry::Folder);
             if !merge {
-                if let Err(e) = fs::create_dir(dst) {
+                if let Err(e) = fs::create_dir(fsutil::verbatim(dst)) {
                     self.error(dst, e);
                     return false;
                 }
             }
             self.record_copied(src, dst, true);
             self.add_item();
-            let rd = match fsutil::items_by(self.asks.clone(), src) {
+            let rd = match fsutil::items_by(self.asks.clone(), &fsutil::verbatim(src)) {
                 Ok(rd) => rd,
                 Err(e) => {
                     self.error(src, e);
@@ -994,10 +994,10 @@ impl Worker {
             drop(ask);
             for e in rd {
                 let Some(ask) = self.ask() else { return false };
-                let child = e.path();
+                let child = src.join(e.file_name());
                 let mut target = dst.join(e.file_name());
                 let mut child_replace = false;
-                if merge && (fs::symlink_metadata(&target).is_ok() || writing(&target).is_some()) {
+                if merge && (fs::symlink_metadata(fsutil::verbatim(&target)).is_ok() || writing(&target).is_some()) {
                     if !told_apart && written.contains(&lower(&target)) {
                         self.error(&child, std::io::Error::from_raw_os_error(ERROR_FILE_EXISTS as i32));
                         ok = false;
@@ -1055,7 +1055,7 @@ impl Worker {
             }
             ok
         } else {
-            let over = replace && fs::symlink_metadata(dst).is_ok();
+            let over = replace && fs::symlink_metadata(fsutil::verbatim(dst)).is_ok();
             if !self.copy_file(src, dst, &md, over) {
                 return false;
             }
@@ -1099,7 +1099,7 @@ impl Worker {
         }
         // Once under its name: Windows gives what is put under a name
         // deleted moments before that file's creation time (tunneling).
-        if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(dst) {
+        if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).open(fsutil::verbatim(dst)) {
             let _ = f.set_times(times_of(md));
         }
         self.add_item();
@@ -1132,7 +1132,7 @@ impl Worker {
         };
         shown_as(self, dst, &tmp);
         let mut copied = self.copy_data(src, &tmp, md);
-        if matches!(&copied, Err(NotCopied { err: Some(_), made: false })) && fs::symlink_metadata(&tmp).is_ok() {
+        if matches!(&copied, Err(NotCopied { err: Some(_), made: false })) && fs::symlink_metadata(fsutil::verbatim(&tmp)).is_ok() {
             let free = aside(dst, true);
             shown_as(self, &tmp, &free);
             tmp = free;
@@ -1253,7 +1253,7 @@ impl Worker {
             #[cfg(test)]
             src,
         };
-        let (from, to) = (fsutil::long_wide(src), fsutil::long_wide(dst));
+        let (from, to) = (fsutil::verbatim_wide(src), fsutil::verbatim_wide(dst));
         let flags = COPY_FILE_FAIL_IF_EXISTS | COPY_FILE_ALLOW_DECRYPTED_DESTINATION;
         let copied = unsafe {
             CopyFileExW(from.as_ptr(), to.as_ptr(), Some(progress), &mut c as *mut Copying as *const c_void, std::ptr::null_mut(), flags)
@@ -1279,6 +1279,16 @@ impl Worker {
         self.remove_each(sources, |w, s| {
             // One ask: the shell moves a folder with what it holds at once.
             let Some(_ask) = w.ask() else { return };
+            // A name ending in a dot or a space: the shell would put another
+            // item in the Recycle Bin for it (`x` for `x.`, #583). Refused as
+            // a name the shell does not take, to be deleted for good if asked.
+            if fsutil::win32_alters(s) {
+                match fs::symlink_metadata(fsutil::verbatim(s)) {
+                    Ok(_) => w.progress.lock().unwrap().not_trashed.push((s.to_path_buf(), format!("0x{ERROR_INVALID_NAME_HRESULT:08X}"))),
+                    Err(e) => w.error(s, e),
+                }
+                return;
+            }
             if let Err(e) = trash::delete(s) {
                 let (code, text) = match &e {
                     trash::Error::Os { code, description } => (Some(*code as u32), description.clone()),
@@ -1287,7 +1297,7 @@ impl Worker {
                 let reason = code.map_or(text, |c| format!("0x{c:08X}"));
                 // In use or not allowed: deleting it for good would fail too.
                 const IN_USE: [u32; 5] = [0x8027_0027, 0x8027_0028, 0x8007_0020, 0x8007_0021, 0x8007_0005];
-                if fs::symlink_metadata(s).is_err() || code.is_some_and(|c| IN_USE.contains(&c)) {
+                if fs::symlink_metadata(fsutil::verbatim(s)).is_err() || code.is_some_and(|c| IN_USE.contains(&c)) {
                     w.error(s, crate::i18n::trf("job.not_trashed", &[("code", &reason)]));
                 } else {
                     // Still there: the Recycle Bin refused it (a path too
@@ -1382,6 +1392,9 @@ const ERROR_NOT_SAME_DEVICE: u32 = 17;
 const ERROR_FILE_EXISTS: u32 = 80;
 const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_DIR_NOT_EMPTY: u32 = 145;
+/// `ERROR_INVALID_NAME` as the shell tells it: what a name the Recycle Bin
+/// is not given is refused with (see `Worker::trash`).
+const ERROR_INVALID_NAME_HRESULT: u32 = 0x8007_007B;
 const PROGRESS_CONTINUE: u32 = 0;
 const PROGRESS_CANCEL: u32 = 1;
 const COPY_FILE_FAIL_IF_EXISTS: u32 = 1;
@@ -1409,7 +1422,7 @@ fn aside(dst: &Path, free: bool) -> PathBuf {
 /// Takes away the file `path` a copy made: a file only (not a folder made
 /// there meanwhile), a read-only one too.
 fn remove_made(path: &Path) {
-    if let Some(m) = fs::symlink_metadata(path).ok().filter(|m| entry_of(m) == Entry::File) {
+    if let Some(m) = fs::symlink_metadata(fsutil::verbatim(path)).ok().filter(|m| entry_of(m) == Entry::File) {
         let _ = remove_item(path, &m);
     }
 }
@@ -1453,7 +1466,7 @@ impl Writing {
     /// Takes the name `dst`, unless there is something under it or another
     /// job has it.
     fn claim(dst: &Path) -> Option<Writing> {
-        if fs::symlink_metadata(dst).is_ok() {
+        if fs::symlink_metadata(fsutil::verbatim(dst)).is_ok() {
             return None;
         }
         let mut w = writing_names();
@@ -1497,12 +1510,12 @@ fn times_of(md: &fs::Metadata) -> fs::FileTimes {
 
 /// Gives the folder `dst`, just made, the attributes and times of `md`.
 fn copy_folder_meta(dst: &Path, md: &fs::Metadata) {
-    if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(dst) {
+    if let Ok(f) = OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(fsutil::verbatim(dst)) {
         let _ = f.set_times(times_of(md));
     }
     let attributes = md.file_attributes() & FOLDER_ATTRIBUTES;
     if attributes != 0 {
-        unsafe { SetFileAttributesW(fsutil::long_wide(dst).as_ptr(), attributes) };
+        unsafe { SetFileAttributesW(fsutil::verbatim_wide(dst).as_ptr(), attributes) };
     }
 }
 
@@ -1526,7 +1539,7 @@ fn entry_of(md: &fs::Metadata) -> Entry {
 /// Whether the folder `src` merged into `dst` would be merged into `item`:
 /// `dst` is that folder (not a link to it), spelled however.
 fn merges_into(src: &Path, dst: &Path, item: &Path) -> bool {
-    let folder = |p: &Path| fs::symlink_metadata(p).is_ok_and(|m| entry_of(&m) == Entry::Folder);
+    let folder = |p: &Path| fs::symlink_metadata(fsutil::verbatim(p)).is_ok_and(|m| entry_of(&m) == Entry::Folder);
     folder(src) && folder(dst) && fsutil::same_place(dst, item)
 }
 
@@ -1536,7 +1549,7 @@ fn merges_into(src: &Path, dst: &Path, item: &Path) -> bool {
 /// `called_off` tells, looked at between the items of a folder), what is
 /// left stays.
 fn remove_entry(path: &Path, asks: &PathAsks, called_off: impl FnMut() -> bool) -> std::io::Result<()> {
-    let md = asks.ask().ok_or_else(fsutil::ending).and_then(|_ask| fs::symlink_metadata(path))?;
+    let md = asks.ask().ok_or_else(fsutil::ending).and_then(|_ask| fs::symlink_metadata(fsutil::verbatim(path)))?;
     if entry_of(&md) == Entry::Folder {
         return removal::remove_folder(path, asks, called_off);
     }
@@ -1559,15 +1572,16 @@ fn not_empty(e: &std::io::Error) -> bool {
 /// Removes the file or the link to a folder `path` (`md` being of it), a
 /// read-only one too.
 fn remove_item(path: &Path, md: &fs::Metadata) -> std::io::Result<()> {
+    let path = fsutil::verbatim(path);
     if md.permissions().readonly() {
         let mut p = md.permissions();
         #[allow(clippy::permissions_set_readonly_false)]
         p.set_readonly(false);
-        let _ = fs::set_permissions(path, p);
+        let _ = fs::set_permissions(&path, p);
     }
     match entry_of(md) {
-        Entry::FolderLink => fs::remove_dir(path),
-        _ => fs::remove_file(path),
+        Entry::FolderLink => fs::remove_dir(&path),
+        _ => fs::remove_file(&path),
     }
 }
 
@@ -1691,7 +1705,7 @@ mod removal {
             let file = std::fs::OpenOptions::new()
                 .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                .open(path)?;
+                .open(fsutil::verbatim(path))?;
             if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_DIRECTORY == 0 {
                 return Err(io::Error::from_raw_os_error(ERROR_DIRECTORY as i32));
             }
@@ -1918,23 +1932,24 @@ mod removal {
 /// Explorer does): `to` then has the attributes `from` had. Failing, `to`
 /// is left as it was, read-only still.
 fn replace_file(from: &Path, to: &Path) -> std::io::Result<()> {
-    let e = match fs::rename(from, to) {
+    let (from, to) = (fsutil::verbatim(from), fsutil::verbatim(to));
+    let e = match fs::rename(&from, &to) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
     let readonly = |m: &fs::Metadata| m.is_file() && m.permissions().readonly();
-    let md = match fs::symlink_metadata(to) {
+    let md = match fs::symlink_metadata(&to) {
         Ok(m) if e.kind() == std::io::ErrorKind::PermissionDenied && readonly(&m) => m,
         _ => return Err(e),
     };
     let mut p = md.permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     p.set_readonly(false);
-    if fs::set_permissions(to, p).is_err() {
+    if fs::set_permissions(&to, p).is_err() {
         return Err(e);
     }
-    fs::rename(from, to).inspect_err(|_| {
-        let _ = fs::set_permissions(to, md.permissions());
+    fs::rename(&from, &to).inspect_err(|_| {
+        let _ = fs::set_permissions(&to, md.permissions());
     })
 }
 
@@ -1952,9 +1967,9 @@ fn remove_copied<'a>(asks: &PathAsks, entries: impl DoubleEndedIterator<Item = (
         let r = if folder {
             remove_empty_folder(path)
         } else {
-            match fs::symlink_metadata(path) {
+            match fs::symlink_metadata(fsutil::verbatim(path)) {
                 Ok(m) if entry_of(&m) == Entry::File => remove_item(path, &m),
-                _ => fs::remove_file(path),
+                _ => fs::remove_file(fsutil::verbatim(path)),
             }
         };
         let Err(e) = r else { continue };
@@ -1963,7 +1978,7 @@ fn remove_copied<'a>(asks: &PathAsks, entries: impl DoubleEndedIterator<Item = (
         }
         if folder && not_empty(&e) {
             let expected = |c: &Path| keep.iter().any(|k| k.starts_with(c)) || left.iter().any(|(l, _)| l == c);
-            if fs::read_dir(path).is_ok_and(|mut d| d.all(|c| c.is_ok_and(|c| expected(&c.path())))) {
+            if fs::read_dir(fsutil::verbatim(path)).is_ok_and(|mut d| d.all(|c| c.is_ok_and(|c| expected(&path.join(c.file_name()))))) {
                 continue;
             }
         }
@@ -1975,22 +1990,23 @@ fn remove_copied<'a>(asks: &PathAsks, entries: impl DoubleEndedIterator<Item = (
 /// Removes the folder `path` if empty, a read-only one too. Failing, it is
 /// left as it was, read-only still.
 fn remove_empty_folder(path: &Path) -> std::io::Result<()> {
-    let e = match fs::remove_dir(path) {
+    let path = fsutil::verbatim(path);
+    let e = match fs::remove_dir(&path) {
         Ok(()) => return Ok(()),
         Err(e) => e,
     };
-    let md = fs::symlink_metadata(path)?;
+    let md = fs::symlink_metadata(&path)?;
     if e.kind() != std::io::ErrorKind::PermissionDenied || !md.permissions().readonly() {
         return Err(e);
     }
     let mut p = md.permissions();
     #[allow(clippy::permissions_set_readonly_false)]
     p.set_readonly(false);
-    if fs::set_permissions(path, p).is_err() {
+    if fs::set_permissions(&path, p).is_err() {
         return Err(e);
     }
-    fs::remove_dir(path).inspect_err(|_| {
-        let _ = fs::set_permissions(path, md.permissions());
+    fs::remove_dir(&path).inspect_err(|_| {
+        let _ = fs::set_permissions(&path, md.permissions());
     })
 }
 
@@ -3621,7 +3637,7 @@ mod tests {
     }
 
     fn set_attributes(path: &Path, attributes: u32) {
-        assert_ne!(unsafe { SetFileAttributesW(fsutil::long_wide(path).as_ptr(), attributes) }, 0);
+        assert_ne!(unsafe { SetFileAttributesW(fsutil::verbatim_wide(path).as_ptr(), attributes) }, 0);
     }
 
     fn attributes(path: &Path) -> u32 {
@@ -3913,6 +3929,77 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    #[test]
+    fn a_name_ending_in_a_dot_or_a_space_is_that_item() {
+        // `x.` beside `x` (as WSL, or a zip from elsewhere, makes them; made
+        // and read here whole): copied, moved and deleted as itself, never
+        // as `x`, which Win32 would take it for (#583).
+        let base = base("dot_names");
+        let (src, dst) = (base.join("src"), base.join("dst"));
+        let at = |p: &Path| fsutil::verbatim(p).into_owned();
+        let make = |p: &Path, folder: bool, text: &str| {
+            if folder {
+                fs::create_dir(at(p)).unwrap();
+                fs::write(at(&p.join("in.txt")), text).unwrap();
+            } else {
+                fs::write(at(p), text).unwrap();
+            }
+        };
+        let read = |p: &Path| fs::read_to_string(at(p)).ok();
+        for (name, folder) in [("x", true), ("x.", true), ("f.txt", false), ("f.txt.", false), ("s", false), ("s ", false), ("d", true), ("d.", true)] {
+            make(&src.join(name), folder, name);
+        }
+        make(&dst.join("x"), true, "old x");
+        make(&dst.join("f.txt"), false, "old f.txt");
+        let ctx = egui::Context::default();
+
+        // Copied: not asked about `x` and `f.txt` there, which stay.
+        let chosen = vec![src.join("x."), src.join("f.txt."), src.join("s "), src.join("d.").join("in.txt")];
+        let job = start(OpKind::Copy, chosen, Some(dst.clone()), ctx.clone());
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(names_in(&dst), ["f.txt", "f.txt.", "in.txt", "s ", "x", "x."]);
+        assert_eq!(read(&dst.join("x.").join("in.txt")).as_deref(), Some("x."));
+        assert_eq!(read(&dst.join("x").join("in.txt")).as_deref(), Some("old x"));
+        assert_eq!(read(&dst.join("f.txt.")).as_deref(), Some("f.txt."));
+        assert_eq!(read(&dst.join("f.txt")).as_deref(), Some("old f.txt"));
+        assert_eq!(read(&dst.join("s ")).as_deref(), Some("s "));
+        assert_eq!(read(&dst.join("in.txt")).as_deref(), Some("d."));
+
+        // Copied over: the file written aside and put under its name, the
+        // folder merged into, `x` and `f.txt` left as they were.
+        fs::write(at(&src.join("f.txt.")), "new f.txt.").unwrap();
+        fs::write(at(&src.join("x.").join("in.txt")), "new x.").unwrap();
+        let job = start(OpKind::Copy, vec![src.join("x."), src.join("f.txt.")], Some(dst.clone()), ctx.clone());
+        assert_eq!(answer(&job, Choice::Overwrite, true).target, dst.join("x."));
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(read(&dst.join("x.").join("in.txt")).as_deref(), Some("new x."));
+        assert_eq!(read(&dst.join("f.txt.")).as_deref(), Some("new f.txt."));
+        assert_eq!(read(&dst.join("x").join("in.txt")).as_deref(), Some("old x"));
+        assert_eq!(read(&dst.join("f.txt")).as_deref(), Some("old f.txt"));
+
+        // Moved (renamed, on the same drive): `x` and `f.txt` stay.
+        fs::create_dir(dst.join("m")).unwrap();
+        let job = start(OpKind::Move, vec![src.join("x."), src.join("f.txt.")], Some(dst.join("m")), ctx.clone());
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(names_in(&dst.join("m")), ["f.txt.", "x."]);
+        assert_eq!(names_in(&src), ["d", "d.", "f.txt", "s", "s ", "x"]);
+        assert_eq!(read(&src.join("x").join("in.txt")).as_deref(), Some("x"));
+
+        // Deleted: `x`, `f.txt`, `s` and `d\in.txt` stay.
+        let job = start(OpKind::Delete, vec![dst.join("x."), dst.join("f.txt."), src.join("s "), src.join("d.").join("in.txt")], None, ctx);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty(), "{:?}", job.progress.lock().unwrap().errors);
+        assert_eq!(names_in(&dst), ["f.txt", "in.txt", "m", "s ", "x"]);
+        assert_eq!(names_in(&src), ["d", "d.", "f.txt", "s", "x"]);
+        assert_eq!(read(&src.join("d").join("in.txt")).as_deref(), Some("d"));
+        assert_eq!(names_in(&at(&src.join("d."))), Vec::<String>::new());
+        assert_eq!(read(&src.join("s")).as_deref(), Some("s"));
+        fs::remove_dir_all(at(&base)).unwrap();
+    }
+
     /// The item numbers of a job's busy entries, in order.
     fn item_numbers(job: &Job) -> Vec<usize> {
         job.progress.lock().unwrap().busy.iter().map(|b| b.item).collect()
@@ -3969,6 +4056,33 @@ mod tests {
         drop(p);
         assert!(job.items().iter().all(|i| i.state == ItemState::Done));
         fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
+    fn a_name_the_shell_takes_for_another_is_not_trashed() {
+        // Given `x.`, the shell puts `x` in the Recycle Bin (#583): not given
+        // it, it is offered to be deleted for good instead, `x` left.
+        let base = base("trash_dot");
+        let src = base.join("src");
+        for name in ["x", "x."] {
+            fs::create_dir(fsutil::verbatim(&src.join(name))).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let gone = src.join("gone.");
+        let job = start(OpKind::Trash, vec![src.join("x."), gone.clone()], None, ctx.clone());
+        wait(&job);
+        let p = job.progress.lock().unwrap();
+        assert_eq!(p.not_trashed, [(src.join("x."), "0x8007007B".to_string())]);
+        assert_eq!(p.errors.len(), 1, "not there: not offered to delete for good");
+        assert!(p.errors[0].starts_with(&gone.display().to_string()), "{:?}", p.errors);
+        drop(p);
+        assert_eq!(names_in(&src), ["x", "x."]);
+        // Deleted for good, as then asked: itself.
+        let job = start(OpKind::Delete, vec![src.join("x.")], None, ctx);
+        wait(&job);
+        assert!(job.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(names_in(&src), ["x"]);
+        fs::remove_dir_all(fsutil::verbatim(&base)).unwrap();
     }
 
     #[test]

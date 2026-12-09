@@ -676,4 +676,35 @@ mod tests {
         assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "the shortcut made");
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    /// A shortcut dropped into a folder whose name ends in a dot (`d.`, by
+    /// `d`) is not made: the shell would save it in `d`, over the one of
+    /// that name there (found free in `d.`), as it would make one to an
+    /// item so named lead to the other. Told as an error (#583).
+    #[test]
+    fn no_shortcut_is_made_where_the_shell_takes_the_name_for_another() {
+        let dir = std::env::temp_dir().join(format!("filer_drop_link_dot_{}", std::process::id()));
+        let verbatim = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (d, d_dot) = (dir.join("d"), dir.join("d."));
+        std::fs::create_dir_all(&d).unwrap();
+        std::fs::create_dir(verbatim(&d_dot)).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let name = format!("{}.lnk", trf("drag.link_name", &[("name", &fsutil::display_name(&file))]));
+        std::fs::write(d.join(&name), "kept").unwrap();
+        let (t, f) = (d_dot.clone(), file.clone());
+        let dropped = std::thread::spawn(move || {
+            crate::shell::com_init();
+            drop_asked(vec![f], t, Modifiers::ALT)
+        })
+        .join()
+        .unwrap();
+        assert!(matches!(&dropped, Dropped::Linked(failed) if failed.len() == 1), "told");
+        assert_eq!(std::fs::read(d.join(&name)).unwrap(), b"kept", "the one in d left as it was");
+        assert_eq!(std::fs::read_dir(verbatim(&d_dot)).unwrap().count(), 0, "none made in d.");
+        // Removed by its exact name, not as d.
+        std::fs::remove_dir(verbatim(&d_dot)).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
