@@ -427,6 +427,7 @@ pub fn start_holding(kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>,
         called_off_seen: 0,
         records: unfinished::store(),
         asks: job_asks(&sources, dest.as_deref()),
+        held: held.as_ref().map(|h| h.dirs().to_vec()).unwrap_or_default(),
     };
     std::thread::spawn(move || {
         // Dropped last, however the job ends.
@@ -549,9 +550,17 @@ struct Worker {
     records: Option<Arc<unfinished::Store>>,
     /// The asks of the job's places (see `ask`).
     asks: PathAsks,
+    /// The folders holding the sources (dropped by 7-Zip, see
+    /// `shell::Held`): gone once the job ends.
+    held: Vec<PathBuf>,
 }
 
 impl Worker {
+    /// `src` is held for the job (see `held`).
+    fn is_held(&self, src: &Path) -> bool {
+        src.parent().is_some_and(|p| self.held.iter().any(|h| h == p))
+    }
+
     /// Called off: by the user, or by FileR ending, which nothing more is
     /// begun for (see `ask`): a file being copied stops at once.
     fn cancelled(&self) -> bool {
@@ -902,12 +911,14 @@ impl Worker {
         // Written into from here on (what was moved by renaming alone is
         // whole where it is): cut short with its process, the job leaves
         // its targets half written, told where at the next start (#561).
-        // Recorded once, not for each file; taken away as the job ends.
+        // Recorded once, not for each file; taken away as the job ends. A
+        // folder held for the job is not told of as moved from: it goes
+        // once the job ends, or as the next FileR starts (#599).
         let recorded = self
             .records
             .as_ref()
             .filter(|_| !pending.is_empty() && !self.cancelled())
-            .map(|r| r.add(unfinished::Record::new(dest, mv, pending.iter().map(|(_, t, ..)| t.as_path()), srcs.iter().map(PathBuf::as_path))));
+            .map(|r| r.add(unfinished::Record::new(dest, mv, pending.iter().map(|(_, t, ..)| t.as_path()), srcs.iter().filter(|s| !self.is_held(s)).map(PathBuf::as_path))));
         let _recorded = JobRecord(recorded, self.asks.clone());
 
         for ((src, target, replace, each), ids) in pending.into_iter().zip(ids) {
@@ -2766,6 +2777,42 @@ mod tests {
         fs::remove_dir_all(&base).unwrap();
     }
 
+    /// A move of what a drop holds (7-Zip's, see `shell::Held`) is recorded
+    /// without the folder holding it as moved from: that folder goes once
+    /// the job ends, or as the next FileR starts. Before, the dialog of the
+    /// jobs cut short offered to open it, gone by then (#599).
+    #[test]
+    fn a_folder_held_for_a_drop_is_not_recorded_as_moved_from() {
+        use crate::shell::fake::{Data, SEVEN_ZIP_TEMP};
+        crate::shell::com_init();
+        let base = base("records_held");
+        let (temp, dst) = (base.join("7zE"), base.join("dst"));
+        fs::create_dir_all(temp.join("f")).unwrap();
+        fs::write(temp.join("f").join("c.txt"), "c").unwrap();
+        fs::create_dir_all(dst.join("f")).unwrap();
+        fs::write(dst.join("f").join("a.txt"), "a").unwrap();
+        let (data, _) = Data::of(vec![temp.join("f")], Some(SEVEN_ZIP_TEMP));
+        let inbox = crate::shell::DropInbox::default();
+        crate::shell::test_drop(&crate::shell::test_target(&inbox, &egui::Context::default()), &data, 0, (0, 0), 3);
+        let dropped = inbox.take(0).remove(0);
+        let folder = dropped.paths[0].parent().unwrap().to_path_buf();
+        assert_ne!(folder, temp, "held");
+        let c = dropped.paths[0].join("c.txt");
+        let records = Records::new("held");
+        hold(&c, true);
+        let job = start_holding(OpKind::Move, dropped.paths.clone(), Some(dst.clone()), egui::Context::default(), dropped.held);
+        answer(&job, Choice::Overwrite, false);
+        reach(&job, "c.txt");
+        let recorded = records.0.on_disk().unwrap_or_default().into_iter().map(|r| (r.dest, r.moving, r.from)).collect::<Vec<_>>();
+        hold(&c, false);
+        wait(&job);
+        assert_eq!(recorded, [(dst.clone(), true, Vec::new())], "not the folder held ({})", folder.display());
+        assert!(job.progress.lock().unwrap().errors.is_empty());
+        assert_eq!(names_in(&dst.join("f")), ["a.txt", "c.txt"]);
+        assert!(!folder.exists(), "the folder held gone with the job");
+        fs::remove_dir_all(&base).unwrap();
+    }
+
     /// What a job asks of its places (its sources, its target) is asked
     /// with the end of the process held off: on Google Drive's drive, a
     /// job's thread ended with its process in the middle of an ask would
@@ -4169,6 +4216,7 @@ mod tests {
             called_off_seen: 0,
             records: None,
             asks: PathAsks::of_any(std::iter::empty()),
+            held: Vec::new(),
         };
         let job = Job { id: 0, kind: OpKind::Delete, count: 3, progress, cancel };
         let sources: Vec<PathBuf> = ["a", "b", "c"].iter().map(PathBuf::from).collect();

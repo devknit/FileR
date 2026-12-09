@@ -5,43 +5,56 @@
 //! a source that removes what it dropped as the drop ends (7-Zip, its
 //! temporary files) wins the race against the job that takes them.
 //!
-//! The rest is as winit had it: a drag with files (`CF_HDROP`) shows a copy
-//! over the window whatever the keys, one without nothing; the effects the
-//! source allowed go back from `Drop` as they came; the drag image is left
-//! to the source (no `IDropTargetHelper`). The paths, the keys held as the
-//! button was let go and where go to the window's frame (`DropInbox`),
-//! which drops them as before (`App::handle_os_drop`): into the panel
-//! there.
+//! A drag with files (`CF_HDROP`) shows over the window what dropping it
+//! there does, as a drag in FileR shows it (`tab::drop_op`): into the
+//! folder of the panel under the pointer, as the window's last frame drew
+//! it (`DropPlaces`), with the keys held; the volumes as found out so far,
+//! nothing asked meanwhile (#599). Where that is not known (no frame drawn
+//! yet), and for what the source does not allow, it shows a copy, as winit
+//! did; one without files, nothing. Each frame, the window is made to take
+//! no files the File Manager's way, as winit makes it take them
+//! (`refuse_dropped_files`): OLE would show a copy for what the target
+//! shows as nothing. The rest is as winit had it: the effects the source
+//! allowed go back from `Drop` as they came; the drag image is left to the
+//! source (no `IDropTargetHelper`). The paths, the keys held as the button
+//! was let go and where go to the window's frame (`DropInbox`), which drops
+//! them as before (`App::handle_os_drop`): into the panel there.
 //!
 //! 7-Zip extracts what is dragged out of an archive into a temporary folder
 //! of its own as the target first asks for the paths (in `Drop`), and
 //! removes that folder as soon as `DoDragDrop` returns, a few milliseconds
 //! after `Drop` did. Told so by its own format (`7-Zip::GetTransfer`, its
 //! flag for temporary files), the items are moved, still in `Drop`, into a
-//! folder of FileR's (`Held`) and dropped from there: a rename on the same
-//! volume, whatever their size. One not to be renamed (another volume, held
-//! open) is copied there instead, or left where it is if that fails too.
-//! The folder goes once the job the items went into ends, or the drop came
-//! to nothing; one FileR left behind (ended meanwhile) goes as the next
-//! starts. Any other drop is asked one question more: whether the format
-//! is there.
+//! folder of FileR's (`Held`) and dropped from there: a rename, whatever
+//! their size. On another volume than the temporary folder, they go into a
+//! folder of FileR's beside 7-Zip's instead, on theirs. One not to be
+//! renamed (held open: a virus scanner reading what was just extracted) is
+//! linked there file by file, its folders made: nothing waited for nor
+//! copied (#599). Only what cannot be linked (a file system without links)
+//! is copied, or left where it is if that fails too. The folders go once
+//! the job the items went into ends, or the drop came to nothing; those a
+//! FileR left behind (ended meanwhile) go as the next starts. Any other
+//! drop is asked one question more: whether the format is there; its drag
+//! is asked it only for the keys of a link, or over the folder its items
+//! are in (7-Zip's are not linked to, nor in that folder as they drop).
 
-use std::cell::Cell;
+use std::cell::{OnceCell, RefCell};
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, POINTL, S_OK};
+use windows::Win32::Foundation::{ERROR_NOT_SAME_DEVICE, HWND, POINTL, S_OK};
 use windows::Win32::System::Com::{IDataObject, DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
-use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE};
+use windows::Win32::System::Ole::{IDropTarget, IDropTarget_Impl, ReleaseStgMedium, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
 use windows::Win32::System::SystemServices::{MODIFIERKEYS_FLAGS, MK_CONTROL, MK_SHIFT};
 use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
 use crate::fsutil::verbatim;
+use crate::tab::DropOp;
 
 /// The Alt key in the keys of a drop (`MK_ALT`).
 const MK_ALT: u32 = 0x20;
@@ -59,14 +72,14 @@ const TEMP_FILES: u32 = 1 << 6;
 /// (`k_SourceFlags_NamesAreParent`): only before the drop.
 const NAMES_ARE_PARENT: u32 = 1 << 7;
 
-/// How many times an item is renamed while something holds it a moment
-/// (a virus scanner reading what was just extracted), and how long apart.
-const RENAME_TRIES: u32 = 5;
-const RENAME_WAIT: Duration = Duration::from_millis(10);
-
 /// The names of the folders the items are held in (`Held`), in the
 /// temporary folder: then the process's id, when it started and a number.
 const HELD_PREFIX: &str = "FileR-drop-";
+
+/// The extension of the file beside a folder holding items (in the
+/// temporary folder) that names the folders of the same drop elsewhere
+/// (beside 7-Zip's, on another volume).
+const ELSEWHERE: &str = "elsewhere";
 
 /// How many times a folder held is removed while something holds what is
 /// in it, and how long apart.
@@ -81,36 +94,97 @@ pub fn ole_init() {
 }
 
 /// What was dropped on a window: the paths, the modifier keys held as the
-/// button was let go and where (screen pixels), and the folder holding
+/// button was let go and where (screen pixels), and the folders holding
 /// them, if they are held (see `Held`).
 pub struct OsDrop {
     pub paths: Vec<PathBuf>,
     pub mods: egui::Modifiers,
-    pub at: Option<(i32, i32)>,
+    pub at: (i32, i32),
     pub held: Option<Held>,
 }
 
-/// The drops on an app's windows, by window, each taken by its frame.
+/// Where a drop on a window goes, as its last frame drew it (see
+/// `App::os_dropped`): into the folder of the panel under the pointer,
+/// else of the active one. The panels in points, and the pixels of one.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct DropPlaces {
+    pub ppp: f32,
+    pub panels: Vec<(egui::Rect, PathBuf)>,
+    pub active: PathBuf,
+}
+
+impl DropPlaces {
+    /// The folder a drop at `at` (pixels of the window) goes into.
+    fn dest(&self, at: (i32, i32)) -> &Path {
+        let ppp = if self.ppp > 0.0 { self.ppp } else { 1.0 };
+        let pos = egui::pos2(at.0 as f32 / ppp, at.1 as f32 / ppp);
+        self.panels.iter().find(|(r, _)| r.contains(pos)).map_or(&self.active, |(_, p)| p)
+    }
+}
+
+/// The drops on an app's windows, by window, each taken by its frame; and
+/// where a drop goes on each (`DropPlaces`).
 #[derive(Clone, Default)]
-pub struct DropInbox(Arc<Mutex<Vec<(isize, OsDrop)>>>);
+pub struct DropInbox(Arc<Inbox>);
+
+#[derive(Default)]
+struct Inbox {
+    drops: Mutex<Vec<(isize, OsDrop)>>,
+    places: Mutex<Vec<(isize, DropPlaces)>>,
+}
 
 impl DropInbox {
     fn put(&self, hwnd: isize, dropped: OsDrop) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).push((hwnd, dropped));
+        self.0.drops.lock().unwrap_or_else(PoisonError::into_inner).push((hwnd, dropped));
     }
 
     /// The drops on window `hwnd`, taken.
     pub fn take(&self, hwnd: isize) -> Vec<OsDrop> {
-        let mut all = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut all = self.0.drops.lock().unwrap_or_else(PoisonError::into_inner);
         let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut *all).into_iter().partition(|(h, _)| *h == hwnd);
         *all = rest;
         mine.into_iter().map(|(_, d)| d).collect()
     }
 
+    /// Where a drop on window `hwnd` goes, as its frame drew it: `panels`
+    /// (each where it is, in points, and the folder it shows), `active`'s
+    /// folder elsewhere, `ppp` pixels a point. Kept as it is when the same
+    /// (each frame draws it): nothing made anew. The window takes no files
+    /// the File Manager's way (`refuse_dropped_files`).
+    pub fn set_places<'a>(&self, hwnd: isize, ppp: f32, panels: impl Iterator<Item = (egui::Rect, &'a Path)> + Clone, active: &Path) {
+        refuse_dropped_files(hwnd);
+        let mut all = self.0.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let same = |p: &DropPlaces| {
+            let mut now = panels.clone();
+            p.ppp == ppp && p.active == active && p.panels.iter().all(|(r, d)| now.next().is_some_and(|(nr, nd)| *r == nr && d == nd)) && now.next().is_none()
+        };
+        let places = || DropPlaces { ppp, panels: panels.clone().map(|(r, d)| (r, d.to_path_buf())).collect(), active: active.to_path_buf() };
+        match all.iter_mut().find(|(h, _)| *h == hwnd) {
+            Some((_, p)) if same(p) => {}
+            Some((_, p)) => *p = places(),
+            None => all.push((hwnd, places())),
+        }
+    }
+
+    /// Window `hwnd` is gone: its drops not taken are let go (their
+    /// folders held go), where a drop on it goes is forgotten.
+    pub fn forget(&self, hwnd: isize) {
+        drop(self.take(hwnd));
+        self.0.places.lock().unwrap_or_else(PoisonError::into_inner).retain(|(h, _)| *h != hwnd);
+    }
+
+    /// The folder a drop on window `hwnd` at `pt` (screen pixels) goes
+    /// into, if a frame of it told: nothing is asked of the file system.
+    fn dest(&self, hwnd: isize, pt: POINTL) -> Option<PathBuf> {
+        let all = self.0.places.lock().unwrap_or_else(PoisonError::into_inner);
+        let places = all.iter().find(|(h, _)| *h == hwnd).map(|(_, p)| p)?;
+        Some(places.dest(crate::platform::screen_to_client(hwnd, pt.x, pt.y)).to_path_buf())
+    }
+
     /// The folders of the drops not taken yet.
     #[cfg(test)]
     pub fn held_dirs(&self) -> Vec<PathBuf> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(|(_, d)| d.held.as_ref().map(|h| h.dir.clone())).collect()
+        self.0.drops.lock().unwrap_or_else(PoisonError::into_inner).iter().filter_map(|(_, d)| d.held.as_ref()).flat_map(|h| h.dirs.clone()).collect()
     }
 }
 
@@ -126,45 +200,141 @@ pub fn accept_drops(hwnd: isize, inbox: &DropInbox, ctx: &egui::Context, viewpor
     debug_assert!(r.is_ok(), "drops not taken: {r:?}");
 }
 
+/// Window `hwnd` does not take files the File Manager's way
+/// (`WM_DROPFILES`), which winit makes its windows take
+/// (`WS_EX_ACCEPTFILES`, again each time it changes their styles: shown,
+/// maximized), though nothing takes them. Else a drag the drop target
+/// shows as doing nothing (into the folder its items are in, into This PC)
+/// shows a copy, OLE handing it over that way instead (decided as the drag
+/// comes in), and the drop does nothing (#599). Asked of the window alone,
+/// nothing of the file system: each frame (see `DropInbox::set_places`).
+fn refuse_dropped_files(hwnd: isize) {
+    use windows_sys::Win32::UI::Shell::DragAcceptFiles;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowLongPtrW, GWL_EXSTYLE, WS_EX_ACCEPTFILES};
+    let h = hwnd as windows_sys::Win32::Foundation::HWND;
+    if hwnd != 0 && unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_ACCEPTFILES != 0 {
+        unsafe { DragAcceptFiles(h, 0) };
+    }
+}
+
 #[windows::core::implement(IDropTarget)]
 struct DropTarget {
     hwnd: isize,
     inbox: DropInbox,
     ctx: egui::Context,
     viewport: egui::ViewportId,
-    /// What the drag over the window shows.
-    effect: Cell<DROPEFFECT>,
+    /// The drag over the window, from its coming in until it leaves or
+    /// drops.
+    drag: RefCell<Option<Drag>>,
+}
+
+/// A drag over a window, as it came in.
+struct Drag {
+    data: IDataObject,
+    /// One item of each folder of those dragged (what `tab::drop_op` asks
+    /// about); none without files.
+    items: Option<Vec<PathBuf>>,
+    /// 7-Zip's flags for it (none: 0), asked once needed (see `shown`).
+    seven_zip: OnceCell<u32>,
+}
+
+impl Drag {
+    fn seven_zip(&self) -> u32 {
+        *self.seven_zip.get_or_init(|| unsafe { flags_7zip(&self.data) }.unwrap_or(0))
+    }
 }
 
 impl DropTarget {
     fn new(hwnd: isize, inbox: &DropInbox, ctx: &egui::Context, viewport: egui::ViewportId) -> Self {
-        Self { hwnd, inbox: inbox.clone(), ctx: ctx.clone(), viewport, effect: Cell::new(DROPEFFECT_NONE) }
+        Self { hwnd, inbox: inbox.clone(), ctx: ctx.clone(), viewport, drag: RefCell::new(None) }
+    }
+
+    fn show(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        if !effect.is_null() {
+            unsafe { *effect = self.shown(keys.0, *pt, *effect) };
+        }
+        Ok(())
+    }
+
+    /// What the drag shows over the window with `keys` at `pt`, the source
+    /// allowing `allowed`: what dropping it there does, as a drag in FileR
+    /// shows it (`tab::drop_op`: the volumes as found out so far, on
+    /// threads of their own, from their roots until then). 7-Zip's
+    /// temporary files, held before they drop (see `received`), are never
+    /// in the folder they drop into, nor linked to: what it is asked only
+    /// for the keys of a link, or over the folder the items are in.
+    fn shown(&self, keys: u32, pt: POINTL, allowed: DROPEFFECT) -> DROPEFFECT {
+        let drag = self.drag.borrow();
+        let Some((drag, items)) = drag.as_ref().and_then(|d| d.items.as_ref().map(|i| (d, i))) else { return DROPEFFECT_NONE };
+        let Some(dest) = self.inbox.dest(self.hwnd, pt).filter(|_| !items.is_empty()) else { return DROPEFFECT_COPY };
+        if crate::fsutil::is_this_pc(&dest) || crate::fsutil::unc_server(&dest).is_some() {
+            return DROPEFFECT_NONE;
+        }
+        let mods = mods_of(keys);
+        let mut op = crate::tab::drop_op(&self.ctx, items, &dest, mods);
+        if matches!(op, DropOp::Link | DropOp::Nothing) {
+            let flags = drag.seven_zip();
+            if flags & TEMP_FILES != 0 {
+                let mods = if op == DropOp::Link { egui::Modifiers::NONE } else { mods };
+                let held: Vec<PathBuf> = if flags & NAMES_ARE_PARENT != 0 { items.iter().map(|p| p.join(HELD_PREFIX)).collect() } else { items.clone() };
+                op = crate::tab::drop_op(&self.ctx, &held, &dest, mods);
+            }
+        }
+        effect_of(op, allowed)
     }
 }
 
+/// The effect of `op`, if the source allows it; else a copy, as winit
+/// showed (the drop does it still, see `App::os_dropped`).
+fn effect_of(op: DropOp, allowed: DROPEFFECT) -> DROPEFFECT {
+    let effect = match op {
+        DropOp::Copy => DROPEFFECT_COPY,
+        DropOp::Move => DROPEFFECT_MOVE,
+        DropOp::Link => DROPEFFECT_LINK,
+        DropOp::Nothing => return DROPEFFECT_NONE,
+    };
+    if allowed.0 & effect.0 != 0 {
+        effect
+    } else {
+        DROPEFFECT_COPY
+    }
+}
+
+/// One item of each folder of `paths`, in their order.
+fn one_of_each_folder(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let first: Vec<bool> = {
+        let mut folders = std::collections::HashSet::new();
+        paths.iter().map(|p| folders.insert(p.parent())).collect()
+    };
+    paths.into_iter().zip(first).filter_map(|(p, first)| first.then_some(p)).collect()
+}
+
 impl IDropTarget_Impl for DropTarget_Impl {
-    fn DragEnter(&self, data: Option<&IDataObject>, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
-        let files = data.is_some_and(|d| unsafe { has_files(d) });
-        self.effect.set(if files { DROPEFFECT_COPY } else { DROPEFFECT_NONE });
-        if !effect.is_null() {
-            unsafe { *effect = self.effect.get() };
-        }
-        Ok(())
+    fn DragEnter(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        let drag = data.map(|d| Drag { data: d.clone(), items: unsafe { hdrop_paths(d) }.map(one_of_each_folder), seven_zip: OnceCell::new() });
+        *self.drag.borrow_mut() = drag;
+        self.show(keys, pt, effect)
     }
 
-    fn DragOver(&self, _keys: MODIFIERKEYS_FLAGS, _pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
-        if !effect.is_null() {
-            unsafe { *effect = self.effect.get() };
-        }
-        Ok(())
+    fn DragOver(&self, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        self.show(keys, pt, effect)
     }
 
     fn DragLeave(&self) -> windows::core::Result<()> {
+        self.drag.take();
         Ok(())
     }
 
-    fn Drop(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, _effect: *mut DROPEFFECT) -> windows::core::Result<()> {
-        if let Some(dropped) = data.and_then(|d| received(d, keys.0, *pt)) {
+    fn Drop(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
+        self.drag.take();
+        let dropped = data.and_then(|d| received(d, keys.0, *pt));
+        if !effect.is_null() {
+            // FileR moves what it moves itself, once `Drop` returns (an
+            // optimized move): a source told of a move would remove what
+            // is still to be read. A copy, as winit gave back.
+            unsafe { *effect = if dropped.is_some() { DROPEFFECT_COPY } else { DROPEFFECT_NONE } };
+        }
+        if let Some(dropped) = dropped {
             self.inbox.put(self.hwnd, dropped);
             self.ctx.request_repaint_of(egui::ViewportId::ROOT);
             if self.viewport != egui::ViewportId::ROOT {
@@ -182,11 +352,11 @@ impl IDropTarget_Impl for DropTarget_Impl {
 fn received(data: &IDataObject, keys: u32, pt: POINTL) -> Option<OsDrop> {
     let paths = unsafe { hdrop_paths(data) }.filter(|p| !p.is_empty())?;
     let mut mods = mods_of(keys);
-    let (paths, held) = if unsafe { from_7zip_temp(data) } { hold(paths) } else { (paths, None) };
+    let (paths, held) = if unsafe { flags_7zip(data) }.is_some_and(temp_files_dropped) { hold(paths) } else { (paths, None) };
     if held.is_some() && (mods.alt || (mods.ctrl && mods.shift)) {
         mods = egui::Modifiers::NONE;
     }
-    Some(OsDrop { paths, mods, at: Some((pt.x, pt.y)), held })
+    Some(OsDrop { paths, mods, at: (pt.x, pt.y), held })
 }
 
 /// The modifier keys of a drop's `keys` (`MK_*`).
@@ -208,20 +378,9 @@ fn transfer_format() -> FORMATETC {
     }))
 }
 
-/// `data` has files: it gives `CF_HDROP` (as winit asked, the paths not
-/// read).
-unsafe fn has_files(data: &IDataObject) -> bool {
-    match data.GetData(&hglobal(CF_HDROP.0)) {
-        Ok(mut medium) => {
-            ReleaseStgMedium(&mut medium);
-            true
-        }
-        Err(_) => false,
-    }
-}
-
 /// The paths of `data`'s files (`CF_HDROP`), of any length, as they are
-/// spelled there (`\\?\`, a share's, a name ending in a dot).
+/// spelled there (`\\?\`, a share's, a name ending in a dot). Read as
+/// winit read them as a drag came in.
 unsafe fn hdrop_paths(data: &IDataObject) -> Option<Vec<PathBuf>> {
     let mut medium = data.GetData(&hglobal(CF_HDROP.0)).ok()?;
     let h = HDROP(medium.u.hGlobal.0);
@@ -236,44 +395,70 @@ unsafe fn hdrop_paths(data: &IDataObject) -> Option<Vec<PathBuf>> {
     Some(paths)
 }
 
-/// `data` is 7-Zip's, of files it extracted for the drag, which it removes
-/// once the drop ends. Asked whether it has 7-Zip's format first: that
-/// alone is asked of any other.
-unsafe fn from_7zip_temp(data: &IDataObject) -> bool {
+/// 7-Zip's flags for `data`'s drag, if it is 7-Zip's. Asked whether it
+/// has 7-Zip's format first: that alone is asked of any other.
+unsafe fn flags_7zip(data: &IDataObject) -> Option<u32> {
     let format = transfer_format();
     if data.QueryGetData(&format) != S_OK {
-        return false;
+        return None;
     }
-    let Ok(mut medium) = data.GetData(&format) else { return false };
+    let mut medium = data.GetData(&format).ok()?;
     let bytes = crate::win::Locked::new(medium.u.hGlobal).map(|l| l.bytes().to_vec());
     ReleaseStgMedium(&mut medium);
-    bytes.is_some_and(|b| temp_files(&b))
+    transfer_flags(&bytes?)
 }
 
-/// 7-Zip's transfer `b` tells of the files it extracted for the drag.
-fn temp_files(b: &[u8]) -> bool {
+/// The flags of 7-Zip's transfer `b`.
+fn transfer_flags(b: &[u8]) -> Option<u32> {
     let at = |i: usize| b.get(i..i + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]));
-    let flags = at(TRANSFER_FLAGS_AT).filter(|_| at(0) == Some(TRANSFER_ID) && at(4).is_some_and(|size| size as usize >= TRANSFER_FLAGS_AT + 4));
-    flags.is_some_and(|f| f & TEMP_FILES != 0 && f & NAMES_ARE_PARENT == 0)
+    at(TRANSFER_FLAGS_AT).filter(|_| at(0) == Some(TRANSFER_ID) && at(4).is_some_and(|size| size as usize >= TRANSFER_FLAGS_AT + 4))
 }
 
-/// `paths` moved into a folder of FileR's (copied, not to be moved), and
-/// that folder; each one that could be neither left where it is. No
-/// folder without one held. A path given twice (7-Zip names an item by
-/// the folder it extracts to and its name: two of one name in the
-/// archive) is held once.
-fn hold(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<Held>) {
-    let Some(held) = Held::make() else { return (paths, None) };
+/// 7-Zip's `flags` tell of the files it extracted for the drop, which it
+/// removes once the drop ends.
+fn temp_files_dropped(flags: u32) -> bool {
+    flags & TEMP_FILES != 0 && flags & NAMES_ARE_PARENT == 0
+}
+
+/// `paths` moved into a folder of FileR's in the temporary folder (see
+/// `take_over`), and the folders holding them; each one that could not be
+/// held left where it is. No folder without one held. A path given twice
+/// (7-Zip names an item by the folder it extracts to and its name: two of
+/// one name in the archive) is held once.
+fn hold(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<Held>) {
+    hold_in(paths, &std::env::temp_dir())
+}
+
+/// `hold`, the folder made in `root`. An item on another volume goes into
+/// a folder beside 7-Zip's (the one it is in), on its volume: copied, only
+/// if there is none.
+fn hold_in(mut paths: Vec<PathBuf>, root: &Path) -> (Vec<PathBuf>, Option<Held>) {
+    let Some(mut held) = Held::make_in(root) else { return (paths, None) };
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
     let mut any = false;
     let paths = paths
         .into_iter()
         .map(|p| {
-            let Some(name) = p.file_name() else { return p };
-            let to = held.dir.join(name);
-            if take_over(&p, &to) {
-                any = true;
+            let Some(name) = p.file_name().map(std::ffi::OsStr::to_os_string) else { return p };
+            let mut to = held.dirs[0].join(&name);
+            let taken = match take_over(&p, &to) {
+                Taken::Over => true,
+                Taken::Not => false,
+                Taken::OtherVolume => match held.beside(&p).map(|dir| dir.join(&name)) {
+                    Some(beside) => match take_over(&p, &beside) {
+                        Taken::Over => {
+                            to = beside;
+                            true
+                        }
+                        Taken::Not => false,
+                        Taken::OtherVolume => placed(&p, &to),
+                    },
+                    None => placed(&p, &to),
+                },
+            };
+            any |= taken;
+            if taken {
                 to
             } else {
                 p
@@ -288,49 +473,65 @@ fn hold(mut paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<Held>) {
     }
 }
 
-/// `from` moved to `to`: renamed, tried again a few times while something
-/// holds it, or else copied whole. Not when something is at `to` already
-/// (another item of that name held): it is left as it is.
-fn take_over(from: &Path, to: &Path) -> bool {
+/// How an item was taken over (`take_over`).
+#[derive(PartialEq, Debug)]
+enum Taken {
+    Over,
+    /// Not, being on another volume.
+    OtherVolume,
+    Not,
+}
+
+/// `from` moved to `to`: renamed, whatever its size. Not to be renamed
+/// (held open: a virus scanner reading what was just extracted, a file in
+/// a folder), it is placed there as it is (see `placed`), at once: what
+/// holds it is not waited for. Not when something is at `to` already
+/// (another item of that name held): it is left as it is. On another
+/// volume, nothing placed: a file held open is refused before the volumes
+/// are compared, and placing it would copy it.
+fn take_over(from: &Path, to: &Path) -> Taken {
     if std::fs::symlink_metadata(verbatim(to)).is_ok() {
-        return false;
+        return Taken::Not;
     }
-    let mut tries = 0;
-    loop {
-        tries += 1;
-        match crate::fsutil::rename_no_replace(from, to) {
-            Ok(()) => return true,
-            Err(e) if tries < RENAME_TRIES && busy(&e) => std::thread::sleep(RENAME_WAIT),
-            Err(_) => break,
-        }
+    match crate::fsutil::rename_no_replace(from, to) {
+        Ok(()) => Taken::Over,
+        Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE.0 as i32) => Taken::OtherVolume,
+        Err(_) if to.parent().is_some_and(|dir| crate::platform::volume_of(from) != crate::platform::volume_of(dir)) => Taken::OtherVolume,
+        Err(_) if placed(from, to) => Taken::Over,
+        Err(_) => Taken::Not,
     }
-    if copy_whole(from, to).is_ok() {
+}
+
+/// `from` placed at `to` (see `place_whole`), or nothing of it left there.
+fn placed(from: &Path, to: &Path) -> bool {
+    if place_whole(from, to).is_ok() {
         return true;
     }
     remove_whole(to);
     false
 }
 
-/// Something holds the item a moment (shared, locked, being scanned).
-fn busy(e: &std::io::Error) -> bool {
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_LOCK_VIOLATION, ERROR_SHARING_VIOLATION};
-    e.raw_os_error().is_some_and(|c| [ERROR_ACCESS_DENIED.0, ERROR_SHARING_VIOLATION.0, ERROR_LOCK_VIOLATION.0].contains(&(c as u32)))
-}
-
-/// `from` copied to `to`, a folder with all it holds. A link (or a
-/// junction) is not followed, nor copied.
-fn copy_whole(from: &Path, to: &Path) -> std::io::Result<()> {
+/// `from` placed at `to`, left where it is: each file linked there (the
+/// same file under another name, which 7-Zip removing its own leaves:
+/// nothing copied, whatever its size, and linked whoever holds it open),
+/// or copied where it cannot be (another volume, a file system without
+/// links); each folder made. A link (or a junction) is not followed, nor
+/// placed.
+fn place_whole(from: &Path, to: &Path) -> std::io::Result<()> {
     let md = std::fs::symlink_metadata(verbatim(from))?;
     if md.file_type().is_symlink() {
         return Err(std::io::ErrorKind::Unsupported.into());
     }
     if !md.is_dir() {
-        return std::fs::copy(verbatim(from), verbatim(to)).map(|_| ());
+        return match std::fs::hard_link(verbatim(from), verbatim(to)) {
+            Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => std::fs::copy(verbatim(from), verbatim(to)).map(|_| ()),
+            linked => linked,
+        };
     }
     std::fs::create_dir(verbatim(to))?;
     for e in std::fs::read_dir(verbatim(from))? {
         let name = e?.file_name();
-        copy_whole(&from.join(&name), &to.join(&name))?;
+        place_whole(&from.join(&name), &to.join(&name))?;
     }
     Ok(())
 }
@@ -347,26 +548,21 @@ fn remove_whole(path: &Path) {
     }
 }
 
-/// A folder of FileR's, in the temporary folder, holding the items of a
-/// drop: removed with all it holds once let go (on a thread of its own),
-/// or at once (`remove_now`).
+/// The folders of FileR's holding the items of a drop: one in the
+/// temporary folder, and one beside each folder of 7-Zip's on another
+/// volume, named in the file beside the first (`ELSEWHERE`). Removed with
+/// all they hold once let go (on a thread of their own), or at once
+/// (`remove_now`).
 pub struct Held {
-    dir: PathBuf,
+    dirs: Vec<PathBuf>,
 }
 
 impl Held {
-    fn make() -> Option<Self> {
-        Self::make_in(&std::env::temp_dir())
-    }
-
     fn make_in(root: &Path) -> Option<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let started = this_process_started()?;
         for _ in 0..3 {
-            let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let dir = root.join(format!("{HELD_PREFIX}{}-{started}-{n}", std::process::id()));
-            match std::fs::create_dir(&dir) {
-                Ok(()) => return Some(Self { dir }),
+            let dir = held_name_in(root)?;
+            match std::fs::create_dir(verbatim(&dir)) {
+                Ok(()) => return Some(Self { dirs: vec![dir] }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return None,
             }
@@ -374,35 +570,112 @@ impl Held {
         None
     }
 
+    /// The folder beside 7-Zip's (the one `item` is in), on its volume:
+    /// made the first time, named first in the file beside the first
+    /// folder, for the next FileR to remove should this one end meanwhile.
+    fn beside(&mut self, item: &Path) -> Option<PathBuf> {
+        let root = item.parent()?.parent()?;
+        if let Some(dir) = self.dirs[1..].iter().find(|d| d.parent() == Some(root)) {
+            return Some(dir.clone());
+        }
+        let dir = held_name_in(root)?;
+        note_elsewhere(&self.dirs[0], &dir).ok()?;
+        std::fs::create_dir(verbatim(&dir)).ok()?;
+        self.dirs.push(dir.clone());
+        Some(dir)
+    }
+
+    /// The folders, the one in the temporary folder first.
+    pub fn dirs(&self) -> &[PathBuf] {
+        &self.dirs
+    }
+
     /// Removed now, on this thread: a job's, as it ends (FileR waiting for
     /// its jobs to close would not wait for a thread of its own).
     pub fn remove_now(mut self) {
-        remove_held(&std::mem::take(&mut self.dir));
+        remove_all(std::mem::take(&mut self.dirs));
     }
 
     #[cfg(test)]
     pub fn dir(&self) -> &Path {
-        &self.dir
+        &self.dirs[0]
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        let dir = std::mem::take(&mut self.dir);
-        if !dir.as_os_str().is_empty() {
-            std::thread::spawn(move || remove_held(&dir));
+        let dirs = std::mem::take(&mut self.dirs);
+        if !dirs.is_empty() {
+            std::thread::spawn(move || remove_all(dirs));
         }
     }
 }
 
-fn remove_held(dir: &Path) {
+/// A new name for a drop's folder in `root`: of this process, and when it
+/// started.
+fn held_name_in(root: &Path) -> Option<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let started = this_process_started()?;
+    Some(root.join(format!("{HELD_PREFIX}{}-{started}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed))))
+}
+
+/// The file beside a drop's first folder naming its folders elsewhere.
+fn elsewhere_file(first: &Path) -> PathBuf {
+    first.with_extension(ELSEWHERE)
+}
+
+/// `dir` added to the folders elsewhere of the drop whose first folder is
+/// `first`: its path in UTF-16 units, ended by a 0.
+fn note_elsewhere(first: &Path, dir: &Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let units: Vec<u8> = dir.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes).collect();
+    std::fs::OpenOptions::new().append(true).create(true).open(elsewhere_file(first))?.write_all(&units)
+}
+
+/// The folders elsewhere named in `file`.
+fn elsewhere(file: &Path) -> Vec<PathBuf> {
+    let Ok(bytes) = std::fs::read(file) else { return Vec::new() };
+    let units: Vec<u16> = bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+    units.split(|u| *u == 0).filter(|s| !s.is_empty()).map(|s| PathBuf::from(OsString::from_wide(s))).collect()
+}
+
+/// The folders `file` names elsewhere: `dirs`, or none (the file removed).
+fn name_elsewhere(file: &Path, dirs: &[PathBuf]) {
+    if dirs.is_empty() {
+        let _ = std::fs::remove_file(file);
+    } else {
+        let units: Vec<u8> = dirs.iter().flat_map(|d| d.as_os_str().encode_wide().chain([0])).flat_map(u16::to_le_bytes).collect();
+        let _ = std::fs::write(file, units);
+    }
+}
+
+/// A drop's folders removed, those elsewhere first, then the file naming
+/// them: naming still those not removed, for the next FileR to remove
+/// (out of the temporary folder, it would not find them else).
+fn remove_all(dirs: Vec<PathBuf>) {
+    let Some((first, others)) = dirs.split_first() else { return };
+    let left: Vec<PathBuf> = others.iter().filter(|d| !remove_held(d)).cloned().collect();
+    remove_held(first);
+    name_elsewhere(&elsewhere_file(first), &left);
+}
+
+/// `dir` removed with all it holds, tried a while as something holds what
+/// is in it: whether it is gone (not when its volume cannot be reached,
+/// as a drive taken away).
+fn remove_held(dir: &Path) -> bool {
     for _ in 0..REMOVE_TRIES {
         match std::fs::remove_dir_all(verbatim(dir)) {
-            Ok(()) => return,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Ok(()) => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return volume_reached(dir),
             Err(_) => std::thread::sleep(REMOVE_WAIT),
         }
     }
+    false
+}
+
+/// Whether the volume `path` is on can be reached (its root).
+fn volume_reached(path: &Path) -> bool {
+    path.ancestors().last().is_some_and(|root| std::fs::metadata(root).is_ok())
 }
 
 /// When this process started (see `unfinished::running`).
@@ -417,8 +690,9 @@ pub fn remove_held_leftovers() {
     std::thread::spawn(|| removed_leftovers_in(&std::env::temp_dir(), crate::ops::unfinished::running));
 }
 
-/// The folders of `root` left by processes not `running`, removed: how
-/// many.
+/// The folders of `root` left by processes not `running`, removed, with
+/// those elsewhere their files name (of the same process alone): how many.
+/// Those not removed (held, or their volume not reached) stay named.
 fn removed_leftovers_in(root: &Path, running: impl Fn(u32, u64) -> bool) -> usize {
     let Ok(entries) = std::fs::read_dir(root) else { return 0 };
     let mut removed = 0;
@@ -427,9 +701,29 @@ fn removed_leftovers_in(root: &Path, running: impl Fn(u32, u64) -> bool) -> usiz
         let Some(rest) = name.to_str().and_then(|n| n.strip_prefix(HELD_PREFIX)) else { continue };
         let mut parts = rest.splitn(3, '-');
         let (Some(Ok(pid)), Some(Ok(started))) = (parts.next().map(str::parse::<u32>), parts.next().map(str::parse::<u64>)) else { continue };
-        if !running(pid, started) && e.file_type().is_ok_and(|t| t.is_dir()) {
-            remove_held(&e.path());
-            removed += 1;
+        if running(pid, started) {
+            continue;
+        }
+        let path = e.path();
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if remove_held(&path) {
+                removed += 1;
+            }
+        } else if path.extension().is_some_and(|x| x == ELSEWHERE) {
+            let of_it = format!("{HELD_PREFIX}{pid}-{started}-");
+            let mut left = Vec::new();
+            for dir in elsewhere(&path).into_iter().filter(|d| d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with(&of_it))) {
+                if std::fs::symlink_metadata(verbatim(&dir)).is_ok() {
+                    if remove_held(&dir) {
+                        removed += 1;
+                    } else {
+                        left.push(dir);
+                    }
+                } else if !volume_reached(&dir) {
+                    left.push(dir);
+                }
+            }
+            name_elsewhere(&path, &left);
         }
     }
     removed
@@ -459,6 +753,29 @@ pub fn test_drop(target: &IDropTarget, data: &IDataObject, keys: u32, pt: (i32, 
         target.Drop(data, MODIFIERKEYS_FLAGS(keys), pt, &mut done).unwrap();
         (shown.0, done.0)
     }
+}
+
+/// Drags `data` over `target` as `DoDragDrop` does, with `keys` at each
+/// of `at`, the source allowing `allowed`, then away: what it showed
+/// there (as it came in, then over each).
+#[cfg(test)]
+pub fn test_drag(target: &IDropTarget, data: &IDataObject, at: &[(u32, (i32, i32))], allowed: u32) -> Vec<u32> {
+    use windows::Win32::System::SystemServices::MK_LBUTTON;
+    let held = |keys: u32| MODIFIERKEYS_FLAGS(keys | MK_LBUTTON.0);
+    let mut shown = Vec::new();
+    unsafe {
+        let Some(&(keys, (x, y))) = at.first() else { return shown };
+        let mut effect = DROPEFFECT(allowed);
+        target.DragEnter(data, held(keys), POINTL { x, y }, &mut effect).unwrap();
+        shown.push(effect.0);
+        for &(keys, (x, y)) in at {
+            let mut effect = DROPEFFECT(allowed);
+            target.DragOver(held(keys), POINTL { x, y }, &mut effect).unwrap();
+            shown.push(effect.0);
+        }
+        target.DragLeave().unwrap();
+    }
+    shown
 }
 
 /// A drop source's data object for tests: its files (`CF_HDROP`), and
@@ -586,7 +903,6 @@ pub mod fake {
 mod tests {
     use super::fake::{Data, SEVEN_ZIP_FILES, SEVEN_ZIP_TEMP};
     use super::*;
-    use windows::Win32::System::Ole::{DROPEFFECT_LINK, DROPEFFECT_MOVE};
 
     /// A folder of a test, removed (whatever its names) when dropped.
     struct Dir(PathBuf);
@@ -643,7 +959,7 @@ mod tests {
             let (shown, done) = test_drop(&target, &data, keys, (10, 20), (DROPEFFECT_COPY | DROPEFFECT_MOVE).0);
             // 7-Zip removes its folder as the drop ends.
             std::fs::remove_dir_all(verbatim(&temp.0)).unwrap();
-            assert_eq!((shown, done), (DROPEFFECT_COPY.0, (DROPEFFECT_COPY | DROPEFFECT_MOVE).0), "{keys:#x}: shown and given back as before");
+            assert_eq!((shown, done), (DROPEFFECT_COPY.0, DROPEFFECT_COPY.0), "{keys:#x}: shown as before, given back as a copy");
             assert!(asked.borrow().iter().any(|a| a == "GetData 7-Zip::GetTransfer"), "{keys:#x}");
             let mut dropped = inbox.take(0);
             assert_eq!(dropped.len(), 1, "{keys:#x}");
@@ -654,13 +970,39 @@ mod tests {
             assert_eq!(read(&d.paths[1].join("a.txt")), b"a");
             assert_eq!(read(&d.paths[1].join("sub").join("deep").join("b.bin")), vec![7u8; 70_000]);
             assert_eq!(read(&d.paths[2].join("in.txt")), b"x.");
-            assert_eq!((d.mods, d.at), (mods, Some((10, 20))), "{keys:#x}");
+            assert_eq!((d.mods, d.at), (mods, (10, 20)), "{keys:#x}");
             let held = d.held.expect("held");
             assert_eq!(d.paths, paths.iter().map(|p| held.dir().join(p.file_name().unwrap())).collect::<Vec<_>>(), "{keys:#x}");
             let dir = held.dir().to_path_buf();
             held.remove_now();
             assert!(!dir.exists(), "{keys:#x}: the folder removed");
         }
+    }
+
+    /// A window taking drops does not take files the File Manager's way
+    /// (`WS_EX_ACCEPTFILES`, which winit gives its windows, again as it
+    /// changes their styles, and nothing takes): taken off each frame, as
+    /// it tells where a drop goes. Before, OLE handed a drag the target
+    /// shows as doing nothing over that way instead, showing a copy (#599).
+    #[test]
+    fn a_window_taking_drops_takes_no_files_the_file_managers_way() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, GetWindowLongPtrW, SetWindowLongPtrW, GWL_EXSTYLE, WS_EX_ACCEPTFILES, WS_OVERLAPPEDWINDOW};
+        let class = crate::win::wide("STATIC");
+        let h = unsafe { CreateWindowExW(WS_EX_ACCEPTFILES, class.as_ptr(), std::ptr::null(), WS_OVERLAPPEDWINDOW, 0, 0, 200, 200, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null()) };
+        assert!(!h.is_null(), "a window");
+        let takes_files = || unsafe { GetWindowLongPtrW(h, GWL_EXSTYLE) } as u32 & WS_EX_ACCEPTFILES != 0;
+        assert!(takes_files(), "as winit makes it");
+        let inbox = DropInbox::default();
+        let frame = || inbox.set_places(h as isize, 1.0, std::iter::once((egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(200.0, 200.0)), Path::new(r"C:\a"))), Path::new(r"C:\a"));
+        frame();
+        assert!(!takes_files(), "taken off as a frame is drawn");
+        // winit puts it back as it changes the window's styles (shown,
+        // maximized), then draws a frame.
+        unsafe { SetWindowLongPtrW(h, GWL_EXSTYLE, GetWindowLongPtrW(h, GWL_EXSTYLE) | WS_EX_ACCEPTFILES as isize) };
+        assert!(takes_files());
+        frame();
+        assert!(!takes_files(), "taken off again");
+        unsafe { DestroyWindow(h) };
     }
 
     /// The keys held as the button is let go are the drop's modifiers (the
@@ -703,7 +1045,7 @@ mod tests {
             let (data, asked) = Data::of(paths.clone(), transfer);
             let inbox = DropInbox::default();
             let (shown, done) = test_drop(&test_target(&inbox, &egui::Context::default()), &data, 0, (0, 0), 7);
-            assert_eq!((shown, done), (DROPEFFECT_COPY.0, 7), "{transfer:?}");
+            assert_eq!((shown, done), (DROPEFFECT_COPY.0, DROPEFFECT_COPY.0), "{transfer:?}");
             let dropped = inbox.take(0);
             assert_eq!(dropped.len(), 1);
             assert_eq!(dropped[0].paths, paths, "{transfer:?}");
@@ -721,39 +1063,151 @@ mod tests {
         let mut shown = DROPEFFECT(7);
         unsafe { target.DragEnter(&data, MODIFIERKEYS_FLAGS(1), POINTL::default(), &mut shown) }.unwrap();
         assert_eq!(shown, DROPEFFECT_COPY, "an empty list is still files, as winit had it");
+        let mut done = DROPEFFECT(7);
+        unsafe { target.Drop(&data, MODIFIERKEYS_FLAGS(0), POINTL::default(), &mut done) }.unwrap();
+        assert_eq!(done, DROPEFFECT_NONE, "nothing done");
         assert!(inbox.take(0).is_empty(), "nothing dropped");
     }
 
-    /// An item held open (not to be renamed) is copied into the folder
-    /// instead; one not to be read either is left where it is.
+    /// The source is never told of a move: FileR moves the items itself
+    /// once `Drop` returns (an optimized move), and a source told of one
+    /// removes them (an unoptimized move) before FileR reads them. Given
+    /// back as a copy, whatever the keys, as winit did. Before, what the
+    /// source allowed, a move with it (#599).
     #[test]
-    fn an_item_not_to_be_renamed_is_copied() {
+    fn a_drop_never_tells_the_source_of_a_move() {
+        crate::shell::com_init();
+        let dir = Dir::new("drop_effect");
+        std::fs::write(dir.0.join("a.txt"), "a").unwrap();
+        let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+        for keys in [0, MK_SHIFT.0, MK_CONTROL.0, MK_ALT, MK_CONTROL.0 | MK_SHIFT.0] {
+            for allowed in [all, DROPEFFECT_MOVE.0, (DROPEFFECT_COPY | DROPEFFECT_MOVE).0] {
+                let (data, _) = Data::of(vec![dir.0.join("a.txt")], None);
+                let inbox = DropInbox::default();
+                let (_, done) = test_drop(&test_target(&inbox, &egui::Context::default()), &data, keys, (0, 0), allowed);
+                assert_eq!(done, DROPEFFECT_COPY.0, "{keys:#x}, allowing {allowed:#x}");
+                assert_eq!(inbox.take(0).len(), 1, "{keys:#x}, allowing {allowed:#x}");
+            }
+        }
+        assert!(dir.0.join("a.txt").exists(), "nothing moved in Drop");
+    }
+
+    /// The file `p` is (its volume and number), whoever holds it open.
+    fn file_id(p: &Path) -> Option<(u32, u32, u32)> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
+        let f = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(p)).ok()?;
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } != 0;
+        ok.then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    }
+
+    /// `a` and `b` are one file (the same, or linked).
+    fn one_file(a: &Path, b: &Path) -> bool {
+        file_id(a).is_some() && file_id(a) == file_id(b)
+    }
+
+    /// Waits a few seconds at most for `dir` to go.
+    fn gone(dir: &Path) -> bool {
+        let start = std::time::Instant::now();
+        while std::fs::symlink_metadata(verbatim(dir)).is_ok() && start.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::fs::symlink_metadata(verbatim(dir)).is_err()
+    }
+
+    /// An item held open (not to be renamed: a virus scanner reading what
+    /// 7-Zip just extracted, a file in a folder) is linked into the folder
+    /// at once, file by file, its folders made: the same files, nothing
+    /// copied whatever their size, open to no one else too. 7-Zip removing
+    /// its folder once they are let go takes nothing away. Before, each was
+    /// tried again for 40 ms, then copied in `Drop` (the window still), or
+    /// left where it is, to be removed (#599).
+    #[test]
+    fn an_item_held_open_is_linked_at_once_not_copied() {
         use std::os::windows::fs::OpenOptionsExt;
         crate::shell::com_init();
         let temp = Dir::new("7zE_open");
-        std::fs::create_dir_all(temp.0.join("dir")).unwrap();
-        std::fs::write(temp.0.join("dir").join("open.txt"), "open").unwrap();
-        std::fs::write(temp.0.join("locked.txt"), "locked").unwrap();
-        // The folder open to be read only (not renamed, still read), the
-        // file open to no one else.
-        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-        let open = std::fs::OpenOptions::new().read(true).share_mode(1).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(temp.0.join("dir")).unwrap();
-        let locked = std::fs::OpenOptions::new().read(true).share_mode(0).open(temp.0.join("locked.txt")).unwrap();
-        let (dir, locked_path) = (temp.0.join("dir"), temp.0.join("locked.txt"));
-        let (paths, held) = hold(vec![dir.clone(), locked_path.clone()]);
+        let (dir, locked) = (temp.0.join("dir"), temp.0.join("locked.txt"));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("open.txt"), "open").unwrap();
+        std::fs::write(dir.join("sub").join("big.bin"), vec![5u8; 3_000_000]).unwrap();
+        std::fs::write(&locked, "locked").unwrap();
+        // A file of the folder open to be read only (the folder not to be
+        // renamed), the other open to no one else.
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("open.txt")).unwrap();
+        let held_open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        let (paths, held) = hold(vec![dir.clone(), locked.clone()]);
         let held = held.expect("held");
-        assert_eq!(paths, vec![held.dir().join("dir"), locked_path.clone()]);
-        assert_eq!(read(&held.dir().join("dir").join("open.txt")), b"open", "copied");
-        assert!(dir.join("open.txt").exists(), "the copy's source left");
-        assert!(!held.dir().join("locked.txt").exists(), "nothing half copied left");
-        drop((open, locked));
+        assert_eq!(paths, vec![held.dir().join("dir"), held.dir().join("locked.txt")], "both held");
+        for name in [r"dir\open.txt", r"dir\sub\big.bin", "locked.txt"] {
+            assert!(one_file(&held.dir().join(name), &temp.0.join(name)), "{name}: linked, not copied");
+        }
+        drop((open, held_open));
+        // 7-Zip removes its folder.
+        std::fs::remove_dir_all(&temp.0).unwrap();
+        assert_eq!(read(&held.dir().join("dir").join("open.txt")), b"open");
+        assert_eq!(read(&held.dir().join("dir").join("sub").join("big.bin")), vec![5u8; 3_000_000]);
+        assert_eq!(read(&held.dir().join("locked.txt")), b"locked");
         let folder = held.dir().to_path_buf();
         drop(held);
-        let start = std::time::Instant::now();
-        while folder.exists() && start.elapsed() < Duration::from_secs(5) {
-            std::thread::sleep(Duration::from_millis(10));
+        assert!(gone(&folder), "let go: removed on a thread of its own");
+    }
+
+    /// A folder of a test on another volume than the temporary folder (by
+    /// the test's build), if there is one.
+    fn on_another_volume(name: &str) -> Option<Dir> {
+        let root = std::env::current_exe().ok()?.parent()?.parent()?.to_path_buf();
+        if crate::platform::volume_of(&root) == crate::platform::volume_of(&std::env::temp_dir()) {
+            return None;
         }
-        assert!(!folder.exists(), "let go: removed on a thread of its own");
+        let dir = root.join(format!("filer_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(verbatim(&dir));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Dir(dir))
+    }
+
+    /// Items 7-Zip extracted on another volume than the temporary folder
+    /// (its own temporary folder is there) are moved into a folder of
+    /// FileR's beside 7-Zip's, on their volume: renamed, nothing copied;
+    /// one held open, linked there. That folder goes with the drop's, and
+    /// the file beside it naming it. Before, they were copied into the
+    /// temporary folder, in `Drop` (#599).
+    #[test]
+    fn items_on_another_volume_are_held_beside_7zips_folder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        crate::shell::com_init();
+        let Some(root) = on_another_volume("7z_temp") else {
+            eprintln!("no volume but the temporary folder's: not tried");
+            return;
+        };
+        let temp = root.0.join("7zE12345678");
+        let mut paths = extracted(&temp);
+        let locked = temp.join("locked.txt");
+        std::fs::write(&locked, "locked").unwrap();
+        paths.push(locked.clone());
+        let held_open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        let before = file_id(&temp.join("dir1").join("sub").join("deep").join("b.bin"));
+        let (got, held) = hold(paths.clone());
+        let held = held.expect("held");
+        let beside = got[0].parent().unwrap().to_path_buf();
+        assert_eq!(beside.parent(), Some(root.0.as_path()), "beside 7-Zip's folder: {got:?}");
+        assert!(beside.file_name().unwrap().to_string_lossy().starts_with(HELD_PREFIX), "{beside:?}");
+        assert_eq!(got, paths.iter().map(|p| beside.join(p.file_name().unwrap())).collect::<Vec<_>>());
+        assert_eq!(file_id(&beside.join("dir1").join("sub").join("deep").join("b.bin")), before, "renamed, not copied");
+        assert!(!temp.join("dir1").exists(), "moved");
+        assert!(one_file(&beside.join("locked.txt"), &locked), "linked");
+        drop(held_open);
+        // 7-Zip removes its folder.
+        std::fs::remove_dir_all(verbatim(&temp)).unwrap();
+        assert_eq!(read(&beside.join("small.txt")), b"small");
+        assert_eq!(read(&beside.join("x.").join("in.txt")), b"x.");
+        assert_eq!(read(&beside.join("locked.txt")), b"locked");
+        let first = held.dir().to_path_buf();
+        assert!(first.with_extension("elsewhere").exists(), "named beside the first folder");
+        held.remove_now();
+        assert!(!beside.exists() && !first.exists() && !first.with_extension("elsewhere").exists(), "all gone");
     }
 
     /// A path given twice (two items of one name in 7-Zip's archive) is
@@ -788,9 +1242,25 @@ mod tests {
             d
         };
         let (ended, running, other, not_a_pid) = (made("FileR-drop-11-22-0"), made("FileR-drop-33-44-5"), made("7zE12345678"), made("FileR-drop-x-44-5"));
+        // Its folders beside 7-Zip's (on other volumes), named in the file
+        // beside it, go too; one named there that is not of it stays, and
+        // those of one running (#599).
+        let elsewhere_root = Dir::new("held_elsewhere");
+        let beside = |name: &str| {
+            let d = elsewhere_root.0.join(name);
+            std::fs::create_dir_all(d.join("dir1")).unwrap();
+            std::fs::write(d.join("dir1").join("a.txt"), "a").unwrap();
+            d
+        };
+        let (its, not_its, of_running) = (beside("FileR-drop-11-22-1"), beside("FileR-drop-12-22-1"), beside("FileR-drop-33-44-6"));
+        let note = |dirs: &[&PathBuf]| -> Vec<u8> { dirs.iter().flat_map(|d| d.as_os_str().encode_wide().chain([0])).flat_map(u16::to_le_bytes).collect() };
+        std::fs::write(root.0.join("FileR-drop-11-22-0.elsewhere"), note(&[&its, &not_its])).unwrap();
+        std::fs::write(root.0.join("FileR-drop-33-44-5.elsewhere"), note(&[&of_running])).unwrap();
         let removed = removed_leftovers_in(&root.0, |pid, started| (pid, started) == (33, 44));
-        assert_eq!(removed, 1);
+        assert_eq!(removed, 2);
         assert!(!ended.exists() && running.exists() && other.exists() && not_a_pid.exists());
+        assert!(!its.exists() && not_its.exists() && of_running.exists());
+        assert!(!root.0.join("FileR-drop-11-22-0.elsewhere").exists() && root.0.join("FileR-drop-33-44-5.elsewhere").exists());
         // Its own name holds this process's.
         let held = Held::make_in(&root.0).unwrap();
         let name = held.dir().file_name().unwrap().to_string_lossy().into_owned();
@@ -798,6 +1268,48 @@ mod tests {
         removed_leftovers_in(&root.0, crate::ops::unfinished::running);
         assert!(held.dir().exists(), "this process runs");
         held.remove_now();
+    }
+
+    /// A folder elsewhere not removed as its drop ends (something holds
+    /// what is in it) stays named beside the first, for the next FileR to
+    /// remove; so does one whose volume is not reached as that starts (a
+    /// drive taken away), out of the temporary folder found by the name
+    /// alone. Before, the file naming them went all the same, and they
+    /// stayed for good (#599).
+    #[test]
+    fn a_folder_elsewhere_not_removed_stays_named() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (temp, other) = (Dir::new("held_named"), Dir::new("held_named_beside"));
+        let mut held = Held::make_in(&temp.0).unwrap();
+        let beside = held.beside(&other.0.join("7zE12345678").join("a.txt")).unwrap();
+        std::fs::write(beside.join("a.txt"), "a").unwrap();
+        let first = held.dir().to_path_buf();
+        let file = elsewhere_file(&first);
+        let open = std::fs::OpenOptions::new().read(true).share_mode(0).open(beside.join("a.txt")).unwrap();
+        held.remove_now();
+        assert!(!first.exists() && beside.exists(), "the first gone, the one held left");
+        assert_eq!(elsewhere(&file), vec![beside.clone()], "still named");
+        let mask = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+        let Some(drive) = (b'D'..=b'Z').rev().find(|c| mask & (1 << (c - b'A')) == 0) else {
+            eprintln!("no drive letter free: a volume away not tried");
+            drop(open);
+            assert_eq!(removed_leftovers_in(&temp.0, |_, _| false), 1);
+            return;
+        };
+        let name = beside.file_name().unwrap().to_string_lossy().into_owned();
+        let away = PathBuf::from(format!("{}:", drive as char)).join(std::path::MAIN_SEPARATOR_STR).join(format!("{name}0"));
+        name_elsewhere(&file, &[beside.clone(), away.clone()]);
+        assert_eq!(removed_leftovers_in(&temp.0, |_, _| false), 0, "held still, and away");
+        assert_eq!(elsewhere(&file), vec![beside.clone(), away.clone()]);
+        drop(open);
+        assert_eq!(removed_leftovers_in(&temp.0, |_, _| false), 1);
+        assert!(!beside.exists());
+        assert_eq!(elsewhere(&file), vec![away], "the one away still named");
+        // Once its volume is back and it is gone, no longer.
+        let back = other.0.join(format!("{name}1"));
+        name_elsewhere(&file, &[back]);
+        assert_eq!(removed_leftovers_in(&temp.0, |_, _| false), 0);
+        assert!(!file.exists(), "nothing left to name");
     }
 
     #[test]
@@ -810,12 +1322,123 @@ mod tests {
             b[64..68].copy_from_slice(&flags.to_le_bytes());
             b
         };
+        let temp_files = |b: &[u8]| transfer_flags(b).is_some_and(temp_files_dropped);
         assert!(temp_files(&with(&b, SEVEN_ZIP_TEMP)));
         assert!(!temp_files(&with(&b, SEVEN_ZIP_FILES)), "files of a folder");
         assert!(!temp_files(&with(&b, SEVEN_ZIP_TEMP | NAMES_ARE_PARENT)), "the folder they go into");
+        assert_eq!(transfer_flags(&with(&b, SEVEN_ZIP_TEMP | NAMES_ARE_PARENT)), Some(SEVEN_ZIP_TEMP | NAMES_ARE_PARENT), "read before the drop");
         let mut other = with(&b, SEVEN_ZIP_TEMP);
         other[0..4].copy_from_slice(&2u32.to_le_bytes());
         assert!(!temp_files(&other), "another transfer");
         assert!(!temp_files(&with(&b, SEVEN_ZIP_TEMP)[..66]), "too short");
+    }
+
+    /// The drag shows what dropping it there does, as a drag in FileR
+    /// shows it (`tab::drop_op`): into the folder of the panel under the
+    /// pointer (the active one's elsewhere), by the keys held and the
+    /// volumes; nothing into This PC or a computer on the network, nor
+    /// into the folder the items are in but for a copy; a copy where that is not known, or the source does
+    /// not allow it, as before. A volume being found out is not waited
+    /// for: from its root until then. Before, a copy whatever the keys and
+    /// the place (#599).
+    #[test]
+    fn the_drag_shows_what_the_drop_does() {
+        crate::shell::com_init();
+        let dir = Dir::new("drag_over");
+        let (from, into) = (dir.0.join("from"), dir.0.join("into"));
+        std::fs::create_dir_all(&from).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        std::fs::write(from.join("a.txt"), "a").unwrap();
+        let ctx = egui::Context::default();
+        let inbox = DropInbox::default();
+        let target = test_target(&inbox, &ctx);
+        let (left, right, third) = (egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)), egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(100.0, 100.0)), egui::Rect::from_min_size(egui::pos2(200.0, 0.0), egui::vec2(100.0, 100.0)));
+        let (data, asked) = Data::of(vec![from.join("a.txt")], None);
+        let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+        let shown = |keys: u32, at: (i32, i32), allowed: u32| test_drag(&target, &data, &[(keys, at)], allowed);
+        assert_eq!(shown(0, (150, 50), all), [DROPEFFECT_COPY.0; 2], "no frame drawn: as before");
+        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, into.as_path()), (third, Path::new(""))].into_iter(), &into);
+        let (over_into, over_from, over_pc, elsewhere) = ((300, 100), (100, 100), (500, 100), (100, 300));
+        let ctrl_shift = MK_CONTROL.0 | MK_SHIFT.0;
+        for (keys, at, effect, what) in [
+            (0, over_into, DROPEFFECT_MOVE, "the same volume"),
+            (MK_CONTROL.0, over_into, DROPEFFECT_COPY, "Ctrl"),
+            (MK_SHIFT.0, over_into, DROPEFFECT_MOVE, "Shift"),
+            (MK_ALT, over_into, DROPEFFECT_LINK, "Alt"),
+            (ctrl_shift, over_into, DROPEFFECT_LINK, "Ctrl+Shift"),
+            (0, over_from, DROPEFFECT_NONE, "the folder it is in"),
+            (MK_CONTROL.0, over_from, DROPEFFECT_COPY, "the folder it is in, Ctrl"),
+            (0, elsewhere, DROPEFFECT_MOVE, "the active panel's elsewhere"),
+            (MK_CONTROL.0, over_pc, DROPEFFECT_NONE, "This PC"),
+        ] {
+            assert_eq!(shown(keys, at, all), [effect.0; 2], "{what}");
+        }
+        assert_eq!(shown(MK_ALT, over_into, (DROPEFFECT_COPY | DROPEFFECT_MOVE).0), [DROPEFFECT_COPY.0; 2], "a link not allowed: as before");
+        // A computer on the network (its shared folders listed) takes no
+        // drop, as This PC.
+        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, Path::new(r"\\server"))].into_iter(), &into);
+        for keys in [0, MK_CONTROL.0, MK_SHIFT.0, MK_ALT] {
+            assert_eq!(shown(keys, over_into, all), [DROPEFFECT_NONE.0; 2], "{keys:#x}: a computer on the network");
+        }
+        inbox.set_places(0, 2.0, [(left, from.as_path()), (right, into.as_path()), (third, Path::new(""))].into_iter(), &into);
+        // The keys as they change over the window.
+        let moves = [(0, over_into), (MK_CONTROL.0, over_into), (MK_SHIFT.0, over_from), (0, over_from), (MK_ALT, elsewhere)];
+        assert_eq!(test_drag(&target, &data, &moves, all), [DROPEFFECT_MOVE.0, DROPEFFECT_MOVE.0, DROPEFFECT_COPY.0, DROPEFFECT_NONE.0, DROPEFFECT_NONE.0, DROPEFFECT_LINK.0]);
+        let other = [PathBuf::from(r"Z:\from\b.txt")];
+        let (data_z, _) = Data::of(other.to_vec(), None);
+        assert_eq!(test_drag(&target, &data_z, &[(0, over_into), (MK_SHIFT.0, over_into)], all), [DROPEFFECT_COPY.0, DROPEFFECT_COPY.0, DROPEFFECT_MOVE.0], "another volume, by its root");
+        // Each drag reads the paths once as it comes in; whether it is
+        // 7-Zip's is asked only for the keys of a link, or over the folder
+        // the items are in, once.
+        let (plain, asked_plain) = Data::of(vec![from.join("a.txt")], None);
+        test_drag(&target, &plain, &[(0, over_into), (MK_CONTROL.0, over_into), (MK_SHIFT.0, elsewhere)], all);
+        assert_eq!(*asked_plain.borrow(), ["GetData CF_HDROP"]);
+        asked.borrow_mut().clear();
+        test_drag(&target, &data, &[(MK_ALT, over_into), (0, over_from), (MK_ALT, over_into)], all);
+        assert_eq!(*asked.borrow(), ["GetData CF_HDROP", "QueryGetData 7-Zip::GetTransfer"]);
+
+        // A folder whose volume is being found out (a share that does not
+        // answer): not waited for.
+        let slow = dir.0.join("slow");
+        std::fs::create_dir_all(&slow).unwrap();
+        crate::fsutil::HELD_PATHS.lock().unwrap().push(slow.clone());
+        inbox.set_places(0, 2.0, [(right, slow.as_path())].into_iter(), &slow);
+        let start = std::time::Instant::now();
+        let while_held = test_drag(&target, &data, &[(0, over_into)], all);
+        let took = start.elapsed();
+        crate::fsutil::HELD_PATHS.lock().unwrap().retain(|p| *p != slow);
+        assert_eq!(while_held, [DROPEFFECT_MOVE.0; 2], "by its root");
+        assert!(took < Duration::from_millis(500), "waited {took:?}");
+    }
+
+    /// 7-Zip's temporary files are not linked to, and are held elsewhere
+    /// before they drop: the drag shows them as dropped with none of the
+    /// keys of a link, and into the folder its own is in as into any other
+    /// (#599, as the drop does since #595).
+    #[test]
+    fn the_drag_of_7zips_temporary_files_shows_no_link() {
+        crate::shell::com_init();
+        let dir = Dir::new("drag_7z");
+        let (seven, into) = (dir.0.join("7zE12345678"), dir.0.join("into"));
+        std::fs::create_dir_all(&seven).unwrap();
+        std::fs::create_dir_all(&into).unwrap();
+        let ctx = egui::Context::default();
+        let inbox = DropInbox::default();
+        let target = test_target(&inbox, &ctx);
+        let (left, right) = (egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(100.0, 100.0)), egui::Rect::from_min_size(egui::pos2(100.0, 0.0), egui::vec2(100.0, 100.0)));
+        inbox.set_places(0, 1.0, [(left, dir.0.as_path()), (right, into.as_path())].into_iter(), &into);
+        let (over_into, over_its_folder) = ((150, 50), (50, 50));
+        // Before the drop, 7-Zip gives the folder it extracts into.
+        let (data, asked) = Data::of(vec![seven.clone()], Some(SEVEN_ZIP_TEMP | NAMES_ARE_PARENT));
+        let all = (DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK).0;
+        for (keys, at, effect, what) in [
+            (MK_ALT, over_into, DROPEFFECT_MOVE, "Alt: as none"),
+            (MK_CONTROL.0 | MK_SHIFT.0, over_into, DROPEFFECT_MOVE, "Ctrl+Shift: as none"),
+            (0, over_its_folder, DROPEFFECT_MOVE, "into the folder its own is in"),
+            (MK_CONTROL.0, over_into, DROPEFFECT_COPY, "Ctrl"),
+        ] {
+            assert_eq!(test_drag(&target, &data, &[(keys, at)], all), [effect.0; 2], "{what}");
+        }
+        assert_eq!(asked.borrow().iter().filter(|a| a.contains("7-Zip")).count(), 6, "asked once a drag, for the keys of a link or over its folder");
     }
 }

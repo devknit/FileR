@@ -6339,6 +6339,7 @@ fn a_window_asked_for_as_filer_ends_is_refused() {
 fn a_window_asked_for_as_filer_ends_is_opened_if_its_closing_is_called_off() {
     use crate::i18n::tr;
     use std::sync::mpsc::TryRecvError;
+    use windows::Win32::System::SystemServices::MK_CONTROL;
     for when in ["ending", "quit as it opened"] {
         let mut h = Harness::new();
         let (tx, rx) = std::sync::mpsc::channel();
@@ -6367,10 +6368,8 @@ fn a_window_asked_for_as_filer_ends_is_opened_if_its_closing_is_called_off() {
             told
         };
         h.commands.clear();
-        h.step_closing_with(|raw| {
-            raw.modifiers = Modifiers::CTRL;
-            raw.dropped_files.push(egui::DroppedFile { path: Some(src.clone()), ..Default::default() });
-        });
+        drop_from_another_program(&h, vec![src.clone()], MK_CONTROL.0);
+        h.step_closing();
         assert!(!h.app.jobs.is_empty(), "{when}: the copy begun");
         assert!(h.commands.contains(&egui::ViewportCommand::CancelClose), "{when}: FileR stays open: {:?}", h.commands);
         assert_eq!(h.app.overlay.toast.as_ref().map(|t| t.0.clone()), Some(tr("close_jobs.called_off")), "{when}: told");
@@ -6438,9 +6437,19 @@ fn as_the_session_ends_a_window_asked_for_does_not_keep_filer_open() {
     assert_eq!(told.try_recv(), Err(TryRecvError::Disconnected), "refused");
 }
 
+/// Files dropped on the window by another program (Explorer), with `keys`
+/// held, over the active panel, as Windows hands them to FileR's drop
+/// target (`shell::accept_drops`): taken by the next frame.
+fn drop_from_another_program(h: &Harness, paths: Vec<PathBuf>, keys: u32) {
+    let (data, _) = crate::shell::fake::Data::of(paths, None);
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let at = h.app.panel_rect(h.app.active_panel).center();
+    crate::shell::test_drop(&target, &data, keys, (at.x as i32, at.y as i32), 7);
+}
+
 impl Harness {
-    /// Steps a frame of the input `edit` makes of the usual one (files
-    /// dropped, the main window asked to close).
+    /// Steps a frame of the input `edit` makes of the usual one (the main
+    /// window asked to close).
     fn step_input(&mut self, edit: impl FnOnce(&mut RawInput)) {
         self.time += 1.0 / 60.0;
         let mut raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(self.time), modifiers: self.mods, ..Default::default() };
@@ -6464,14 +6473,8 @@ impl Harness {
     /// close: the window asked to close (as by its close button), which
     /// closes after it unless the frame cancels it.
     fn step_closing(&mut self) {
-        self.step_closing_with(|_| {});
-    }
-
-    /// `step_closing`, with the input `edit` makes of it.
-    fn step_closing_with(&mut self, edit: impl FnOnce(&mut RawInput)) {
         self.step_input(|raw| {
             raw.viewports.insert(egui::ViewportId::ROOT, egui::ViewportInfo { events: vec![egui::ViewportEvent::Close], ..Default::default() });
-            edit(raw);
         });
     }
 }
@@ -6485,6 +6488,7 @@ impl Harness {
 fn a_job_begun_as_filer_decides_to_close_keeps_it_open() {
     use crate::i18n::tr;
     use egui::{Key, ViewportId};
+    use windows::Win32::System::SystemServices::MK_CONTROL;
     for decided in ["close button", "jobs done"] {
         let mut h = Harness::new();
         let from = h.dir.0.join("from");
@@ -6505,10 +6509,8 @@ fn a_job_begun_as_filer_decides_to_close_keeps_it_open() {
                 progress.lock().unwrap().finished = true;
             }
         }
-        h.step_input(|raw| {
-            raw.modifiers = Modifiers::CTRL;
-            raw.dropped_files.push(egui::DroppedFile { path: Some(src.clone()), ..Default::default() });
-        });
+        drop_from_another_program(&h, vec![src.clone()], MK_CONTROL.0);
+        h.step(Vec::new());
         assert!(h.quit_sent(), "{decided}: decided on this frame");
         assert!(!h.app.jobs.is_empty(), "{decided}: the copy begun");
         h.commands.clear();
@@ -10362,15 +10364,8 @@ fn the_copies_cut_short_are_told_until_closed() {
     let outside = h.dir.0.join("outside");
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(outside.join("d.txt"), "d").unwrap();
-    h.time += 1.0 / 60.0;
-    let raw = RawInput {
-        screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))),
-        time: Some(h.time),
-        dropped_files: vec![egui::DroppedFile { path: Some(outside.join("d.txt")), ..Default::default() }],
-        ..Default::default()
-    };
-    let app = &mut h.app;
-    let _ = h.ctx.run(raw, |ctx| app.frame(ctx));
+    drop_from_another_program(&h, vec![outside.join("d.txt")], 0);
+    h.step(Vec::new());
     let start = std::time::Instant::now();
     while !src.join("d.txt").exists() && start.elapsed() < std::time::Duration::from_secs(5) {
         h.step(Vec::new());
@@ -10955,6 +10950,70 @@ fn the_keys_of_a_drop_from_another_program_count() {
     assert!(dest.join("moved.txt").exists() && !from.0.join("moved.txt").exists(), "none moves");
     assert!(!dest.join("linked.txt").exists() && from.0.join("linked.txt").exists(), "Alt does not move");
     assert_eq!(links(&dest), 1, "Alt makes a shortcut");
+}
+
+/// A drag from another program shows over a panel what letting it go
+/// there does, as a drag in FileR shows it, and the drop does it: into the
+/// folder of the panel under the pointer, moved within the volume, copied
+/// with Ctrl, linked with Alt; nothing into the folder the items are in,
+/// nor into This PC. 7-Zip's temporary files are not linked to: with Alt,
+/// shown and dropped as with none. Before, a copy whatever the keys and the
+/// place (#599).
+#[test]
+fn a_drag_from_another_program_shows_what_its_drop_does() {
+    use crate::shell::fake::{Data, SEVEN_ZIP_TEMP};
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+    use windows::Win32::System::SystemServices::MK_CONTROL;
+    const MK_ALT: u32 = 0x20;
+    let mut h = Harness::new();
+    let from = TestDir::new();
+    for name in ["copied.txt", "moved.txt", "linked.txt", "kept.txt"] {
+        std::fs::write(from.0.join(name), name).unwrap();
+    }
+    let dest = h.dir.0.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    h.app.exec(Cmd::SplitRight);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    h.app.panel_mut(a).unwrap().tab_mut().navigate(from.0.clone());
+    h.app.panel_mut(b).unwrap().tab_mut().navigate(dest.clone());
+    assert!(step_for(&mut h, 5.0, |h| h.app.panel(a).unwrap().tab().settled() && h.app.panel(b).unwrap().tab().settled()), "listed");
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let over = |h: &Harness, id: u64| {
+        let c = h.app.panel_rect(id).center();
+        (c.x as i32, c.y as i32)
+    };
+    let links = |dest: &std::path::Path| std::fs::read_dir(dest).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".lnk")).count();
+    for (name, keys, effect) in [("copied.txt", MK_CONTROL.0, DROPEFFECT_COPY), ("moved.txt", 0, DROPEFFECT_MOVE), ("linked.txt", MK_ALT, DROPEFFECT_LINK)] {
+        let (data, _) = Data::of(vec![from.0.join(name)], None);
+        let (shown, _) = crate::shell::test_drop(&target, &data, keys, over(&h, b), 7);
+        assert_eq!(shown, effect.0, "{name}: shown");
+        let done = |h: &Harness| h.app.jobs.is_empty() && (dest.join(name).exists() || links(&dest) > 0);
+        assert!(step_for(&mut h, 5.0, done), "{name}: dropped");
+        h.step(Vec::new());
+    }
+    assert!(dest.join("copied.txt").exists() && from.0.join("copied.txt").exists(), "copied, as shown");
+    assert!(dest.join("moved.txt").exists() && !from.0.join("moved.txt").exists(), "moved, as shown");
+    assert!(!dest.join("linked.txt").exists() && links(&dest) == 1, "linked, as shown");
+    // Into the folder it is in, and into This PC: nothing shown, nothing done.
+    let (data, _) = Data::of(vec![from.0.join("kept.txt")], None);
+    assert_eq!(crate::shell::test_drop(&target, &data, 0, over(&h, a), 7).0, DROPEFFECT_NONE.0, "the folder it is in");
+    h.app.panel_mut(a).unwrap().tab_mut().navigate(PathBuf::new());
+    h.step(Vec::new());
+    assert_eq!(crate::shell::test_drop(&target, &data, MK_CONTROL.0, over(&h, a), 7).0, DROPEFFECT_NONE.0, "This PC");
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    assert!(h.app.jobs.is_empty() && from.0.join("kept.txt").exists() && !dest.join("kept.txt").exists(), "nothing done");
+    // 7-Zip's with Alt: as with none, moved within the volume.
+    let temp = TestDir::new();
+    std::fs::write(temp.0.join("small.txt"), "small").unwrap();
+    let (data, _) = Data::of(vec![temp.0.join("small.txt")], Some(SEVEN_ZIP_TEMP));
+    let (shown, _) = crate::shell::test_drop(&target, &data, MK_ALT, over(&h, b), 3);
+    assert_eq!(shown, DROPEFFECT_MOVE.0, "7-Zip's with Alt: shown as with none");
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dest.join("small.txt").exists()), "7-Zip's dropped");
+    assert_eq!(links(&dest), 1, "not linked");
 }
 
 /// The menu of an item the shell would take for another (`x.`, #592) is

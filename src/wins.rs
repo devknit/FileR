@@ -701,7 +701,7 @@ impl App {
         }
         self.window_gone(self.wins.list[i].vid);
         // Drops on it not taken (it is drawn no more): their folders held go.
-        drop(self.os_drops.take(self.hwnd_of(i)));
+        self.os_drops.forget(self.hwnd_of(i));
         let st = self.wins.list.remove(i).st;
         self.keep_bm_rename(st.bm_renaming);
         // What moved to the main window (the dialogs and the message shown

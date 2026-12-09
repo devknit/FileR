@@ -2189,6 +2189,7 @@ impl App {
             .show(ctx, |ui| {
                 self.draw(ui);
             });
+        self.show_drop_places(ctx);
         if bm_renaming && !self.bm_field_drawn {
             self.bm_renaming = None;
         }
