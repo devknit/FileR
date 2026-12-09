@@ -9809,6 +9809,83 @@ fn a_new_item_whose_name_is_cancelled_stays() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A name Windows keeps for a device (`CON`, `nul.txt`, see
+/// `fsutil::validate_name`) is refused as Explorer refuses it: the reason
+/// told, nothing renamed (#597). A rename, and a new folder named. An item
+/// already so named (made otherwise, with `\\?\`) is still listed and
+/// renamed to another name, or its case changed; to another name kept for
+/// a device it is not.
+#[test]
+fn a_name_kept_for_a_device_is_refused_and_an_item_so_named_is_renamed_still() {
+    let mut h = Harness::new();
+    let dir = std::env::temp_dir().join(format!("filer_device_name_{}", std::process::id()));
+    let at = |name: &str| crate::fsutil::verbatim(&dir.join(name)).into_owned();
+    let _ = std::fs::remove_dir_all(at(""));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"a").unwrap();
+    std::fs::create_dir(at("CON")).unwrap();
+    std::fs::write(at("nul"), b"n").unwrap();
+    std::fs::write(at("lpt1.txt"), b"l").unwrap();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 4);
+    let names = || {
+        let mut n: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        n.sort();
+        n
+    };
+    let there = |name: &str| std::fs::symlink_metadata(at(name)).is_ok();
+    let refused = crate::i18n::tr("error.name_reserved");
+    let told = |h: &Harness| h.app.overlay.toast.as_ref().map(|t| t.0.clone());
+    let renamed = |h: &mut Harness, from: &str, to: &str| {
+        h.app.overlay.toast = None;
+        h.app.acts.push(crate::app::Act::Rename(id, dir.join(from), to.into()));
+    };
+    let before = names();
+    for name in ["nul.txt", "CON", " Com1 ", "LPT\u{b9}.tar.gz", "conin$", "aux .txt"] {
+        renamed(&mut h, "a.txt", name);
+        assert!(step_for(&mut h, 3.0, |h| told(h).is_some()), "{name:?}: told");
+        assert_eq!(told(&h), Some(refused.clone()), "{name:?}: refused");
+        assert_eq!(names(), before, "{name:?}: nothing renamed");
+    }
+    // Names only like them are names as any other.
+    for (from, to) in [("a.txt", "CONSOLE.txt"), ("CONSOLE.txt", "COM10"), ("COM10", "NULL.txt")] {
+        renamed(&mut h, from, to);
+        assert!(step_for(&mut h, 5.0, |_| there(to) && !there(from)), "{from:?} renamed to {to:?}");
+        assert!(told(&h).is_none(), "{to:?}: nothing told");
+    }
+    // An item already so named: renamed to another name, or its case
+    // changed; not to another name kept for a device.
+    renamed(&mut h, "lpt1.txt", "LPT2.txt");
+    assert!(step_for(&mut h, 3.0, |h| told(h).is_some()));
+    assert_eq!(told(&h), Some(refused.clone()), "to another name kept for a device: refused");
+    assert!(there("lpt1.txt") && !there("LPT2.txt"));
+    renamed(&mut h, "lpt1.txt", "LPT1.txt");
+    assert!(step_for(&mut h, 5.0, |_| names().contains(&"LPT1.txt".to_string())), "its case changed");
+    assert!(told(&h).is_none());
+    for (from, to) in [("CON", "console"), ("nul", "nul file.txt")] {
+        renamed(&mut h, from, to);
+        assert!(step_for(&mut h, 5.0, |_| there(to) && !there(from)), "{from:?} renamed to {to:?}");
+        assert!(told(&h).is_none(), "{from:?}: nothing told");
+    }
+    // A new folder named so: refused, it stays as it was made.
+    h.wait_listed(id, 4);
+    h.app.exec(Cmd::NewFolder);
+    assert!(step_for(&mut h, 3.0, |h| h.app.tab().renaming.is_some()), "renaming starts");
+    let made = h.app.tab().renaming.as_ref().unwrap().path.clone();
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    h.step(vec![Event::Text("prn".into())]);
+    assert_eq!(h.app.tab().renaming.as_ref().map(|r| r.text.as_str()), Some("prn"), "typed over the name");
+    h.app.overlay.toast = None;
+    h.key(egui::Key::Enter, Modifiers::NONE);
+    assert!(step_for(&mut h, 3.0, |h| told(h).is_some()), "told");
+    assert_eq!(told(&h), Some(refused.clone()));
+    assert!(made.is_dir() && !there("prn"), "the new folder stays as it was made");
+    let _ = std::fs::remove_dir_all(at(""));
+}
+
 /// The file the shell's New menu makes is looked for with the end of the
 /// process held off: a folder on Google Drive's drive read as the process
 /// ends would leave it behind for good (#548).

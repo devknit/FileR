@@ -939,7 +939,29 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("error.name_trailing");
     }
+    if kept_for_device(name) {
+        return Err("error.name_reserved");
+    }
     Ok(())
+}
+
+/// Whether Windows keeps `name` for a device, a name Explorer refuses
+/// (#597): CON, PRN, AUX, NUL, COM1 to COM9 and LPT1 to LPT9 (¹, ² or ³
+/// for the digit too), as "Naming Files, Paths, and Namespaces" lists
+/// them, and CONIN$ and CONOUT$, which Win32 takes for the console as it
+/// takes CON (`RtlIsDosDeviceName_U`). In any case (ASCII's, as Win32),
+/// alone or before an extension (`NUL.txt`, `nul.tar.gz`), spaces before
+/// its dot or not (`CON .txt`): so the page has it, though Windows 11
+/// takes for the device the name alone only. COM0, COM10 or CONSOLE are
+/// names as any other. Only the spelling is looked at.
+fn kept_for_device(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
+    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|d| base.eq_ignore_ascii_case(d)) {
+        return true;
+    }
+    let mut digit = base.get(3..).unwrap_or_default().chars();
+    base.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"))
+        && matches!((digit.next(), digit.next()), (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
 }
 
 /// `(label key or None for the folder name, path)` of the standard places,
@@ -1458,6 +1480,31 @@ mod tests {
         assert_eq!(validate_name("a:b"), Err("error.name_chars"));
         assert_eq!(validate_name("trail."), Err("error.name_trailing"));
         assert_eq!(validate_name("  "), Err("error.name_empty"));
+    }
+
+    /// The names Windows keeps for devices are refused (#597): those of
+    /// "Naming Files, Paths, and Namespaces", and CONIN$ and CONOUT$, which
+    /// Win32 takes for devices as it takes CON. In any case, before an
+    /// extension too, the spaces before its dot or not; only these: a name
+    /// longer, another digit, a space or a dot before, or full-width
+    /// letters are names as any other.
+    #[test]
+    fn names_kept_for_devices() {
+        for name in [
+            "CON", "con", "Prn", "aux", "NUL", "COM1", "com9", "LPT1", "lpt9", "COM\u{b9}", "com\u{b2}", "LPT\u{b3}", "CONIN$", "conout$",
+            "NUL.txt", "nul.tar.gz", "CON .txt", "aux  .log", "con..txt", "LPT\u{b9}.zip", "CONIN$.txt",
+        ] {
+            assert_eq!(validate_name(name), Err("error.name_reserved"), "{name:?}");
+        }
+        assert_eq!(validate_name("Com1."), Err("error.name_trailing"));
+        assert_eq!(validate_name("CON "), Err("error.name_trailing"));
+        assert_eq!(validate_name("nul:x"), Err("error.name_chars"));
+        for name in [
+            "CONSOLE", "COM10", "NULL.txt", "COM0", "LPT0.txt", "COM", "LPT", "COM\u{2074}", "\u{ff23}\u{ff2f}\u{ff2e}", " CON", ".CON", "a.CON", "xCON", "CON_1",
+            "CON-1.txt", "CLOCK$", "CONERR$", "CON\u{131}N$",
+        ] {
+            assert_eq!(validate_name(name), Ok(()), "{name:?}");
+        }
     }
 
     #[test]
