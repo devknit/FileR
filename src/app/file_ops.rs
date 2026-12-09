@@ -653,16 +653,17 @@ impl App {
     }
 
     fn os_dropped(&mut self, ctx: &Context, d: crate::shell::OsDrop) {
-        // Into the panel under the pointer, which becomes active (its status
-        // bar shows the progress); the active one elsewhere. As the drag
-        // over the window showed (see `show_drop_places`).
+        // Into the folder of the item dropped on, if a folder's, else into
+        // the panel under the pointer, which becomes active (its status bar
+        // shows the progress); the active one elsewhere. As the drag over
+        // the window showed (see `show_drop_places`).
         let ppp = ctx.pixels_per_point();
         let (cx, cy) = platform::screen_to_client(self.hwnd, d.at.0, d.at.1);
         let pos = Pos2::new(cx as f32 / ppp, cy as f32 / ppp);
         if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
             self.active_panel = *id;
         }
-        let dest = self.tab().path.clone();
+        let dest = d.into.unwrap_or_else(|| self.tab().path.clone());
         if fsutil::is_this_pc(&dest) {
             return;
         }
@@ -670,11 +671,13 @@ impl App {
     }
 
     /// Where a drop on this window goes, as drawn now (the panels, their
-    /// folders, the active one): what a drag from another program shows
-    /// over it (see `shell::accept_drops`), drawn or not meanwhile.
-    pub(super) fn show_drop_places(&self, ctx: &Context) {
+    /// folders, the active one, and while a drag from another program is
+    /// over it, the items it may go into, see `os_drag`): what such a drag
+    /// shows over it (see `shell::accept_drops`), drawn or not meanwhile.
+    pub(super) fn show_drop_places(&mut self, ctx: &Context) {
+        let items = self.os_drag.take().map(|d| d.items).unwrap_or_default();
         let panels = self.panel_rects.iter().filter_map(|(id, r)| self.panel(*id).map(|p| (*r, p.tab().path.as_path())));
-        self.os_drops.set_places(self.hwnd, ctx.pixels_per_point(), panels, &self.tab().path);
+        self.os_drops.set_places(self.hwnd, ctx.pixels_per_point(), panels, &self.tab().path, items);
     }
 }
 

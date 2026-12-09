@@ -3,7 +3,7 @@
 
 use super::*;
 use super::column_ui::{cell_text, entry_bytes, folder_total, shade_dead, usage_bar, Cols, Pick};
-use super::interact::{background_interact, item_interact, rename_field, rubber_band};
+use super::interact::{background_interact, item_interact, os_drag_into, rename_field, rubber_band};
 
 // ---------------------------------------------------------------- rows
 
@@ -173,7 +173,7 @@ pub(super) fn draw_details(ui: &mut Ui, cx: &mut Ctx, tab: &mut Tab, body: Rect,
             let over_item = resp.hovered() && ui.input(|inp| inp.pointer.latest_pos()).is_some_and(|q| cols.pick(q.x) != Pick::Empty);
             let lit = if selected {
                 Lit::None
-            } else if resp.dnd_hover_payload::<DragPaths>().is_some() && e.is_dir {
+            } else if (resp.dnd_hover_payload::<DragPaths>().is_some() || os_drag_into(cx, &e.path, &resp)) && e.is_dir {
                 Lit::Drop
             } else if over_item {
                 Lit::Hover

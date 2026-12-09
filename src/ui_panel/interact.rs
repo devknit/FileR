@@ -12,9 +12,11 @@ use super::column_ui::Pick;
 #[allow(clippy::too_many_arguments)]
 pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp: &egui::Response, shown: Rect, name: Rect, pick: Pick) {
     let e = tab.rows[i].e.clone();
+    let busy = crate::ops::busy_of(&e.path).is_some();
+    os_drag_note(ui, cx, &e, resp, shown, busy);
     // An item a copy or move is working on takes nothing: no click, menu,
     // drag or drop until the job is done.
-    if crate::ops::busy_of(&e.path).is_some() {
+    if busy {
         // Not-allowed over the item, but not over its × (which cancels).
         let over_x = ui.ctx().data(|d| d.get_temp::<u64>(egui::Id::new("busy_x_hover"))) == Some(ui.ctx().cumulative_pass_nr());
         if (resp.hovered() && !over_x) || resp.dnd_hover_payload::<DragPaths>().is_some() {
@@ -74,6 +76,25 @@ pub(super) fn item_interact(ui: &Ui, cx: &mut Ctx, tab: &mut Tab, i: usize, resp
         resp.dnd_set_drag_payload(DragPaths(paths));
     }
     item_drop(ui, cx, tab, &e, resp, shown);
+}
+
+/// While a drag from another program is over the window, item `e` (taking
+/// the pointer as `resp`, drawn over `shown`) is noted for it if it takes a
+/// drop otherwise than the listing (see `shell::OsDragFrame`): a folder's,
+/// or one being worked on. One the drag goes into is tinted, as a drag in
+/// FileR tints it (`item_drop`). Shortcuts and programs are not: what they
+/// take is the shell's to say (`fsutil::file_drop`), not asked meanwhile.
+fn os_drag_note(ui: &Ui, cx: &mut Ctx, e: &Entry, resp: &egui::Response, shown: Rect, busy: bool) {
+    let Some(os) = cx.os.as_deref_mut() else { return };
+    if os.note(resp.interact_rect, &e.path, e.is_dir, busy) {
+        ui.painter().rect_filled(shown, widgets::radius(cx.opts.round_corners, 4), cx.pal.accent.gamma_multiply(0.35));
+    }
+}
+
+/// Whether a drag from another program over the window goes into item
+/// `path`, taking the pointer as `resp`.
+pub(super) fn os_drag_into(cx: &Ctx, path: &Path, resp: &egui::Response) -> bool {
+    cx.os.as_deref().is_some_and(|os| os.goes_into(resp.interact_rect, path))
 }
 
 /// As in Explorer: a folder takes a drop into it, a program (or a shortcut

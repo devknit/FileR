@@ -11016,6 +11016,185 @@ fn a_drag_from_another_program_shows_what_its_drop_does() {
     assert_eq!(links(&dest), 1, "not linked");
 }
 
+/// Where the last frame stepped drew the item named `name` of a listing (its
+/// name), in the pixels a drop target is told of (one a point here).
+fn item_at(h: &Harness, name: &str) -> (i32, i32) {
+    let c = h.text_rect(name).unwrap_or_else(|| panic!("{name} not drawn")).center();
+    (c.x as i32, c.y as i32)
+}
+
+/// Whether the last frame stepped filled a rectangle holding `at` with
+/// `fill` (a tint).
+fn filled_at(h: &Harness, fill: egui::Color32, at: (i32, i32)) -> bool {
+    fn rects(s: &egui::Shape, out: &mut Vec<egui::epaint::RectShape>) {
+        match s {
+            egui::Shape::Rect(r) => out.push(r.clone()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| rects(s, out)),
+            _ => {}
+        }
+    }
+    let mut all = Vec::new();
+    for c in &h.shapes {
+        rects(&c.shape, &mut all);
+    }
+    all.iter().any(|s| s.fill == fill && s.rect.contains(Pos2::new(at.0 as f32, at.1 as f32)))
+}
+
+/// Files dragged by another program (Explorer) over a folder's item of a
+/// listing go into that folder, as a drag in FileR has it: the drag shows
+/// so over it (a move within the volume, a copy with Ctrl), the item tinted
+/// while it is over it, and the drop moves them in; `d.` (#592) as any
+/// other. Over a file, and past the items, into the listing's folder as
+/// before. Over the folder dragged itself, or one being worked on, nothing
+/// shown and nothing done. Before, into the listing's folder over any item
+/// (#604).
+#[test]
+fn a_drop_from_another_program_on_a_folders_item_goes_into_it() {
+    use crate::fsutil::verbatim;
+    use crate::shell::fake::Data;
+    use crate::shell::{test_step, Step};
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+    use windows::Win32::System::SystemServices::MK_CONTROL;
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["d.\\", "sub\\", "w.txt", "y.txt", "z.txt"]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 5);
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let (tint, lit) = (h.app.pal.accent.gamma_multiply(0.35), h.app.pal.accent.gamma_multiply(0.5));
+    let r = h.app.panel_rect(id);
+    let past = (item_at(&h, "sub").0, (r.bottom() - 80.0) as i32);
+    let all = 7;
+    // z.txt over sub, coming in past the items (where it is already).
+    let (data, _) = Data::of(vec![dir.join("z.txt")], None);
+    assert_eq!(test_step(&target, &data, Step::Enter(0, past), all), DROPEFFECT_NONE.0, "past the items: the folder it is in");
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let sub = item_at(&h, "sub");
+    assert_eq!(test_step(&target, &data, Step::Over(0, sub), all), DROPEFFECT_MOVE.0, "over sub: moved into it");
+    h.step(Vec::new());
+    assert!(filled_at(&h, tint, sub) && filled_at(&h, lit, sub), "sub tinted");
+    let file = item_at(&h, "w.txt");
+    assert_eq!(test_step(&target, &data, Step::Over(0, file), all), DROPEFFECT_NONE.0, "over a file: the folder it is in");
+    h.step(Vec::new());
+    assert!(!filled_at(&h, tint, sub) && !filled_at(&h, tint, file), "nothing tinted");
+    assert_eq!(test_step(&target, &data, Step::Over(MK_CONTROL.0, file), all), DROPEFFECT_COPY.0, "over a file, Ctrl");
+    assert_eq!(test_step(&target, &data, Step::Over(MK_CONTROL.0, sub), all), DROPEFFECT_COPY.0, "over sub, Ctrl");
+    h.step(Vec::new());
+    assert_eq!(test_step(&target, &data, Step::Drop(0, sub), all), DROPEFFECT_COPY.0, "dropped");
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dir.join("sub").join("z.txt").exists()), "moved into sub");
+    assert!(!dir.join("z.txt").exists(), "moved, not copied");
+    assert!(!filled_at(&h, tint, sub), "no longer tinted");
+    // Into d., by its exact name.
+    let (data, _) = Data::of(vec![dir.join("y.txt")], None);
+    test_step(&target, &data, Step::Enter(0, past), all);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let dot = item_at(&h, "d.");
+    assert_eq!(test_step(&target, &data, Step::Over(0, dot), all), DROPEFFECT_MOVE.0, "over d.");
+    assert_eq!(test_step(&target, &data, Step::Drop(0, dot), all), DROPEFFECT_COPY.0);
+    let moved = verbatim(&dir.join("d.").join("y.txt")).into_owned();
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && moved.exists()), "moved into d.");
+    assert!(!dir.join("y.txt").exists() && !dir.join("d").exists(), "not into d");
+    // sub over itself, and w.txt over sub being worked on: nothing.
+    let (data, _) = Data::of(vec![dir.join("sub")], None);
+    assert_eq!(test_step(&target, &data, Step::Enter(MK_CONTROL.0, past), all), DROPEFFECT_COPY.0, "past the items, Ctrl");
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let sub = item_at(&h, "sub");
+    assert_eq!(test_step(&target, &data, Step::Over(MK_CONTROL.0, sub), all), DROPEFFECT_NONE.0, "sub over itself");
+    h.step(Vec::new());
+    assert!(!filled_at(&h, tint, sub), "sub over itself: not tinted");
+    assert_eq!(test_step(&target, &data, Step::Drop(MK_CONTROL.0, sub), all), DROPEFFECT_NONE.0);
+    crate::ops::set_busy_here(Some(vec![(dir.join("sub"), 0.5, crate::ops::Role::Target)]));
+    let (data, _) = Data::of(vec![dir.join("w.txt")], None);
+    test_step(&target, &data, Step::Enter(MK_CONTROL.0, past), all);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let busy = test_step(&target, &data, Step::Over(MK_CONTROL.0, sub), all);
+    let dropped = test_step(&target, &data, Step::Drop(MK_CONTROL.0, sub), all);
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    crate::ops::set_busy_here(None);
+    assert_eq!((busy, dropped), (DROPEFFECT_NONE.0, DROPEFFECT_NONE.0), "sub being worked on");
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+    left.sort();
+    assert_eq!(left, ["d.", "sub", "w.txt"], "nothing done");
+    assert_eq!(std::fs::read_dir(dir.join("sub")).unwrap().count(), 1, "nothing into sub but z.txt");
+    std::fs::remove_dir_all(verbatim(&dir.join("d."))).unwrap();
+}
+
+/// While a dialog asks, no item under it takes a drag from another program
+/// (as a drag in FileR has it): not tinted, the drop going into the
+/// listing's folder as before #604, not into a folder unseen.
+#[test]
+fn a_drop_from_another_program_goes_into_no_item_under_a_dialog() {
+    use crate::app::Confirm;
+    use crate::shell::fake::Data;
+    use crate::shell::{test_step, Step};
+    use windows::Win32::System::Ole::DROPEFFECT_MOVE;
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["from\\", "from\\a.txt", "sub\\", "w.txt"]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let tint = h.app.pal.accent.gamma_multiply(0.35);
+    let sub = item_at(&h, "sub");
+    h.app.open_confirm(Confirm { paths: vec![dir.join("w.txt")], permanent: false, bookmark: None, not_trashed: None });
+    h.settle_dialog();
+    let (data, _) = Data::of(vec![dir.join("from").join("a.txt")], None);
+    test_step(&target, &data, Step::Enter(0, sub), 7);
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert_eq!(test_step(&target, &data, Step::Over(0, sub), 7), DROPEFFECT_MOVE.0, "into the listing's folder");
+    h.step(Vec::new());
+    assert!(!filled_at(&h, tint, sub), "not tinted");
+    test_step(&target, &data, Step::Drop(0, sub), 7);
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dir.join("a.txt").exists()), "moved into the listing's folder");
+    assert!(!dir.join("sub").join("a.txt").exists(), "not into sub");
+}
+
+/// As in the details, files dragged by another program over a folder's
+/// tile go into that folder, the tile tinted meanwhile (#604).
+#[test]
+fn a_drop_from_another_program_on_a_folders_tile_goes_into_it() {
+    use crate::shell::fake::Data;
+    use crate::shell::{test_step, Step};
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE, DROPEFFECT_NONE};
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["sub\\", "z.txt"]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().set_view(crate::settings::ViewMode::LargeIcons);
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let tint = h.app.pal.accent.gamma_multiply(0.35);
+    let r = h.app.panel_rect(id);
+    let past = (item_at(&h, "sub").0, (r.bottom() - 80.0) as i32);
+    let (data, _) = Data::of(vec![dir.join("z.txt")], None);
+    assert_eq!(test_step(&target, &data, Step::Enter(0, past), 7), DROPEFFECT_NONE.0, "past the tiles: the folder it is in");
+    h.step(Vec::new());
+    h.step(Vec::new());
+    let sub = item_at(&h, "sub");
+    assert_eq!(test_step(&target, &data, Step::Over(0, sub), 7), DROPEFFECT_MOVE.0, "over sub: moved into it");
+    h.step(Vec::new());
+    assert!(filled_at(&h, tint, sub), "sub tinted");
+    let file = item_at(&h, "z.txt");
+    assert_eq!(test_step(&target, &data, Step::Over(0, file), 7), DROPEFFECT_NONE.0, "over a file: the folder it is in");
+    assert_eq!(test_step(&target, &data, Step::Over(0, sub), 7), DROPEFFECT_MOVE.0);
+    assert_eq!(test_step(&target, &data, Step::Drop(0, sub), 7), DROPEFFECT_COPY.0);
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dir.join("sub").join("z.txt").exists()), "moved into sub");
+    assert!(!dir.join("z.txt").exists(), "moved");
+}
+
 /// The menu of an item the shell would take for another (`x.`, #592) is
 /// FileR's own items alone: cutting, copying, copying the path, renaming
 /// (as the user is told to do first), deleting; that of the empty area in

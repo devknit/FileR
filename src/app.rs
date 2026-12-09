@@ -497,6 +497,9 @@ pub struct App {
     /// Files dropped on the windows by other programs (see
     /// `shell::accept_drops`), taken by each window's frame.
     pub os_drops: crate::shell::DropInbox,
+    /// What the frame of a window gathers while a drag from another
+    /// program is over it (see `show_drop_places`): none else.
+    pub(crate) os_drag: Option<crate::shell::OsDragFrame>,
     /// Context menu items of the handlers are being looked up.
     pub ext_probing: bool,
     /// Name of the item whose context menu the items were taken from.
@@ -933,6 +936,7 @@ impl App {
             opened: std::sync::mpsc::channel(),
             dropped: std::sync::mpsc::channel(),
             os_drops: Default::default(),
+            os_drag: None,
             ext_probing: false,
             ext_sample: None,
             work_folders_unused: crate::shell_block::work_folders_unused(),
@@ -2177,6 +2181,9 @@ impl App {
             self.handle_keys(ctx);
         }
         self.handle_os_drop(ctx);
+        // No item under a dialog asking takes it (as a drag in FileR has it,
+        // see `block_behind_dialog`): unseen, it would go there unseen.
+        self.os_drag = self.os_drops.dragged_over(self.hwnd).filter(|_| !self.button_dialog_open()).map(|d| crate::shell::OsDragFrame { into: d.into, items: Vec::new() });
         self.close_popup_under_dialog(vid, focused);
 
         // A bookmark's rename whose field is not drawn (the sidebar hidden,
