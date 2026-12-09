@@ -504,8 +504,12 @@ impl App {
         }
         // One other apps would take for another item (`c` for `c.`, #592)
         // is kept for FileR alone: the system clipboard emptied, so that what
-        // was on it is not pasted in its place.
-        let altered = paths.iter().find_map(|p| fsutil::altered_name(p)).map(|n| n.to_string_lossy().into_owned());
+        // was on it is not pasted in its place. So too one named as a device
+        // alone (`nul`): other apps take the device NUL for it, and Explorer
+        // pastes nothing, as if it had (#608).
+        let altered = paths.iter().find_map(|p| fsutil::altered_name(p));
+        let device = altered.is_some_and(fsutil::device_alone);
+        let altered = altered.map(|n| n.to_string_lossy().into_owned());
         let put = if altered.is_some() { platform::clipboard_clear() } else { platform::clipboard_set_files(&paths, cut) };
         if !put {
             self.toast(tr("status.clipboard_failed"), true);
@@ -515,7 +519,15 @@ impl App {
         self.cut_set = if cut { paths.iter().cloned().collect() } else { HashSet::new() };
         self.clipboard = Some((paths, cut));
         match altered {
-            Some(name) => self.toast(trf(if cut { "status.cut_in_filer" } else { "status.copied_in_filer" }, &[("count", &n), ("name", &name)]), true),
+            Some(name) => {
+                let key = match (cut, device) {
+                    (true, true) => "status.cut_in_filer_device",
+                    (true, false) => "status.cut_in_filer",
+                    (false, true) => "status.copied_in_filer_device",
+                    (false, false) => "status.copied_in_filer",
+                };
+                self.toast(trf(key, &[("count", &n), ("name", &name)]), true);
+            }
             None => self.toast(trf(if cut { "status.cut" } else { "status.copied" }, &[("count", &n)]), false),
         }
     }

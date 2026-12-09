@@ -217,7 +217,7 @@ fn link_drop(lnk: &Path) -> Option<FileDrop> {
     wait_while_held(lnk);
     {
         let l = asked(lnk, || crate::shell::read_shortcut(lnk).ok_or(std::io::ErrorKind::NotFound.into())).ok()?;
-        if asked(&l.target, || Ok(l.target.is_dir())).ok()? {
+        if asked(&l.target, || Ok(exact(&l.target).is_dir())).ok()? {
             return Some(FileDrop::Folder(l.target));
         }
         let ext = l.target.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -894,32 +894,66 @@ pub fn verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
 /// or a space (Win32 drops them from the last name, see `verbatim`; the
 /// shell from every name). The shell does, whatever it is given: `\\?\` it
 /// refuses, and even the item it lists itself as `x.` it deletes or puts in
-/// the Recycle Bin as `x` (#583).
+/// the Recycle Bin as `x` (#583). Or takes no item by it: a name in it is
+/// a device's alone (`CON`, `nul`, see `device_alone`), the item's or a
+/// folder's above it. The shell fails on such a path (ERROR_BAD_DEVICE),
+/// from its menu to the Recycle Bin, but its Properties of `nul` show the
+/// device NUL's, as other programs open that device for it (#608).
 pub fn win32_alters(path: &Path) -> bool {
     altered_name(path).is_some()
 }
 
-/// The first name in `path` ending in a dot or a space (see
-/// `win32_alters`), as spelled there. Only the spelling is looked along,
-/// once, the last character of each name: it is asked of each item drawn
-/// and each folder read (#592).
+/// The first name in `path` ending in a dot or a space, or a device's
+/// alone (see `win32_alters`), as spelled there. Only the spelling is
+/// looked along, once, the last character of each name, and the others of
+/// one no longer than a device's: it is asked of each item drawn and each
+/// folder read (#592, #608).
 pub fn altered_name(path: &Path) -> Option<&std::ffi::OsStr> {
     path.components().find_map(|c| match c {
-        std::path::Component::Normal(name) if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')) => Some(name),
+        std::path::Component::Normal(name) if ends_altered(name) || device_alone(name) => Some(name),
         _ => None,
     })
 }
 
+/// Whether `name` ends in a dot or a space, which Win32 and the shell
+/// take away (`x` for `x.`, #583).
+fn ends_altered(name: &std::ffi::OsStr) -> bool {
+    matches!(name.as_encoded_bytes().last(), Some(b'.' | b' '))
+}
+
+/// Whether `name` is one Windows keeps for a device, alone (`CON`, `nul`,
+/// `COM1`; see `kept_for_device`): the shell takes no item by it, nor by a
+/// path through it, and Win32 takes `nul` ending a path for the device NUL
+/// (Windows 11 that one alone, Windows of before each of them, #608). One
+/// with an extension (`CON.txt`) the shell takes for the item on Windows
+/// 11. Only the spelling is looked at.
+pub fn device_alone(name: &std::ffi::OsStr) -> bool {
+    let bytes = name.as_encoded_bytes();
+    bytes.len() <= "CONOUT$".len() && kept_for_device(bytes) && !bytes.contains(&b'.')
+}
+
 /// `path` for Win32 to read the item itself: `verbatim` when it would take
-/// it for another (`win32_alters`: `x` for `x.`, #592), else as it is. The
-/// folders listed and the files previewed are read so: nothing is asked of
-/// the file system, nor copied but for such a name.
+/// it for another (`win32_alters`: `x` for `x.`, #592; the device NUL for
+/// `nul`, #608) or might (`whole_for_win32`), else as it is. The folders
+/// listed and the files previewed are read so: nothing is asked of the
+/// file system, nor copied but for such a name.
 pub fn exact(path: &Path) -> std::borrow::Cow<'_, Path> {
-    if win32_alters(path) {
+    if whole_for_win32(path) {
         verbatim(path)
     } else {
         path.into()
     }
+}
+
+/// Whether Win32 is to be given `path` whole (`verbatim`) to take the item
+/// itself: one it takes for another (`win32_alters`), or a name in it is
+/// kept for a device with an extension too (`CON.txt`, `nul.tar.gz`, see
+/// `kept_for_device`). Windows 11 takes those for the items, but Windows of
+/// before, as "Naming Files, Paths, and Namespaces" has it, for the device
+/// (#608): given whole, either takes the item. Only the spelling is looked
+/// along.
+pub fn whole_for_win32(path: &Path) -> bool {
+    path.components().any(|c| matches!(c, std::path::Component::Normal(name) if ends_altered(name) || kept_for_device(name.as_encoded_bytes())))
 }
 
 /// Returns the i18n key of the problem when `name` is not a valid file name.
@@ -939,7 +973,7 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
     if name.ends_with('.') || name.ends_with(' ') {
         return Err("error.name_trailing");
     }
-    if kept_for_device(name) {
+    if kept_for_device(name.as_bytes()) {
         return Err("error.name_reserved");
     }
     Ok(())
@@ -953,15 +987,21 @@ pub fn validate_name(name: &str) -> Result<(), &'static str> {
 /// alone or before an extension (`NUL.txt`, `nul.tar.gz`), spaces before
 /// its dot or not (`CON .txt`): so the page has it, though Windows 11
 /// takes for the device the name alone only. COM0, COM10 or CONSOLE are
-/// names as any other. Only the spelling is looked at.
-fn kept_for_device(name: &str) -> bool {
-    let base = name.split('.').next().unwrap_or_default().trim_end_matches(' ');
-    if ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].iter().any(|d| base.eq_ignore_ascii_case(d)) {
+/// names as any other. Only the spelling is looked at, in UTF-8 (a path's
+/// name as `OsStr::as_encoded_bytes` has it, the same for these).
+fn kept_for_device(name: &[u8]) -> bool {
+    // Most names are told by their first letter: asked of each item drawn.
+    if !matches!(name.first().map(|c| c | 0x20), Some(b'a' | b'c' | b'l' | b'n' | b'p')) {
+        return false;
+    }
+    let base = name.split(|&c| c == b'.').next().unwrap_or_default();
+    let base = &base[..base.iter().rposition(|&c| c != b' ').map_or(0, |i| i + 1)];
+    if [&b"CON"[..], b"PRN", b"AUX", b"NUL", b"CONIN$", b"CONOUT$"].iter().any(|d| base.eq_ignore_ascii_case(d)) {
         return true;
     }
-    let mut digit = base.get(3..).unwrap_or_default().chars();
-    base.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("COM") || p.eq_ignore_ascii_case("LPT"))
-        && matches!((digit.next(), digit.next()), (Some('1'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None))
+    base.len() > 3
+        && (base[..3].eq_ignore_ascii_case(b"COM") || base[..3].eq_ignore_ascii_case(b"LPT"))
+        && matches!(&base[3..], [b'1'..=b'9'] | [0xC2, 0xB9 | 0xB2 | 0xB3])
 }
 
 /// `(label key or None for the folder name, path)` of the standard places,
@@ -1255,6 +1295,33 @@ mod tests {
         assert!(!win32_alters(Path::new(r"C:\a\x.txt")) && !win32_alters(Path::new(r"C:\a\.git")) && !win32_alters(Path::new(r"C:\a\.\x")));
     }
 
+    /// A name Windows keeps for a device, alone (`CON`, `nul`), is one the
+    /// shell takes no item by, in any folder of the path (it fails with
+    /// ERROR_BAD_DEVICE), and Win32 takes the last `nul` for the device
+    /// (#608): handed to neither. With an extension (`CON.txt`), the shell
+    /// takes the item on Windows 11; Win32 is given it whole all the same,
+    /// as Windows of before took it for the device. Spelling alone.
+    #[test]
+    fn names_kept_for_devices_are_told_by_their_spelling() {
+        let alters = |p: &str| win32_alters(Path::new(p));
+        for p in [r"C:\a\CON", r"C:\a\nul", r"C:\a\Nul\in.txt", r"C:\a\con\b\c.txt", r"\\?\C:\a\NUL", r"C:\a\Com1", "C:\\a\\lpt\u{b9}", r"C:\a\conin$", r"C:\a\CONOUT$\x", r"\\nas\share\aux"] {
+            assert!(alters(p), "{p}");
+        }
+        for p in [r"C:\a\CON.txt", r"C:\a\nul.tar.gz", r"C:\a\nul.tar.gz\in.txt", r"C:\a\CONSOLE", r"C:\a\COM10", r"C:\a\NULL", r"C:\a\x.CON", r"C:\a\b.txt", r"C:\a\COM0", r"C:\a\ CON"] {
+            assert!(!alters(p), "{p}");
+        }
+        assert_eq!(altered_name(Path::new(r"C:\a\CON\in.txt")).and_then(|n| n.to_str()), Some("CON"));
+        assert_eq!(altered_name(Path::new(r"C:\a\x.\nul")).and_then(|n| n.to_str()), Some("x."), "the first");
+        let whole = |p: &str| matches!(exact(Path::new(p)), std::borrow::Cow::Owned(_));
+        for p in [r"C:\a\nul", r"C:\a\CON\in.txt", r"C:\a\CON.txt", r"C:\a\nul.tar.gz", r"C:\a\nul.tar.gz\in.txt", r"C:\a\aux .log", r"C:\a\x."] {
+            assert!(whole(p), "{p}");
+        }
+        for p in [r"C:\a\CONSOLE.txt", r"C:\a\b.txt", r"C:\a\COM10.txt", r"C:\a\NULL.txt"] {
+            assert!(!whole(p), "{p}");
+        }
+        assert_eq!(exact(Path::new(r"C:\a\nul")).to_string_lossy(), r"\\?\C:\a\nul");
+    }
+
     #[test]
     fn a_name_ending_in_a_dot_or_a_space_is_that_item() {
         // `x.` and `x` side by side (#583), made and removed whole: without
@@ -1321,6 +1388,40 @@ mod tests {
         assert!(!is_folder(&dir.join("f.txt.")), "a file");
         assert_eq!(crate::textload::load_text(&dir.join("f.txt.")).unwrap().map(|t| t.0), Some("dot!".to_string()));
         assert_eq!(crate::textload::load_text(&dir.join("f.txt")).unwrap().map(|t| t.0), Some("plain".to_string()));
+        std::fs::remove_dir_all(at("")).unwrap();
+    }
+
+    /// What is read of an item named as a device (`nul`, a folder `nul`,
+    /// `CON`, `CON.txt`, made otherwise) is that item's (#608): Win32 takes
+    /// the last `nul` of a path for the device NUL (Windows 11; older
+    /// Windows each of them), which reads as empty and is no folder.
+    #[test]
+    fn what_is_read_of_an_item_named_as_a_device_is_that_items() {
+        let dir = std::env::temp_dir().join(format!("filer_device_reads_{}", std::process::id()));
+        let at = |name: &str| verbatim(&dir.join(name)).into_owned();
+        let _ = std::fs::remove_dir_all(at(""));
+        for d in ["CON", r"q\nul", "nul.tar.gz.d"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        for (f, text) in [("nul", "nul file"), ("CON.txt", "CON.txt text"), (r"CON\in.txt", "in CON"), (r"q\nul\in.txt", "in nul"), (r"q\con", "con file")] {
+            std::fs::write(at(f), text).unwrap();
+        }
+        let listed = |p: &Path| -> Vec<(String, u64, bool)> {
+            let mut v: Vec<_> = read_dir(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).into_iter().map(|e| (display_name(&e.path), e.size, e.is_dir)).collect();
+            v.sort();
+            v
+        };
+        let q_nul = dir.join("q").join("nul");
+        assert!(is_folder(&q_nul), "the folder nul");
+        assert!(is_folder(&dir.join("CON")) && is_folder(&dir.join("nul.tar.gz.d")));
+        assert!(!is_folder(&dir.join("nul")), "a file");
+        assert_eq!(listed(&q_nul), [("in.txt".to_string(), 6, false)]);
+        assert_eq!(listed(&dir.join("q")), [("con".to_string(), 8, false), ("nul".to_string(), 0, true)]);
+        assert_eq!(list_subdirs(&dir.join("q"), true), [q_nul.clone()]);
+        assert_eq!(crate::textload::load_text(&dir.join("nul")).ok().flatten().map(|t| t.0), Some("nul file".to_string()), "the file nul");
+        assert_eq!(crate::textload::load_text(&dir.join("CON.txt")).ok().flatten().map(|t| t.0), Some("CON.txt text".to_string()));
+        assert_eq!(crate::textload::load_text(&q_nul.join("in.txt")).ok().flatten().map(|t| t.0), Some("in nul".to_string()));
+        assert_eq!(crate::textload::load_text(&dir.join("q").join("con")).ok().flatten().map(|t| t.0), Some("con file".to_string()));
         std::fs::remove_dir_all(at("")).unwrap();
     }
 

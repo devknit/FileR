@@ -106,7 +106,10 @@ pub fn init_process() {
 /// A path the shell is not handed: a name in it ends in a dot or a space
 /// (`fsutil::win32_alters`). The shell takes `x.` for `x`, with or without
 /// `\\?\`: its menu, Properties, opening it, Explorer or a terminal there
-/// would be of `x` (#592). The name, as spelled there, to tell why.
+/// would be of `x` (#592). Or a name in it is a device's alone (`CON`,
+/// `nul`): the shell takes no item by it, Properties of `nul` are the
+/// device NUL's, and a program opening `nul` opens that device (#608). The
+/// name, as spelled there, to tell why (`fsutil::device_alone` tells which).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NotHanded(pub String);
 
@@ -372,16 +375,27 @@ pub fn wsl_installed() -> bool {
 }
 
 /// The volume a path is on (its mount point: `C:\`, a folder a drive is
-/// mounted in, `\\server\share\`), lower-case without the last `\`.
+/// mounted in, `\\server\share\`), lower-case without the last `\`. Asked
+/// of the path whole when Win32 would take it for another (`fsutil::exact`):
+/// one ending in `nul` it took for the device NUL, of the "volume"
+/// `\\.\nul\`, and a drop of it or into it copied within a drive (#608).
+/// The `\\?\` added then taken off the answer, told as of any other path.
 pub fn volume_of(path: &Path) -> String {
     use windows_sys::Win32::Storage::FileSystem::GetVolumePathNameW;
-    let w = wide(path);
+    let exact = crate::fsutil::exact(path);
+    let made_whole = matches!(exact, std::borrow::Cow::Owned(_));
+    let w = wide(&*exact);
     let mut buf = [0u16; 1024];
     let ask = path_ask(path);
     let ok = ask.is_some() && unsafe { GetVolumePathNameW(w.as_ptr(), buf.as_mut_ptr(), buf.len() as u32) } != 0;
     drop(ask);
     let s = if ok {
-        String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())])
+        let s = String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())]);
+        match (made_whole, s.strip_prefix(r"\\?\UNC\"), s.strip_prefix(r"\\?\")) {
+            (true, Some(share), _) => format!(r"\\{share}"),
+            (true, None, Some(rest)) => rest.to_string(),
+            _ => s,
+        }
     } else {
         // Without an answer: the path's root (drive or share).
         path.components().take(2).collect::<PathBuf>().to_string_lossy().into_owned()
@@ -1876,6 +1890,21 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The volume of a path ending in a device's name (`nul`, `nul `, with
+    /// an extension too) is that of the folder it is in: Win32 took `nul`
+    /// for the device NUL, its volume `\\.\nul\` (#608). Asked of the path
+    /// whole, it is told as of any other path, without `\\?\`. Only names
+    /// are asked: nothing is made.
+    #[test]
+    fn the_volume_of_a_name_kept_for_a_device_is_its_folders() {
+        let dir = std::env::temp_dir();
+        let volume = volume_of(&dir);
+        assert!(!volume.is_empty() && !volume.starts_with(r"\\"), "{volume}");
+        for name in ["nul", "NUL", "nul ", "CON.txt", r"q\nul", r"nul\in.txt", "x."] {
+            assert_eq!(volume_of(&dir.join(name)), volume, "{name}");
+        }
+    }
+
     /// What a file is opened with is asked with the end of the process held
     /// off: the file, a shortcut read and where it leads. Opened on a thread
     /// of FileR's, one on Google Drive's drive would leave FileR behind for
@@ -1938,6 +1967,39 @@ mod tests {
         assert_eq!(open_in_explorer(&x), Ok(()));
         assert_eq!(open_terminal(&x), Ok(()));
         assert_eq!(shell_open(&dir.join("f.txt"), ""), Ok(()));
+        std::fs::remove_dir_all(exactly(&dir)).unwrap();
+    }
+
+    /// Nor one named as a device alone (`CON`, `nul`, an item in `CON`):
+    /// the shell takes no item by it (ERROR_BAD_DEVICE), and Properties of
+    /// `nul` showed the device's, 0 bytes and no dates (#608). Explorer
+    /// and the terminal are refused first, so that nothing is shown where
+    /// they are not. Opening tells apart a name that is not there. With an
+    /// extension (`CON.txt`), the shell takes the item (Windows 11): handed.
+    #[test]
+    fn the_shell_is_handed_no_name_kept_for_a_device_alone() {
+        let dir = std::env::temp_dir().join(format!("filer_device_not_handed_{}", std::process::id()));
+        let exactly = |p: &Path| crate::fsutil::verbatim(p).into_owned();
+        let _ = std::fs::remove_dir_all(exactly(&dir));
+        for sub in ["CON", "e", "nul.d"] {
+            std::fs::create_dir_all(exactly(&dir.join(sub))).unwrap();
+        }
+        for file in ["nul", "CON.txt", "CON\\in.txt"] {
+            std::fs::write(exactly(&dir.join(file)), file).unwrap();
+        }
+        let con = dir.join("CON");
+        let refused = |name: &str| Err(NotHanded(name.to_string()));
+        assert_eq!(open_in_explorer(&con), refused("CON"));
+        assert_eq!(open_terminal(&con), refused("CON"));
+        assert_eq!(show_properties(&dir.join("nul")), refused("nul"));
+        assert_eq!(show_properties(&con.join("in.txt")), refused("CON"));
+        assert_eq!(shell_open(&dir.join("nul"), ""), Err(Unopened::NotHanded(NotHanded("nul".into()))));
+        assert_eq!(shell_open(&con.join("in.txt"), ""), Err(Unopened::NotHanded(NotHanded("CON".into()))));
+        assert_eq!(shell_open(&dir.join("e").join("nul"), ""), Err(Unopened::Missing), "no nul in e");
+        // With an extension, as before.
+        assert_eq!(shell_takes([dir.join("CON.txt").as_path(), dir.join("nul.d").as_path()]), Ok(()));
+        assert_eq!(open_in_explorer(&dir.join("nul.d")), Ok(()));
+        assert_eq!(shell_open(&dir.join("CON.txt"), ""), Ok(()));
         std::fs::remove_dir_all(exactly(&dir)).unwrap();
     }
 

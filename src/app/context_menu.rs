@@ -15,12 +15,14 @@ pub const OWN_MENU: u64 = 0;
 impl App {
     /// Whether the shell was handed what `r` is of (its menus, Properties,
     /// opening, a drag out, a drop on a file, Explorer, the terminal); the
-    /// user told why not (see `platform::NotHanded`).
+    /// user told why not (see `platform::NotHanded`): a device's name, or
+    /// one ending in a dot or a space.
     pub(crate) fn handed(&mut self, r: Result<(), platform::NotHanded>) -> bool {
         match r {
             Ok(()) => true,
             Err(platform::NotHanded(name)) => {
-                self.toast(trf("error.shell_name", &[("name", &name)]), true);
+                let why = if fsutil::device_alone(name.as_ref()) { "error.shell_device_name" } else { "error.shell_name" };
+                self.toast(trf(why, &[("name", &name)]), true);
                 false
             }
         }
@@ -89,7 +91,10 @@ impl App {
                 Err(platform::Unopened::NotHanded(n)) => {
                     self.handed(Err(n));
                 }
-                Err(platform::Unopened::Missing) => self.toast(trf("error.missing_as_named", &[("path", &path.display())]), true),
+                Err(platform::Unopened::Missing) => {
+                    let device = fsutil::altered_name(&path).is_some_and(fsutil::device_alone);
+                    self.toast(trf(if device { "error.missing_device_named" } else { "error.missing_as_named" }, &[("path", &path.display())]), true);
+                }
                 Err(platform::Unopened::Failed(e)) => self.toast(trf("error.open", &[("error", &e)]), true),
             }
         }

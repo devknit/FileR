@@ -23,9 +23,10 @@ pub fn read_shortcut(lnk: &Path) -> Option<Shortcut> {
     let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())]);
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        if crate::fsutil::win32_alters(lnk) {
-            // Win32 would read another (`d\a.lnk` for `d.\a.lnk`, #592):
-            // read from its own bytes, as it is named (#596).
+        if crate::fsutil::whole_for_win32(lnk) {
+            // Win32 would read another (`d\a.lnk` for `d.\a.lnk`, #592), or
+            // might a device (`nul.lnk`, #608): read from its own bytes, as
+            // it is named (#596).
             let bytes = read_link_file(&crate::fsutil::verbatim(lnk))?;
             let stream = SHCreateMemStream(Some(&bytes))?;
             link.cast::<IPersistStream>().ok()?.Load(&stream).ok()?;
@@ -75,7 +76,8 @@ pub fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     // The shell takes a name ending in a dot or a space for another (see
     // `fsutil::win32_alters`): the shortcut would be saved over one of the
     // name without them (in `d` for `d.`), found free under the name given
-    // (`fsutil::unique_target`), or lead to another item (#583).
+    // (`fsutil::unique_target`), or lead to another item (#583). Nor does
+    // it take a device's name alone (`CON`, `nul`) for an item (#608).
     if crate::fsutil::win32_alters(target) || crate::fsutil::win32_alters(lnk) {
         return Err(super::invalid_name());
     }

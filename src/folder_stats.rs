@@ -678,6 +678,24 @@ mod tests {
         assert_eq!(size(&folder.0, &|| false), Some(Found::Size(Some(4321))), "x. read itself from above too");
     }
 
+    /// A folder named as a device (`nul`, `CON`) is counted and sized
+    /// itself: Win32 takes the last `nul` of a path for the device (#608).
+    #[test]
+    fn a_folder_named_as_a_device_is_counted_and_sized_itself() {
+        let folder = TestDir::new("device_names");
+        let at = |rel: &str| crate::fsutil::verbatim(&folder.0.join(rel)).into_owned();
+        for d in [r"nul\a", r"CON\nul"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        for (f, bytes) in [(r"nul\in.txt", 20), (r"nul\a\nul", 300), (r"CON\nul\CON.txt", 4000)] {
+            std::fs::write(at(f), vec![b'.'; bytes]).unwrap();
+        }
+        assert_eq!(count(&folder.0.join("nul"), &|| false), Some(Found::Counts(1, 1)), "nul's: a and in.txt");
+        assert_eq!(size(&folder.0.join("nul"), &|| false), Some(Found::Size(Some(320))));
+        assert_eq!(count(&folder.0.join("CON").join("nul"), &|| false), Some(Found::Counts(0, 1)), "CON.txt in CON\\nul");
+        assert_eq!(size(&folder.0, &|| false), Some(Found::Size(Some(4320))), "read itself from above too");
+    }
+
     #[test]
     fn the_folders_counted_or_sized_since_are_told_until_forgotten() {
         let mut stats = FolderStats::with_workers(&egui::Context::default(), 0, 0);
