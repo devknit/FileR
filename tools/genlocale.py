@@ -292,6 +292,7 @@ t("error.name_empty", "Please enter a name", "名前を入力してください"
 t("error.name_invalid", "This name cannot be used", "この名前は使用できません")
 t("error.name_chars", 'A file name can\'t contain any of: \\ / : * ? " < > |', 'ファイル名に次の文字は使えません: \\ / : * ? " < > |')
 t("error.name_trailing", "A name can't end with a period or a space", "名前の末尾にピリオドや空白は使えません")
+t("error.name_reserved", "This name is reserved by Windows for a device (CON, PRN, AUX, NUL, COM1, LPT1 and the like, with an extension or not), so it can't be used", "この名前は Windows がデバイス用に予約しているため使えません（CON・PRN・AUX・NUL・COM1・LPT1 など。拡張子を付けても同じです）")
 t("error.into_itself", "A folder can't be copied or moved into itself", "フォルダーをそれ自身の中にコピー/移動することはできません")
 t("error.menu_mixed_folders", "Items in different folders have no menu together: select those of one folder", "別々のフォルダーにある項目には、まとめてメニューを出せません。1 つのフォルダーの項目を選んでください")
 t("error.symlink_skipped", "Skipped symbolic link", "シンボリックリンクはスキップしました")

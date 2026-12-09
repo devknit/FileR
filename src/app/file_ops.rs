@@ -583,9 +583,16 @@ impl App {
         if name == fsutil::display_name(&old) {
             return;
         }
-        if let Err(k) = fsutil::validate_name(&name) {
-            self.toast(tr(k), true);
-            return;
+        // A name Windows keeps for a device is refused, but for an item
+        // already so named (made otherwise) changing its case alone: the
+        // name is not new to it (#597).
+        match fsutil::validate_name(&name) {
+            Err("error.name_reserved") if old.file_name().is_some_and(|n| n.to_string_lossy().to_lowercase() == name.to_lowercase()) => {}
+            Err(k) => {
+                self.toast(tr(k), true);
+                return;
+            }
+            Ok(()) => {}
         }
         // Not replacing: whether a name is taken (by another item, or by
         // this one in another case) is the file system's to say. Asked as

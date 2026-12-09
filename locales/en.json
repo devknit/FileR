@@ -287,6 +287,7 @@
   "error.name_invalid": "This name cannot be used",
   "error.name_chars": "A file name can't contain any of: \\ / : * ? \" < > |",
   "error.name_trailing": "A name can't end with a period or a space",
+  "error.name_reserved": "This name is reserved by Windows for a device (CON, PRN, AUX, NUL, COM1, LPT1 and the like, with an extension or not), so it can't be used",
   "error.into_itself": "A folder can't be copied or moved into itself",
   "error.menu_mixed_folders": "Items in different folders have no menu together: select those of one folder",
   "error.symlink_skipped": "Skipped symbolic link",
