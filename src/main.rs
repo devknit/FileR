@@ -176,6 +176,8 @@ fn main() -> eframe::Result {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     update::remove_leftovers();
+    // What a FileR ended in the middle of a drop's job held (#595).
+    shell::remove_held_leftovers();
 
     let opts = settings::Options::load();
     shell_block::configure(&opts.ignored_shell_extensions, opts.load_work_folders_extension);
@@ -203,7 +205,8 @@ fn main() -> eframe::Result {
             .with_min_inner_size([520.0, 320.0])
             .with_decorations(false)
             .with_resizable(true)
-            .with_drag_and_drop(true)
+            // Drops are FileR's own (see `shell::accept_drops`).
+            .with_drag_and_drop(false)
             .with_icon(app_icon()),
         ..Default::default()
     };
@@ -229,7 +232,9 @@ fn main() -> eframe::Result {
             _ => {}
         }
     }
-
+    // OLE for the windows' thread, which winit no longer initializes, not
+    // taking the drops.
+    shell::ole_init();
 
     eframe::run_native(
         "FileR",

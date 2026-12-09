@@ -470,10 +470,17 @@ impl App {
     /// open (see `call_off_close`), whatever starts it (a paste, a drop, a
     /// deletion confirmed). Every job starts here, or in `start_job_asked`.
     pub fn start_job(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>) {
+        self.start_job_holding(kind, sources, dest, None);
+    }
+
+    /// As `start_job`, the sources in `held` (dropped by 7-Zip, see
+    /// `shell::Held`), let go as the job ends, or now with no job.
+    fn start_job_holding(&mut self, kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, held: Option<crate::shell::Held>) {
         if !sources.is_empty() {
             let here = self.here();
             self.call_off_close(here);
-            self.start_job_asked(kind, sources, dest);
+            self.jobs.push(ops::start_holding(kind, sources, dest, self.ctx.clone(), held));
+            self.hold_session_end();
         }
     }
 
@@ -536,14 +543,21 @@ impl App {
     /// system as `ask_telling` does, on a thread of its own when on the
     /// network.
     pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) {
+        self.drop_held(paths, dest, mods, None);
+    }
+
+    /// As `drop_paths`, the items in `held` (dropped by 7-Zip, see
+    /// `shell::Held`): let go once the job they go into ends, or once the
+    /// drop comes to nothing.
+    fn drop_held(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers, held: Option<crate::shell::Held>) {
         if paths.is_empty() {
             return;
         }
         let told = checking(fsutil::first_on_network(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path))));
-        self.ask_telling(told, move || drop_asked(paths, dest, mods), |s, dropped| s.dropped(dropped));
+        self.ask_telling(told, move || drop_asked(paths, dest, mods), move |s, dropped| s.dropped(dropped, held));
     }
 
-    fn dropped(&mut self, dropped: Dropped) {
+    fn dropped(&mut self, dropped: Dropped, held: Option<crate::shell::Held>) {
         match dropped {
             Dropped::Nothing => {}
             Dropped::Linked(failed) => {
@@ -555,7 +569,7 @@ impl App {
                 }
             }
             Dropped::IntoItself => self.toast(tr("error.into_itself"), true),
-            Dropped::Job(kind, paths, dest) => self.start_job(kind, paths, Some(dest)),
+            Dropped::Job(kind, paths, dest) => self.start_job_holding(kind, paths, Some(dest), held),
         }
     }
 
@@ -634,14 +648,30 @@ impl App {
         });
     }
 
+    /// Files dropped on this window by other programs (see
+    /// `shell::accept_drops`), with the keys held as the button was let go
+    /// and where; and those egui hands over (in the tests), with the keys
+    /// it saw.
     pub(super) fn handle_os_drop(&mut self, ctx: &Context) {
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if dropped.is_empty() {
-            return;
+        let mut drops = self.os_drops.take(self.hwnd);
+        let raw: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !raw.is_empty() {
+            drops.push(crate::shell::OsDrop { paths: raw, mods: ctx.input(|i| i.modifiers), at: None, held: None });
         }
+        for d in drops {
+            self.os_dropped(ctx, d);
+        }
+    }
+
+    fn os_dropped(&mut self, ctx: &Context, d: crate::shell::OsDrop) {
         // Into the panel under the pointer, which becomes active (its status
         // bar shows the progress); the active one without a pointer.
-        if let Some(pos) = ctx.input(|i| i.pointer.latest_pos()) {
+        let ppp = ctx.pixels_per_point();
+        let at = d.at.map(|(x, y)| {
+            let (cx, cy) = platform::screen_to_client(self.hwnd, x, y);
+            Pos2::new(cx as f32 / ppp, cy as f32 / ppp)
+        });
+        if let Some(pos) = at.or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
             if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
                 self.active_panel = *id;
             }
@@ -650,8 +680,7 @@ impl App {
         if fsutil::is_this_pc(&dest) {
             return;
         }
-        let mods = ctx.input(|i| i.modifiers);
-        self.drop_paths(dropped, dest, mods);
+        self.drop_held(d.paths, dest, d.mods, d.held);
     }
 }
 

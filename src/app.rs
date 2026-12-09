@@ -491,6 +491,9 @@ pub struct App {
     opened: (std::sync::mpsc::Sender<(PathBuf, Result<(), String>)>, std::sync::mpsc::Receiver<(PathBuf, Result<(), String>)>),
     /// Results of drops on files through their drop handler.
     pub dropped: (std::sync::mpsc::Sender<context_menu::Dropped>, std::sync::mpsc::Receiver<context_menu::Dropped>),
+    /// Files dropped on the windows by other programs (see
+    /// `shell::accept_drops`), taken by each window's frame.
+    pub os_drops: crate::shell::DropInbox,
     /// Context menu items of the handlers are being looked up.
     pub ext_probing: bool,
     /// Name of the item whose context menu the items were taken from.
@@ -775,6 +778,7 @@ impl App {
             platform::maximize_hidden(hwnd);
         }
         let mut app = Self::with_context(cc.egui_ctx.clone(), hwnd, opts, state, start);
+        crate::shell::accept_drops(hwnd, &app.os_drops, &app.ctx, egui::ViewportId::ROOT);
         // For the first right click to have the whole menu (#565).
         app.menus.warm(hwnd);
         if place.1 {
@@ -924,6 +928,7 @@ impl App {
             ext_scan_rx: None,
             opened: std::sync::mpsc::channel(),
             dropped: std::sync::mpsc::channel(),
+            os_drops: Default::default(),
             ext_probing: false,
             ext_sample: None,
             work_folders_unused: crate::shell_block::work_folders_unused(),
@@ -1928,6 +1933,7 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &Context, frame: &mut eframe::Frame) {
         if self.hwnd == 0 {
             self.hwnd = frame_hwnd(frame);
+            crate::shell::accept_drops(self.hwnd, &self.os_drops, &self.ctx, egui::ViewportId::ROOT);
         }
         // Shown by eframe once this first frame is drawn.
         platform::let_show(std::mem::take(&mut self.held_hidden));
