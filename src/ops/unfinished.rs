@@ -566,7 +566,7 @@ pub fn look_in(dir: Option<PathBuf>, running: impl Fn(u32, u64) -> bool + Send +
         for place in places {
             let ctx = ctx.clone();
             std::thread::spawn(move || {
-                if let Ok(there) = fsutil::asked(&place.dest, || Ok(place.dest.is_dir())) {
+                if let Ok(there) = fsutil::asked(&place.dest, || Ok(fsutil::exact(&place.dest).is_dir())) {
                     let _ = place.there.set(there);
                     ctx.request_repaint_of(egui::ViewportId::ROOT);
                 }
@@ -845,6 +845,23 @@ mod tests {
         assert!(file.exists(), "kept until told");
         found.forget();
         assert!(soon(|| !file.exists()));
+    }
+
+    /// A folder whose name ends in a dot is looked at itself (#592): there
+    /// alone, it is there; gone, it is gone though `d` is there.
+    #[test]
+    fn a_place_named_with_a_dot_at_its_end_is_looked_at_itself() {
+        let dir = Dir::new("look_dot");
+        let records = dir.0.join("records");
+        let (alone, gone) = (dir.0.join("alone."), dir.0.join("d."));
+        fs::create_dir_all(crate::fsutil::verbatim(&alone)).unwrap();
+        fs::create_dir_all(dir.0.join("d")).unwrap();
+        save(&records, "10-100.json", vec![record(&alone.display().to_string(), false, &["x"], 1), record(&gone.display().to_string(), false, &["y"], 1)]);
+        let found = look_in(Some(records), |_, _| false, &egui::Context::default()).recv_timeout(Duration::from_secs(5)).expect("found");
+        assert!(soon(|| found.places[0].there.get() == Some(&true)), "alone. is there");
+        assert!(soon(|| found.places[1].there.get() == Some(&false)), "d. is gone");
+        found.forget();
+        fs::remove_dir(crate::fsutil::verbatim(&alone)).unwrap();
     }
 
     /// Nothing to tell (FileR ended with no job under way, not as it

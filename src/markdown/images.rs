@@ -220,7 +220,7 @@ fn read_any(paths: &[PathBuf]) -> Result<Vec<u8>, String> {
     for p in paths {
         #[cfg(test)]
         OPENED.lock().unwrap_or_else(|e| e.into_inner()).push(p.clone());
-        match crate::fsutil::asked(p, || std::fs::read(p)) {
+        match crate::fsutil::asked(p, || std::fs::read(crate::fsutil::exact(p))) {
             Ok(bytes) => return Ok(bytes),
             Err(e) => {
                 first.get_or_insert(e);

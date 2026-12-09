@@ -1829,6 +1829,7 @@ impl App {
                     }
                 }
                 Act::ContextMenu(id, bg) => self.open_context_menu(id, bg),
+                Act::DropOnFile(target, files, _) if !self.shell_may_take(files.iter().chain([&target]).map(PathBuf::as_path)) => {}
                 Act::DropOnFile(target, files, mods) => {
                     // On a thread of its own (a shell extension does the
                     // work and can take a while), kept a little for handlers

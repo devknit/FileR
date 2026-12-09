@@ -71,6 +71,10 @@ pub(super) unsafe fn bitmap_to_image(hbmp: HBITMAP) -> Option<Image> {
 /// Icon (`thumbnail == false`) or thumbnail of a file system path or shell
 /// parsing name (e.g. `::{20D04FE0-...}` for This PC), `size` in pixels.
 pub fn item_image(path: &str, size: u32, thumbnail: bool) -> Option<Image> {
+    // Not of a name the shell takes for another (`x` for `x.`, #592).
+    if crate::fsutil::win32_alters(std::path::Path::new(path)) {
+        return None;
+    }
     unsafe {
         let w = wide(path);
         let factory: IShellItemImageFactory =

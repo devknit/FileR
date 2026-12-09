@@ -454,6 +454,15 @@ impl IconCache {
     }
 
     fn entry_icon_in(&mut self, e: &Entry, px: u32, let_go: bool) -> Option<TextureId> {
+        // The shell would make it of another item (`x` for `x.`, #592): the
+        // icon of its kind, once another item gave it.
+        if crate::fsutil::win32_alters(&e.path) {
+            let k = (if e.is_dir { IconKey::Dir } else { IconKey::Ext(e.ext.clone()) }, px);
+            if let Some(u) = self.thumb_use.get_mut(&k) {
+                u.1 = self.frame;
+            }
+            return self.textures.get(&k).and_then(|t| t.as_ref().map(TextureHandle::id));
+        }
         let source = e.path.to_string_lossy();
         let key = if e.drive.is_some() || e.custom_icon {
             IconKey::Item(source.to_string(), stamp(e))
@@ -478,7 +487,7 @@ impl IconCache {
                 *self.local.entry(root).or_insert_with(|| crate::platform::on_local_disk(&e.path))
             }
         };
-        if !allowed {
+        if !allowed || crate::fsutil::win32_alters(&e.path) {
             return None;
         }
         let source = e.path.to_string_lossy();
@@ -488,12 +497,18 @@ impl IconCache {
     /// Icon of any shell item (path or `::{CLSID}` parsing name): one for
     /// each item ever shown, so let go of as thumbnails are once not drawn.
     pub fn item_icon(&mut self, parsing_name: &str, px: u32) -> Option<TextureId> {
+        if crate::fsutil::win32_alters(Path::new(parsing_name)) {
+            return None;
+        }
         self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name, false)
     }
 
     /// Icon of a dragged item, on the card under the pointer: one for each
     /// item ever dragged, so let go of as thumbnails are once not drawn.
     pub fn drag_icon(&mut self, parsing_name: &str, px: u32) -> Option<TextureId> {
+        if crate::fsutil::win32_alters(Path::new(parsing_name)) {
+            return None;
+        }
         self.get(IconKey::Item(parsing_name.to_string(), 0), px, parsing_name, true)
     }
 
@@ -501,6 +516,9 @@ impl IconCache {
     /// image of files dragged out of the window). Made by the workers as
     /// the texture is, never on this thread: `None` until then.
     pub fn item_pixels(&mut self, parsing_name: &str, px: u32) -> Option<Arc<shell::Image>> {
+        if crate::fsutil::win32_alters(Path::new(parsing_name)) {
+            return None;
+        }
         let k = (IconKey::Item(parsing_name.to_string(), 0), px);
         if let Some(kept) = self.pixels.get(&k).cloned() {
             if kept.is_some() || !self.retry_due(&k, parsing_name) {
@@ -522,7 +540,7 @@ impl IconCache {
 
     /// Overlay (e.g. TortoiseGit state) to draw on top of an entry's icon.
     pub fn overlay(&mut self, e: &Entry, px: u32) -> Option<TextureId> {
-        if e.drive.is_some() {
+        if e.drive.is_some() || crate::fsutil::win32_alters(&e.path) {
             return None;
         }
         let mut book = self.overlay_index.lock().unwrap_or_else(|e| e.into_inner());
@@ -904,6 +922,37 @@ mod tests {
         assert_eq!(asks(&cache), 2);
         assert!(cache.failed.is_empty());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The shell would make the images of an item whose name (or a
+    /// folder's above it) ends in a dot or a space of another (`x` for
+    /// `x.`, #592): none is asked of it. It shows the icon of its kind once
+    /// another item gave it; no thumbnail nor overlay.
+    #[test]
+    fn no_image_is_asked_of_a_name_the_shell_takes_for_another() {
+        let _guard = crate::test_lock();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let mut dot = Entry::share(PathBuf::from(r"C:\nowhere\x."));
+        dot.is_dir = false;
+        let mut inside = Entry::share(PathBuf::from(r"C:\nowhere\d.\a.zq592"));
+        inside.is_dir = false;
+        inside.ext = "zq592".into();
+        let folder = Entry::share(PathBuf::from(r"C:\nowhere\y "));
+        assert!(cache.entry_icon(&dot, 32).is_none());
+        assert!(cache.entry_icon(&inside, 32).is_none());
+        assert!(cache.entry_large_icon(&folder, 96).is_none());
+        assert!(cache.entry_thumb(&dot, 96).is_none());
+        assert!(cache.overlay(&inside, 32).is_none());
+        assert!(cache.item_icon(r"C:\nowhere\x.", 32).is_none());
+        assert!(cache.item_pixels(r"C:\nowhere\x.", 32).is_none());
+        assert_eq!(cache.asked(), [], "asked of the shell");
+        assert!(cache.overlay_index.lock().unwrap().states.is_empty(), "overlays asked");
+        // The kind's icon once another item gave it.
+        let made = texture(&ctx, "zq592", &shell::Image { width: 1, height: 1, rgba: vec![0; 4] });
+        cache.textures.insert((IconKey::Ext("zq592".into()), 32), Some(made.clone()));
+        assert_eq!(cache.entry_icon(&inside, 32), Some(made.id()));
+        assert_eq!(cache.asked(), []);
     }
 
     #[test]

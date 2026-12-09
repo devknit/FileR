@@ -18,6 +18,10 @@ pub struct Shortcut {
 /// Reads a shortcut to a file or program. None for shortcuts that only the
 /// shell can start (installer-advertised ones, or without a file target).
 pub fn read_shortcut(lnk: &Path) -> Option<Shortcut> {
+    // Win32 would read another (`d\a.lnk` for `d.\a.lnk`, #592).
+    if crate::fsutil::win32_alters(lnk) {
+        return None;
+    }
     use windows::Win32::System::Com::{IPersistFile, STGM_READ};
     use windows::Win32::UI::Shell::{IShellLinkDataList, IShellLinkW, ShellLink, SLDF_HAS_DARWINID, SLDF_RUNAS_USER};
     let text = |buf: &[u16]| String::from_utf16_lossy(&buf[..buf.iter().position(|c| *c == 0).unwrap_or(buf.len())]);
@@ -59,7 +63,7 @@ pub fn create_shortcut(target: &Path, lnk: &Path) -> windows::core::Result<()> {
     // name without them (in `d` for `d.`), found free under the name given
     // (`fsutil::unique_target`), or lead to another item (#583).
     if crate::fsutil::win32_alters(target) || crate::fsutil::win32_alters(lnk) {
-        return Err(windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_NAME.0).into());
+        return Err(super::invalid_name());
     }
     unsafe {
         let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;

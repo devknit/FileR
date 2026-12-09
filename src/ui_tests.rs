@@ -10718,3 +10718,129 @@ fn a_bookmark_edit_opened_again_takes_the_letters_where_it_left_off() {
     h.key(Key::Escape, Modifiers::NONE);
     assert_eq!(name(&h), None);
 }
+
+/// Makes `items` in `dir` by their exact names (`\\?\`: a name ending in a
+/// dot or a space is not taken for another), each folder (ending in `\`)
+/// empty, each file holding its own name.
+fn make_exactly(dir: &std::path::Path, items: &[&str]) {
+    for item in items {
+        let at = crate::fsutil::verbatim(&dir.join(item)).into_owned();
+        if item.ends_with('\\') {
+            std::fs::create_dir_all(&at).unwrap();
+        } else {
+            std::fs::write(&at, item).unwrap();
+        }
+    }
+}
+
+/// The shell takes a name ending in a dot or a space (or a folder's above
+/// it) for another item: `x.` for `x`, with or without `\\?\` (#592). Such
+/// an item is not handed to it, but told why: its menu (that of its empty
+/// area, opened in it), Properties and opening it. The item without the dot
+/// is, as before.
+#[test]
+fn an_item_the_shell_takes_for_another_is_not_handed_to_it() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["x\\", "x.\\", "x\\in.txt", "x.\\in.txt", "f.txt."]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 3);
+    let told = |h: &mut Harness, name: &str| {
+        let toast = h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
+        assert_eq!(toast, Some((crate::i18n::trf("error.shell_name", &[("name", &name)]), true)), "{name}");
+    };
+    let choose = |h: &mut Harness, name: &str| {
+        let t = h.app.tab_mut();
+        t.sel.set.clear();
+        t.sel.set.insert(dir.join(name));
+        assert_eq!(h.app.tab().targets(), [dir.join(name)]);
+    };
+    choose(&mut h, "x.");
+    h.app.open_context_menu(id, false);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for x.");
+    told(&mut h, "x.");
+    h.app.exec(Cmd::Properties);
+    told(&mut h, "x.");
+    choose(&mut h, "f.txt.");
+    h.app.open_file(&dir.join("f.txt."));
+    // Opened on the answer of a thread of its own (no shortcut to read).
+    assert!(step_for(&mut h, 5.0, |h| h.app.overlay.toast.is_some() || h.app.state.recents.contains(&dir.join("f.txt."))));
+    told(&mut h, "f.txt.");
+    assert!(!h.app.state.recents.contains(&dir.join("f.txt.")), "opened");
+    // x as before.
+    choose(&mut h, "x");
+    h.app.open_context_menu(id, false);
+    let (token, ..) = h.app.pending_menu.take().expect("the menu of x asked for");
+    h.app.menus.close(token);
+    assert_eq!(h.app.overlay.toast, None);
+    // The empty area of x. (the item in it named as it is).
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.join("x."));
+    h.wait_listed(id, 1);
+    h.app.tab_mut().sel.set.clear();
+    h.app.open_context_menu(id, true);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for x.'s empty area");
+    told(&mut h, "x.");
+    let name = dir.join("x.").join("in.txt");
+    choose(&mut h, "x.\\in.txt");
+    h.app.open_context_menu(id, false);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for {}", name.display());
+    told(&mut h, "x.");
+}
+
+/// An item the shell takes for another (`c.`, #592) is not put on the
+/// system clipboard: pasted elsewhere, the shell would paste `c` (Explorer
+/// does). Copied for FileR alone, told so; pasted in FileR, it is `c.`
+/// itself (as before). What was on the system clipboard is not pasted in
+/// its place. Other items go on the system clipboard as before.
+#[test]
+fn copying_an_item_the_shell_takes_for_another_keeps_it_for_filer() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["c\\", "c.\\", "c\\in.txt", "c.\\in.txt", "dst\\", "old.txt"]);
+    let on_clipboard = || crate::platform::TEST_CLIPBOARD.with(|c| c.borrow().clone());
+    crate::platform::TEST_CLIPBOARD.with(|c| *c.borrow_mut() = Some((vec![dir.join("old.txt")], false)));
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 4);
+    h.app.tab_mut().sel.set.insert(dir.join("c."));
+    h.app.exec(Cmd::Copy);
+    let toast = h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
+    assert_eq!(toast, Some((crate::i18n::trf("status.copied_in_filer", &[("count", &1), ("name", &"c.")]), true)));
+    assert_eq!(on_clipboard(), None, "on the system clipboard");
+    assert_eq!(h.app.clipboard, Some((vec![dir.join("c.")], false)));
+    let dst = dir.join("dst");
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dst.clone());
+    h.wait_listed(id, 0);
+    h.app.exec(Cmd::Paste);
+    let pasted = crate::fsutil::verbatim(&dst.join("c.").join("in.txt")).into_owned();
+    assert!(step_for(&mut h, 10.0, |h| h.app.jobs.is_empty() && pasted.exists()), "pasted");
+    assert_eq!(std::fs::read_to_string(&pasted).unwrap(), "c.\\in.txt", "c. itself");
+    assert_eq!(std::fs::read_dir(&dst).unwrap().count(), 1, "nothing else pasted");
+    // c as before.
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 4);
+    h.app.tab_mut().sel.set.clear();
+    h.app.tab_mut().sel.set.insert(dir.join("c"));
+    h.app.exec(Cmd::Cut);
+    assert_eq!(on_clipboard(), Some((vec![dir.join("c")], true)));
+    let toast = h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
+    assert_eq!(toast, Some((crate::i18n::trf("status.cut", &[("count", &1)]), false)));
+}
+
+/// The items listed below a folder whose name ends in a dot are its own
+/// (#592): Win32 would read `x` for `x.`.
+#[test]
+fn the_items_below_a_folder_named_with_a_dot_at_its_end_are_its_own() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["x\\", "x.\\", "x\\in.txt", "x.\\long name.txt"]);
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 2);
+    h.app.tab_mut().toggle_subfolders();
+    h.wait_listed(id, 4);
+    let mut rows: Vec<(PathBuf, u64)> = h.app.tab().rows.iter().filter(|r| !r.e.is_dir).map(|r| (r.e.path.clone(), r.e.size)).collect();
+    rows.sort();
+    assert_eq!(rows, [(dir.join("x").join("in.txt"), 8), (dir.join("x.").join("long name.txt"), 16)]);
+}
