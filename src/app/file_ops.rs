@@ -144,7 +144,7 @@ fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) -> Dropped {
     fsutil::wait_while_held(&dest);
     let asks = platform::PathAsks::of_any(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path)));
     let asked = |ask: &dyn Fn() -> bool| asks.ask().map(|_ask| ask());
-    if paths.is_empty() || asked(&|| dest.is_dir()) != Some(true) {
+    if paths.is_empty() || asked(&|| fsutil::exact(&dest).is_dir()) != Some(true) {
         return Dropped::Nothing;
     }
     let op = crate::tab::drop_op_asked(&paths, &dest, mods);
@@ -447,6 +447,9 @@ impl App {
 
     /// Opens a file as `open_file` does, with command-line arguments.
     pub fn open_file_with(&mut self, path: &Path, args: &str) {
+        if !self.shell_may_take([path]) {
+            return;
+        }
         let tx = self.opened.0.clone();
         let ctx = self.ctx.clone();
         let path = path.to_path_buf();
@@ -488,14 +491,22 @@ impl App {
         if paths.is_empty() || fsutil::is_this_pc(&self.tab().path) {
             return;
         }
-        if !platform::clipboard_set_files(&paths, cut) {
+        // One other apps would take for another item (`c` for `c.`, #592)
+        // is kept for FileR alone: the system clipboard emptied, so that what
+        // was on it is not pasted in its place.
+        let altered = paths.iter().find_map(|p| fsutil::altered_name(p)).map(|n| n.to_string_lossy().into_owned());
+        let put = if altered.is_some() { platform::clipboard_clear() } else { platform::clipboard_set_files(&paths, cut) };
+        if !put {
             self.toast(tr("status.clipboard_failed"), true);
             return;
         }
         let n = paths.len();
         self.cut_set = if cut { paths.iter().cloned().collect() } else { HashSet::new() };
         self.clipboard = Some((paths, cut));
-        self.toast(trf(if cut { "status.cut" } else { "status.copied" }, &[("count", &n)]), false);
+        match altered {
+            Some(name) => self.toast(trf(if cut { "status.cut_in_filer" } else { "status.copied_in_filer" }, &[("count", &n), ("name", &name)]), true),
+            None => self.toast(trf(if cut { "status.cut" } else { "status.copied" }, &[("count", &n)]), false),
+        }
     }
 
     pub(crate) fn paste(&mut self, dest: PathBuf) {
@@ -675,6 +686,22 @@ mod tests {
         assert!(matches!(&dropped, Dropped::Linked(failed) if failed.is_empty()));
         assert_eq!(std::fs::read_dir(&to).unwrap().count(), 1, "the shortcut made");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A drop into a folder whose name ends in a dot (`d.`) is a drop into
+    /// it, there without `d` too: Win32 would look for `d` (#592).
+    #[test]
+    fn a_drop_into_a_folder_named_with_a_dot_at_its_end_goes_into_it() {
+        let dir = std::env::temp_dir().join(format!("filer_drop_into_dot_{}", std::process::id()));
+        let verbatim = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
+        let _ = std::fs::remove_dir_all(verbatim(&dir));
+        let d_dot = dir.join("d.");
+        std::fs::create_dir_all(verbatim(&d_dot)).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, "a").unwrap();
+        let dropped = drop_asked(vec![file.clone()], d_dot.clone(), Modifiers::NONE);
+        assert!(matches!(&dropped, Dropped::Job(OpKind::Move, sources, d) if *sources == [file.clone()] && *d == d_dot), "moved into d.");
+        std::fs::remove_dir_all(verbatim(&dir)).unwrap();
     }
 
     /// A shortcut dropped into a folder whose name ends in a dot (`d.`, by

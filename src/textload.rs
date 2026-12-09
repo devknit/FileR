@@ -6,7 +6,7 @@ use std::path::Path;
 pub const TEXT_LIMIT: u64 = 256 * 1024;
 
 pub fn load_text(path: &Path) -> std::io::Result<Option<(String, bool, &'static str)>> {
-    let f = std::fs::File::open(path)?;
+    let f = std::fs::File::open(crate::fsutil::exact(path))?;
     let len = f.metadata()?.len();
     let mut buf = Vec::new();
     f.take(TEXT_LIMIT).read_to_end(&mut buf)?;

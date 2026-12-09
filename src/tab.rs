@@ -521,7 +521,7 @@ fn watch_folder(watched: Arc<(Mutex<Watched>, Condvar)>, tx: Sender<Seen>, ctx: 
             }
             (w.path.clone(), items)
         };
-        let mtime = fsutil::asked(&path, || std::fs::metadata(&path)).and_then(|m| m.modified()).ok();
+        let mtime = fsutil::asked(&path, || std::fs::metadata(fsutil::exact(&path))).and_then(|m| m.modified()).ok();
         let items = items.then(|| {
             let from = Instant::now();
             let sign = folder_sign(&path);
@@ -577,7 +577,7 @@ fn folder_sign(path: &Path) -> Option<u64> {
     let mut sign = 0u64;
     for entry in fsutil::items(path).ok()? {
         let Ok(md) = entry.metadata() else { continue };
-        sign = sign.wrapping_add(item_sign(&Entry::from_metadata(entry.path(), &md)));
+        sign = sign.wrapping_add(item_sign(&Entry::from_metadata(path.join(entry.file_name()), &md)));
     }
     Some(sign)
 }
@@ -810,7 +810,7 @@ impl Tab {
             let mtime = if fsutil::is_this_pc(&path) {
                 None
             } else {
-                fsutil::asked(&path, || std::fs::metadata(&path)).and_then(|m| m.modified()).ok()
+                fsutil::asked(&path, || std::fs::metadata(fsutil::exact(&path))).and_then(|m| m.modified()).ok()
             };
             // The network: shown as computers and devices turn up.
             let result = if fsutil::is_network(&path) {
@@ -1179,12 +1179,12 @@ impl Tab {
         std::thread::spawn(move || {
             let mut last = Instant::now();
             let mut batch = Vec::new();
-            for e in fsutil::walked(&root, walkdir::WalkDir::new(&root).min_depth(2).follow_links(false).into_iter()) {
+            for (path, e) in fsutil::walked_exactly(&root, |w| w.min_depth(2).follow_links(false)) {
                 if c.load(Ordering::Relaxed) {
                     return;
                 }
                 if let Ok(md) = e.metadata() {
-                    batch.push(Arc::new(Entry::from_metadata(e.path().to_path_buf(), &md)));
+                    batch.push(Arc::new(Entry::from_metadata(path, &md)));
                 }
                 if last.elapsed() > Duration::from_millis(200) {
                     r.lock().unwrap_or_else(|e| e.into_inner()).append(&mut batch);

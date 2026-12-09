@@ -68,7 +68,7 @@ fn stamp_of(e: &Entry) -> Option<Stamp> {
 
 /// The stamp of `path` as it is now; none if it cannot be had.
 fn stamp_now(path: &std::path::Path) -> Option<Stamp> {
-    let m = std::fs::metadata(path).ok()?;
+    let m = std::fs::metadata(fsutil::exact(path)).ok()?;
     Some((if m.is_dir() { 0 } else { m.len() }, m.modified().ok()?))
 }
 
@@ -1748,7 +1748,7 @@ fn image_readers() -> &'static Lanes<DecodeJob> {
 fn read_image(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<u8>>> {
     use std::io::Read;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?.take(limit + 1).read_to_end(&mut bytes)?;
+    std::fs::File::open(fsutil::exact(path))?.take(limit + 1).read_to_end(&mut bytes)?;
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 

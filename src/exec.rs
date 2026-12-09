@@ -31,17 +31,21 @@ impl App {
         match cmd {
             Cmd::OpenFileExplorer => {
                 let p = self.tab().path.clone();
-                platform::open_in_explorer(&p);
+                if self.shell_may_take([p.as_path()]) {
+                    platform::open_in_explorer(&p);
+                }
             }
             Cmd::OpenConsole => {
                 let p = self.tab().path.clone();
-                if !fsutil::is_this_pc(&p) {
+                if !fsutil::is_this_pc(&p) && self.shell_may_take([p.as_path()]) {
                     platform::open_terminal(&p);
                 }
             }
             Cmd::Properties => {
                 let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
-                self.menus.properties(target);
+                if self.shell_may_take([target.as_path()]) {
+                    self.menus.properties(target);
+                }
             }
             Cmd::ContextMenu => {
                 let bg = self.tab().targets().is_empty();

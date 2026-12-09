@@ -510,7 +510,9 @@ fn size(path: &Path, stale: &dyn Fn() -> bool) -> Option<Found> {
         return Some(Found::Size(None));
     }
     let mut total = 0u64;
-    for e in fsutil::walked(path, walkdir::WalkDir::new(path).follow_links(false).into_iter()) {
+    // From `\\?\`: Win32 takes no folder below for another (`x` for `x.`,
+    // #592). Only the sizes are taken, not the paths.
+    for e in fsutil::walked(path, walkdir::WalkDir::new(fsutil::verbatim(path)).follow_links(false).into_iter()) {
         if stale() {
             return None;
         }
@@ -652,6 +654,28 @@ mod tests {
         assert_eq!(crate::platform::held_off(&folder.0, move || count(&dir, &|| false)), (true, Some(Found::Counts(1, 1))), "counted");
         let dir = folder.0.clone();
         assert_eq!(crate::platform::held_off(&folder.0, move || size(&dir, &|| false)), (true, Some(Found::Size(Some(8)))), "sized");
+    }
+
+    /// A folder whose name (or one's in it) ends in a dot or a space is
+    /// counted and sized itself: Win32 would read `x` for `x.` (#592).
+    #[test]
+    fn a_folder_named_with_a_dot_at_its_end_is_counted_and_sized_itself() {
+        let folder = TestDir::new("dot_names");
+        let at = |rel: &str| crate::fsutil::verbatim(&folder.0.join(rel)).into_owned();
+        for d in [r"x\a", r"x.\b.", r"x.\c"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        for (f, bytes) in [(r"x\in.txt", 1), (r"x.\in.txt", 20), (r"x.\b.\in.txt", 300), (r"x.\b\in.txt", 4000)] {
+            if let Some(d) = Path::new(f).parent() {
+                std::fs::create_dir_all(at(&d.to_string_lossy())).unwrap();
+            }
+            std::fs::write(at(f), vec![b'.'; bytes]).unwrap();
+        }
+        let x_dot = folder.0.join("x.");
+        assert_eq!(count(&x_dot, &|| false), Some(Found::Counts(3, 1)), "x.'s: b., b, c and in.txt");
+        assert_eq!(size(&x_dot, &|| false), Some(Found::Size(Some(4320))), "x.'s, b.'s and b's files");
+        assert_eq!(size(&folder.0.join("x"), &|| false), Some(Found::Size(Some(1))));
+        assert_eq!(size(&folder.0, &|| false), Some(Found::Size(Some(4321))), "x. read itself from above too");
     }
 
     #[test]

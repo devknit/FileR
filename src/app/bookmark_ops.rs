@@ -131,7 +131,7 @@ impl App {
                     // One on the network is left out only once known gone
                     // (asked in the background): asking here could stall
                     // the window (#474).
-                    let there = if fsutil::on_network(&p) { self.probe.may_exist(&p) } else { p.exists() };
+                    let there = if fsutil::on_network(&p) { self.probe.may_exist(&p) } else { fsutil::exact(&p).exists() };
                     if there && !bookmarks::contains(self.bm_tree(), &p) && !new.contains(&p) {
                         new.push(p);
                     }

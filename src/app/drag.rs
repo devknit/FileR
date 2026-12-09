@@ -60,6 +60,13 @@ impl App {
                 ctx.request_repaint();
                 return;
             }
+            // Not handed to other programs: they would take `x` for `x.`
+            // (#592). Within FileR, the drag goes on as before.
+            if !self.shell_may_take(paths.iter().map(PathBuf::as_path)) {
+                self.end_left_drag(ctx);
+                ctx.request_repaint();
+                return;
+            }
             let image = self.drag_image(&paths[0], ctx.pixels_per_point());
             let texts = [tr("drag.copy"), tr("drag.move"), tr("drag.link")];
             let out = crate::shell::drag_out(self.hwnd, &paths, image.as_deref(), &texts);

@@ -256,6 +256,14 @@ impl Drop for Pidls {
     }
 }
 
+/// What the shell is not given a path for: one with a name ending in a dot
+/// or a space (`fsutil::win32_alters`). It takes `x.` for `x`, and `\\?\`
+/// it refuses: a menu, a drag or a drop of it would act on `x`, the menu
+/// of its empty area make or paste in `x` (#583, #592).
+fn invalid_name() -> windows::core::Error {
+    windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_NAME.0).into()
+}
+
 /// The shell's `T` for `paths` (a context menu, a data object, a drop
 /// target), asked of the first one's folder, after their item IDs: kept
 /// until the object is released. The others must be in the same folder, or
@@ -269,7 +277,12 @@ unsafe fn ui_object<T: Interface>(hwnd: HWND, paths: &[&Path]) -> windows::core:
     Ok((pidls, object))
 }
 
+/// The item ID of `path`. One the shell would take for another item is
+/// refused as a name it does not take (see `invalid_name`).
 fn parse(path: &Path) -> windows::core::Result<*mut ITEMIDLIST> {
+    if crate::fsutil::win32_alters(path) {
+        return Err(invalid_name());
+    }
     let w = wide(path);
     let mut pidl: *mut ITEMIDLIST = std::ptr::null_mut();
     unsafe { SHParseDisplayName(PCWSTR(w.as_ptr()), None, &mut pidl, 0, None)? };

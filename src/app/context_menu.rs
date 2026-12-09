@@ -9,6 +9,17 @@ use super::*;
 pub type Dropped = (PathBuf, Result<Option<u32>, String>);
 
 impl App {
+    /// Whether `paths` may be handed to the shell (its menus, Properties,
+    /// opening, a drag out, a drop on a file, Explorer, the terminal). One
+    /// it would take for another item is not (`x` for `x.`, with or without
+    /// `\\?\`: `fsutil::win32_alters`, #592), and the user told why.
+    pub(crate) fn shell_may_take<'a>(&mut self, paths: impl IntoIterator<Item = &'a Path>) -> bool {
+        let Some(name) = paths.into_iter().find_map(fsutil::altered_name) else { return true };
+        let name = name.to_string_lossy().into_owned();
+        self.toast(trf("error.shell_name", &[("name", &name)]), true);
+        false
+    }
+
     pub fn open_context_menu(&mut self, panel: u64, background: bool) {
         self.active_panel = panel;
         let dir = self.tab().path.clone();
@@ -16,6 +27,10 @@ impl App {
             return;
         }
         let paths = if background { Vec::new() } else { self.tab().targets() };
+        let handed = if background { std::slice::from_ref(&dir) } else { paths.as_slice() };
+        if !self.shell_may_take(handed.iter().map(PathBuf::as_path)) {
+            return;
+        }
         let target = if background {
             Target::Background(dir)
         } else if paths.is_empty() {

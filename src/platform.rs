@@ -1444,10 +1444,29 @@ fn drop_effect_format() -> u32 {
     unsafe { RegisterClipboardFormatW(name.as_ptr()) }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The system clipboard as a test sees it: the files on it and whether
+    /// they were cut. Its own, so that tests neither read the user's nor
+    /// write over it as they run.
+    pub static TEST_CLIPBOARD: std::cell::RefCell<Option<(Vec<PathBuf>, bool)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// `change` made to the test's clipboard (see `TEST_CLIPBOARD`): what it
+/// gives is what the call on the system clipboard returns.
+#[cfg(test)]
+fn on_test_clipboard<T>(change: impl FnOnce(&mut Option<(Vec<PathBuf>, bool)>) -> T) -> Option<T> {
+    Some(TEST_CLIPBOARD.with(|c| change(&mut c.borrow_mut())))
+}
+
 /// Puts files on the system clipboard (CF_HDROP) so they can be pasted in
 /// Explorer and other apps. `cut` marks them as a move. False: the files
 /// are not on it (another app holds the clipboard, or it refused them).
 pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
+    #[cfg(test)]
+    if let Some(put) = on_test_clipboard(|c| *c = Some((paths.to_vec(), cut))).map(|()| true) {
+        return put;
+    }
     let mut list: Vec<u16> = Vec::new();
     for p in paths {
         list.extend(p.as_os_str().encode_wide());
@@ -1484,16 +1503,7 @@ pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
     let text_bytes: Vec<u8> = text.iter().flat_map(|c| c.to_le_bytes()).collect();
 
     unsafe {
-        // Another app may hold the clipboard for a moment.
-        let mut open = false;
-        for _ in 0..10 {
-            if OpenClipboard(null_mut()) != 0 {
-                open = true;
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-        if !open {
+        if !open_clipboard() {
             return false;
         }
         let ok = EmptyClipboard() != 0
@@ -1502,6 +1512,35 @@ pub fn clipboard_set_files(paths: &[PathBuf], cut: bool) -> bool {
         if ok {
             put_on_clipboard(CF_UNICODETEXT as u32, &text_bytes);
         }
+        CloseClipboard();
+        ok
+    }
+}
+
+/// Opens the clipboard, which another app may hold for a moment: tried
+/// for up to about 200 ms. True: it is open, to be closed by the caller.
+unsafe fn open_clipboard() -> bool {
+    for _ in 0..10 {
+        if OpenClipboard(null_mut()) != 0 {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
+}
+
+/// Empties the system clipboard: what was copied before is pasted no more
+/// in FileR nor elsewhere. False: another app holds it.
+pub fn clipboard_clear() -> bool {
+    #[cfg(test)]
+    if let Some(cleared) = on_test_clipboard(|c| *c = None).map(|()| true) {
+        return cleared;
+    }
+    unsafe {
+        if !open_clipboard() {
+            return false;
+        }
+        let ok = EmptyClipboard() != 0;
         CloseClipboard();
         ok
     }
@@ -1536,6 +1575,10 @@ fn cut_of(bytes: &[u8]) -> bool {
 
 /// Files currently on the system clipboard and whether they were cut.
 pub fn clipboard_get_files() -> Option<(Vec<PathBuf>, bool)> {
+    #[cfg(test)]
+    if let Some(on) = on_test_clipboard(|c| c.clone()) {
+        return on;
+    }
     unsafe {
         if IsClipboardFormatAvailable(CF_HDROP) == 0 {
             return None;

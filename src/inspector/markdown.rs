@@ -78,7 +78,7 @@ fn follow(id: u64, doc: Option<PathBuf>, dir: &Path, target: PathBuf, anchor: Op
     let _ = std::thread::Builder::new().name("markdown link".into()).spawn(move || {
         #[cfg(test)]
         wait_while_held(&target);
-        let found = crate::fsutil::asked(&target, || std::fs::metadata(&target)).ok().map(|m| m.is_file());
+        let found = crate::fsutil::asked(&target, || std::fs::metadata(crate::fsutil::exact(&target))).ok().map(|m| m.is_file());
         if let Some(f) = followed().get_mut(&id).filter(|f| f.seq == seq) {
             f.found = Some(found);
         }

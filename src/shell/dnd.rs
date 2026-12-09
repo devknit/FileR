@@ -421,6 +421,51 @@ mod tests {
         assert_eq!(long(&carried(&mixed)), long(&mixed));
     }
 
+    /// The shell takes a name ending in a dot or a space for another item
+    /// (`x` for `x.`, `\\?\` it refuses): the menus, a drag out, a drop on
+    /// a file and the images are not made of such an item, nor of one
+    /// inside a folder so named, but refused as a name it does not take
+    /// (#592). The item without them is as before.
+    #[test]
+    fn the_shell_is_handed_no_name_it_takes_for_another() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        com_init();
+        let dir = std::env::temp_dir().join(format!("filer-shell-dot-names-{}", std::process::id()));
+        let whole = |p: &Path| PathBuf::from(format!(r"\\?\{}", p.display()));
+        let _ = std::fs::remove_dir_all(whole(&dir));
+        let (x, x_dot, d_dot) = (dir.join("x"), dir.join("x."), dir.join("d."));
+        for d in [&x, &x_dot, &d_dot] {
+            std::fs::create_dir_all(whole(d)).unwrap();
+        }
+        std::fs::write(whole(&x.join("in.txt")), "x").unwrap();
+        std::fs::write(whole(&x_dot.join("in.txt")), "x.").unwrap();
+        std::fs::write(whole(&d_dot.join("in.txt")), "d.").unwrap();
+        let (note, note_dot) = (dir.join("note.txt"), dir.join("note.txt."));
+        std::fs::write(whole(&note), "n").unwrap();
+        std::fs::write(whole(&note_dot), "n.").unwrap();
+        let invalid_name = windows::core::HRESULT::from_win32(windows::Win32::Foundation::ERROR_INVALID_NAME.0);
+        let refused = |r: windows::core::Result<()>, what: &str| assert_eq!(r.map_err(|e| e.code()), Err(invalid_name), "{what}");
+        refused(crate::shell::ShellMenu::for_items(0, &[x_dot.clone()]).map(|m| m.keep_extensions()), "the menu of x.");
+        refused(crate::shell::ShellMenu::for_items(0, &[x.clone(), x_dot.clone()]).map(|m| m.keep_extensions()), "the menu of x and x.");
+        refused(crate::shell::ShellMenu::for_items(0, &[d_dot.join("in.txt")]).map(|m| m.keep_extensions()), "the menu of an item in d.");
+        refused(crate::shell::ShellMenu::for_background(0, &x_dot).map(|m| m.keep_extensions()), "the menu of x.'s empty area");
+        refused(unsafe { data_object(HWND::default(), &[x_dot.clone()]) }.map(|_| ()), "a drag out of x.");
+        refused(unsafe { data_object(HWND::default(), &[x.join("in.txt"), d_dot.join("in.txt")]) }.map(|_| ()), "a drag out of items of folders, one in d.");
+        // A text file takes no drop: nothing is run, before or after.
+        refused(drop_on(&note_dot, &[x.join("in.txt")], false, false, false).map(|_| ()), "a drop on note.txt.");
+        refused(drop_on(&note, &[x_dot.clone()], false, false, false).map(|_| ()), "a drop of x.");
+        assert!(crate::shell::item_image(&x_dot.to_string_lossy(), 32, false).is_none(), "an icon of x.");
+        assert!(crate::shell::item_image(&note_dot.to_string_lossy(), 32, true).is_none(), "a thumbnail of note.txt.");
+        // The items without the dot.
+        crate::shell::ShellMenu::for_items(0, &[x.clone()]).expect("the menu of x").keep_extensions();
+        assert!(unsafe { data_object(HWND::default(), &[x.clone(), note.clone()]) }.is_ok(), "a drag out of x");
+        assert!(crate::shell::item_image(&x.to_string_lossy(), 32, false).is_some(), "an icon of x");
+        // Nothing was changed: removed by their exact names.
+        assert_eq!(std::fs::read_to_string(whole(&x.join("in.txt"))).unwrap(), "x");
+        assert_eq!(std::fs::read_dir(whole(&x)).unwrap().count(), 1, "nothing dropped in x");
+        std::fs::remove_dir_all(whole(&dir)).unwrap();
+    }
+
     /// A drop target that answers as told and notes what it is called with.
     #[windows::core::implement(windows::Win32::System::Ole::IDropTarget)]
     struct Target {

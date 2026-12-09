@@ -167,7 +167,7 @@ fn next_due(known: &HashMap<PathBuf, Known>, root: &str, frame: u64, fresh_for: 
 }
 
 fn kind_of(path: &Path) -> Kind {
-    match std::fs::metadata(path) {
+    match std::fs::metadata(crate::fsutil::exact(path)) {
         Ok(m) if m.is_dir() => Kind::Folder,
         Ok(_) => Kind::File,
         Err(_) => Kind::Missing,

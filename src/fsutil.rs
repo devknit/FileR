@@ -433,7 +433,7 @@ fn same_components(a: &Path, b: &Path, or_inside: bool, ask: bool) -> bool {
 pub fn is_folder(path: &Path) -> bool {
     #[cfg(test)]
     wait_while_held(path);
-    is_this_pc(path) || is_network(path) || unc_server(path).is_some() || asked(path, || Ok(path.is_dir())).unwrap_or(false)
+    is_this_pc(path) || is_network(path) || unc_server(path).is_some() || asked(path, || Ok(exact(path).is_dir())).unwrap_or(false)
 }
 
 /// `ask` of `path`, the end of the process held off meanwhile (see
@@ -452,7 +452,10 @@ pub fn ending() -> std::io::Error {
 
 /// The items of the folder `path` as `std::fs::read_dir` gives them (those
 /// it fails on left out), each read as `asked`: none once the process is
-/// ending. The drive is looked at once, the reads counted each.
+/// ending. The drive is looked at once, the reads counted each. The folder
+/// is read by its exact name (`exact`), and so `e.path()` is spelled with
+/// `\\?\` for one Win32 would take for another: `path.join(e.file_name())`
+/// is spelled as `path`.
 pub fn items(path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
     items_by(crate::platform::PathAsks::new(path), path)
 }
@@ -461,7 +464,7 @@ pub fn items(path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEn
 /// looked at once for it, #555).
 pub fn items_by(asks: crate::platform::PathAsks, path: &Path) -> std::io::Result<impl Iterator<Item = std::fs::DirEntry>> {
     let mut items = match asks.ask() {
-        Some(_ask) => std::fs::read_dir(path)?,
+        Some(_ask) => std::fs::read_dir(exact(path))?,
         None => return Err(ending()),
     };
     Ok(std::iter::from_fn(move || loop {
@@ -489,6 +492,24 @@ pub fn walked_by(asks: crate::platform::PathAsks, mut walk: walkdir::IntoIter) -
     })
 }
 
+/// `walked` from `root` as `walk` makes it of a `WalkDir`, each folder
+/// read by its exact name: the walk goes from `verbatim(root)`, so that
+/// Win32 takes none below for another (`x` for `x.`, #592). Each item comes
+/// with its path spelled from `root`, as the walk's own would be from it:
+/// what the walk put after `whole`, joined to `root` (a copy, as the walk's
+/// own path taken would be).
+pub fn walked_exactly(root: &Path, walk: impl FnOnce(walkdir::WalkDir) -> walkdir::WalkDir) -> impl Iterator<Item = (PathBuf, walkdir::DirEntry)> {
+    let whole = verbatim(root).into_owned();
+    let root = root.to_path_buf();
+    walked(&root, walk(walkdir::WalkDir::new(&whole)).into_iter()).map(move |e| {
+        let path = match e.path().strip_prefix(&whole) {
+            Ok(rest) if !rest.as_os_str().is_empty() => root.join(rest),
+            _ => root.clone(),
+        };
+        (path, e)
+    })
+}
+
 pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
     if is_this_pc(path) {
         return Ok(crate::platform::list_drives().iter().map(Entry::drive).collect());
@@ -502,7 +523,7 @@ pub fn read_dir(path: &Path) -> std::io::Result<Vec<Entry>> {
     let mut out = Vec::new();
     for entry in items(path)? {
         let Ok(md) = entry.metadata() else { continue };
-        out.push(Entry::from_metadata(entry.path(), &md));
+        out.push(Entry::from_metadata(path.join(entry.file_name()), &md));
     }
     Ok(out)
 }
@@ -521,7 +542,7 @@ pub fn list_subdirs(path: &Path, show_hidden: bool) -> Vec<PathBuf> {
         Ok(rd) => rd
             .filter_map(|e| {
                 let md = e.metadata().ok()?;
-                (is_dir_md(&md) && (show_hidden || !is_hidden(&md))).then(|| e.path())
+                (is_dir_md(&md) && (show_hidden || !is_hidden(&md))).then(|| path.join(e.file_name()))
             })
             .collect(),
         Err(_) => Vec::new(),
@@ -875,11 +896,30 @@ pub fn verbatim(path: &Path) -> std::borrow::Cow<'_, Path> {
 /// refuses, and even the item it lists itself as `x.` it deletes or puts in
 /// the Recycle Bin as `x` (#583).
 pub fn win32_alters(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    path.components().any(|c| match c {
-        std::path::Component::Normal(name) => name.encode_wide().last().is_some_and(|c| c == u16::from(b'.') || c == u16::from(b' ')),
-        _ => false,
+    altered_name(path).is_some()
+}
+
+/// The first name in `path` ending in a dot or a space (see
+/// `win32_alters`), as spelled there. Only the spelling is looked along,
+/// once, the last character of each name: it is asked of each item drawn
+/// and each folder read (#592).
+pub fn altered_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    path.components().find_map(|c| match c {
+        std::path::Component::Normal(name) if matches!(name.as_encoded_bytes().last(), Some(b'.' | b' ')) => Some(name),
+        _ => None,
     })
+}
+
+/// `path` for Win32 to read the item itself: `verbatim` when it would take
+/// it for another (`win32_alters`: `x` for `x.`, #592), else as it is. The
+/// folders listed and the files previewed are read so: nothing is asked of
+/// the file system, nor copied but for such a name.
+pub fn exact(path: &Path) -> std::borrow::Cow<'_, Path> {
+    if win32_alters(path) {
+        verbatim(path)
+    } else {
+        path.into()
+    }
 }
 
 /// Returns the i18n key of the problem when `name` is not a valid file name.
@@ -1220,6 +1260,45 @@ mod tests {
         rename_no_replace(&dir.join("y "), &dir.join("w")).unwrap();
         assert_eq!([is("x"), is("z"), is("y"), is("w")], [Some("x".into()), Some("x.".into()), Some("y".into()), Some("y ".into())]);
         assert_eq!([is("x."), is("y ")], [None, None]);
+        std::fs::remove_dir_all(at("")).unwrap();
+    }
+
+    /// What is read of a folder or a file whose name (or a folder's above
+    /// it) ends in a dot or a space is that item's (#592): Win32 would read
+    /// `x` for `x.`, and the listing would show `x`'s items under `x.`. Its
+    /// items are spelled from the path given, not with `\\?\`. A path typed
+    /// with a dot that only the item without it has is no folder: not taken
+    /// for that one (#592's 6).
+    #[test]
+    fn what_is_read_of_a_name_ending_in_a_dot_or_a_space_is_that_items() {
+        let dir = std::env::temp_dir().join(format!("filer_dot_reads_{}", std::process::id()));
+        let at = |name: &str| verbatim(&dir.join(name)).into_owned();
+        let _ = std::fs::remove_dir_all(at(""));
+        for d in [r"x\t", r"x.\s", r"y.", r"z \u", "w", r"d.\in"] {
+            std::fs::create_dir_all(at(d)).unwrap();
+        }
+        for (f, text) in [(r"x\in.txt", "x"), (r"x.\in.txt", "x.."), (r"y.\in.txt", "y."), (r"z \in.txt", "z  "), ("f.txt", "plain"), ("f.txt.", "dot!"), (r"d.\in\f.txt", "d.")] {
+            std::fs::write(at(f), text).unwrap();
+        }
+        let listed = |p: &Path| -> Vec<(PathBuf, u64)> {
+            let mut v: Vec<(PathBuf, u64)> = read_dir(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())).into_iter().map(|e| (e.path, e.size)).collect();
+            v.sort();
+            v
+        };
+        let x_dot = dir.join("x.");
+        assert_eq!(listed(&x_dot), [(x_dot.join("in.txt"), 3), (x_dot.join("s"), 0)], "x.'s items, not x's");
+        assert_eq!(listed(&dir.join("y.")), [(dir.join("y.").join("in.txt"), 2)], "y. alone");
+        assert_eq!(listed(&dir.join("z ")), [(dir.join("z ").join("in.txt"), 3), (dir.join("z ").join("u"), 0)], "z_ alone");
+        assert_eq!(listed(&dir.join("d.").join("in")), [(dir.join("d.").join("in").join("f.txt"), 2)], "in d.");
+        assert_eq!(list_subdirs(&x_dot, true), [x_dot.join("s")]);
+        let mut names: Vec<_> = items(&x_dot).unwrap().map(|e| e.file_name()).collect();
+        names.sort();
+        assert_eq!(names, ["in.txt", "s"]);
+        assert!(is_folder(&dir.join("y.")) && is_folder(&x_dot) && is_folder(&dir.join("d.").join("in")));
+        assert!(!is_folder(&dir.join("w.")), "w. typed is not w");
+        assert!(!is_folder(&dir.join("f.txt.")), "a file");
+        assert_eq!(crate::textload::load_text(&dir.join("f.txt.")).unwrap().map(|t| t.0), Some("dot!".to_string()));
+        assert_eq!(crate::textload::load_text(&dir.join("f.txt")).unwrap().map(|t| t.0), Some("plain".to_string()));
         std::fs::remove_dir_all(at("")).unwrap();
     }
 
