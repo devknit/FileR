@@ -12,8 +12,8 @@ mod process_ref;
 
 pub use dnd::{common_parent, drag_out, drop_on, has_drop_handler};
 #[cfg(test)]
-pub use drop_target::{fake, test_drop, test_step, test_target, Step};
-pub use drop_target::{accept_drops, ole_init, remove_held_leftovers, DropInbox, Held, OsDrop, OsDragFrame};
+pub use drop_target::{fake, file_id, test_drop, test_step, test_target, Step};
+pub use drop_target::{accept_drops, ole_init, remove_held_leftovers, Allowed, DropInbox, Held, OsDrop, OsDragFrame};
 pub use image::{item_image, kind_image, Image};
 pub use link::{create_shortcut, read_shortcut};
 pub use menu::{invoke_error, MenuItem, ShellMenu};

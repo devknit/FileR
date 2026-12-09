@@ -11016,6 +11016,145 @@ fn a_drag_from_another_program_shows_what_its_drop_does() {
     assert_eq!(links(&dest), 1, "not linked");
 }
 
+/// A move or a link the source does not allow is a copy, as the drag over
+/// the window shows it: from a program allowing a copy alone, dropped with
+/// no keys or with Shift within the volume, copied, left where it was;
+/// from one allowing no link, with Alt or Ctrl+Shift, copied, no shortcut
+/// made, and into the folder it is in, a copy made beside it, as with
+/// Ctrl. What the source allows is done as the keys have it. 7-Zip's
+/// temporary files, held, are FileR's own: moved out of its folder were
+/// 7-Zip to allow a copy alone, shown as a copy then (its own are not
+/// touched). Before, moved or linked as the keys had it, whatever the
+/// source allowed (#602).
+#[test]
+fn what_the_source_does_not_allow_is_dropped_as_a_copy() {
+    use crate::shell::fake::{Data, SEVEN_ZIP_TEMP};
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_MOVE};
+    use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
+    const MK_ALT: u32 = 0x20;
+    let mut h = Harness::new();
+    let from = TestDir::new();
+    for name in ["none.txt", "shift.txt", "alt.txt", "ctrl_shift.txt", "allowed.txt", "beside.txt"] {
+        std::fs::write(from.0.join(name), name).unwrap();
+    }
+    let dest = h.dir.0.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    h.app.exec(Cmd::SplitRight);
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    let (a, b) = (ids[0], ids[1]);
+    h.app.panel_mut(a).unwrap().tab_mut().navigate(from.0.clone());
+    h.app.panel_mut(b).unwrap().tab_mut().navigate(dest.clone());
+    assert!(step_for(&mut h, 5.0, |h| h.app.panel(a).unwrap().tab().settled() && h.app.panel(b).unwrap().tab().settled()), "listed");
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let over = |h: &Harness, id: u64| {
+        let c = h.app.panel_rect(id).center();
+        (c.x as i32, c.y as i32)
+    };
+    let links = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".lnk")).count();
+    let (copy, copy_move) = (DROPEFFECT_COPY.0, (DROPEFFECT_COPY | DROPEFFECT_MOVE).0);
+    for (name, keys, allowed, effect, moved) in [
+        ("none.txt", 0, copy, DROPEFFECT_COPY, false),
+        ("shift.txt", MK_SHIFT.0, copy, DROPEFFECT_COPY, false),
+        ("alt.txt", MK_ALT, copy_move, DROPEFFECT_COPY, false),
+        ("ctrl_shift.txt", MK_CONTROL.0 | MK_SHIFT.0, copy_move, DROPEFFECT_COPY, false),
+        ("allowed.txt", 0, copy_move, DROPEFFECT_MOVE, true),
+    ] {
+        let (data, _) = Data::of(vec![from.0.join(name)], None);
+        let (shown, _) = crate::shell::test_drop(&target, &data, keys, over(&h, b), allowed);
+        assert_eq!(shown, effect.0, "{name}: shown");
+        let done = |h: &Harness| h.app.jobs.is_empty() && (dest.join(name).exists() || links(&dest) > 0);
+        assert!(step_for(&mut h, 5.0, done), "{name}: dropped");
+        h.step(Vec::new());
+        assert!(dest.join(name).exists(), "{name}: dropped as shown, not linked");
+        assert_eq!(from.0.join(name).exists(), !moved, "{name}: {}", if moved { "moved, as allowed" } else { "copied, left where it was" });
+    }
+    assert_eq!(links(&dest), 0, "no shortcut made");
+    // Into the folder it is in, with Alt (a link not allowed): a copy made
+    // beside it, as with Ctrl, as shown.
+    let (data, _) = Data::of(vec![from.0.join("beside.txt")], None);
+    let (shown, _) = crate::shell::test_drop(&target, &data, MK_ALT, over(&h, a), copy_move);
+    assert_eq!(shown, DROPEFFECT_COPY.0, "beside: shown");
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && (from.0.join("beside (2).txt").exists() || links(&from.0) > 0)), "beside: dropped");
+    assert!(from.0.join("beside (2).txt").exists() && links(&from.0) == 0, "a copy made beside it, no shortcut");
+    // 7-Zip's, held, a copy alone allowed: moved out of FileR's folder,
+    // the same file as 7-Zip extracted, shown as a copy.
+    let temp = TestDir::new();
+    std::fs::write(temp.0.join("small.txt"), "small").unwrap();
+    let extracted = crate::shell::file_id(&temp.0.join("small.txt"));
+    let (data, _) = Data::of(vec![temp.0.join("small.txt")], Some(SEVEN_ZIP_TEMP));
+    let (shown, _) = crate::shell::test_drop(&target, &data, 0, over(&h, b), copy);
+    assert_eq!(shown, DROPEFFECT_COPY.0, "7-Zip's: shown as a copy");
+    let held = h.app.os_drops.held_dirs();
+    assert_eq!(held.len(), 1, "held");
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dest.join("small.txt").exists() && !held[0].exists()), "7-Zip's dropped");
+    assert_eq!(crate::shell::file_id(&dest.join("small.txt")), extracted, "moved out of FileR's folder, not copied");
+}
+
+/// A move the source does not allow is a copy as with the keys held, as
+/// shown: of what is not in the folder already, those there left out, as a
+/// copy to another volume has them. Before, as with Ctrl: those copied
+/// beside themselves (#602).
+#[test]
+fn a_move_not_allowed_copies_what_is_not_there_already() {
+    use crate::shell::fake::Data;
+    use windows::Win32::System::Ole::DROPEFFECT_COPY;
+    let mut h = Harness::new();
+    let from = TestDir::new();
+    std::fs::write(from.0.join("new.txt"), "new").unwrap();
+    let dest = h.dir.0.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    std::fs::write(dest.join("there.txt"), "there").unwrap();
+    let id = h.app.active_panel;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dest.clone());
+    assert!(step_for(&mut h, 5.0, |h| h.app.panel(id).unwrap().tab().settled()), "listed");
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let c = h.app.panel_rect(id).center();
+    let (data, _) = Data::of(vec![dest.join("there.txt"), from.0.join("new.txt")], None);
+    let (shown, _) = crate::shell::test_drop(&target, &data, 0, (c.x as i32, c.y as i32), DROPEFFECT_COPY.0);
+    assert_eq!(shown, DROPEFFECT_COPY.0, "shown as a copy");
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dest.join("new.txt").exists()), "dropped");
+    for _ in 0..5 {
+        h.step(Vec::new());
+    }
+    assert!(from.0.join("new.txt").exists(), "copied, left where it was");
+    assert!(!dest.join("there (2).txt").exists(), "what is there already not copied beside itself");
+}
+
+/// What could not be held of a folder 7-Zip dropped (a link in it, passed
+/// over as the folder is taken apart, a file in it held open) is told as an
+/// error of the job the rest drops into, by its path in 7-Zip's folder, as
+/// that ends (not given way to by its being done). Before, the job ended as
+/// if all were there (#602).
+#[test]
+fn what_could_not_be_held_of_7zips_folder_is_told() {
+    use crate::shell::fake::{Data, SEVEN_ZIP_TEMP};
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut h = Harness::new();
+    let (temp, elsewhere) = (TestDir::new(), TestDir::new());
+    let top = temp.0.join("top");
+    std::fs::create_dir_all(top.join("a")).unwrap();
+    std::fs::write(top.join("a").join("f.txt"), "f").unwrap();
+    std::fs::write(top.join("open.txt"), "open").unwrap();
+    crate::fsutil::make_junction(&top.join("j"), &elsewhere.0);
+    let dest = h.dir.0.join("dest");
+    std::fs::create_dir_all(&dest).unwrap();
+    let id = h.app.active_panel;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dest.clone());
+    assert!(step_for(&mut h, 5.0, |h| h.app.panel(id).unwrap().tab().settled()), "listed");
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let c = h.app.panel_rect(id).center();
+    let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(top.join("open.txt")).unwrap();
+    let (data, _) = Data::of(vec![top.clone()], Some(SEVEN_ZIP_TEMP));
+    crate::shell::test_drop(&target, &data, 0, (c.x as i32, c.y as i32), 3);
+    drop(open);
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && dest.join(r"top\a\f.txt").exists() && dest.join("top").join("open.txt").exists()), "the rest dropped");
+    assert!(!dest.join("top").join("j").exists(), "the link not");
+    let first = format!(r"top\j: {}", crate::i18n::tr("drag.not_held"));
+    let told = crate::i18n::trf("job.errors", &[("count", &1), ("first", &first)]);
+    assert_eq!(h.app.overlay.toast.as_ref().map(|t| (t.0.clone(), t.1)), Some((told, true)), "told as the job ended");
+}
+
 /// Where the last frame stepped drew the item named `name` of a listing (its
 /// name), in the pixels a drop target is told of (one a point here).
 fn item_at(h: &Harness, name: &str) -> (i32, i32) {

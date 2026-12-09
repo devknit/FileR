@@ -436,6 +436,7 @@
   "drag.link": "リンクの作成",
   "drag.link_name": "{name} - ショートカット",
   "drag.failed": "ドラッグできませんでした: {error}",
+  "drag.not_held": "7-Zip が消す前に確保できなかったため、入れられませんでした",
   "ignore_item.button": "この項目を出している拡張を無視",
   "ignore_item.finding": "「{label}」を出している拡張を調べています...",
   "ignore_item.found": "「{label}」は {dll} が出しています。",

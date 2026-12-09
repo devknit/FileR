@@ -407,8 +407,13 @@ pub fn start(
 /// As `start`, the folder `held` holding the sources (dropped by 7-Zip,
 /// see `shell::Held`) removed on the job's thread as it ends, before it is
 /// told done: FileR closing once its jobs are done waits for that too.
+/// What of them could not be held (`Held::missed`, gone with 7-Zip's
+/// folder) is among the job's errors from the start: told as it ends,
+/// which a message as it dropped would give way to at once (#602).
 pub fn start_holding(kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, ctx: egui::Context, held: Option<crate::shell::Held>) -> Job {
-    let progress = Arc::new(Mutex::new(Progress::default()));
+    let missed = held.as_ref().map(crate::shell::Held::missed).unwrap_or_default();
+    let errors = missed.iter().map(|p| format!("{}: {}", p.display(), tr("drag.not_held"))).collect();
+    let progress = Arc::new(Mutex::new(Progress { errors, ..Progress::default() }));
     let cancel = Arc::new(AtomicBool::new(false));
     let count = sources.len();
     let done = Done { progress: progress.clone(), ctx: ctx.clone(), panicked: tr("job.panicked") };
