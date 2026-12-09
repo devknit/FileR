@@ -405,7 +405,7 @@ pub fn record_here(store: Option<Arc<Store>>) {
 }
 
 /// When the process of `handle` started (its creation time, a FILETIME).
-fn started(handle: HANDLE) -> Option<u64> {
+pub(crate) fn started(handle: HANDLE) -> Option<u64> {
     let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
     let (mut created, mut exited, mut kernel, mut user) = (zero, zero, zero, zero);
     let ok = unsafe { GetProcessTimes(handle, &mut created, &mut exited, &mut kernel, &mut user) } != 0;

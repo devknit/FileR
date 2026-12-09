@@ -292,7 +292,8 @@ pub fn window_builder(at: Option<Pos2>, size: Vec2) -> ViewportBuilder {
         .with_min_inner_size([520.0, 320.0])
         .with_decorations(false)
         .with_resizable(true)
-        .with_drag_and_drop(true)
+        // Drops are FileR's own (see `shell::accept_drops`).
+        .with_drag_and_drop(false)
         .with_visible(false)
         .with_icon(crate::app_icon());
     match at {
@@ -654,6 +655,7 @@ impl App {
                 if self.hwnd == 0 {
                     self.hwnd = self.unclaimed_window(ctx, self.wins.list[i].maximize);
                     crate::platform::cancel_drags_by_buttons(self.hwnd);
+                    crate::shell::accept_drops(self.hwnd, &self.os_drops, &self.ctx, vid);
                 }
                 self.window_ui(ctx);
                 self.activate(0);
@@ -698,6 +700,8 @@ impl App {
             self.wins.tab_drag = None;
         }
         self.window_gone(self.wins.list[i].vid);
+        // Drops on it not taken (it is drawn no more): their folders held go.
+        drop(self.os_drops.take(self.hwnd_of(i)));
         let st = self.wins.list.remove(i).st;
         self.keep_bm_rename(st.bm_renaming);
         // What moved to the main window (the dialogs and the message shown

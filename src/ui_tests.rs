@@ -10844,3 +10844,111 @@ fn the_items_below_a_folder_named_with_a_dot_at_its_end_are_its_own() {
     rows.sort();
     assert_eq!(rows, [(dir.join("x").join("in.txt"), 8), (dir.join("x.").join("long name.txt"), 16)]);
 }
+
+/// A folder of a test written with names Win32 would change (`x.`).
+fn written_exactly(p: &std::path::Path, bytes: &[u8]) {
+    let whole = crate::fsutil::verbatim(p);
+    std::fs::create_dir_all(whole.parent().unwrap()).unwrap();
+    std::fs::write(&whole, bytes).unwrap();
+}
+
+/// Items dragged out of an archive in 7-Zip are extracted into a folder of
+/// its own as the drop asks for their paths, and 7-Zip removes that folder
+/// as soon as the drop ends: they are held first, and all of them arrive
+/// whole in the folder of the panel under the pointer (moved within the
+/// volume, copied with Ctrl), the folder holding them gone once they are
+/// in. Before, the job that took them found some gone (#595).
+#[test]
+fn what_7zip_drops_out_of_an_archive_arrives_whole() {
+    use crate::fsutil::verbatim;
+    use crate::shell::fake::{Data, SEVEN_ZIP_TEMP};
+    use windows::Win32::System::SystemServices::MK_CONTROL;
+    for keys in [0, MK_CONTROL.0] {
+        let mut h = Harness::new();
+        let dest = h.dir.0.join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+        h.app.exec(Cmd::SplitRight);
+        let mut ids = Vec::new();
+        h.app.root.leaves(&mut ids);
+        let (a, b) = (ids[0], ids[1]);
+        h.app.panel_mut(b).unwrap().tab_mut().navigate(dest.clone());
+        h.app.active_panel = a;
+        assert!(step_for(&mut h, 5.0, |h| h.app.panel(b).unwrap().tab().settled()), "{keys:#x}: listed");
+        // 7-Zip's folder for the drag (`%TEMP%\7zE...`), as it extracted it.
+        let temp = TestDir::new();
+        written_exactly(&temp.0.join("small.txt"), b"small");
+        written_exactly(&temp.0.join("dir1").join("a.txt"), b"a");
+        written_exactly(&temp.0.join("dir1").join("sub").join("deep").join("b.bin"), &[7u8; 300_000]);
+        written_exactly(&temp.0.join("x.").join("in.txt"), b"x.");
+        let (data, _) = Data::of(vec![temp.0.join("small.txt"), temp.0.join("dir1"), temp.0.join("x.")], Some(SEVEN_ZIP_TEMP));
+        let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+        let at = h.app.panel_rect(b).center();
+        crate::shell::test_drop(&target, &data, keys, (at.x as i32, at.y as i32), 3);
+        let held = h.app.os_drops.held_dirs();
+        // 7-Zip removes its folder as soon as the drop ends.
+        std::fs::remove_dir_all(verbatim(&temp.0)).unwrap();
+        assert!(step_for(&mut h, 10.0, |h| h.app.jobs.is_empty() && held.iter().all(|d| !d.exists())), "{keys:#x}: done");
+        let root = verbatim(&dest).into_owned();
+        let mut arrived: Vec<String> = walkdir::WalkDir::new(&root).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| e.path().strip_prefix(&root).unwrap().display().to_string()).collect();
+        arrived.sort();
+        assert_eq!(arrived, [r"dir1\a.txt", r"dir1\sub\deep\b.bin", "small.txt", r"x.\in.txt"], "{keys:#x}: all arrived");
+        assert_eq!(std::fs::read(dest.join("small.txt")).unwrap(), b"small", "{keys:#x}");
+        assert_eq!(std::fs::read(dest.join("dir1").join("a.txt")).unwrap(), b"a", "{keys:#x}");
+        assert_eq!(std::fs::read(dest.join("dir1").join("sub").join("deep").join("b.bin")).unwrap(), vec![7u8; 300_000], "{keys:#x}");
+        assert_eq!(std::fs::read(verbatim(&dest.join("x.").join("in.txt"))).unwrap(), b"x.", "{keys:#x}");
+        assert!(h.app.overlay.toast.as_ref().is_none_or(|t| !t.1), "{keys:#x}: no error told: {:?}", h.app.overlay.toast);
+        assert_eq!(h.app.active_panel, b, "{keys:#x}: into the panel under the pointer");
+        assert_eq!(held.len(), 1, "{keys:#x}: held, the folder gone once they are in");
+        std::fs::remove_dir_all(verbatim(&dest.join("x."))).unwrap();
+    }
+}
+
+/// A drop of 7-Zip's items that comes to nothing (the panel shows This PC)
+/// lets them go: the folder holding them is removed (#595).
+#[test]
+fn what_7zip_drops_where_nothing_is_dropped_is_let_go() {
+    use crate::shell::fake::{Data, SEVEN_ZIP_TEMP};
+    let mut h = Harness::new();
+    h.app.tab_mut().navigate(PathBuf::new());
+    h.step(Vec::new());
+    let temp = TestDir::new();
+    written_exactly(&temp.0.join("small.txt"), b"small");
+    let (data, _) = Data::of(vec![temp.0.join("small.txt")], Some(SEVEN_ZIP_TEMP));
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let at = h.app.panel_rect(h.app.active_panel).center();
+    crate::shell::test_drop(&target, &data, 0, (at.x as i32, at.y as i32), 3);
+    let held = h.app.os_drops.held_dirs();
+    assert_eq!(held.len(), 1, "held");
+    assert!(step_for(&mut h, 5.0, |h| h.app.jobs.is_empty() && !held[0].exists()), "let go");
+}
+
+/// The keys held as files from another program (Explorer) are let go over
+/// the window count, as they do for a drag within FileR: Ctrl copies, Alt
+/// makes a shortcut, none moves within the volume. egui saw none: the
+/// window did not have the focus. Before, a drop moved them whatever the
+/// keys (#595).
+#[test]
+fn the_keys_of_a_drop_from_another_program_count() {
+    use crate::shell::fake::Data;
+    use windows::Win32::System::SystemServices::MK_CONTROL;
+    let mut h = Harness::new();
+    let from = TestDir::new();
+    for name in ["copied.txt", "moved.txt", "linked.txt"] {
+        std::fs::write(from.0.join(name), name).unwrap();
+    }
+    let dest = h.dir.0.clone();
+    let target = crate::shell::test_target(&h.app.os_drops, &h.ctx);
+    let at = h.app.panel_rect(h.app.active_panel).center();
+    let links = |dest: &std::path::Path| std::fs::read_dir(dest).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".lnk")).count();
+    for (name, keys) in [("copied.txt", MK_CONTROL.0), ("moved.txt", 0), ("linked.txt", 0x20)] {
+        let (data, _) = Data::of(vec![from.0.join(name)], None);
+        crate::shell::test_drop(&target, &data, keys, (at.x as i32, at.y as i32), 7);
+        let done = |h: &Harness| h.app.jobs.is_empty() && (dest.join(name).exists() || links(&dest) > 0);
+        assert!(step_for(&mut h, 5.0, done), "{name}: dropped");
+        h.step(Vec::new());
+    }
+    assert!(dest.join("copied.txt").exists() && from.0.join("copied.txt").exists(), "Ctrl copies");
+    assert!(dest.join("moved.txt").exists() && !from.0.join("moved.txt").exists(), "none moves");
+    assert!(!dest.join("linked.txt").exists() && from.0.join("linked.txt").exists(), "Alt does not move");
+    assert_eq!(links(&dest), 1, "Alt makes a shortcut");
+}

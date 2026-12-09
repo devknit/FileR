@@ -2,6 +2,7 @@
 //! system context menu (enumerated so it can be drawn with our own UI).
 
 mod dnd;
+mod drop_target;
 mod image;
 mod link;
 mod menu;
@@ -10,6 +11,9 @@ mod overlay;
 mod process_ref;
 
 pub use dnd::{common_parent, drag_out, drop_on, has_drop_handler};
+#[cfg(test)]
+pub use drop_target::{fake, test_drop, test_target};
+pub use drop_target::{accept_drops, ole_init, remove_held_leftovers, DropInbox, Held, OsDrop};
 pub use image::{item_image, Image};
 pub use link::{create_shortcut, read_shortcut};
 pub use menu::{invoke_error, MenuItem, ShellMenu};

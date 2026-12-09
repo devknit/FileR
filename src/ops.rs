@@ -401,6 +401,13 @@ pub fn start(
     dest: Option<PathBuf>,
     ctx: egui::Context,
 ) -> Job {
+    start_holding(kind, sources, dest, ctx, None)
+}
+
+/// As `start`, the folder `held` holding the sources (dropped by 7-Zip,
+/// see `shell::Held`) removed on the job's thread as it ends, before it is
+/// told done: FileR closing once its jobs are done waits for that too.
+pub fn start_holding(kind: OpKind, sources: Vec<PathBuf>, dest: Option<PathBuf>, ctx: egui::Context, held: Option<crate::shell::Held>) -> Job {
     let progress = Arc::new(Mutex::new(Progress::default()));
     let cancel = Arc::new(AtomicBool::new(false));
     let count = sources.len();
@@ -424,6 +431,9 @@ pub fn start(
     std::thread::spawn(move || {
         // Dropped last, however the job ends.
         let _done = done;
+        // Let go before it, removed on a thread of its own should the job
+        // panic.
+        let held = held;
         match kind {
             OpKind::Copy | OpKind::Move => {
                 if let Some(dest) = dest {
@@ -432,6 +442,9 @@ pub fn start(
             }
             OpKind::Trash => worker.trash(&sources),
             OpKind::Delete => worker.delete(&sources),
+        }
+        if let Some(h) = held {
+            h.remove_now();
         }
     });
     Job {
