@@ -235,7 +235,7 @@ pub fn folder_shortcut(path: &Path) -> Option<PathBuf> {
     #[cfg(test)]
     wait_while_held(path);
     let target = asked(path, || crate::shell::read_shortcut(path).ok_or(std::io::ErrorKind::NotFound.into())).ok()?.target;
-    asked(&target, || Ok(target.is_dir())).ok()?.then_some(target)
+    asked(&target, || Ok(exact(&target).is_dir())).ok()?.then_some(target)
 }
 
 /// Whether `path` is named as a shortcut (.lnk), asking nothing of the file

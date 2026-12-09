@@ -298,6 +298,7 @@
   "error.drop_refused": "\"{name}\" did not accept the dropped items",
   "error.drop_on": "Could not drop on \"{name}\": {error}",
   "error.shell_name": "\"{name}\" ends in a period or a space, so Windows would take it for another item: it was not handed to Windows. Rename it first",
+  "error.missing_as_named": "\"{path}\" was not found. A name ending in a period or a space is looked for as it is, without dropping them as Windows does",
   "order.folders_first": "Folders first, then files",
   "order.files_first": "Files first, then folders",
   "order.mixed": "Files and folders mixed",

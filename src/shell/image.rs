@@ -97,6 +97,67 @@ pub fn item_image(path: &str, size: u32, thumbnail: bool) -> Option<Image> {
     }
 }
 
+/// The icon of a kind, `size` pixels: of files with extension `ext`
+/// (lower-case, without the dot; empty for none), or of folders (`None`).
+/// Taken by the name alone (SHGFI_USEFILEATTRIBUTES, as
+/// `platform::shell_type_name`): no item is looked at, for one the shell
+/// would take for another (`x` for `x.`, #596). From the system's image
+/// list of the smallest size no smaller than `size` (the largest else).
+pub fn kind_image(ext: Option<&str>, size: u32) -> Option<Image> {
+    use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL};
+    use windows::Win32::UI::Controls::{IImageList, ILD_TRANSPARENT};
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHGetImageList, SHFILEINFOW, SHGFI_SYSICONINDEX, SHGFI_USEFILEATTRIBUTES, SHIL_EXTRALARGE, SHIL_JUMBO, SHIL_LARGE, SHIL_SMALL};
+    use windows::Win32::UI::WindowsAndMessaging::DestroyIcon;
+    let (name, attr) = match ext {
+        None => ("folder".to_string(), FILE_ATTRIBUTE_DIRECTORY),
+        Some("") => ("file".to_string(), FILE_ATTRIBUTE_NORMAL),
+        Some(e) => (format!("file.{e}"), FILE_ATTRIBUTE_NORMAL),
+    };
+    unsafe {
+        let w = wide(&name);
+        let mut info = SHFILEINFOW::default();
+        if SHGetFileInfoW(PCWSTR(w.as_ptr()), attr, Some(&mut info), std::mem::size_of::<SHFILEINFOW>() as u32, SHGFI_SYSICONINDEX | SHGFI_USEFILEATTRIBUTES) == 0 {
+            return None;
+        }
+        let mut lists = Vec::new();
+        for which in [SHIL_SMALL, SHIL_LARGE, SHIL_EXTRALARGE, SHIL_JUMBO] {
+            let Ok(images) = SHGetImageList::<IImageList>(which as i32) else { continue };
+            let (mut cx, mut cy) = (0, 0);
+            if images.GetIconSize(&mut cx, &mut cy).is_err() {
+                continue;
+            }
+            lists.push((images, cx));
+            if cx >= size as i32 {
+                break;
+            }
+        }
+        unsafe fn image_in(images: &IImageList, index: i32) -> Option<Image> {
+            let icon = images.GetIcon(index, ILD_TRANSPARENT.0).ok()?;
+            let img = icon_to_image(icon);
+            let _ = DestroyIcon(icon);
+            img
+        }
+        let (images, _) = lists.last()?;
+        let mut img = image_in(images, info.iIcon)?;
+        // A kind with no picture of this size has the next smaller one in
+        // its corner (7-Zip's .zip, .chm in the 256 pixels' list): that
+        // one is taken, drawn larger, not the corner made smaller.
+        if let [.., (smaller, cx), _] = lists.as_slice() {
+            if opaque_within(&img, *cx as usize) {
+                if let Some(s) = image_in(smaller, info.iIcon) {
+                    img = s;
+                }
+            }
+        }
+        Some(fit_within(img, size))
+    }
+}
+
+/// Whatever `img` shows lies in its top left `n` by `n` pixels.
+fn opaque_within(img: &Image, n: usize) -> bool {
+    img.rgba.len() == img.width * img.height * 4 && img.rgba.chunks_exact(4).enumerate().all(|(i, p)| p[3] == 0 || (i % img.width < n && i / img.width < n))
+}
+
 /// How many times an image the shell is still making (`E_PENDING`) is
 /// asked for, and how long apart.
 const PENDING_TRIES: u32 = 40;

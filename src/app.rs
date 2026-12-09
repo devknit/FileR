@@ -34,6 +34,9 @@ mod file_ops;
 mod tabs;
 
 #[cfg(test)]
+pub(crate) use context_menu::OWN_MENU;
+
+#[cfg(test)]
 pub(crate) use file_ops::CHECKING_AFTER;
 
 pub const TITLE_H: f32 = 36.0;
@@ -488,7 +491,7 @@ pub struct App {
     pub ext_scan: Option<std::sync::Arc<Vec<crate::shell_block::ExtDll>>>,
     ext_scan_rx: Option<std::sync::mpsc::Receiver<Vec<crate::shell_block::ExtDll>>>,
     /// Results of files opened with their associated application.
-    opened: (std::sync::mpsc::Sender<(PathBuf, Result<(), String>)>, std::sync::mpsc::Receiver<(PathBuf, Result<(), String>)>),
+    opened: (std::sync::mpsc::Sender<(PathBuf, Result<(), platform::Unopened>)>, std::sync::mpsc::Receiver<(PathBuf, Result<(), platform::Unopened>)>),
     /// Results of drops on files through their drop handler.
     pub dropped: (std::sync::mpsc::Sender<context_menu::Dropped>, std::sync::mpsc::Receiver<context_menu::Dropped>),
     /// Files dropped on the windows by other programs (see
@@ -580,8 +583,9 @@ pub struct App {
     /// Windows runs the drag. Kept for the window the pointer left: each
     /// window draws the drag in turn.
     handoff_pending: Option<egui::ViewportId>,
-    /// A drag handed to Windows came back over the window: no new hand-off
-    /// until egui has seen the pointer inside again.
+    /// A drag handed to Windows came back over the window, or one not
+    /// handed left it (of items other programs would take for others,
+    /// #596): no new hand-off until egui has seen the pointer inside again.
     drag_returned: bool,
     last_paths: HashMap<u64, PathBuf>,
     /// Every window, the current one and the ones being drawn, and a tab or

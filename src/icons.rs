@@ -26,6 +26,11 @@ pub enum IconKey {
     Thumb(String, u64),
     /// Overlay image of the system image list (1-based overlay index).
     Overlay(u8),
+    /// Icon of a kind made by the kind's name alone, for items the shell
+    /// would take for another (`x` for `x.`, #596): files with this
+    /// extension, or folders (`None`). Kept apart from `Ext` and `Dir`,
+    /// which are the shell's images of items (not to be one of these).
+    Kind(Option<String>),
 }
 
 type Key = (IconKey, u32);
@@ -454,16 +459,16 @@ impl IconCache {
     }
 
     fn entry_icon_in(&mut self, e: &Entry, px: u32, let_go: bool) -> Option<TextureId> {
-        // The shell would make it of another item (`x` for `x.`, #592): the
-        // icon of its kind, once another item gave it.
-        if crate::fsutil::win32_alters(&e.path) {
-            let k = (if e.is_dir { IconKey::Dir } else { IconKey::Ext(e.ext.clone()) }, px);
-            if let Some(u) = self.thumb_use.get_mut(&k) {
-                u.1 = self.frame;
-            }
-            return self.textures.get(&k).and_then(|t| t.as_ref().map(TextureHandle::id));
-        }
         let source = e.path.to_string_lossy();
+        // The shell would make it of another item (`x` for `x.`, #592): the
+        // icon of its kind, made by the name alone (see `make_image`, #596).
+        if crate::fsutil::win32_alters(&e.path) {
+            let shared = (if e.is_dir { IconKey::Dir } else { IconKey::Ext(e.ext.clone()) }, px);
+            if self.textures.get(&shared).is_some_and(Option::is_some) {
+                return self.get(shared.0, px, &source, let_go);
+            }
+            return self.get(IconKey::Kind(if e.is_dir { None } else { Some(e.ext.clone()) }), px, &source, let_go);
+        }
         let key = if e.drive.is_some() || e.custom_icon {
             IconKey::Item(source.to_string(), stamp(e))
         } else if e.is_dir {
@@ -640,6 +645,19 @@ fn stamp(e: &Entry) -> u64 {
     h.finish()
 }
 
+/// The image of `key` (not an overlay's), asked of the item at `source`.
+/// The icon of a kind asked of an item the shell would take for another
+/// (`x` for `x.`, see `fsutil::win32_alters`) is made by the kind's name
+/// alone (#596): the shell is handed no such item.
+fn make_image(key: &Key, source: &str, thumb: bool) -> Option<shell::Image> {
+    match &key.0 {
+        IconKey::Kind(ext) => shell::kind_image(ext.as_deref(), key.1),
+        IconKey::Ext(ext) if crate::fsutil::win32_alters(Path::new(source)) => shell::kind_image(Some(ext), key.1),
+        IconKey::Dir if crate::fsutil::win32_alters(Path::new(source)) => shell::kind_image(None, key.1),
+        _ => shell::item_image(source, key.1, thumb),
+    }
+}
+
 pub fn texture(ctx: &egui::Context, name: &str, img: &shell::Image) -> TextureHandle {
     let color = ColorImage::from_rgba_premultiplied([img.width, img.height], &img.rgba);
     ctx.load_texture(name, color, TextureOptions::LINEAR)
@@ -703,7 +721,7 @@ fn spawn_worker(queue: Arc<Queue>, tx: Sender<Done>, ctx: egui::Context, book: O
                         // a broken file) gives nothing, and the worker goes on.
                         let img = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match key.0 {
                             IconKey::Overlay(i) => overlays.get_or_insert_with(shell::Overlays::load).image(i, key.1),
-                            _ => shell::item_image(&source, key.1, thumb),
+                            _ => make_image(&key, &source, thumb),
                         }))
                         .unwrap_or(None);
                         if tx.send(Done::Image(key, img, let_go)).is_err() {
@@ -926,8 +944,9 @@ mod tests {
 
     /// The shell would make the images of an item whose name (or a
     /// folder's above it) ends in a dot or a space of another (`x` for
-    /// `x.`, #592): none is asked of it. It shows the icon of its kind once
-    /// another item gave it; no thumbnail nor overlay.
+    /// `x.`, #592): none of its own is asked of it, no thumbnail nor
+    /// overlay. The icon of its kind is, made by the kind's name alone
+    /// (`make_image`, #596); one another item gave is shown as it is.
     #[test]
     fn no_image_is_asked_of_a_name_the_shell_takes_for_another() {
         let _guard = crate::test_lock();
@@ -946,13 +965,55 @@ mod tests {
         assert!(cache.overlay(&inside, 32).is_none());
         assert!(cache.item_icon(r"C:\nowhere\x.", 32).is_none());
         assert!(cache.item_pixels(r"C:\nowhere\x.", 32).is_none());
-        assert_eq!(cache.asked(), [], "asked of the shell");
+        let kinds = [(IconKey::Kind(Some(String::new())), 32), (IconKey::Kind(Some("zq592".into())), 32), (IconKey::Kind(None), 96)];
+        assert_eq!(cache.asked(), kinds, "asked of the shell");
         assert!(cache.overlay_index.lock().unwrap().states.is_empty(), "overlays asked");
-        // The kind's icon once another item gave it.
+        // The kind's icon another item gave.
         let made = texture(&ctx, "zq592", &shell::Image { width: 1, height: 1, rgba: vec![0; 4] });
         cache.textures.insert((IconKey::Ext("zq592".into()), 32), Some(made.clone()));
         assert_eq!(cache.entry_icon(&inside, 32), Some(made.id()));
-        assert_eq!(cache.asked(), []);
+        assert_eq!(cache.asked(), kinds);
+    }
+
+    /// An item the shell would take for another (a file in `d.`, a folder
+    /// `y.`) shows the icon of its kind, made by the kind's name alone
+    /// (#596): before, none until another item of its kind gave it. Neither
+    /// is there: nothing is looked at.
+    #[test]
+    fn an_item_the_shell_takes_for_another_shows_the_icon_of_its_kind() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        shell::com_init();
+        let ctx = egui::Context::default();
+        let mut cache = IconCache::new(&ctx);
+        let mut inside = Entry::share(PathBuf::from(r"C:\nowhere\d.\a.txt"));
+        inside.is_dir = false;
+        inside.ext = "txt".into();
+        let folder = Entry::share(PathBuf::from(r"C:\nowhere\y."));
+        let start = Instant::now();
+        while cache.entry_icon(&inside, 32).is_none() || cache.entry_large_icon(&folder, 96).is_none() {
+            assert!(start.elapsed() < Duration::from_secs(20), "no icon of its kind");
+            std::thread::sleep(Duration::from_millis(20));
+            cache.poll(&ctx);
+        }
+        assert!(cache.asked().iter().all(|(k, _)| matches!(k, IconKey::Kind(_))), "{:?}", cache.asked());
+        for (ext, px) in [(Some("txt"), 32), (None, 96), (Some(""), 20)] {
+            let img = shell::kind_image(ext, px).expect("the icon of a kind");
+            assert!(img.width > 0 && img.width <= px as usize && img.height <= px as usize, "{ext:?} at {px}: {}x{}", img.width, img.height);
+            assert!(img.rgba.chunks_exact(4).any(|p| p[3] > 0), "{ext:?} at {px}: blank");
+        }
+        // A kind with no picture of the largest size (7-Zip's .zip) has the
+        // smaller one in that list's corner: the picture fills the image.
+        for ext in ["zip", "chm", "vbs", "txt"] {
+            let img = shell::kind_image(Some(ext), 96).expect("the icon of a kind");
+            let (mut right, mut bottom) = (0, 0);
+            for (i, p) in img.rgba.chunks_exact(4).enumerate() {
+                if p[3] > 0 {
+                    right = right.max(i % img.width + 1);
+                    bottom = bottom.max(i / img.width + 1);
+                }
+            }
+            assert!(right * 2 > img.width && bottom * 2 > img.height, "{ext}: {right}x{bottom} of {}x{}", img.width, img.height);
+        }
     }
 
     #[test]

@@ -31,21 +31,20 @@ impl App {
         match cmd {
             Cmd::OpenFileExplorer => {
                 let p = self.tab().path.clone();
-                if self.shell_may_take([p.as_path()]) {
-                    platform::open_in_explorer(&p);
-                }
+                let r = platform::open_in_explorer(&p);
+                self.handed(r);
             }
             Cmd::OpenConsole => {
                 let p = self.tab().path.clone();
-                if !fsutil::is_this_pc(&p) && self.shell_may_take([p.as_path()]) {
-                    platform::open_terminal(&p);
+                if !fsutil::is_this_pc(&p) {
+                    let r = platform::open_terminal(&p);
+                    self.handed(r);
                 }
             }
             Cmd::Properties => {
                 let target = self.tab().targets().first().cloned().unwrap_or_else(|| self.tab().path.clone());
-                if self.shell_may_take([target.as_path()]) {
-                    self.menus.properties(target);
-                }
+                let r = self.menus.properties(target);
+                self.handed(r);
             }
             Cmd::ContextMenu => {
                 let bg = self.tab().targets().is_empty();
@@ -469,7 +468,8 @@ impl App {
                 if let Some(d) = crate::settings::config_dir() {
                     let _ = std::fs::create_dir_all(d.join("locales"));
                     crate::scheme::prepare_folder(&d.join("themes"));
-                    platform::open_in_explorer(&d);
+                    let r = platform::open_in_explorer(&d);
+                    self.handed(r);
                 }
             }
             Cmd::CheckUpdates => self.check_for_update(true),

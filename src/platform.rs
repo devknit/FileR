@@ -103,12 +103,43 @@ pub fn init_process() {
     crate::shell::keep_process();
 }
 
+/// A path the shell is not handed: a name in it ends in a dot or a space
+/// (`fsutil::win32_alters`). The shell takes `x.` for `x`, with or without
+/// `\\?\`: its menu, Properties, opening it, Explorer or a terminal there
+/// would be of `x` (#592). The name, as spelled there, to tell why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NotHanded(pub String);
+
+/// Whether the shell may be handed every one of `paths`: else the first
+/// name it would take for another (see `NotHanded`). Only the spelling is
+/// looked along, nothing asked of the file system.
+pub fn shell_takes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), NotHanded> {
+    match paths.into_iter().find_map(crate::fsutil::altered_name) {
+        Some(name) => Err(NotHanded(name.to_string_lossy().into_owned())),
+        None => Ok(()),
+    }
+}
+
+/// Why a file was not opened (`shell_open`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Unopened {
+    /// Not handed to the shell (see `NotHanded`).
+    NotHanded(NotHanded),
+    /// Nothing is there by the name given, one the shell would take for
+    /// another (`C:\Work.` typed where `Work` is): not to be renamed first,
+    /// and not handed to the shell to look for, as it would find `Work`
+    /// (#596).
+    Missing,
+    /// The shell failed, or FileR is ending.
+    Failed(String),
+}
+
 /// Opens a file with its associated application, with command-line
 /// arguments `extra` (after a shortcut's own). A shortcut starts its
 /// target directly: opening the .lnk itself makes the shell build the
 /// target's context menu with every extension, and an ignored one can then
 /// be loaded on a thread of the shell's own and hang (OrbisNeighborhoodx64.dll).
-pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
+pub fn shell_open(path: &Path, extra: &str) -> Result<(), Unopened> {
     // A shell item that is not a file (a device in Network).
     if path.to_string_lossy().starts_with("::") {
         // Tests open items too (a double click): never start another
@@ -116,20 +147,20 @@ pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
         if cfg!(test) {
             return Ok(());
         }
-        return crate::shell::open_item(path);
+        return crate::shell::open_item(path).map_err(Unopened::Failed);
     }
     // The shortcut, where it leads and the file are opened with the end of
     // the process held off (see `path_ask`): opened on a thread of FileR's,
     // a file on Google Drive's drive would leave FileR behind for good were
     // it closed meanwhile (#555). Not opened once FileR is ending.
-    let ending = || "FileR is ending".to_string();
+    let ending = || Unopened::Failed("FileR is ending".to_string());
     let link = if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("lnk")) {
         let _ask = path_ask(path).ok_or_else(ending)?;
         crate::shell::read_shortcut(path)
     } else {
         None
     };
-    let link = link.filter(|l| path_ask(&l.target).is_some_and(|_ask| l.target.exists()));
+    let link = link.filter(|l| path_ask(&l.target).is_some_and(|_ask| crate::fsutil::exact(&l.target).exists()));
     let (target, args, dir, show, verb) = match link {
         Some(l) => {
             let dir = l.directory.or_else(|| l.target.parent().map(Path::to_path_buf));
@@ -137,6 +168,18 @@ pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
         }
         None => (path.to_path_buf(), String::new(), path.parent().map(Path::to_path_buf), SW_SHOWNORMAL, "open"),
     };
+    // What the shell is handed: the file, or where a shortcut leads and
+    // the folder it starts in (the shortcut itself is read as it is named,
+    // see `read_shortcut`). One it would take for another is not; nor
+    // looked for there when nothing is by that name, asked of such a name
+    // alone.
+    if let Err(n) = shell_takes([target.as_path()].into_iter().chain(dir.as_deref())) {
+        let there = crate::fsutil::asked(&target, || std::fs::symlink_metadata(crate::fsutil::exact(&target)));
+        return Err(match there {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Unopened::Missing,
+            _ => Unopened::NotHanded(n),
+        });
+    }
     // Held while the shell opens them (the file's kind, where it came
     // from, the program for it, the folder it starts in).
     let held: Option<Vec<DriveAsk>> = [Some(path), Some(target.as_path()), dir.as_deref()].into_iter().flatten().map(path_ask).collect();
@@ -162,7 +205,7 @@ pub fn shell_open(path: &Path, extra: &str) -> Result<(), String> {
         )
     };
     if (r as isize) <= 32 {
-        Err(format!("ShellExecute error {}", r as isize))
+        Err(Unopened::Failed(format!("ShellExecute error {}", r as isize)))
     } else {
         Ok(())
     }
@@ -177,8 +220,10 @@ fn join_args(own: &str, extra: &str) -> String {
     }
 }
 
-/// Shows the shell "Properties" dialog of a file or folder.
-pub fn show_properties(path: &Path) {
+/// Shows the shell "Properties" dialog of a file or folder; not of one
+/// the shell would take for another (see `NotHanded`).
+pub fn show_properties(path: &Path) -> Result<(), NotHanded> {
+    shell_takes([path])?;
     let file = wide(path);
     let verb = wide("properties");
     unsafe {
@@ -190,21 +235,38 @@ pub fn show_properties(path: &Path) {
         info.nShow = SW_SHOW;
         ShellExecuteExW(&mut info);
     }
+    Ok(())
 }
 
-pub fn open_in_explorer(dir: &Path) {
+/// Opens `dir` in Explorer; not one it would take for another (see
+/// `NotHanded`).
+pub fn open_in_explorer(dir: &Path) -> Result<(), NotHanded> {
+    shell_takes([dir])?;
+    // Tests never start Explorer.
+    if cfg!(test) {
+        return Ok(());
+    }
     let _ = Command::new("explorer.exe").arg(dir).spawn();
+    Ok(())
 }
 
-pub fn open_terminal(dir: &Path) {
+/// Opens a terminal in `dir`; not in one Windows would take for another
+/// (see `NotHanded`): it would start in `x` for `x.`.
+pub fn open_terminal(dir: &Path) -> Result<(), NotHanded> {
+    shell_takes([dir])?;
+    // Tests never start a terminal.
+    if cfg!(test) {
+        return Ok(());
+    }
     if Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
-        return;
+        return Ok(());
     }
     let _ = Command::new("cmd.exe")
         .arg("/K")
         .current_dir(dir)
         .creation_flags(CREATE_NEW_CONSOLE)
         .spawn();
+    Ok(())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1417,7 +1479,19 @@ pub fn post_left_release(hwnd: isize) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The left button as a test holds it (`None`: as the mouse does), for
+    /// a drag that leaves the window, which goes on only with the button
+    /// held, carried on without pressing the user's mouse.
+    pub static TEST_PRIMARY_DOWN: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 pub fn primary_button_down() -> bool {
+    #[cfg(test)]
+    if let Some(down) = TEST_PRIMARY_DOWN.with(std::cell::Cell::get) {
+        return down;
+    }
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_SWAPBUTTON};
     let swapped = unsafe { GetSystemMetrics(SM_SWAPBUTTON) } != 0;
     key_down(if swapped { 0x02 } else { 0x01 })
@@ -1829,6 +1903,76 @@ mod tests {
             assert_eq!(opened, (true, Ok(())), "{what}");
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What hands paths to the shell refuses one it would take for another
+    /// (`x` for `x.`, #592), whoever calls it (#596): Properties, Explorer,
+    /// a terminal, opening. Refused before anything is shown or started
+    /// (and Explorer, terminals and programs are not started in tests).
+    /// Opening tells apart a name that is not there at all (`w.` where `w`
+    /// is), not one to rename first.
+    #[test]
+    fn the_shell_is_handed_no_name_it_would_take_for_another() {
+        let dir = std::env::temp_dir().join(format!("filer_not_handed_{}", std::process::id()));
+        let exactly = |p: &Path| crate::fsutil::verbatim(p).into_owned();
+        let _ = std::fs::remove_dir_all(exactly(&dir));
+        for sub in ["x", "x.", "w"] {
+            std::fs::create_dir_all(exactly(&dir.join(sub))).unwrap();
+        }
+        for file in ["f.txt", "f.txt.", "x.\\in.txt", "x\\in.txt"] {
+            std::fs::write(exactly(&dir.join(file)), file).unwrap();
+        }
+        let x_dot = dir.join("x.");
+        let refused = |name: &str| Err(NotHanded(name.to_string()));
+        assert_eq!(show_properties(&x_dot), refused("x."));
+        assert_eq!(show_properties(&x_dot.join("in.txt")), refused("x."));
+        assert_eq!(open_in_explorer(&x_dot), refused("x."));
+        assert_eq!(open_in_explorer(&dir.join("y ")), refused("y "));
+        assert_eq!(open_terminal(&x_dot), refused("x."));
+        assert_eq!(shell_open(&dir.join("f.txt."), ""), Err(Unopened::NotHanded(NotHanded("f.txt.".into()))));
+        assert_eq!(shell_open(&x_dot.join("in.txt"), ""), Err(Unopened::NotHanded(NotHanded("x.".into()))));
+        assert_eq!(shell_open(&dir.join("w."), ""), Err(Unopened::Missing), "w. where w is");
+        assert_eq!(shell_open(&x_dot.join("none.txt"), ""), Err(Unopened::Missing));
+        // Those without the dot as before.
+        let x = dir.join("x");
+        assert_eq!(open_in_explorer(&x), Ok(()));
+        assert_eq!(open_terminal(&x), Ok(()));
+        assert_eq!(shell_open(&dir.join("f.txt"), ""), Ok(()));
+        std::fs::remove_dir_all(exactly(&dir)).unwrap();
+    }
+
+    /// A shortcut in a folder whose name ends in a dot (`d.`) is read
+    /// itself, from its bytes, not the one of its name in `d` (#592 read
+    /// neither, #596); opened, where it leads starts (not in tests), as no
+    /// name the shell would take for another is handed to it. One to a
+    /// folder goes there.
+    #[test]
+    fn a_shortcut_in_a_folder_named_with_a_dot_at_its_end_is_read_itself() {
+        let _guard = { crate::crash_reporter(); crate::SHELL_TEST_LOCK.lock() }.unwrap_or_else(|e| e.into_inner());
+        crate::shell::com_init();
+        let dir = std::env::temp_dir().join(format!("filer_link_in_dot_{}", std::process::id()));
+        let exactly = |p: &Path| crate::fsutil::verbatim(p).into_owned();
+        let _ = std::fs::remove_dir_all(exactly(&dir));
+        for sub in ["d", "d.", "to"] {
+            std::fs::create_dir_all(exactly(&dir.join(sub))).unwrap();
+        }
+        for file in ["a.txt", "b.txt"] {
+            std::fs::write(dir.join(file), file).unwrap();
+        }
+        let d_dot = dir.join("d.");
+        crate::shell::create_shortcut(&dir.join("a.txt"), &dir.join("d").join("to.lnk")).unwrap();
+        for (target, name) in [("b.txt", "to.lnk"), ("to", "folder.lnk")] {
+            let made = dir.join(name);
+            crate::shell::create_shortcut(&dir.join(target), &made).unwrap();
+            std::fs::rename(exactly(&made), exactly(&d_dot.join(name))).unwrap();
+        }
+        let leads = |lnk: &Path| crate::shell::read_shortcut(lnk).map(|l| l.target.file_name().unwrap().to_string_lossy().into_owned());
+        assert_eq!(leads(&dir.join("d").join("to.lnk")).as_deref(), Some("a.txt"));
+        assert_eq!(leads(&d_dot.join("to.lnk")).as_deref(), Some("b.txt"), "read the one in d");
+        assert_eq!(shell_open(&d_dot.join("to.lnk"), ""), Ok(()));
+        let folder = crate::fsutil::folder_shortcut(&d_dot.join("folder.lnk"));
+        assert_eq!(folder.as_deref().and_then(Path::file_name), Some(std::ffi::OsStr::new("to")));
+        std::fs::remove_dir_all(exactly(&dir)).unwrap();
     }
 
     #[test]

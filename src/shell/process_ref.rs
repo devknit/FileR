@@ -842,7 +842,9 @@ mod tests {
     fn show_properties_held(dir: PathBuf) {
         let before = HOLDS.taken.load(Ordering::SeqCst);
         let there: Vec<isize> = work_windows(&[]).into_iter().map(|(h, _)| h).collect();
-        crate::shell::spawn_sta(Duration::from_secs(2), move || crate::platform::show_properties(&dir));
+        crate::shell::spawn_sta(Duration::from_secs(2), move || {
+            let _ = crate::platform::show_properties(&dir);
+        });
         let start = Instant::now();
         let mut shown = false;
         loop {

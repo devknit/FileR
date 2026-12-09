@@ -569,9 +569,15 @@ impl MenuService {
         self.unwant(token);
     }
 
-    /// The Properties dialog, from a thread of its own.
-    pub fn properties(&mut self, path: PathBuf) {
-        shell::spawn_sta(Duration::from_secs(2), move || crate::platform::show_properties(&path));
+    /// The Properties dialog, from a thread of its own; not of an item the
+    /// shell would take for another, refused here to be told at once (see
+    /// `platform::NotHanded`), and there too.
+    pub fn properties(&mut self, path: PathBuf) -> Result<(), crate::platform::NotHanded> {
+        crate::platform::shell_takes([path.as_path()])?;
+        shell::spawn_sta(Duration::from_secs(2), move || {
+            let _ = crate::platform::show_properties(&path);
+        });
+        Ok(())
     }
 
     fn unwant(&mut self, token: u64) {
