@@ -645,37 +645,36 @@ impl App {
 
     /// Files dropped on this window by other programs (see
     /// `shell::accept_drops`), with the keys held as the button was let go
-    /// and where; and those egui hands over (in the tests), with the keys
-    /// it saw.
+    /// and where.
     pub(super) fn handle_os_drop(&mut self, ctx: &Context) {
-        let mut drops = self.os_drops.take(self.hwnd);
-        let raw: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
-        if !raw.is_empty() {
-            drops.push(crate::shell::OsDrop { paths: raw, mods: ctx.input(|i| i.modifiers), at: None, held: None });
-        }
-        for d in drops {
+        for d in self.os_drops.take(self.hwnd) {
             self.os_dropped(ctx, d);
         }
     }
 
     fn os_dropped(&mut self, ctx: &Context, d: crate::shell::OsDrop) {
         // Into the panel under the pointer, which becomes active (its status
-        // bar shows the progress); the active one without a pointer.
+        // bar shows the progress); the active one elsewhere. As the drag
+        // over the window showed (see `show_drop_places`).
         let ppp = ctx.pixels_per_point();
-        let at = d.at.map(|(x, y)| {
-            let (cx, cy) = platform::screen_to_client(self.hwnd, x, y);
-            Pos2::new(cx as f32 / ppp, cy as f32 / ppp)
-        });
-        if let Some(pos) = at.or_else(|| ctx.input(|i| i.pointer.latest_pos())) {
-            if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
-                self.active_panel = *id;
-            }
+        let (cx, cy) = platform::screen_to_client(self.hwnd, d.at.0, d.at.1);
+        let pos = Pos2::new(cx as f32 / ppp, cy as f32 / ppp);
+        if let Some((id, _)) = self.panel_rects.iter().find(|(_, r)| r.contains(pos)) {
+            self.active_panel = *id;
         }
         let dest = self.tab().path.clone();
         if fsutil::is_this_pc(&dest) {
             return;
         }
         self.drop_held(d.paths, dest, d.mods, d.held);
+    }
+
+    /// Where a drop on this window goes, as drawn now (the panels, their
+    /// folders, the active one): what a drag from another program shows
+    /// over it (see `shell::accept_drops`), drawn or not meanwhile.
+    pub(super) fn show_drop_places(&self, ctx: &Context) {
+        let panels = self.panel_rects.iter().filter_map(|(id, r)| self.panel(*id).map(|p| (*r, p.tab().path.as_path())));
+        self.os_drops.set_places(self.hwnd, ctx.pixels_per_point(), panels, &self.tab().path);
     }
 }
 
