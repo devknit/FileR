@@ -15,7 +15,8 @@
 //! (`ui_panel::interact::item_drop`), the items as the frames drawn while
 //! the drag is over the window drew them. Where that is not known (no
 //! frame drawn yet), and for what the source does not allow, it shows a
-//! copy, as winit did; one without files, nothing. Each frame, the window
+//! copy, as winit did, and a move or a link not allowed drops as a copy
+//! (`Allowed`, #602); one without files, nothing. Each frame, the window
 //! is made to take no files the File Manager's way, as winit makes it take
 //! them (`refuse_dropped_files`): OLE would show a copy for what the target
 //! shows as nothing. The rest is as winit had it: the effects the source
@@ -34,14 +35,17 @@
 //! their size. On another volume than the temporary folder, they go into a
 //! folder of FileR's beside 7-Zip's instead, on theirs. One not to be
 //! renamed (held open: a virus scanner reading what was just extracted) is
-//! linked there file by file, its folders made: nothing waited for nor
-//! copied (#599). Only what cannot be linked (a file system without links)
-//! is copied, or left where it is if that fails too. The folders go once
-//! the job the items went into ends, or the drop came to nothing; those a
-//! FileR left behind (ended meanwhile) go as the next starts. Any other
-//! drop is asked one question more: whether the format is there; its drag
-//! is asked it only for the keys of a link, or over the folder its items
-//! are in (7-Zip's are not linked to, nor in that folder as they drop).
+//! linked there, a folder taken apart: its folders renamed there whole but
+//! those on the way to what is held open, made, their files linked (#599,
+//! #602): nothing waited for nor copied. Only what cannot be linked (a file
+//! system without links) is copied, or left where it is if that fails too;
+//! what was renamed stays, what was left of a folder is told as the job it
+//! drops into ends (`Held::missed`). The folders go once the job the items
+//! went into ends, or the drop came to nothing; those a FileR left behind
+//! (ended meanwhile) go as the next starts. Any other drop is asked one
+//! question more: whether the format is there; its drag is asked it only
+//! for the keys of a link, or over the folder its items are in (7-Zip's are
+//! not linked to, nor in that folder as they drop).
 
 use std::cell::{OnceCell, RefCell};
 use std::ffi::OsString;
@@ -100,14 +104,43 @@ pub fn ole_init() {
 
 /// What was dropped on a window: the paths, the modifier keys held as the
 /// button was let go and where (screen pixels), the folders holding them,
-/// if they are held (see `Held`), and the folder of the item they were
-/// dropped on, if a folder's (else the panel's, see `DropOn`).
+/// if they are held (see `Held`), the folder of the item they were dropped
+/// on, if a folder's (else the panel's, see `DropOn`), and what the source
+/// allows of them (all, held).
 pub struct OsDrop {
     pub paths: Vec<PathBuf>,
     pub mods: egui::Modifiers,
     pub at: (i32, i32),
     pub held: Option<Held>,
     pub into: Option<PathBuf>,
+    pub allowed: Allowed,
+}
+
+/// The effects a drop's source allows (`DROPEFFECT_*`), told as its drag
+/// comes in, over the window and as it drops: a move or a link it does not
+/// allow is a copy, shown so (`effect_of`) and done so (`App::os_dropped`).
+/// Before, shown so and done as the keys had it (#602).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Allowed(u32);
+
+impl Allowed {
+    /// Anything: a drag in FileR, or the items held (FileR's own).
+    pub const ALL: Self = Self(DROPEFFECT_COPY.0 | DROPEFFECT_MOVE.0 | DROPEFFECT_LINK.0);
+
+    /// `op` as the source allows it: a move or a link it does not, a copy;
+    /// a copy as it is, allowed or not (as winit showed it).
+    pub fn op(self, op: DropOp) -> DropOp {
+        let effect = match op {
+            DropOp::Move => DROPEFFECT_MOVE,
+            DropOp::Link => DROPEFFECT_LINK,
+            DropOp::Copy | DropOp::Nothing => return op,
+        };
+        if self.0 & effect.0 != 0 {
+            op
+        } else {
+            DropOp::Copy
+        }
+    }
 }
 
 /// Where a drop on a window goes, as its last frame drew it (see
@@ -465,18 +498,13 @@ impl DropTarget {
 }
 
 /// The effect of `op`, if the source allows it; else a copy, as winit
-/// showed (the drop does it still, see `App::os_dropped`).
+/// showed, and as the drop does (see `Allowed::op`).
 fn effect_of(op: DropOp, allowed: DROPEFFECT) -> DROPEFFECT {
-    let effect = match op {
+    match Allowed(allowed.0).op(op) {
         DropOp::Copy => DROPEFFECT_COPY,
         DropOp::Move => DROPEFFECT_MOVE,
         DropOp::Link => DROPEFFECT_LINK,
-        DropOp::Nothing => return DROPEFFECT_NONE,
-    };
-    if allowed.0 & effect.0 != 0 {
-        effect
-    } else {
-        DROPEFFECT_COPY
+        DropOp::Nothing => DROPEFFECT_NONE,
     }
 }
 
@@ -512,10 +540,11 @@ impl IDropTarget_Impl for DropTarget_Impl {
     fn Drop(&self, data: Option<&IDataObject>, keys: MODIFIERKEYS_FLAGS, pt: &POINTL, effect: *mut DROPEFFECT) -> windows::core::Result<()> {
         let on = self.drag.borrow().as_ref().and_then(|d| d.on.clone());
         self.leave();
+        let allowed = if effect.is_null() { Allowed::ALL } else { Allowed(unsafe { *effect }.0) };
         let dropped = match on {
             Some(DropOn::Nothing) => None,
-            Some(DropOn::Item(into, _)) => data.and_then(|d| received(d, keys.0, *pt, Some(into))),
-            _ => data.and_then(|d| received(d, keys.0, *pt, None)),
+            Some(DropOn::Item(into, _)) => data.and_then(|d| received(d, keys.0, *pt, Some(into), allowed)),
+            _ => data.and_then(|d| received(d, keys.0, *pt, None, allowed)),
         };
         if !effect.is_null() {
             // FileR moves what it moves itself, once `Drop` returns (an
@@ -532,18 +561,26 @@ impl IDropTarget_Impl for DropTarget_Impl {
 }
 
 /// What `data`, dropped with `keys` at `pt` (`into` the folder of the item
-/// there, if a folder's), drops: its files, held first when they are
-/// 7-Zip's temporary ones. Those are not linked to (the shortcuts would
-/// lead to what goes once dropped; 7-Zip allows a copy or a move only):
-/// with the keys for a link, they go as with none.
-fn received(data: &IDataObject, keys: u32, pt: POINTL, into: Option<PathBuf>) -> Option<OsDrop> {
+/// there, if a folder's), the source allowing `allowed`, drops: its files,
+/// held first when they are 7-Zip's temporary ones. Those are not linked
+/// to (the shortcuts would lead to what goes once dropped; 7-Zip allows a
+/// copy or a move only): with the keys for a link, they go as with none,
+/// held or not, as shown (by its flag for temporary files, as `shown`).
+/// Before, only once held: those that could not be, shown moved, were
+/// linked, or copied (#602). Held, they are FileR's own, moved out of its
+/// folder as the keys and the volumes have it, whatever 7-Zip allows (were
+/// it a copy alone): its own are not touched, a copy to it; copied, they
+/// would only take longer (#602).
+fn received(data: &IDataObject, keys: u32, pt: POINTL, into: Option<PathBuf>, allowed: Allowed) -> Option<OsDrop> {
     let paths = unsafe { hdrop_paths(data) }.filter(|p| !p.is_empty())?;
     let mut mods = mods_of(keys);
-    let (paths, held) = if unsafe { flags_7zip(data) }.is_some_and(temp_files_dropped) { hold(paths) } else { (paths, None) };
-    if held.is_some() && (mods.alt || (mods.ctrl && mods.shift)) {
+    let flags = unsafe { flags_7zip(data) }.unwrap_or(0);
+    if flags & TEMP_FILES != 0 && (mods.alt || (mods.ctrl && mods.shift)) {
         mods = egui::Modifiers::NONE;
     }
-    Some(OsDrop { paths, mods, at: (pt.x, pt.y), held, into })
+    let (paths, held) = if temp_files_dropped(flags) { hold(paths) } else { (paths, None) };
+    let allowed = if held.is_some() { Allowed::ALL } else { allowed };
+    Some(OsDrop { paths, mods, at: (pt.x, pt.y), held, into, allowed })
 }
 
 /// The modifier keys of a drop's `keys` (`MK_*`).
@@ -609,9 +646,10 @@ fn temp_files_dropped(flags: u32) -> bool {
 
 /// `paths` moved into a folder of FileR's in the temporary folder (see
 /// `take_over`), and the folders holding them; each one that could not be
-/// held left where it is. No folder without one held. A path given twice
-/// (7-Zip names an item by the folder it extracts to and its name: two of
-/// one name in the archive) is held once.
+/// held left where it is, and what could not of a folder taken apart noted
+/// with them (`Held::missed`). No folder without one held. A path given
+/// twice (7-Zip names an item by the folder it extracts to and its name:
+/// two of one name in the archive) is held once.
 fn hold(paths: Vec<PathBuf>) -> (Vec<PathBuf>, Option<Held>) {
     hold_in(paths, &std::env::temp_dir())
 }
@@ -624,16 +662,18 @@ fn hold_in(mut paths: Vec<PathBuf>, root: &Path) -> (Vec<PathBuf>, Option<Held>)
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| seen.insert(p.clone()));
     let mut any = false;
+    let mut missed = Vec::new();
     let paths = paths
         .into_iter()
         .map(|p| {
             let Some(name) = p.file_name().map(std::ffi::OsStr::to_os_string) else { return p };
             let mut to = held.dirs[0].join(&name);
-            let taken = match take_over(&p, &to) {
+            let start = missed.len();
+            let taken = match take_over(&p, &to, &mut missed) {
                 Taken::Over => true,
                 Taken::Not => false,
                 Taken::OtherVolume => match held.beside(&p).map(|dir| dir.join(&name)) {
-                    Some(beside) => match take_over(&p, &beside) {
+                    Some(beside) => match take_over(&p, &beside, &mut missed) {
                         Taken::Over => {
                             to = beside;
                             true
@@ -644,6 +684,13 @@ fn hold_in(mut paths: Vec<PathBuf>, root: &Path) -> (Vec<PathBuf>, Option<Held>)
                     None => placed(&p, &to),
                 },
             };
+            if let Some(dir) = p.parent() {
+                for m in &mut missed[start..] {
+                    if let Ok(name) = m.strip_prefix(dir) {
+                        *m = name.to_path_buf();
+                    }
+                }
+            }
             any |= taken;
             if taken {
                 to
@@ -653,6 +700,7 @@ fn hold_in(mut paths: Vec<PathBuf>, root: &Path) -> (Vec<PathBuf>, Option<Held>)
         })
         .collect();
     if any {
+        held.missed = missed;
         (paths, Some(held))
     } else {
         held.remove_now();
@@ -671,12 +719,14 @@ enum Taken {
 
 /// `from` moved to `to`: renamed, whatever its size. Not to be renamed
 /// (held open: a virus scanner reading what was just extracted, a file in
-/// a folder), it is placed there as it is (see `placed`), at once: what
-/// holds it is not waited for. Not when something is at `to` already
-/// (another item of that name held): it is left as it is. On another
-/// volume, nothing placed: a file held open is refused before the volumes
-/// are compared, and placing it would copy it.
-fn take_over(from: &Path, to: &Path) -> Taken {
+/// a folder), a folder is taken apart (see `taken_apart`), a file placed
+/// there as it is (see `placed`), at once: what holds it is not waited
+/// for. Not when something is at `to` already (another item of that name
+/// held): it is left as it is. On another volume, nothing placed: a file
+/// held open is refused before the volumes are compared, and placing it
+/// would copy it. What of a folder taken apart could not be is added to
+/// `missed`.
+fn take_over(from: &Path, to: &Path, missed: &mut Vec<PathBuf>) -> Taken {
     if std::fs::symlink_metadata(verbatim(to)).is_ok() {
         return Taken::Not;
     }
@@ -684,8 +734,101 @@ fn take_over(from: &Path, to: &Path) -> Taken {
         Ok(()) => Taken::Over,
         Err(e) if e.raw_os_error() == Some(ERROR_NOT_SAME_DEVICE.0 as i32) => Taken::OtherVolume,
         Err(_) if to.parent().is_some_and(|dir| crate::platform::volume_of(from) != crate::platform::volume_of(dir)) => Taken::OtherVolume,
+        Err(_) if is_folder(from) => {
+            if taken_apart(from, to, missed) {
+                Taken::Over
+            } else {
+                Taken::Not
+            }
+        }
         Err(_) if placed(from, to) => Taken::Over,
         Err(_) => Taken::Not,
+    }
+}
+
+/// Whether `path` is a folder (not a link to one, nor a junction).
+fn is_folder(path: &Path) -> bool {
+    std::fs::symlink_metadata(verbatim(path)).is_ok_and(|md| md.is_dir())
+}
+
+/// The folder `from`, not to be renamed whole (something in it held open),
+/// moved to `to` on its volume piece by piece (see `moved_apart`), at
+/// once, what could not be added to `missed`. Whether anything of it is
+/// there, or nothing was to be: else nothing is left there (the folders
+/// made alone, none moved in), nor added (the folder is left where it is,
+/// not held).
+fn taken_apart(from: &Path, to: &Path, missed: &mut Vec<PathBuf>) -> bool {
+    if std::fs::create_dir(verbatim(to)).is_err() {
+        return false;
+    }
+    let start = missed.len();
+    if moved_apart(from, to, missed) || missed.len() == start {
+        return true;
+    }
+    missed.truncate(start);
+    remove_whole(to);
+    false
+}
+
+/// The items of the folder `from` moved into the folder `to`, made: each
+/// folder renamed there whole, or, not to be (what is held open is in it),
+/// made there and moved so in turn; each file placed there (see
+/// `file_placed`), left where it is. Only the folders on the way to what
+/// is held open are gone through, not the files of the others: in a
+/// folder of many, each linked one by one held the window in `Drop` a
+/// while, a file a tenth of a millisecond (#602). What each is, is read
+/// with the names: nothing asked of each file but its link. What cannot
+/// be moved (a link, not followed nor placed; a name taken) is passed
+/// over, added to `missed`, the rest moved still: what was renamed is
+/// there alone, and stays (removed, it would be lost, 7-Zip removing the
+/// rest). A folder not read whole is added too. Whether any was moved.
+fn moved_apart(from: &Path, to: &Path, missed: &mut Vec<PathBuf>) -> bool {
+    let Ok(entries) = std::fs::read_dir(verbatim(from)) else {
+        missed.push(from.to_path_buf());
+        return false;
+    };
+    // All of them first: the folder changes as they go.
+    let (mut items, mut unread) = (Vec::new(), false);
+    for e in entries {
+        match e.and_then(|e| Ok((e.file_name(), e.file_type()?))) {
+            Ok(item) => items.push(item),
+            Err(_) => unread = true,
+        }
+    }
+    if unread {
+        missed.push(from.to_path_buf());
+    }
+    let mut any = false;
+    for (name, kind) in items {
+        let (from, to) = (from.join(&name), to.join(&name));
+        if kind.is_dir() && crate::fsutil::rename_no_replace(&from, &to).is_ok() {
+            any = true;
+        } else if kind.is_dir() && std::fs::create_dir(verbatim(&to)).is_ok() {
+            any |= moved_apart(&from, &to, missed);
+        } else if kind.is_file() && file_placed(&from, &to) {
+            any = true;
+        } else {
+            missed.push(from);
+        }
+    }
+    any
+}
+
+/// The file `from` placed at `to`, left where it is: linked there (the same
+/// file under another name, which 7-Zip removing its own leaves: nothing
+/// copied, whatever its size, and linked whoever holds it open), or copied
+/// where it cannot be (a file system without links). Not over what is
+/// there already (a name taken: two that differ in case alone), nor any of
+/// it left there if that fails.
+fn file_placed(from: &Path, to: &Path) -> bool {
+    match std::fs::hard_link(verbatim(from), verbatim(to)) {
+        Ok(()) => true,
+        Err(_) if std::fs::symlink_metadata(verbatim(to)).is_ok() => false,
+        Err(_) if std::fs::copy(verbatim(from), verbatim(to)).is_ok() => true,
+        Err(_) => {
+            let _ = std::fs::remove_file(verbatim(to));
+            false
+        }
     }
 }
 
@@ -739,9 +882,11 @@ fn remove_whole(path: &Path) {
 /// temporary folder, and one beside each folder of 7-Zip's on another
 /// volume, named in the file beside the first (`ELSEWHERE`). Removed with
 /// all they hold once let go (on a thread of their own), or at once
-/// (`remove_now`).
+/// (`remove_now`). With them, what of the items they hold could not be
+/// (`missed`).
 pub struct Held {
     dirs: Vec<PathBuf>,
+    missed: Vec<PathBuf>,
 }
 
 impl Held {
@@ -749,7 +894,7 @@ impl Held {
         for _ in 0..3 {
             let dir = held_name_in(root)?;
             match std::fs::create_dir(verbatim(&dir)) {
-                Ok(()) => return Some(Self { dirs: vec![dir] }),
+                Ok(()) => return Some(Self { dirs: vec![dir], missed: Vec::new() }),
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => return None,
             }
@@ -775,6 +920,15 @@ impl Held {
     /// The folders, the one in the temporary folder first.
     pub fn dirs(&self) -> &[PathBuf] {
         &self.dirs
+    }
+
+    /// What was passed over in the folders taken apart (see `moved_apart`:
+    /// a link, a file neither linked nor copied, what could not be read),
+    /// by its path in 7-Zip's folder: gone with it, the rest dropped. Told
+    /// with the errors of the job they drop into (`ops::start_holding`):
+    /// before, the job ended as if all were there (#602).
+    pub fn missed(&self) -> &[PathBuf] {
+        &self.missed
     }
 
     /// Removed now, on this thread: a job's, as it ends (FileR waiting for
@@ -993,6 +1147,19 @@ pub fn test_step(target: &IDropTarget, data: &IDataObject, step: Step, allowed: 
         }
     }
     effect.0
+}
+
+/// The file `p` is (its volume and number), whoever holds it open: for a
+/// test to tell a file moved (renamed) or linked from one copied.
+#[cfg(test)]
+pub fn file_id(p: &Path) -> Option<(u32, u32, u32)> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
+    let f = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(p)).ok()?;
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } != 0;
+    ok.then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
 }
 
 /// A drop source's data object for tests: its files (`CF_HDROP`), and
@@ -1309,15 +1476,68 @@ mod tests {
         assert!(dir.0.join("a.txt").exists(), "nothing moved in Drop");
     }
 
-    /// The file `p` is (its volume and number), whoever holds it open.
-    fn file_id(p: &Path) -> Option<(u32, u32, u32)> {
-        use std::os::windows::fs::OpenOptionsExt;
-        use std::os::windows::io::AsRawHandle;
-        use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS};
-        let f = std::fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(verbatim(p)).ok()?;
-        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-        let ok = unsafe { GetFileInformationByHandle(f.as_raw_handle() as _, &mut info) } != 0;
-        ok.then_some((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    /// What the source allows (as `Drop` is told it) goes with the drop,
+    /// and is done as the drag showed it: a move or a link it does not
+    /// allow, a copy; a copy, allowed or not. 7-Zip's temporary files, held,
+    /// are FileR's own: anything is allowed of them (were 7-Zip to allow a
+    /// copy alone), moved out of its folder as the keys have it (shown over
+    /// a panel: `ui_tests`). Before, nothing of it went with the drop, done
+    /// as the keys had it (#602).
+    #[test]
+    fn what_the_source_allows_goes_with_the_drop() {
+        let (copy, moves, link) = (DROPEFFECT_COPY.0, DROPEFFECT_MOVE.0, DROPEFFECT_LINK.0);
+        for (allowed, op, done) in [
+            (copy, DropOp::Move, DropOp::Copy),
+            (copy | link, DropOp::Move, DropOp::Copy),
+            (copy | moves, DropOp::Link, DropOp::Copy),
+            (copy, DropOp::Link, DropOp::Copy),
+            (copy | moves, DropOp::Move, DropOp::Move),
+            (copy | link, DropOp::Link, DropOp::Link),
+            (moves, DropOp::Copy, DropOp::Copy),
+            (copy, DropOp::Nothing, DropOp::Nothing),
+        ] {
+            assert_eq!(Allowed(allowed).op(op), done, "{op:?}, allowing {allowed:#x}");
+            assert_eq!(effect_of(op, DROPEFFECT(allowed)), effect_of(done, DROPEFFECT(copy | moves | link)), "{op:?}, allowing {allowed:#x}: shown as done");
+        }
+        crate::shell::com_init();
+        let dir = Dir::new("drop_allowed");
+        std::fs::write(dir.0.join("a.txt"), "a").unwrap();
+        for allowed in [copy, copy | moves, copy | link, copy | moves | link] {
+            let (data, _) = Data::of(vec![dir.0.join("a.txt")], None);
+            let inbox = DropInbox::default();
+            test_drop(&test_target(&inbox, &egui::Context::default()), &data, 0, (0, 0), allowed);
+            assert_eq!(inbox.take(0).iter().map(|d| d.allowed).collect::<Vec<_>>(), [Allowed(allowed)], "allowing {allowed:#x}");
+        }
+        let temp = Dir::new("7zE_allowed");
+        std::fs::write(temp.0.join("small.txt"), "small").unwrap();
+        let (data, _) = Data::of(vec![temp.0.join("small.txt")], Some(SEVEN_ZIP_TEMP));
+        let inbox = DropInbox::default();
+        test_drop(&test_target(&inbox, &egui::Context::default()), &data, 0, (0, 0), copy);
+        let d = inbox.take(0).remove(0);
+        assert_eq!(d.allowed, Allowed::ALL, "held: FileR's own");
+        d.held.expect("held").remove_now();
+    }
+
+    /// 7-Zip's temporary files with the keys for a link (Alt, Ctrl+Shift)
+    /// go as with none, as shown (see `shown`), held or not: those it
+    /// removed before they could be held too. Any other's keep the keys.
+    /// Before, only once held: shown moved, they were linked, or copied
+    /// where a link is not allowed (#602).
+    #[test]
+    fn seven_zips_keys_for_a_link_are_none_held_or_not() {
+        crate::shell::com_init();
+        let temp = Dir::new("7zE_gone");
+        let gone = temp.0.join("gone.txt");
+        for keys in [MK_ALT, MK_CONTROL.0 | MK_SHIFT.0] {
+            for (transfer, mods) in [(Some(SEVEN_ZIP_TEMP), egui::Modifiers::NONE), (None, mods_of(keys))] {
+                let (data, _) = Data::of(vec![gone.clone()], transfer);
+                let inbox = DropInbox::default();
+                test_drop(&test_target(&inbox, &egui::Context::default()), &data, keys, (0, 0), (DROPEFFECT_COPY | DROPEFFECT_MOVE).0);
+                let d = inbox.take(0).remove(0);
+                assert!(d.held.is_none(), "{keys:#x}: not held (gone)");
+                assert_eq!(d.mods, mods, "{keys:#x}, 7-Zip's: {}", transfer.is_some());
+            }
+        }
     }
 
     /// `a` and `b` are one file (the same, or linked).
@@ -1336,11 +1556,12 @@ mod tests {
 
     /// An item held open (not to be renamed: a virus scanner reading what
     /// 7-Zip just extracted, a file in a folder) is linked into the folder
-    /// at once, file by file, its folders made: the same files, nothing
-    /// copied whatever their size, open to no one else too. 7-Zip removing
-    /// its folder once they are let go takes nothing away. Before, each was
-    /// tried again for 40 ms, then copied in `Drop` (the window still), or
-    /// left where it is, to be removed (#599).
+    /// at once, a folder holding it taken apart (its other folders renamed
+    /// whole, #602): the same files, nothing copied whatever their size,
+    /// open to no one else too. 7-Zip removing its folder once they are let
+    /// go takes nothing away. Before, each was tried again for 40 ms, then
+    /// copied in `Drop` (the window still), or left where it is, to be
+    /// removed (#599).
     #[test]
     fn an_item_held_open_is_linked_at_once_not_copied() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1351,6 +1572,7 @@ mod tests {
         std::fs::write(dir.join("open.txt"), "open").unwrap();
         std::fs::write(dir.join("sub").join("big.bin"), vec![5u8; 3_000_000]).unwrap();
         std::fs::write(&locked, "locked").unwrap();
+        let big = file_id(&dir.join("sub").join("big.bin"));
         // A file of the folder open to be read only (the folder not to be
         // renamed), the other open to no one else.
         let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(dir.join("open.txt")).unwrap();
@@ -1358,9 +1580,11 @@ mod tests {
         let (paths, held) = hold(vec![dir.clone(), locked.clone()]);
         let held = held.expect("held");
         assert_eq!(paths, vec![held.dir().join("dir"), held.dir().join("locked.txt")], "both held");
-        for name in [r"dir\open.txt", r"dir\sub\big.bin", "locked.txt"] {
+        for name in [r"dir\open.txt", "locked.txt"] {
             assert!(one_file(&held.dir().join(name), &temp.0.join(name)), "{name}: linked, not copied");
         }
+        assert_eq!(file_id(&held.dir().join(r"dir\sub\big.bin")), big, "renamed with its folder, not copied");
+        assert!(!dir.join("sub").exists(), "renamed with its folder, not linked");
         drop((open, held_open));
         // 7-Zip removes its folder.
         std::fs::remove_dir_all(&temp.0).unwrap();
@@ -1370,6 +1594,119 @@ mod tests {
         let folder = held.dir().to_path_buf();
         drop(held);
         assert!(gone(&folder), "let go: removed on a thread of its own");
+    }
+
+    /// Each file under `dir` (by its path there) with what it holds.
+    fn files_in(dir: &Path) -> Vec<(String, Vec<u8>)> {
+        let root = verbatim(dir).into_owned();
+        let mut all: Vec<(String, Vec<u8>)> = walkdir::WalkDir::new(&root).into_iter().flatten().filter(|e| e.file_type().is_file()).map(|e| (e.path().strip_prefix(&root).unwrap().display().to_string(), read(e.path()))).collect();
+        all.sort();
+        all
+    }
+
+    /// A folder not to be renamed whole (a file in it held open) is taken
+    /// apart: each folder in it renamed into FileR's whole, but those on
+    /// the way to the file held open, made there and gone through so; the
+    /// files of those linked, the one held open too. The files of the
+    /// others are not gone through one by one: renamed with their folders,
+    /// nothing of them left in 7-Zip's. A folder on the way named with a
+    /// dot at its end, and a file in it with a space, are made and linked
+    /// by their names (not as `p`, `z`). Once 7-Zip removed its folder, all
+    /// are held as they were. Before, each file of the folder was linked
+    /// one by one in `Drop`, the window held a while for a folder of many
+    /// (#602).
+    #[test]
+    fn a_folder_held_open_is_taken_apart_by_its_folders() {
+        use std::os::windows::fs::OpenOptionsExt;
+        crate::shell::com_init();
+        let temp = Dir::new("7zE_apart");
+        let top = temp.0.join("top");
+        let write = |p: PathBuf, b: &[u8]| {
+            std::fs::create_dir_all(verbatim(p.parent().unwrap())).unwrap();
+            std::fs::write(verbatim(&p), b).unwrap();
+        };
+        for i in 0..50 {
+            write(top.join("a").join(format!("f{i}.txt")), format!("a{i}").as_bytes());
+            write(top.join("b").join("c").join(format!("f{i}.txt")), format!("c{i}").as_bytes());
+        }
+        write(top.join("b").join("p.").join("held.txt"), b"held");
+        write(top.join("b").join("p.").join("x.txt"), b"x");
+        write(top.join("b").join("p.").join("z "), b"z ");
+        write(top.join("b").join("f.txt"), b"f");
+        write(top.join("d.").join("in.txt"), b"d.");
+        write(top.join("g.txt"), b"g");
+        let before = files_in(&top);
+        let renamed = [r"a\f0.txt", r"b\c\f49.txt", r"d.\in.txt"].map(|n| (n, file_id(&top.join(n))));
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(verbatim(&top.join("b").join("p.").join("held.txt"))).unwrap();
+        let (paths, held) = hold(vec![top.clone()]);
+        let held = held.expect("held");
+        let got = held.dir().join("top");
+        assert_eq!(paths, [got.clone()]);
+        for (name, id) in renamed {
+            assert_eq!(file_id(&got.join(name)), id, "{name}: renamed with its folder");
+        }
+        for name in ["a", r"b\c", "d."] {
+            assert!(std::fs::symlink_metadata(verbatim(&top.join(name))).is_err(), "{name}: renamed whole, not gone through");
+        }
+        for name in [r"b\p.\held.txt", r"b\p.\x.txt", r"b\p.\z ", r"b\f.txt", "g.txt"] {
+            assert!(one_file(&got.join(name), &top.join(name)), "{name}: on the way to the one held open, linked");
+        }
+        for name in [r"b\p", r"b\p.\z"] {
+            assert!(std::fs::symlink_metadata(verbatim(&got.join(name))).is_err(), "{name}: not made");
+        }
+        drop(open);
+        // 7-Zip removes its folder.
+        std::fs::remove_dir_all(verbatim(&temp.0)).unwrap();
+        assert_eq!(files_in(&got), before, "all held, as they were");
+        held.remove_now();
+    }
+
+    /// What cannot be moved out of a folder taken apart (a link in it, not
+    /// placed) is passed over, noted to be told: the rest is moved still,
+    /// and what was renamed stays, there alone. Once 7-Zip removed its
+    /// folder, all but the link are held. Where nothing could be moved,
+    /// nothing is left in FileR's folder, the item where it is, as before.
+    /// Before, all placed was removed as the link failed, the item left in
+    /// 7-Zip's folder to go with it (#602).
+    #[test]
+    fn what_was_renamed_out_of_a_folder_stays_when_the_rest_cannot_be() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        crate::shell::com_init();
+        let (temp, elsewhere) = (Dir::new("7zE_link"), Dir::new("7zE_link_to"));
+        std::fs::write(elsewhere.0.join("kept.txt"), "kept").unwrap();
+        let top = temp.0.join("top");
+        std::fs::create_dir_all(top.join("a")).unwrap();
+        std::fs::write(top.join("a").join("f.txt"), "f").unwrap();
+        std::fs::write(top.join("open.txt"), "open").unwrap();
+        crate::fsutil::make_junction(&top.join("j"), &elsewhere.0);
+        let f = file_id(&top.join("a").join("f.txt"));
+        let open = std::fs::OpenOptions::new().read(true).share_mode(1).open(top.join("open.txt")).unwrap();
+        let (paths, held) = hold(vec![top.clone()]);
+        let held = held.expect("held");
+        let got = held.dir().join("top");
+        assert_eq!(paths, [got.clone()], "held, all but the link");
+        assert_eq!(file_id(&got.join(r"a\f.txt")), f, "renamed, kept");
+        assert!(one_file(&got.join("open.txt"), &top.join("open.txt")), "linked");
+        assert!(std::fs::symlink_metadata(got.join("j")).is_err(), "the link not placed");
+        assert_eq!(held.missed(), [PathBuf::from(r"top\j")], "the link told of, by its path in 7-Zip's folder");
+        drop(open);
+        // 7-Zip removes its folder (the link, not what it leads to).
+        std::fs::remove_dir_all(verbatim(&temp.0)).unwrap();
+        assert_eq!(files_in(&got), [(r"a\f.txt".to_string(), b"f".to_vec()), ("open.txt".to_string(), b"open".to_vec())], "all but the link held");
+        assert_eq!(read(&elsewhere.0.join("kept.txt")), b"kept", "what the link leads to as it was");
+        held.remove_now();
+        // The folder itself held open, a link alone in it: nothing moved.
+        let temp = Dir::new("7zE_link_only");
+        let top = temp.0.join("top");
+        std::fs::create_dir_all(&top).unwrap();
+        crate::fsutil::make_junction(&top.join("j"), &elsewhere.0);
+        let open = std::fs::OpenOptions::new().read(true).share_mode(3).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&top).unwrap();
+        let (paths, held) = hold(vec![top.clone()]);
+        assert!(held.is_none(), "nothing held");
+        assert_eq!(paths, [top.clone()], "left where it is");
+        drop(open);
+        assert!(std::fs::symlink_metadata(top.join("j")).is_ok(), "the link where it was");
     }
 
     /// A folder of a test on another volume than the temporary folder (by
@@ -1388,9 +1725,10 @@ mod tests {
     /// Items 7-Zip extracted on another volume than the temporary folder
     /// (its own temporary folder is there) are moved into a folder of
     /// FileR's beside 7-Zip's, on their volume: renamed, nothing copied;
-    /// one held open, linked there. That folder goes with the drop's, and
-    /// the file beside it naming it. Before, they were copied into the
-    /// temporary folder, in `Drop` (#599).
+    /// one held open, linked there; a folder with one held open, taken
+    /// apart there (its folders renamed, #602). That folder goes with the
+    /// drop's, and the file beside it naming it. Before, they were copied
+    /// into the temporary folder, in `Drop` (#599).
     #[test]
     fn items_on_another_volume_are_held_beside_7zips_folder() {
         use std::os::windows::fs::OpenOptionsExt;
@@ -1404,8 +1742,15 @@ mod tests {
         let locked = temp.join("locked.txt");
         std::fs::write(&locked, "locked").unwrap();
         paths.push(locked.clone());
+        let apart = temp.join("apart");
+        std::fs::create_dir_all(apart.join("sub")).unwrap();
+        std::fs::write(apart.join("sub").join("s.txt"), "s").unwrap();
+        std::fs::write(apart.join("open.txt"), "open").unwrap();
+        paths.push(apart.clone());
         let held_open = std::fs::OpenOptions::new().read(true).share_mode(0).open(&locked).unwrap();
+        let open_in = std::fs::OpenOptions::new().read(true).share_mode(1).open(apart.join("open.txt")).unwrap();
         let before = file_id(&temp.join("dir1").join("sub").join("deep").join("b.bin"));
+        let s = file_id(&apart.join("sub").join("s.txt"));
         let (got, held) = hold(paths.clone());
         let held = held.expect("held");
         let beside = got[0].parent().unwrap().to_path_buf();
@@ -1415,12 +1760,17 @@ mod tests {
         assert_eq!(file_id(&beside.join("dir1").join("sub").join("deep").join("b.bin")), before, "renamed, not copied");
         assert!(!temp.join("dir1").exists(), "moved");
         assert!(one_file(&beside.join("locked.txt"), &locked), "linked");
-        drop(held_open);
+        assert_eq!(file_id(&beside.join("apart").join("sub").join("s.txt")), s, "apart: its folder renamed there");
+        assert!(!apart.join("sub").exists(), "apart: its folder renamed, not gone through");
+        assert!(one_file(&beside.join("apart").join("open.txt"), &apart.join("open.txt")), "apart: the one held open linked there");
+        drop((held_open, open_in));
         // 7-Zip removes its folder.
         std::fs::remove_dir_all(verbatim(&temp)).unwrap();
         assert_eq!(read(&beside.join("small.txt")), b"small");
         assert_eq!(read(&beside.join("x.").join("in.txt")), b"x.");
         assert_eq!(read(&beside.join("locked.txt")), b"locked");
+        assert_eq!(read(&beside.join("apart").join("open.txt")), b"open");
+        assert_eq!(read(&beside.join("apart").join("sub").join("s.txt")), b"s");
         let first = held.dir().to_path_buf();
         assert!(first.with_extension("elsewhere").exists(), "named beside the first folder");
         held.remove_now();

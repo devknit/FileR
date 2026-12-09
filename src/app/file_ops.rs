@@ -132,14 +132,14 @@ enum Dropped {
     Job(OpKind, Vec<PathBuf>, PathBuf),
 }
 
-/// What dropping `paths` into `dest` does, asking the file system (whether
-/// `dest` is a folder, the volumes, whether it is inside one of the items)
-/// and making the shortcuts asked for: may wait on the network. Each step
-/// is asked with the end of the process held off (see
-/// `platform::PathAsks`): off the UI thread, an item on Google Drive's drive
-/// would leave FileR behind for good were it closed meanwhile (#555).
-/// Nothing is done once FileR is ending.
-fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) -> Dropped {
+/// What dropping `paths` into `dest` does, the source allowing `allowed`,
+/// asking the file system (whether `dest` is a folder, the volumes, whether
+/// it is inside one of the items) and making the shortcuts asked for: may
+/// wait on the network. Each step is asked with the end of the process held
+/// off (see `platform::PathAsks`): off the UI thread, an item on Google
+/// Drive's drive would leave FileR behind for good were it closed meanwhile
+/// (#555). Nothing is done once FileR is ending.
+fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers, allowed: crate::shell::Allowed) -> Dropped {
     #[cfg(test)]
     fsutil::wait_while_held(&dest);
     let asks = platform::PathAsks::of_any(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path)));
@@ -151,6 +151,15 @@ fn drop_asked(paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) -> Dropped {
     if op == crate::tab::DropOp::Nothing {
         return Dropped::Nothing;
     }
+    // A move or a link the source does not allow is a copy, as the drag
+    // showed it: a link's as with Ctrl (of those in `dest` already too, made
+    // beside them), a move's as with the keys held (those in `dest` already
+    // left out, as a copy to another volume has them). Before, done as the
+    // keys had it (#602).
+    let (op, mods) = match allowed.op(op) {
+        copy if copy != op && op == crate::tab::DropOp::Link => (copy, Modifiers::CTRL | Modifiers::COMMAND),
+        as_allowed => (as_allowed, mods),
+    };
     if op == crate::tab::DropOp::Link {
         let mut failed = Vec::new();
         for p in &paths {
@@ -538,18 +547,19 @@ impl App {
     /// system as `ask_telling` does, on a thread of its own when on the
     /// network.
     pub fn drop_paths(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers) {
-        self.drop_held(paths, dest, mods, None);
+        self.drop_held(paths, dest, mods, None, crate::shell::Allowed::ALL);
     }
 
     /// As `drop_paths`, the items in `held` (dropped by 7-Zip, see
     /// `shell::Held`): let go once the job they go into ends, or once the
-    /// drop comes to nothing.
-    fn drop_held(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers, held: Option<crate::shell::Held>) {
+    /// drop comes to nothing. A move or a link the source does not allow
+    /// (`allowed`) is a copy.
+    fn drop_held(&mut self, paths: Vec<PathBuf>, dest: PathBuf, mods: Modifiers, held: Option<crate::shell::Held>, allowed: crate::shell::Allowed) {
         if paths.is_empty() {
             return;
         }
         let told = checking(fsutil::first_on_network(std::iter::once(dest.as_path()).chain(paths.iter().map(PathBuf::as_path))));
-        self.ask_telling(told, move || drop_asked(paths, dest, mods), move |s, dropped| s.dropped(dropped, held));
+        self.ask_telling(told, move || drop_asked(paths, dest, mods, allowed), move |s, dropped| s.dropped(dropped, held));
     }
 
     fn dropped(&mut self, dropped: Dropped, held: Option<crate::shell::Held>) {
@@ -656,7 +666,8 @@ impl App {
         // Into the folder of the item dropped on, if a folder's, else into
         // the panel under the pointer, which becomes active (its status bar
         // shows the progress); the active one elsewhere. As the drag over
-        // the window showed (see `show_drop_places`).
+        // the window showed (see `show_drop_places`), a move or a link the
+        // source does not allow copied (`shell::Allowed`).
         let ppp = ctx.pixels_per_point();
         let (cx, cy) = platform::screen_to_client(self.hwnd, d.at.0, d.at.1);
         let pos = Pos2::new(cx as f32 / ppp, cy as f32 / ppp);
@@ -667,7 +678,7 @@ impl App {
         if fsutil::is_this_pc(&dest) {
             return;
         }
-        self.drop_held(d.paths, dest, d.mods, d.held);
+        self.drop_held(d.paths, dest, d.mods, d.held, d.allowed);
     }
 
     /// Where a drop on this window goes, as drawn now (the panels, their
@@ -701,7 +712,7 @@ mod tests {
             let (f, t) = (file.clone(), to.clone());
             platform::held_off(&file, move || {
                 crate::shell::com_init();
-                drop_asked(vec![f], t, mods)
+                drop_asked(vec![f], t, mods, crate::shell::Allowed::ALL)
             })
         };
         let (held, dropped) = drop_with(Modifiers::NONE);
@@ -725,7 +736,7 @@ mod tests {
         std::fs::create_dir_all(verbatim(&d_dot)).unwrap();
         let file = dir.join("a.txt");
         std::fs::write(&file, "a").unwrap();
-        let dropped = drop_asked(vec![file.clone()], d_dot.clone(), Modifiers::NONE);
+        let dropped = drop_asked(vec![file.clone()], d_dot.clone(), Modifiers::NONE, crate::shell::Allowed::ALL);
         assert!(matches!(&dropped, Dropped::Job(OpKind::Move, sources, d) if *sources == [file.clone()] && *d == d_dot), "moved into d.");
         std::fs::remove_dir_all(verbatim(&dir)).unwrap();
     }
@@ -749,7 +760,7 @@ mod tests {
         let (t, f) = (d_dot.clone(), file.clone());
         let dropped = std::thread::spawn(move || {
             crate::shell::com_init();
-            drop_asked(vec![f], t, Modifiers::ALT)
+            drop_asked(vec![f], t, Modifiers::ALT, crate::shell::Allowed::ALL)
         })
         .join()
         .unwrap();
