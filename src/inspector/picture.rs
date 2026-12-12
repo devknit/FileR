@@ -22,19 +22,36 @@ impl Inspector {
             };
             let fit_zoom = (body.width() / w).min(body.height() / h).min(1.0);
             let scroll = bui.ctx().input(|i| if i.modifiers.ctrl { i.raw_scroll_delta.y } else { 0.0 });
+            let mut offset = None;
             if scroll != 0.0 && bui.rect_contains_pointer(body) {
                 let base = if self.fit { fit_zoom } else { self.zoom };
                 self.zoom = (base * if scroll > 0.0 { 1.15 } else { 1.0 / 1.15 }).clamp(0.02, 32.0);
                 self.fit = false;
+                // Zoomed about the pointer: the point of it under the
+                // pointer is scrolled back under it, as far as it can be (a
+                // smaller one is shown in the middle).
+                if let (Some((was, z0, view)), Some(at)) = (self.image_at, bui.ctx().pointer_hover_pos()) {
+                    let size = Vec2::new(w, h) * self.zoom;
+                    let content = size.max(view.size());
+                    let under = (at - was.min) / z0;
+                    let wanted = (view.min - at) + (content - size) / 2.0 + under * self.zoom;
+                    offset = Some(wanted.clamp(Vec2::ZERO, content - view.size()));
+                }
             }
             let z = if self.fit { fit_zoom } else { self.zoom };
             let size = Vec2::new(w * z, h * z);
             let outline = self.outline;
             let mut seen = None;
-            egui::ScrollArea::both().id_salt("insp_img").auto_shrink([false, false]).show(bui, |ui| {
+            let mut drawn_at = None;
+            let mut area = egui::ScrollArea::both().id_salt("insp_img").auto_shrink([false, false]);
+            if let Some(o) = offset {
+                area = area.scroll_offset(o);
+            }
+            let shown = area.show(bui, |ui| {
                 let avail = ui.available_size();
                 let (r, _) = ui.allocate_exact_size(size.max(avail), Sense::hover());
                 let img_rect = Rect::from_center_size(r.center(), size);
+                drawn_at = Some(img_rect);
                 let tex_rect = match &part {
                     Some(p) => {
                         let [x, y, pw, ph] = p.shows;
@@ -56,6 +73,7 @@ impl Inspector {
                 }
                 scroll_by_keys(ui);
             });
+            self.image_at = drawn_at.map(|r| (r, z, shown.inner_rect));
             if let (Some(part), Some(seen)) = (part, seen) {
                 let scale = z * bui.ctx().pixels_per_point();
                 #[cfg(test)]

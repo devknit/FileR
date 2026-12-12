@@ -8324,6 +8324,88 @@ fn an_svg_is_drawn_again_for_the_zoom_it_is_shown_at() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// One notch of the wheel with Ctrl over the inspector, where the pointer
+/// is: in if `up`.
+fn wheel_zoom(h: &mut Harness, up: bool) {
+    h.mods = Modifiers::CTRL;
+    let delta = Vec2::new(0.0, if up { 50.0 } else { -50.0 });
+    h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers: Modifiers::CTRL }]);
+    h.mods = Modifiers::NONE;
+}
+
+/// Zoomed with Ctrl and the wheel, an image is zoomed about the pointer:
+/// where it reaches past the view on both sides of the pointer, the point
+/// of it under the pointer stays there; where it cannot, it is scrolled as
+/// far as it can be; smaller than the view, it is in its middle. Wide, it
+/// may be the one way and not the other (#624).
+#[test]
+fn an_image_is_zoomed_about_the_pointer() {
+    let mut h = Harness::new();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(600, 200, image::Rgba([10, 20, 30, 255])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let dir = file_in_inspector(&mut h, "wide.png", png);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let at = |h: &Harness| h.app.active().inspector.as_ref().unwrap().image_at().expect("not drawn");
+    let (_, _, view) = at(&h);
+    let p = view.min + view.size() * Vec2::new(0.3, 0.7);
+    h.move_to(p);
+    let mut kept = [0; 2];
+    for (notches, up) in [(30, true), (40, false), (25, true)] {
+        for n in 0..notches {
+            let (was, z0, _) = at(&h);
+            let under = (p - was.min) / z0;
+            wheel_zoom(&mut h, up);
+            let (now, z, view) = at(&h);
+            let moved = ((p - now.min) / z - under) * z;
+            for d in 0..2 {
+                let say = format!("{}, notch {n}, axis {d}: {now:?} at {z} in {view:?}, moved {moved:?}", if up { "in" } else { "out" });
+                if now.size()[d] <= view.size()[d] + 0.5 {
+                    assert!((now.center()[d] - view.center()[d]).abs() < 1.0, "not in the middle: {say}");
+                } else if now.min[d] < view.min[d] - 0.5 && now.max[d] > view.max[d] + 0.5 {
+                    assert!(moved[d].abs() < 1.0, "the point under the pointer moved: {say}");
+                    kept[d] += 1;
+                } else {
+                    let at_edge = (now.min[d] - view.min[d]).abs() < 1.0 || (now.max[d] - view.max[d]).abs() < 1.0;
+                    assert!(at_edge, "not scrolled as far as it can be: {say}");
+                }
+            }
+        }
+    }
+    assert!(kept[0] >= 20 && kept[1] >= 20, "kept under the pointer only {kept:?} times");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An SVG zoomed about the pointer stays where it is when it is drawn again
+/// for that zoom, as the part seen (#624).
+#[test]
+fn an_svg_zoomed_about_the_pointer_stays_where_it_is_drawn_again() {
+    let mut h = Harness::new();
+    let grid: String = (0..20).map(|k| format!("<rect x='{}' width='25' height='1000' fill='#{:02x}0080'/>", k * 50, k * 12)).collect();
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>{grid}</svg>");
+    let dir = file_in_inspector(&mut h, "big.svg", svg);
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().drawn_size();
+    let at = |h: &Harness| h.app.active().inspector.as_ref().unwrap().image_at().expect("not drawn");
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let fitted = size(&h).unwrap();
+    let (_, _, view) = at(&h);
+    let p = view.min + view.size() * Vec2::new(0.7, 0.25);
+    h.move_to(p);
+    for _ in 0..20 {
+        wheel_zoom(&mut h, true);
+    }
+    // Reaching past the view all round, one more notch.
+    let (was, z0, _) = at(&h);
+    let under = (p - was.min) / z0;
+    wheel_zoom(&mut h, true);
+    let (zoomed, z, _) = at(&h);
+    assert!(((p - zoomed.min) / z - under).length() * z < 1.0, "moved: {under:?} now {:?}", (p - zoomed.min) / z);
+    assert!(step_for(&mut h, 10.0, |h| size(h).is_some_and(|s| s[0] > fitted[0])), "not drawn again: {:?}", size(&h));
+    step_for(&mut h, 0.5, |_| false);
+    let (now, _, _) = at(&h);
+    assert!((now.min - zoomed.min).length() < 0.5 && (now.size() - zoomed.size()).length() < 0.5, "moved when drawn again: {zoomed:?} now {now:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Zoomed in past the pixels drawn at once, an SVG is drawn as the part of
 /// it seen (and some around); scrolled away, drawn again as the part then
 /// seen (#614).

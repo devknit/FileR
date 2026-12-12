@@ -385,6 +385,10 @@ pub struct Inspector {
     /// How many times an SVG shown was asked to be drawn again.
     #[cfg(test)]
     redraws: usize,
+    /// Where the image shown was last drawn, at what zoom, and in what view
+    /// (the scroll area's inner rect): a zoom with the wheel keeps the point
+    /// under the pointer where it was (#624).
+    image_at: Option<(Rect, f32, Rect)>,
     /// What was seen of the SVG shown (x, y, width, height, in its units),
     /// and at what scale, the last time it was drawn.
     #[cfg(test)]
@@ -477,6 +481,7 @@ impl Inspector {
             redraws: 0,
             #[cfg(test)]
             svg_seen: None,
+            image_at: None,
             markdown_cache: egui_commonmark::CommonMarkCache::default(),
             table_source: false,
             table_layout: None,
@@ -627,6 +632,12 @@ impl Inspector {
     #[cfg(test)]
     pub fn body_rect(&self) -> Option<Rect> {
         self.last_body
+    }
+
+    /// Where the image shown was last drawn, at what zoom, and in what view.
+    #[cfg(test)]
+    pub fn image_at(&self) -> Option<(Rect, f32, Rect)> {
+        self.image_at
     }
 
     /// Of the SVG shown: what was seen of it and at what scale, the last
@@ -850,6 +861,7 @@ impl Inspector {
         self.forget_compose();
         self.forget_redraw();
         self.image = None;
+        self.image_at = None;
         self.source = None;
         self.drawn = None;
         self.uploaded = None;
