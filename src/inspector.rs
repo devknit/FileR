@@ -224,8 +224,9 @@ enum Decode {
     Image(Arc<Decoded>, ([bool; 4], Arc<ColorImage>)),
     Broken,
     Unreadable(String),
-    /// A picture whose worker ended or gave up (see `render`), and why.
-    NotDrawn(String),
+    /// A picture whose worker ended or gave up (see `render`), and why;
+    /// and the memory it was given, when that was not enough (#623).
+    NotDrawn(String, Option<usize>),
 }
 
 /// A decoded image: as drawn with every channel it has, and which channels
@@ -248,6 +249,9 @@ struct Decoded {
     /// What the footer says of it, after its size: a PDF's pages, that a
     /// thumbnail is shown in its place, and why.
     notes: Vec<String>,
+    /// Shown in place of a picture not drawn with the memory it was given
+    /// (a thumbnail, #623): that memory.
+    short_of: Option<usize>,
 }
 
 /// Of the SVG an inspector shows (see `Inspector::svg_shown`).
@@ -363,8 +367,21 @@ pub struct Inspector {
     /// How it is to be drawn again, and since when that stays so: asked
     /// once it stayed so a while, not at each step of a zoom or a scroll.
     redraw_want: Option<(crate::render::View, std::time::Instant)>,
-    /// The scale it could not be drawn at again, and why (not asked again).
-    redraw_failed: Option<(f32, String)>,
+    /// The scale it could not be drawn at again, and why (not asked again);
+    /// and the memory that was not enough, if it was short of it.
+    redraw_failed: Option<(f32, String, Option<usize>)>,
+    /// The memory a picture drawn may take (the options' Preview Memory,
+    /// `set_preview_memory`).
+    memory: usize,
+    /// The memory the picture shown was not drawn with, short of it: it is
+    /// read again once there is more (#623).
+    short_of: Option<usize>,
+    /// The memory the picture being read (`image_rx`) was asked to be drawn
+    /// with; none for an image not drawn (`usize::MAX`).
+    asked_memory: usize,
+    /// The memory the picture being drawn again (`redraw_rx`) was asked to
+    /// be drawn with.
+    redraw_memory: usize,
     /// How many times an SVG shown was asked to be drawn again.
     #[cfg(test)]
     redraws: usize,
@@ -452,6 +469,10 @@ impl Inspector {
             redraw_rx: None,
             redraw_want: None,
             redraw_failed: None,
+            memory: crate::render::MEMORY,
+            short_of: None,
+            asked_memory: usize::MAX,
+            redraw_memory: usize::MAX,
             #[cfg(test)]
             redraws: 0,
             #[cfg(test)]
@@ -503,6 +524,12 @@ impl Inspector {
     #[cfg(test)]
     pub fn first_drawn(&self) -> usize {
         self.first_drawn
+    }
+
+    /// The memory a picture drawn may take (`set_preview_memory`).
+    #[cfg(test)]
+    pub fn preview_memory(&self) -> usize {
+        self.memory
     }
 
     /// The widths of the table's columns, as last measured.
@@ -762,6 +789,32 @@ impl Inspector {
         self.read_again = self.path.is_some();
     }
 
+    /// Pictures are drawn with `mb` MiB at most (the options' Preview
+    /// Memory, taken between `settings::PREVIEW_MB_MIN` and `_MAX`; #623),
+    /// told at each frame. The one shown, not drawn with less, is read
+    /// again; drawn again at its zoom, if it was that drawing that was short
+    /// of it. One being read, or drawn again, with less is asked again with
+    /// this (not waited on to fail first: the memory may be raised a step
+    /// at a time).
+    pub fn set_preview_memory(&mut self, mb: u32) {
+        let memory = (mb.clamp(crate::settings::PREVIEW_MB_MIN, crate::settings::PREVIEW_MB_MAX) as usize) << 20;
+        self.memory = memory;
+        if self.short_of.is_some_and(|m| m < memory) {
+            self.short_of = None;
+            self.refresh();
+        }
+        if self.image_rx.is_some() && self.asked_memory < memory {
+            self.forget_image();
+            self.refresh();
+        }
+        if self.redraw_failed.as_ref().is_some_and(|(_, _, m)| m.is_some_and(|m| m < memory)) {
+            self.redraw_failed = None;
+        }
+        if self.redraw_rx.is_some() && self.redraw_memory < memory {
+            self.forget_redraw_asked();
+        }
+    }
+
     fn unload(&mut self) {
         markdown::forget_followed(self.id);
         self.forget_image();
@@ -931,7 +984,8 @@ impl Inspector {
         } else {
             Shown::Image
         };
-        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, shown, self.channels, ctx.clone()));
+        self.asked_memory = if matches!(shown, Shown::Image) { usize::MAX } else { self.memory };
+        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, shown, self.channels, self.memory, ctx.clone()));
     }
 
     /// How an SVG (a PDF) is drawn when read: at first fitted into the body
@@ -1113,6 +1167,7 @@ impl Inspector {
         let moved = path != self.path;
         if moved {
             self.path = path;
+            self.short_of = None;
             self.forget_stamp();
             self.stamp = entry.and_then(stamp_of);
             self.listed = self.stamp;
@@ -1143,12 +1198,14 @@ impl Inspector {
                             // Read again: drawn again from it.
                             self.forget_redraw();
                             self.image_size = img.full;
+                            self.short_of = img.short_of;
                             self.source = Some(img);
                             self.drawn = Some(drawn);
                             self.content = Content::Image;
                         }
-                        Decode::NotDrawn(why) => {
+                        Decode::NotDrawn(why, short_of) => {
                             self.let_go_of_image();
+                            self.short_of = short_of;
                             self.content = Content::NotDrawn(why);
                         }
                         _ => {
@@ -1779,7 +1836,7 @@ fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     let rgba = i.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
-    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None, notes: Vec::new() }
+    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None, notes: Vec::new(), short_of: None }
 }
 
 struct ReadJob {
@@ -1851,6 +1908,8 @@ struct DecodeJob {
     shown: Shown,
     /// The channels chosen: it is drawn with them.
     on: [bool; 4],
+    /// The memory a picture drawn may take (`render::Ask::memory`).
+    memory: usize,
     tx: Sender<Decode>,
     ctx: egui::Context,
     /// Gone once the inspector no longer waits for it.
@@ -1883,11 +1942,11 @@ fn next_serial() -> u64 {
 /// with the channels `on`: it comes by the receiver, while what is given
 /// with it is kept; the number of the asking lets go of it in the
 /// decoder's (or painter's) queue.
-fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, shown: Shown, on: [bool; 4], ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
+fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, shown: Shown, on: [bool; 4], memory: usize, ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
     let serial = next_serial();
     let (tx, rx) = channel();
     let wanted = Arc::new(());
-    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, shown, on, tx, ctx, wanted: Arc::downgrade(&wanted) });
+    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, shown, on, memory, tx, ctx, wanted: Arc::downgrade(&wanted) });
     (rx, wanted, serial)
 }
 
@@ -2067,20 +2126,21 @@ fn read_document(job: DecodeJob) {
                 false => ("inspector.thumbnail_postscript", "inspector.postscript_no_thumbnail"),
             };
             let img = match crate::pdf::ai7_thumbnail(&head) {
-                Some(rgb) => thumbnail_shown(image::DynamicImage::ImageRgb8(rgb), &job, tr(thumb)),
-                None => Decode::NotDrawn(tr(none)),
+                Some(rgb) => thumbnail_shown(image::DynamicImage::ImageRgb8(rgb), &job, tr(thumb), None),
+                None => Decode::NotDrawn(tr(none), None),
             };
             job.send(img);
         }
-        crate::pdf::Kind::Other => job.send(Decode::NotDrawn(tr("inspector.not_pdf"))),
+        crate::pdf::Kind::Other => job.send(Decode::NotDrawn(tr("inspector.not_pdf"), None)),
     }
 }
 
 /// A thumbnail a file holds, shown in place of what it is of (said in the
 /// footer, `note`).
-fn thumbnail_shown(i: image::DynamicImage, job: &DecodeJob, note: String) -> Decode {
+fn thumbnail_shown(i: image::DynamicImage, job: &DecodeJob, note: String, short_of: Option<usize>) -> Decode {
     let mut d = decoded(i, job.max_side);
     d.notes.push(note);
+    d.short_of = short_of;
     as_shown(d, job.on)
 }
 
@@ -2142,7 +2202,7 @@ enum PaintSource {
 /// painter of their own, held up by no drive. A painter is made the first
 /// time it is asked to draw; its workers are let go of once it drew none
 /// for `render::IDLE`, or once a PDF of another drive is drawn (each may
-/// take up to `render::PDF_MEMORY_LIMIT`: no more of them are kept than
+/// take up to the memory given, `render::Ask::memory`: no more of them are kept than
 /// draw, as many as the inspectors shown at most).
 struct Painters {
     lanes: std::sync::Mutex<std::collections::HashMap<String, Lane>>,
@@ -2248,6 +2308,7 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
     let view = job.shown.view().unwrap_or(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
     #[allow(unused_mut)]
     let mut ask = crate::render::Ask::new(doc.clone(), view, job.max_side);
+    ask.memory = job.memory;
     #[cfg(test)]
     if let Some((_, pause)) = slow_paints().lock().unwrap().iter().find(|(p, _)| *p == job.path) {
         ask.pause = *pause;
@@ -2260,9 +2321,6 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
             if pdf {
                 notes.push(trf("inspector.pages", &[("count", &drawn.pages)]));
             }
-            if drawn.squeezed {
-                notes.push(tr("inspector.pdf_squeezed"));
-            }
             as_shown(picture_decoded(drawn, doc, view, notes), job.on)
         }
         crate::render::Outcome::Broken(flaw) if pdf => {
@@ -2272,12 +2330,12 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
                 Flaw::Broken => ("inspector.thumbnail_broken", "inspector.pdf_broken"),
                 Flaw::Unread => ("inspector.thumbnail_unread", "inspector.pdf_unread"),
             };
-            not_drawn_pdf(&job, head.as_deref(), tr(short), tr(long))
+            not_drawn_pdf(&job, head.as_deref(), tr(short), tr(long), None)
         }
         crate::render::Outcome::Broken(_) => Decode::Broken,
         crate::render::Outcome::Stopped => return,
         crate::render::Outcome::Failed(why) if pdf => failed_pdf(&job, head.as_deref(), &why),
-        crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why)),
+        crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why, job.memory), short_of(&why, job.memory)),
     };
     job.send(img);
 }
@@ -2288,29 +2346,41 @@ fn failed_pdf(job: &DecodeJob, head: Option<&[u8]>, why: &crate::render::Failure
     use crate::render::Failure;
     let short = match why {
         Failure::TooHeavy => tr("inspector.thumbnail_too_heavy"),
+        Failure::OutOfMemory => trf("inspector.thumbnail_out_of_memory", &[("limit", &mib_of(job.memory))]),
         Failure::TooSlow => tr("inspector.thumbnail_too_slow"),
         Failure::NoWorker(error) => trf("inspector.thumbnail_no_worker", &[("error", error)]),
         Failure::OtherVersion => tr("inspector.thumbnail_after_restart"),
     };
-    not_drawn_pdf(job, head, short, not_drawn(why))
+    not_drawn_pdf(job, head, short, not_drawn(why, job.memory), short_of(why, job.memory))
+}
+
+/// The memory a picture was given, if it failed (`why`) short of it.
+fn short_of(why: &crate::render::Failure, memory: usize) -> Option<usize> {
+    (*why == crate::render::Failure::OutOfMemory).then_some(memory)
+}
+
+/// `memory` in words, as the options show it ("1 GiB").
+fn mib_of(memory: usize) -> String {
+    crate::settings::mib_text(u32::try_from(memory >> 20).unwrap_or(u32::MAX))
 }
 
 /// A PDF not drawn: the thumbnail its first bytes `head` hold (its XMP
 /// metadata's, as Illustrator writes it), saying why in the footer
 /// (`short`); without one, why it is not shown (`long`). Drawn again at
 /// another zoom (no `head`), why it is not (as an SVG's).
-fn not_drawn_pdf(job: &DecodeJob, head: Option<&[u8]>, short: String, long: String) -> Decode {
+fn not_drawn_pdf(job: &DecodeJob, head: Option<&[u8]>, short: String, long: String, short_of: Option<usize>) -> Decode {
     match head.and_then(crate::pdf::thumbnail) {
-        Some(thumb) => thumbnail_shown(thumb, job, trf("inspector.thumbnail_for", &[("why", &short)])),
-        None => Decode::NotDrawn(long),
+        Some(thumb) => thumbnail_shown(thumb, job, trf("inspector.thumbnail_for", &[("why", &short)]), short_of),
+        None => Decode::NotDrawn(long, short_of),
     }
 }
 
-/// Why a picture is not shown, in words.
-fn not_drawn(why: &crate::render::Failure) -> String {
+/// Why a picture is not shown, in words (drawn with `memory`).
+fn not_drawn(why: &crate::render::Failure, memory: usize) -> String {
     use crate::render::Failure;
     match why {
         Failure::TooHeavy => tr("inspector.picture_too_heavy"),
+        Failure::OutOfMemory => trf("inspector.picture_out_of_memory", &[("limit", &mib_of(memory))]),
         Failure::TooSlow => trf("inspector.picture_too_slow", &[("seconds", &crate::render::TIMEOUT.as_secs())]),
         Failure::NoWorker(why) => trf("inspector.picture_no_worker", &[("error", why)]),
         Failure::OtherVersion => tr("inspector.picture_after_restart"),
@@ -2325,7 +2395,7 @@ fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: 
     let full = d.full.map(|v| v.round().max(1.0) as usize);
     let alpha = doc.kind() == crate::render::Kind::Svg;
     let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view };
-    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color: true, alpha, part: Some(part), notes }
+    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color: true, alpha, part: Some(part), notes, short_of: None }
 }
 
 /// The SVGs the worker waits this long before drawing (as a heavy one).
@@ -2423,7 +2493,7 @@ fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<
         "pdf" | "ai" => Shown::Document(view),
         _ => Shown::Image,
     };
-    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], egui::Context::default());
+    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], crate::render::MEMORY, egui::Context::default());
     (rx, wanted)
 }
 
@@ -2595,7 +2665,7 @@ mod tests {
         use std::sync::Arc;
         use std::time::{Duration, Instant};
         let ctx = egui::Context::default();
-        let mut i = Inspector::new(false);
+        let mut i = super::Inspector::new(false);
         i.source = Some(Arc::new(decoded(image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(7, 5, image::Rgb([10, 20, 30]))), 4096)));
         let drawn = |i: &Inspector| i.drawn.as_ref().map(|(on, img)| (*on, img.pixels[0].r()));
         let (r, g) = ([true, false, false, false], [false, true, false, false]);
@@ -2775,7 +2845,7 @@ mod tests {
         ];
         for (k, (name, key)) in why.into_iter().enumerate() {
             match decode(4 + k as u64, name) {
-                Decode::NotDrawn(said) => assert_eq!(said, tr(key), "{name}"),
+                Decode::NotDrawn(said, _) => assert_eq!(said, tr(key), "{name}"),
                 _ => panic!("{name}: not said why"),
             }
         }
@@ -2796,7 +2866,7 @@ mod tests {
         let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
         let (tx, _rx) = std::sync::mpsc::channel();
         let wanted = std::sync::Arc::new(());
-        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: crate::render::MEMORY, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
         let notes = |why: Failure| match failed_pdf(&job, Some(&head), &why) {
             Decode::Image(d, _) => d.notes.clone(),
             _ => panic!("{why:?}: its thumbnail not shown"),
@@ -2806,8 +2876,97 @@ mod tests {
         assert_eq!(notes(Failure::OtherVersion), vec![trf("inspector.thumbnail_for", &[("why", &tr("inspector.thumbnail_after_restart"))])]);
     }
 
+    /// A PDF not drawn with the memory given (its worker refused memory,
+    /// what it drew lacking what it was refused) is not shown: the
+    /// thumbnail it holds is, saying the memory was not enough; without
+    /// one, why, and where to give more. Either tells the memory it was
+    /// short of, to be read again with more; another failure does not
+    /// (#623).
+    #[test]
+    fn a_pdf_short_of_memory_shows_its_thumbnail_or_says_why() {
+        use super::{failed_pdf, Decode, DecodeJob, Shown};
+        use crate::i18n::trf;
+        use crate::pdf::tests::{jpeg, Made};
+        use crate::render::Failure;
+        crate::i18n::init(None);
+        let with = Made { thumbnail: Some(jpeg(8, 4, [0, 0, 255])), ..Default::default() }.bytes();
+        let without = Made::default().bytes();
+        let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let wanted = std::sync::Arc::new(());
+        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: 2 << 30, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+        match failed_pdf(&job, Some(&with), &Failure::OutOfMemory) {
+            Decode::Image(d, _) => {
+                let short = trf("inspector.thumbnail_out_of_memory", &[("limit", &"2 GiB")]);
+                assert_eq!(d.notes, vec![trf("inspector.thumbnail_for", &[("why", &short)])]);
+                assert_eq!((d.full, d.short_of), ([8, 4], Some(2 << 30)));
+            }
+            _ => panic!("its thumbnail not shown"),
+        }
+        match failed_pdf(&job, Some(&without), &Failure::OutOfMemory) {
+            Decode::NotDrawn(said, short_of) => assert_eq!((said, short_of), (trf("inspector.picture_out_of_memory", &[("limit", &"2 GiB")]), Some(2 << 30))),
+            _ => panic!("not said why"),
+        }
+        assert!(matches!(failed_pdf(&job, Some(&without), &Failure::TooSlow), Decode::NotDrawn(_, None)), "taken for short of memory");
+        assert!(matches!(failed_pdf(&job, Some(&with), &Failure::TooHeavy), Decode::Image(d, _) if d.short_of.is_none()), "taken for short of memory");
+    }
+
+    /// Given more memory than the picture shown was short of, the
+    /// inspector reads it again; given less, or the same, it does not. A
+    /// drawing at a zoom short of it is asked again; one that failed
+    /// otherwise is not. The memory is taken within the options' bounds
+    /// (#623).
+    #[test]
+    fn more_memory_reads_again_what_was_short_of_it() {
+        let mut i = super::Inspector::new(false);
+        i.path = Some("a.pdf".into());
+        i.short_of = Some(1 << 30);
+        i.set_preview_memory(1024);
+        assert!(!i.read_again, "the same");
+        i.set_preview_memory(512);
+        assert!(!i.read_again, "less");
+        i.set_preview_memory(2048);
+        assert!(i.read_again && i.short_of.is_none(), "more");
+        i.redraw_failed = Some((2.0, "short".into(), Some(2 << 30)));
+        i.set_preview_memory(4096);
+        assert!(i.redraw_failed.is_none(), "a drawing at a zoom not asked again");
+        i.redraw_failed = Some((2.0, "too slow".into(), None));
+        i.set_preview_memory(8192);
+        assert!(i.redraw_failed.is_some(), "one failed otherwise asked again");
+        i.set_preview_memory(1);
+        assert_eq!(i.memory, 512 << 20);
+        i.set_preview_memory(u32::MAX);
+        assert_eq!(i.memory, 16 << 30);
+        // Short of less than it has now (raised again while it was read
+        // with less), it is read again, the memory staying the same.
+        i.set_preview_memory(4096);
+        i.read_again = false;
+        i.short_of = Some(2 << 30);
+        i.set_preview_memory(4096);
+        assert!(i.read_again && i.short_of.is_none(), "short of 2 GiB, given 4 GiB: not read again");
+        // Being read with less, it is asked again with more; with as much,
+        // or as an image not drawn, it is not.
+        for (asked, more) in [(2usize << 30, true), (4 << 30, false), (usize::MAX, false)] {
+            i.read_again = false;
+            let (_tx, rx) = std::sync::mpsc::channel();
+            i.image_rx = Some((rx, std::sync::Arc::new(()), u64::MAX));
+            i.asked_memory = asked;
+            i.set_preview_memory(4096);
+            assert_eq!((i.read_again, i.image_rx.is_none()), (more, more), "asked with {asked}");
+        }
+        // Drawn again with less, it is asked again (by `redraw`).
+        for (asked, more) in [(2usize << 30, true), (4 << 30, false)] {
+            let (_tx, rx) = std::sync::mpsc::channel();
+            let view = crate::render::View { scale: 2.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
+            i.redraw_rx = Some((rx, std::sync::Arc::new(()), u64::MAX, view));
+            i.redraw_memory = asked;
+            i.set_preview_memory(4096);
+            assert_eq!(i.redraw_rx.is_none(), more, "drawn again with {asked}");
+        }
+    }
+
     /// A PDF drawn on a drive ends the workers of the other drives' PDFs not
-    /// drawing (each may take up to `render::PDF_MEMORY_LIMIT`): no more of
+    /// drawing (each may take up to the memory given): no more of
     /// them are kept than draw (#615, the fourth review's 5). The drives
     /// are folders taken for drives of their own (`render::own_drives`),
     /// drawn by painters of their own (not those of the other tests).
@@ -2834,7 +2993,7 @@ mod tests {
             let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
             let (tx, rx) = std::sync::mpsc::channel();
             let wanted = std::sync::Arc::new(());
-            let job = DecodeJob { serial: k, path, max_side: 4096, shown: Shown::Document(view), on: [true; 4], tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+            let job = DecodeJob { serial: k, path, max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: crate::render::MEMORY, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
             painters.ask(k, job, PaintSource::Pdf(doc, Vec::new()));
             assert!(matches!(rx.recv_timeout(Duration::from_secs(20)), Ok(Decode::Image(..))), "{}: not drawn", drive.display());
         };

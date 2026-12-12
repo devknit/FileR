@@ -23,6 +23,7 @@ enum Opt {
     FolderSizes,
     Thumbnails,
     CacheSize,
+    PreviewMemory,
     StoreRecents,
     SelectionBoxes,
     SingleClick,
@@ -48,7 +49,7 @@ enum Opt {
 }
 
 /// In File Pilot's order; Language, Check Updates and the last four are FileR's own.
-const OPTS: [Opt; 40] = [
+const OPTS: [Opt; 41] = [
     Opt::Language,
     Opt::FontSize,
     Opt::InspectorFontSize,
@@ -68,6 +69,7 @@ const OPTS: [Opt; 40] = [
     Opt::FolderSizes,
     Opt::Thumbnails,
     Opt::CacheSize,
+    Opt::PreviewMemory,
     Opt::StoreRecents,
     Opt::SelectionBoxes,
     Opt::SingleClick,
@@ -275,6 +277,7 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::FolderSizes => "opt.folder_sizes",
         Opt::Thumbnails => "opt.thumbnails",
         Opt::CacheSize => "opt.cache_size",
+        Opt::PreviewMemory => "opt.preview_memory",
         Opt::StoreRecents => "opt.store_recents",
         Opt::SelectionBoxes => "opt.selection_boxes",
         Opt::SingleClick => "opt.single_click",
@@ -293,6 +296,14 @@ fn opt_key(o: Opt) -> &'static str {
         Opt::LocaleFolder => "opt.locale_folder",
         Opt::ThemeFolder => "opt.theme_folder",
     }
+}
+
+/// `v` doubled (`d` above 0) or halved, within `min` and `max` (taken
+/// within them first).
+fn doubled(v: u32, d: i32, min: u32, max: u32) -> u32 {
+    let at = v.clamp(min, max);
+    let v = if d > 0 { at.saturating_mul(2) } else { at / 2 };
+    v.clamp(min, max)
 }
 
 impl App {
@@ -320,6 +331,7 @@ impl App {
                 Opt::ColorScheme => RowRight::Choice(crate::scheme::display_name(&o_.color_scheme)),
                 Opt::InactiveDim => RowRight::Slider(o_.inactive_dim),
                 Opt::CacheSize => RowRight::Stepper(format!("{} MiB", o_.cache_mb)),
+                Opt::PreviewMemory => RowRight::Stepper(crate::settings::mib_text(o_.preview_mb.clamp(crate::settings::PREVIEW_MB_MIN, crate::settings::PREVIEW_MB_MAX))),
                 Opt::KeyBindings => RowRight::Choice(match o_.key_bindings.len() {
                     0 => tr("keys.default"),
                     n => trf("keys.count", &[("count", &n)]),
@@ -376,11 +388,8 @@ impl App {
                 let at = all.iter().position(|a| a.0.eq_ignore_ascii_case(&o_.color_scheme));
                 o_.color_scheme = all[step_choice(all.len(), at, d)].0.clone();
             }
-            Opt::CacheSize => {
-                // Doubling or halving, within the bounds.
-                let v = if d > 0 { o_.cache_mb.saturating_mul(2) } else { o_.cache_mb / 2 };
-                o_.cache_mb = v.clamp(crate::settings::CACHE_MB_MIN, crate::settings::CACHE_MB_MAX);
-            }
+            Opt::CacheSize => o_.cache_mb = doubled(o_.cache_mb, d, crate::settings::CACHE_MB_MIN, crate::settings::CACHE_MB_MAX),
+            Opt::PreviewMemory => o_.preview_mb = doubled(o_.preview_mb, d, crate::settings::PREVIEW_MB_MIN, crate::settings::PREVIEW_MB_MAX),
             Opt::LocaleFolder => self.exec(Cmd::OpenConfigFolder),
             Opt::ThemeFolder => {
                 if let Some(d) = crate::settings::config_dir() {
@@ -455,6 +464,7 @@ impl App {
             Opt::ColorScheme => o_.color_scheme == d.color_scheme,
             Opt::InactiveDim => near(o_.inactive_dim, d.inactive_dim),
             Opt::CacheSize => o_.cache_mb == d.cache_mb,
+            Opt::PreviewMemory => o_.preview_mb == d.preview_mb,
             Opt::KeyBindings => o_.key_bindings.is_empty(),
             Opt::IgnoredExtensions => o_.ignored_shell_extensions.is_empty() && (!self.work_folders_unused || o_.load_work_folders_extension == d.load_work_folders_extension),
             _ => true,
@@ -485,6 +495,7 @@ impl App {
             Opt::ColorScheme => o_.color_scheme = d.color_scheme.clone(),
             Opt::InactiveDim => o_.inactive_dim = d.inactive_dim,
             Opt::CacheSize => o_.cache_mb = d.cache_mb,
+            Opt::PreviewMemory => o_.preview_mb = d.preview_mb,
             Opt::KeyBindings => o_.key_bindings.clear(),
             Opt::IgnoredExtensions if !o_.ignored_shell_extensions.is_empty() || (self.work_folders_unused && o_.load_work_folders_extension != d.load_work_folders_extension) => {
                 o_.ignored_shell_extensions.clear();
@@ -1067,6 +1078,7 @@ mod tests {
         FolderSizes: Flag,
         Thumbnails: Choice,
         CacheSize: Other,
+        PreviewMemory: Other,
         StoreRecents: Choice,
         SelectionBoxes: Flag,
         SingleClick: Flag,
@@ -1103,6 +1115,16 @@ mod tests {
             let _ = known;
             [$(<$t>::$v),*]
         }};
+    }
+
+    /// The sizes stepped through are doubled or halved, within their
+    /// bounds (the thumbnails' cache, the memory of a picture drawn, #623).
+    #[test]
+    fn a_size_steps_by_doubling_within_its_bounds() {
+        let preview = |v, d| doubled(v, d, crate::settings::PREVIEW_MB_MIN, crate::settings::PREVIEW_MB_MAX);
+        assert_eq!([preview(1024, 1), preview(1024, -1), preview(512, -1), preview(16384, 1), preview(100_000, -1), preview(0, 1)], [2048, 512, 512, 16384, 8192, 1024]);
+        let cache = |v, d| doubled(v, d, crate::settings::CACHE_MB_MIN, crate::settings::CACHE_MB_MAX);
+        assert_eq!([cache(256, 1), cache(128, -1), cache(4096, 1)], [512, 128, 4096]);
     }
 
     /// Every option is in the palette once, and is in `flags!`, in

@@ -169,8 +169,10 @@ impl App {
             let md_id = self.opts.markdown_theme.clone();
             let md = crate::inspector::MarkdownLook { theme: crate::markdown::theme(&md_id, self.dark), id: &md_id, serif: self.serif_fonts };
             let focused = active && self.insp_focus;
+            let preview_mb = self.opts.preview_mb;
             let App { panels, icons, .. } = self;
             let insp = panels[pi].inspector.as_mut().unwrap();
+            insp.set_preview_memory(preview_mb);
             let mut iui = ui.new_child(egui::UiBuilder::new().max_rect(ir).id_salt(("insp", id)));
             iui.set_clip_rect(ir);
             let ev = insp.ui(&mut iui, &pal, ir, entry.as_ref(), font, round, icons, &md, focused);
