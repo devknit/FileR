@@ -44,6 +44,8 @@ enum Content {
     Folder(Vec<Entry>),
     Binary,
     Error(String),
+    /// A picture not drawn (too large or complex, see `render`), and why.
+    NotDrawn(String),
     /// Being read off the UI thread (a slow drive would stall it), since.
     Loading(std::time::Instant),
 }
@@ -223,6 +225,8 @@ enum Decode {
     Image(Arc<Decoded>, ([bool; 4], Arc<ColorImage>)),
     Broken,
     Unreadable(String),
+    /// A picture whose worker ended or gave up (see `render`), and why.
+    NotDrawn(String),
 }
 
 /// A decoded image: as drawn with every channel it has, and which channels
@@ -239,6 +243,37 @@ struct Decoded {
     rgba: Option<Vec<u8>>,
     color: bool,
     alpha: bool,
+    /// Of a picture drawn for the zoom it is shown at (an SVG): which part,
+    /// at what scale (drawn again as they change).
+    part: Option<Part>,
+}
+
+/// Of the SVG an inspector shows (see `Inspector::svg_shown`).
+#[cfg(test)]
+#[derive(Debug)]
+pub struct SvgShown {
+    pub seen: [f32; 4],
+    pub scale: f32,
+    pub shows: [f32; 4],
+    pub asked: f32,
+    pub size: [usize; 2],
+}
+
+/// The part of a picture (an SVG) an image is of (see `render::Drawn`).
+#[derive(Clone)]
+struct Part {
+    /// The picture, drawn again from it.
+    doc: Arc<crate::render::Doc>,
+    /// Its own size, in its units.
+    full: [f32; 2],
+    /// The scale asked for (drawn at a smaller one past `render::PIXEL_CAP`).
+    asked: f32,
+    /// The part asked for (none: the whole picture), and the part the
+    /// pixels show (x, y, width, height, in its units).
+    of: Option<[f32; 4]>,
+    shows: [f32; 4],
+    /// How it was asked to be drawn (not asked again).
+    view: crate::render::View,
 }
 
 impl Decoded {
@@ -313,6 +348,27 @@ pub struct Inspector {
     filter: String,
     /// A Markdown file shown as its text instead of the preview.
     pub markdown_source: bool,
+    /// An SVG file shown as its text instead of the picture (as
+    /// `markdown_source`, kept from one file to the next).
+    pub svg_source: bool,
+    /// The body last drawn: an SVG is drawn to fit it at first.
+    last_body: Option<Rect>,
+    /// The SVG shown being drawn again (for the zoom, or the part shown),
+    /// what tells the painter it is still wanted, the number of the asking,
+    /// and how it is drawn.
+    redraw_rx: Option<(Receiver<Decode>, Arc<()>, u64, crate::render::View)>,
+    /// How it is to be drawn again, and since when that stays so: asked
+    /// once it stayed so a while, not at each step of a zoom or a scroll.
+    redraw_want: Option<(crate::render::View, std::time::Instant)>,
+    /// The scale it could not be drawn at again, and why (not asked again).
+    redraw_failed: Option<(f32, String)>,
+    /// How many times an SVG shown was asked to be drawn again.
+    #[cfg(test)]
+    redraws: usize,
+    /// What was seen of the SVG shown (x, y, width, height, in its units),
+    /// and at what scale, the last time it was drawn.
+    #[cfg(test)]
+    svg_seen: Option<([f32; 4], f32)>,
     markdown_cache: egui_commonmark::CommonMarkCache,
     /// A CSV or TSV file shown as its text instead of the table.
     pub table_source: bool,
@@ -388,6 +444,15 @@ impl Inspector {
             wrap: false,
             filter: String::new(),
             markdown_source: false,
+            svg_source: false,
+            last_body: None,
+            redraw_rx: None,
+            redraw_want: None,
+            redraw_failed: None,
+            #[cfg(test)]
+            redraws: 0,
+            #[cfg(test)]
+            svg_seen: None,
             markdown_cache: egui_commonmark::CommonMarkCache::default(),
             table_source: false,
             table_layout: None,
@@ -511,8 +576,44 @@ impl Inspector {
             Content::Image | Content::Loading(_) => "(loading)".into(),
             Content::Binary => "(binary)".into(),
             Content::Error(_) => "(error)".into(),
+            Content::NotDrawn(why) => format!("(not drawn) {why}"),
             Content::Empty => "(none)".into(),
         }
+    }
+
+    /// The size of the image shown, in pixels (of an SVG, as drawn).
+    #[cfg(test)]
+    pub fn drawn_size(&self) -> Option<[usize; 2]> {
+        self.source.as_ref().map(|s| s.size)
+    }
+
+    /// How many times an SVG shown was asked to be drawn again.
+    #[cfg(test)]
+    pub fn redraws(&self) -> usize {
+        self.redraws
+    }
+
+    /// The body last drawn.
+    #[cfg(test)]
+    pub fn body_rect(&self) -> Option<Rect> {
+        self.last_body
+    }
+
+    /// Of the SVG shown: what was seen of it and at what scale, the last
+    /// time it was drawn; the part its pixels show, the scale they were
+    /// asked for, and how many they are.
+    #[cfg(test)]
+    pub fn svg_shown(&self) -> Option<SvgShown> {
+        let src = self.source.as_ref()?;
+        let part = src.part.as_ref()?;
+        let (seen, scale) = self.svg_seen?;
+        Some(SvgShown { seen, scale, shows: part.shows, asked: part.asked, size: src.size })
+    }
+
+    /// Whether the SVG shown is to be drawn again, or is being drawn.
+    #[cfg(test)]
+    pub fn redrawing(&self) -> bool {
+        self.redraw_rx.is_some() || self.redraw_want.is_some()
     }
 
     pub fn active_cell(&self) -> Option<(usize, usize)> {
@@ -679,6 +780,7 @@ impl Inspector {
     /// Lets go of the image shown, and of it as drawn.
     fn let_go_of_image(&mut self) {
         self.forget_compose();
+        self.forget_redraw();
         self.image = None;
         self.source = None;
         self.drawn = None;
@@ -691,7 +793,30 @@ impl Inspector {
         if let Some((_, _, serial)) = self.image_rx.take() {
             image_readers().forget(self.id);
             decoder().forget(serial);
+            // The painter is not made for it (it is, the first time an SVG
+            // is shown).
+            if let Some(painter) = PAINTER.get() {
+                painter.forget(serial);
+            }
         }
+    }
+
+    /// No longer waits for the SVG shown to be drawn again: it is not, or
+    /// its worker is ended (see `painter`).
+    fn forget_redraw_asked(&mut self) {
+        if let Some((_, _, serial, _)) = self.redraw_rx.take() {
+            if let Some(painter) = PAINTER.get() {
+                painter.forget(serial);
+            }
+        }
+    }
+
+    /// Lets go of drawing the SVG shown again: it is shown no more, or read
+    /// again.
+    fn forget_redraw(&mut self) {
+        self.forget_redraw_asked();
+        self.redraw_want = None;
+        self.redraw_failed = None;
     }
 
     /// No longer waits for the image to be drawn with other channels.
@@ -727,11 +852,21 @@ impl Inspector {
         };
     }
 
-    /// Shown as an image (decoded), not read as a file: by its size as last
-    /// known (the listing's may be older, the file written in place).
+    /// Shown as an image (decoded, or drawn for an SVG), not read as a
+    /// file: by its size as last known (the listing's may be older, the
+    /// file written in place).
     fn shown_as_image(&self, e: &Entry) -> bool {
         let size = self.stamp.map_or(e.size, |(size, _)| size);
+        if fsutil::is_svg(e) {
+            // An SVGZ has no text to show.
+            return size <= crate::svg::FILE_LIMIT && (e.ext == "svgz" || !self.svg_source);
+        }
         !e.is_dir && fsutil::is_image(e) && size <= IMAGE_LIMIT
+    }
+
+    /// An SVG file that may be shown as its picture or its text.
+    fn has_svg_text(&self, e: &Entry) -> bool {
+        fsutil::is_svg(e) && e.ext == "svg" && self.stamp.map_or(e.size, |(size, _)| size) <= crate::svg::FILE_LIMIT
     }
 
     /// Reads `e` again, changed since it was shown: what was shown stays
@@ -741,7 +876,7 @@ impl Inspector {
         let image = self.shown_as_image(e);
         // Why it could not be read, or that it is not shown, stays until
         // it is read (and then is no longer read for nothing).
-        let nothing_kept = matches!(self.content, Content::Error(_) | Content::Binary);
+        let nothing_kept = matches!(self.content, Content::Error(_) | Content::Binary | Content::NotDrawn(_));
         if image != was_image && !nothing_kept {
             self.load(ctx, Some(e));
             return;
@@ -764,12 +899,33 @@ impl Inspector {
         }
     }
 
-    /// Reads and decodes an image off the UI thread.
+    /// Reads and decodes an image off the UI thread (an SVG is drawn for
+    /// the pixels it is shown with).
     fn decode_later(&mut self, ctx: &egui::Context, e: &Entry) {
         // Larger than a texture can be, an image would stop the app when
         // uploaded: it is shown scaled down.
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
-        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, self.channels, ctx.clone()));
+        let svg = fsutil::is_svg(e).then(|| self.svg_view(ctx));
+        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, svg, self.channels, ctx.clone()));
+    }
+
+    /// How an SVG is drawn when read: at first fitted into the body (as
+    /// images are shown), no larger than its own size; read again, at the
+    /// zoom it is shown at.
+    fn svg_view(&self, ctx: &egui::Context) -> crate::render::View {
+        let ppp = ctx.pixels_per_point();
+        let cap = self.svg_cap(ctx);
+        match self.source.as_ref().and_then(|s| s.part.as_ref()) {
+            Some(p) if !self.fit => crate::render::View { scale: self.zoom * ppp, fit: None, part: p.of, cap },
+            _ => crate::render::View { scale: ppp, fit: self.last_body.map(|b| [b.width() * ppp, b.height() * ppp]), part: None, cap },
+        }
+    }
+
+    /// The most pixels an SVG is drawn with at once for this inspector:
+    /// those of its body, twice over (see `render::cap_for`).
+    fn svg_cap(&self, ctx: &egui::Context) -> u64 {
+        let ppp = ctx.pixels_per_point();
+        self.last_body.map_or(crate::render::PIXEL_CAP, |b| crate::render::cap_for([b.width() * ppp, b.height() * ppp]))
     }
 
     /// Draws the image with the channels shown, off the UI thread (only
@@ -922,6 +1078,8 @@ impl Inspector {
         md: &MarkdownLook,
         focused: bool,
     ) -> Event {
+        // Known before what is shown is read: an SVG is drawn to fit it.
+        self.last_body = Some(body_in(ui, rect));
         let path = entry.map(|e| e.path.clone());
         let moved = path != self.path;
         if moved {
@@ -953,10 +1111,16 @@ impl Inspector {
                     match img {
                         Decode::Image(img, drawn) => {
                             self.forget_compose();
+                            // Read again: drawn again from it.
+                            self.forget_redraw();
                             self.image_size = img.full;
                             self.source = Some(img);
                             self.drawn = Some(drawn);
                             self.content = Content::Image;
+                        }
+                        Decode::NotDrawn(why) => {
+                            self.let_go_of_image();
+                            self.content = Content::NotDrawn(why);
                         }
                         _ => {
                             self.let_go_of_image();
@@ -995,7 +1159,7 @@ impl Inspector {
         // The footer's filter and labels are in the main font (not the
         // inspector's): the footer and the filter grow as its line does (#544).
         let grow = crate::app::line_growth(ui.ctx(), egui::TextStyle::Body.resolve(ui.style()).size);
-        let body = Rect::from_min_max(Pos2::new(rect.left(), header.bottom()), Pos2::new(rect.right(), rect.bottom() - 34.0 - grow));
+        let body = body_in(ui, rect);
         let footer = Rect::from_min_max(Pos2::new(rect.left(), body.bottom()), rect.max);
 
         // Header: name, view tools, layout toggle, close
@@ -1021,6 +1185,16 @@ impl Inspector {
         hui.add_space(8.0);
         let preview = self.shows_markdown();
         let as_table = self.shows_table();
+        // Shown as its picture or its text, it is read again.
+        let mut svg_toggled = false;
+        if entry.is_some_and(|e| self.has_svg_text(e))
+            && icon_button(&mut hui, p, glyph::EYE, 26.0, true, !self.svg_source, round)
+                .on_hover_text(tr("inspector.svg_picture"))
+                .clicked()
+        {
+            self.svg_source = !self.svg_source;
+            svg_toggled = true;
+        }
         match &self.content {
             Content::Text { markdown, table, .. } => {
                 if markdown.is_some()
@@ -1075,6 +1249,9 @@ impl Inspector {
             }
             _ => {}
         }
+        if svg_toggled {
+            self.load(ui.ctx(), entry);
+        }
         if let Some(e) = entry {
             let left = header.left() + 8.0;
             let right = (hui.min_rect().left() - 12.0).max(left + 10.0);
@@ -1127,6 +1304,16 @@ impl Inspector {
             }
             Content::Error(err) => {
                 bui.painter().text(body.center(), Align2::CENTER_CENTER, err, FontId::proportional(12.0), p.danger);
+            }
+            Content::NotDrawn(why) => {
+                let wrap = egui::text::LayoutJob::simple(why.clone(), FontId::proportional(12.0), p.text_dim, (body.width() - 24.0).max(40.0));
+                let galley = bui.painter().layout_job(wrap);
+                let at = body.center() - galley.size() / 2.0;
+                bui.painter().galley(at, galley, p.text_dim);
+                if let Some(e) = entry {
+                    f.status.push(fsutil::type_label(e));
+                    f.status.push(fsutil::format_size(e.size));
+                }
             }
             Content::Loading(since) => {
                 // Said only when it takes a while (no flicker otherwise).
@@ -1546,7 +1733,7 @@ fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     let rgba = i.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
-    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha() }
+    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None }
 }
 
 struct ReadJob {
@@ -1593,6 +1780,8 @@ struct DecodeJob {
     serial: u64,
     path: PathBuf,
     max_side: u32,
+    /// An SVG, drawn so (by `painter`, not `decoder`).
+    svg: Option<crate::render::View>,
     /// The channels chosen: it is drawn with them.
     on: [bool; 4],
     tx: Sender<Decode>,
@@ -1608,16 +1797,30 @@ impl DecodeJob {
     }
 }
 
-/// Reads and decodes the image at `path` off the UI thread, for the
-/// inspector `from`, to be drawn with the channels `on`: it comes by the
-/// receiver, while what is given with it is kept; the number of the asking
-/// lets go of it in the decoder's queue.
-fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, on: [bool; 4], ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
+/// The body of an inspector in `rect`: below its header (30 points), above
+/// its footer.
+fn body_in(ui: &Ui, rect: Rect) -> Rect {
+    let grow = crate::app::line_growth(ui.ctx(), egui::TextStyle::Body.resolve(ui.style()).size);
+    Rect::from_min_max(Pos2::new(rect.left(), rect.top() + 30.0), Pos2::new(rect.right(), rect.bottom() - 34.0 - grow))
+}
+
+/// The number of an asking to decode (or draw) an image: its place in the
+/// decoder's (or painter's) queue.
+fn next_serial() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(0);
-    let serial = NEXT.fetch_add(1, Ordering::Relaxed);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Reads and decodes the image at `path` off the UI thread (draws it as
+/// `svg` says, if it is an SVG), for the inspector `from`, to be drawn with
+/// the channels `on`: it comes by the receiver, while what is given with
+/// it is kept; the number of the asking lets go of it in the decoder's (or
+/// painter's) queue.
+fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, svg: Option<crate::render::View>, on: [bool; 4], ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
+    let serial = next_serial();
     let (tx, rx) = channel();
     let wanted = Arc::new(());
-    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, on, tx, ctx, wanted: Arc::downgrade(&wanted) });
+    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, svg, on, tx, ctx, wanted: Arc::downgrade(&wanted) });
     (rx, wanted, serial)
 }
 
@@ -1730,10 +1933,12 @@ fn image_readers() -> &'static Lanes<DecodeJob> {
                     std::thread::sleep(d);
                 }
             }
-            match read_image(&job.path, IMAGE_LIMIT) {
+            let limit = if job.svg.is_some() { crate::svg::FILE_LIMIT } else { IMAGE_LIMIT };
+            match read_image(&job.path, limit) {
                 // Each asking has a place of its own in the decoder's queue:
                 // one no longer wanted, if it comes after the next, does not
                 // take that one's place (it is let go of when its turn comes).
+                Ok(Some(bytes)) if job.wanted.strong_count() > 0 && job.svg.is_some() => painter().ask(job.serial, (job, SvgSource::Read(bytes))),
                 Ok(Some(bytes)) if job.wanted.strong_count() > 0 => decoder().ask(job.serial, (job, bytes)),
                 Ok(Some(_)) => {}
                 Ok(None) => job.send(Decode::Broken),
@@ -1779,6 +1984,89 @@ fn decoder() -> &'static OneAtATime<(DecodeJob, Vec<u8>)> {
             job.send(img);
         })
     })
+}
+
+/// Where an SVG drawn comes from: the file's bytes read, or the picture
+/// already sent to the worker once (drawn again at another zoom).
+enum SvgSource {
+    Read(Vec<u8>),
+    Kept(Arc<crate::render::Doc>),
+}
+
+/// The SVGs drawn, one at a time, in a worker process (see `render`), on a
+/// thread of their own: one taking seconds holds up no image (decoded by
+/// `decoder`), nor FileR (its worker ends, not FileR, past its memory, its
+/// stack or `render::TIMEOUT`). One no longer wanted (the cursor moved on)
+/// ends its worker: the SVGs passed over meanwhile are not drawn at all.
+/// Made the first time an SVG is shown; its worker is let go of once none
+/// was drawn for `render::IDLE`.
+static PAINTER: OnceLock<OneAtATime<(DecodeJob, SvgSource)>> = OnceLock::new();
+
+fn painter() -> &'static OneAtATime<(DecodeJob, SvgSource)> {
+    PAINTER.get_or_init(|| {
+        let worker = Arc::new(std::sync::Mutex::new(crate::render::Painter::default()));
+        let idle = worker.clone();
+        let stop = move || idle.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        OneAtATime::with_idle(crate::render::IDLE, stop, move |(job, source): (DecodeJob, SvgSource)| {
+            if job.wanted.strong_count() == 0 {
+                return;
+            }
+            let doc = match source {
+                SvgSource::Read(bytes) => match crate::svg::text(bytes) {
+                    Ok(text) => crate::render::Doc::new(crate::render::Kind::Svg, text),
+                    Err(()) => return job.send(Decode::Broken),
+                },
+                SvgSource::Kept(doc) => doc,
+            };
+            let view = job.svg.unwrap_or(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
+            #[allow(unused_mut)]
+            let mut ask = crate::render::Ask::new(doc.clone(), view, job.max_side);
+            #[cfg(test)]
+            if let Some((_, pause)) = slow_paints().lock().unwrap().iter().find(|(p, _)| *p == job.path) {
+                ask.pause = *pause;
+            }
+            let outcome = worker.lock().unwrap_or_else(|e| e.into_inner()).draw(&ask, &|| job.wanted.strong_count() > 0);
+            let img = match outcome {
+                crate::render::Outcome::Drawn(drawn) => {
+                    let d = svg_decoded(drawn, doc, view);
+                    let on = shown_channels(job.on, d.color, d.alpha);
+                    let shown = composed(&d, on);
+                    Decode::Image(Arc::new(d), (on, shown))
+                }
+                crate::render::Outcome::Broken => Decode::Broken,
+                crate::render::Outcome::Stopped => return,
+                crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why)),
+            };
+            job.send(img);
+        })
+    })
+}
+
+/// Why a picture is not shown, in words.
+fn not_drawn(why: &crate::render::Failure) -> String {
+    use crate::render::Failure;
+    match why {
+        Failure::TooHeavy => tr("inspector.picture_too_heavy"),
+        Failure::TooSlow => trf("inspector.picture_too_slow", &[("seconds", &crate::render::TIMEOUT.as_secs())]),
+        Failure::NoWorker(why) => trf("inspector.picture_no_worker", &[("error", why)]),
+        Failure::OtherVersion => tr("inspector.picture_after_restart"),
+    }
+}
+
+/// An SVG drawn, as the inspector shows images: with alpha (what it does
+/// not cover is transparent), in color; of the part of it drawn for `view`.
+fn svg_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: crate::render::View) -> Decoded {
+    let all = Arc::new(ColorImage::from_rgba_unmultiplied(d.size, &d.rgba));
+    let full = d.full.map(|v| v.round().max(1.0) as usize);
+    let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view };
+    Decoded { size: d.size, full, all, rgba: Some(d.rgba), color: true, alpha: true, part: Some(part) }
+}
+
+/// The SVGs the worker waits this long before drawing (as a heavy one).
+#[cfg(test)]
+pub(crate) fn slow_paints() -> &'static std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>> {
+    static SLOW: OnceLock<std::sync::Mutex<Vec<(PathBuf, std::time::Duration)>>> = OnceLock::new();
+    SLOW.get_or_init(Default::default)
 }
 
 struct ComposeJob {
@@ -1862,7 +2150,8 @@ pub fn composed_on() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, us
 /// Reads and decodes the image at `path`, as an inspector does.
 #[cfg(test)]
 fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<()>) {
-    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, [true; 4], egui::Context::default());
+    let svg = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg")).then_some(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
+    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, svg, [true; 4], egui::Context::default());
     (rx, wanted)
 }
 
@@ -2090,6 +2379,40 @@ mod tests {
         assert!(start.elapsed() < Duration::from_millis(1500), "waited {:?} for the slow one", start.elapsed());
         assert!(slow_rx.try_recv().is_err(), "the slow one is still being read");
         assert!(matches!(slow_rx.recv_timeout(Duration::from_secs(10)).unwrap(), Decode::Image(..)));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A heavy SVG being drawn holds up no image; no longer wanted (the
+    /// cursor moved on), its worker is ended, and the next SVG is drawn at
+    /// once, by a new one (#614).
+    #[test]
+    fn a_heavy_svg_holds_up_no_image_and_stops_once_passed_over() {
+        use super::{decode_for_test, slow_paints, Decode};
+        use std::sync::mpsc::RecvTimeoutError;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("filer_insp_heavy_svg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Taking 30 s (waited for by the worker, not using a CPU).
+        std::fs::write(dir.join("heavy.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='8' height='4'><rect width='8' height='4'/></svg>").unwrap();
+        std::fs::write(dir.join("quick.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='3' height='2'><rect width='3' height='2'/></svg>").unwrap();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 40])).save(dir.join("quick.png")).unwrap();
+        slow_paints().lock().unwrap().push((dir.join("heavy.svg"), Duration::from_secs(30)));
+        let (heavy_rx, heavy) = decode_for_test(u64::MAX - 8, &dir.join("heavy.svg"));
+        std::thread::sleep(Duration::from_millis(300));
+        let start = Instant::now();
+        let (png_rx, _png) = decode_for_test(u64::MAX - 9, &dir.join("quick.png"));
+        assert!(matches!(png_rx.recv_timeout(Duration::from_secs(10)).unwrap(), Decode::Image(..)));
+        assert!(start.elapsed() < Duration::from_millis(1500), "waited {:?} for the SVG", start.elapsed());
+        assert!(heavy_rx.try_recv().is_err(), "the SVG is still being drawn");
+        drop(heavy);
+        let start = Instant::now();
+        let (svg_rx, _svg) = decode_for_test(u64::MAX - 10, &dir.join("quick.svg"));
+        match svg_rx.recv_timeout(Duration::from_secs(10)).unwrap() {
+            Decode::Image(d, _) => assert_eq!((d.full, d.alpha), ([3, 2], true)),
+            _ => panic!("not drawn"),
+        }
+        assert!(start.elapsed() < Duration::from_secs(3), "waited {:?} for the SVG passed over", start.elapsed());
+        assert_eq!(heavy_rx.recv_timeout(Duration::from_secs(1)).err(), Some(RecvTimeoutError::Disconnected), "the SVG passed over was drawn");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

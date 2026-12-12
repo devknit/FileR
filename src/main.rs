@@ -26,6 +26,7 @@ mod palette;
 mod persist;
 mod platform;
 mod probe;
+mod render;
 mod repaint;
 mod settings;
 mod shell;
@@ -90,6 +91,7 @@ pub fn crash_reporter() {
 }
 mod textload;
 mod scheme;
+mod svg;
 mod theme;
 mod ui_chrome;
 mod ui_panel;
@@ -152,6 +154,11 @@ pub fn app_icon() -> std::sync::Arc<egui::IconData> {
 }
 
 fn main() -> eframe::Result {
+    // Started by FileR to draw its pictures (see `render`): nothing else
+    // (no window, no session, no other FileR asked).
+    if std::env::args_os().nth(1).is_some_and(|a| a == render::WORKER_ARG) {
+        std::process::exit(render::serve());
+    }
     platform::init_process();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let (request, wait, handed) = instance::parse_args(&args, fsutil::is_folder);

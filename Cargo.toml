@@ -16,6 +16,12 @@ egui_commonmark = { version = "0.20", default-features = false, features = ["pul
 pulldown-cmark = { version = "0.12", default-features = false }
 egui_extras = { version = "0.31", default-features = false, features = ["image", "file"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "bmp", "webp", "ico", "tiff"] }
+# SVG drawn in the inspector, in a worker process (#614): text with the
+# system's fonts (mapped, not read whole) and the images it embeds. Not
+# "svgz": usvg would unpack it with no limit, so FileR unpacks it itself
+# (with flate2).
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts", "memmap-fonts", "raster-images"] }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 dirs = "6"
@@ -38,6 +44,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_UI_HiDpi",
     "Win32_System_Threading",
+    "Win32_System_JobObjects",
     "Win32_Storage_FileSystem",
     "Win32_System_DataExchange",
     "Win32_System_Memory",
