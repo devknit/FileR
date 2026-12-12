@@ -115,10 +115,9 @@ pub enum Event {
     None,
     Close,
     ToggleLayout,
-    /// Open the menu of the image filter above the button at this point.
-    FilterMenu(Pos2),
-    /// Open the menu of the image channels above the button at this point.
-    ChannelMenu(Pos2),
+    /// Open the menu of how the image is shown (its channels, filter and
+    /// outline) above the button at this point.
+    ImageMenu(Pos2),
     /// Open the menu of the Markdown themes above the button at this point.
     ThemeMenu(Pos2),
     /// A link of a Markdown file to a file or folder (`dir`): show it in the
@@ -243,9 +242,12 @@ struct Decoded {
     rgba: Option<Vec<u8>>,
     color: bool,
     alpha: bool,
-    /// Of a picture drawn for the zoom it is shown at (an SVG): which part,
-    /// at what scale (drawn again as they change).
+    /// Of a picture drawn for the zoom it is shown at (an SVG, a PDF): which
+    /// part, at what scale (drawn again as they change).
     part: Option<Part>,
+    /// What the footer says of it, after its size: a PDF's pages, that a
+    /// thumbnail is shown in its place, and why.
+    notes: Vec<String>,
 }
 
 /// Of the SVG an inspector shows (see `Inspector::svg_shown`).
@@ -335,7 +337,8 @@ pub struct Inspector {
     compose_rx: Option<([bool; 4], Receiver<Arc<ColorImage>>)>,
     /// R, G, B and A as chosen (see `shown_channels` for those drawn).
     channels: [bool; 4],
-    /// Pixels drawn with the nearest filter instead of bilinear.
+    /// Images drawn with the nearest filter instead of bilinear (not
+    /// pictures drawn for their zoom, see `shows_drawn`).
     pub nearest: bool,
     /// A line drawn around the image, outside it, to show where it ends.
     pub outline: bool,
@@ -721,6 +724,18 @@ impl Inspector {
         }
     }
 
+    /// The texture of the image shown, once it is made.
+    #[cfg(test)]
+    pub fn texture(&self) -> Option<egui::TextureId> {
+        self.image.as_ref().map(|t| t.id())
+    }
+
+    /// Whether the image shown is a picture drawn (an SVG's, a PDF's page),
+    /// drawn again for the zoom it is shown at: its filter does not show.
+    pub fn shows_drawn(&self) -> bool {
+        self.source.as_ref().is_some_and(|s| s.part.is_some())
+    }
+
     /// Turns channel `c` on or off, unless it is missing or the last one on.
     pub fn toggle_channel(&mut self, c: usize) {
         let Some((available, shown)) = self.channels() else { return };
@@ -793,10 +808,10 @@ impl Inspector {
         if let Some((_, _, serial)) = self.image_rx.take() {
             image_readers().forget(self.id);
             decoder().forget(serial);
-            // The painter is not made for it (it is, the first time an SVG
-            // is shown).
-            if let Some(painter) = PAINTER.get() {
-                painter.forget(serial);
+            // The painters are not made for it (they are, the first time
+            // an SVG or a PDF is shown).
+            if let Some(painters) = PAINTERS.get() {
+                painters.forget(serial);
             }
         }
     }
@@ -805,8 +820,8 @@ impl Inspector {
     /// its worker is ended (see `painter`).
     fn forget_redraw_asked(&mut self) {
         if let Some((_, _, serial, _)) = self.redraw_rx.take() {
-            if let Some(painter) = PAINTER.get() {
-                painter.forget(serial);
+            if let Some(painters) = PAINTERS.get() {
+                painters.forget(serial);
             }
         }
     }
@@ -857,6 +872,10 @@ impl Inspector {
     /// file written in place).
     fn shown_as_image(&self, e: &Entry) -> bool {
         let size = self.stamp.map_or(e.size, |(size, _)| size);
+        // Of any size: read as it is drawn, not into memory.
+        if fsutil::is_document(e) {
+            return true;
+        }
         if fsutil::is_svg(e) {
             // An SVGZ has no text to show.
             return size <= crate::svg::FILE_LIMIT && (e.ext == "svgz" || !self.svg_source);
@@ -899,19 +918,25 @@ impl Inspector {
         }
     }
 
-    /// Reads and decodes an image off the UI thread (an SVG is drawn for
-    /// the pixels it is shown with).
+    /// Reads and decodes an image off the UI thread (an SVG, a PDF is drawn
+    /// for the pixels it is shown with).
     fn decode_later(&mut self, ctx: &egui::Context, e: &Entry) {
         // Larger than a texture can be, an image would stop the app when
         // uploaded: it is shown scaled down.
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
-        let svg = fsutil::is_svg(e).then(|| self.svg_view(ctx));
-        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, svg, self.channels, ctx.clone()));
+        let shown = if fsutil::is_document(e) {
+            Shown::Document(self.svg_view(ctx))
+        } else if fsutil::is_svg(e) {
+            Shown::Svg(self.svg_view(ctx))
+        } else {
+            Shown::Image
+        };
+        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, shown, self.channels, ctx.clone()));
     }
 
-    /// How an SVG is drawn when read: at first fitted into the body (as
-    /// images are shown), no larger than its own size; read again, at the
-    /// zoom it is shown at.
+    /// How an SVG (a PDF) is drawn when read: at first fitted into the body
+    /// (as images are shown), no larger than its own size; read again, at
+    /// the zoom it is shown at.
     fn svg_view(&self, ctx: &egui::Context) -> crate::render::View {
         let ppp = ctx.pixels_per_point();
         let cap = self.svg_cap(ctx);
@@ -958,15 +983,19 @@ impl Inspector {
                 self.compose_rx = Some((want, rx));
             }
         }
+        // A picture drawn for its zoom (an SVG's, a PDF's page) is shown
+        // with the bilinear filter: the one chosen for images does not show
+        // on it (its menu has none), and is kept for them.
+        let nearest = self.nearest && !self.shows_drawn();
         // What is drawn stays until it is drawn with the channels chosen.
         let Some((on, img)) = &self.drawn else { return };
-        if self.uploaded != Some((*on, self.nearest)) {
-            let options = if self.nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
+        if self.uploaded != Some((*on, nearest)) {
+            let options = if nearest { TextureOptions::NEAREST } else { TextureOptions::LINEAR };
             match &mut self.image {
                 Some(tex) => tex.set(img.clone(), options),
                 None => self.image = Some(ctx.load_texture("inspector", img.clone(), options)),
             }
-            self.uploaded = Some((*on, self.nearest));
+            self.uploaded = Some((*on, nearest));
         }
     }
 
@@ -1371,29 +1400,14 @@ impl Inspector {
             widgets::edit_menu(&te, &mut self.filter, true);
         }
         if let Some(src) = &self.source {
+            // One menu (its channels, filter and outline), the channels
+            // shown on its button: the footer keeps its room for what it
+            // tells of the image (#615).
             let shown = shown_channels(self.channels, src.color, src.alpha);
             let label: String = "RGBA".chars().zip(shown).filter(|(_, on)| *on).map(|(c, _)| c).collect();
-            let resp = dropdown_button(&mut fui, p, round, label, &["RGBA".to_string()], tr("inspector.channels"));
+            let resp = dropdown_button(&mut fui, p, round, label, &["RGBA".to_string()], tr("inspector.image_options"));
             if resp.clicked() {
-                ev = Event::ChannelMenu(resp.rect.left_top());
-            }
-            fui.add_space(6.0);
-            let label = tr(if self.nearest { "inspector.nearest" } else { "inspector.bilinear" });
-            let resp = dropdown_button(&mut fui, p, round, label, &[tr("inspector.nearest"), tr("inspector.bilinear")], tr("inspector.filter"));
-            if resp.clicked() {
-                ev = Event::FilterMenu(resp.rect.left_top());
-            }
-            fui.add_space(10.0);
-            let font = FontId::proportional(12.0);
-            let label = fui.painter().layout_no_wrap(tr("inspector.outline"), font, p.text);
-            let (r, resp) = fui.allocate_exact_size(Vec2::new(label.size().x + 30.0, 24.0), Sense::click());
-            if resp.hovered() {
-                fui.painter().rect_filled(r, widgets::radius(round, 4), p.hover);
-            }
-            widgets::paint_check(&fui, p, Rect::from_center_size(Pos2::new(r.left() + 13.0, r.center().y), Vec2::splat(14.0)), self.outline);
-            fui.painter().galley(Pos2::new(r.left() + 26.0, r.center().y - label.size().y / 2.0), label, p.text);
-            if resp.on_hover_text(tr("inspector.outline_tip")).clicked() {
-                self.outline = !self.outline;
+                ev = Event::ImageMenu(resp.rect.left_top());
             }
         }
         let failing = self.cannot_read_again_why();
@@ -1408,9 +1422,41 @@ impl Inspector {
                     .on_hover_text(format!("{why}\n{}", tr("inspector.cannot_read_again_tip")));
                 ui.add_space(6.0);
             }
-            for s in status.iter().rev() {
+            // As many as fit, from the right (what is said of a picture
+            // comes after its size), and "…" for the rest, the whole on
+            // hover: not over the controls on their left (#615). Each takes
+            // the space after it, and the layout's between items.
+            let gap = ui.spacing().item_spacing.x;
+            let width = |s: &str| egui::WidgetText::from(s).into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body).size().x + 6.0 + gap;
+            let widths: Vec<f32> = status.iter().map(|s| width(s)).collect();
+            let mut room = ui.available_width();
+            let cut = !status.is_empty() && widths.iter().sum::<f32>() > room;
+            if cut {
+                room -= width("…");
+            }
+            let mut shown = 0;
+            for (s, w) in status.iter().zip(&widths).rev() {
+                if *w > room {
+                    break;
+                }
                 ui.label(egui::RichText::new(s).color(p.text));
                 ui.add_space(6.0);
+                room -= w;
+                shown += 1;
+            }
+            if cut {
+                let resp = if shown == 0 {
+                    // Not even the last fits beside "…": it is cut short
+                    // (ending in "…" itself).
+                    let last = egui::WidgetText::from(status[status.len() - 1].as_str());
+                    let g = last.into_galley(ui, Some(egui::TextWrapMode::Truncate), (ui.available_width() - gap).max(0.0), egui::TextStyle::Body);
+                    let (r, resp) = ui.allocate_exact_size(g.size(), Sense::hover());
+                    ui.painter().galley(r.min, g, p.text);
+                    resp
+                } else {
+                    ui.label(egui::RichText::new("…").color(p.text))
+                };
+                resp.on_hover_text(status.join("  "));
             }
         });
         ui.painter().vline(rect.left(), rect.y_range(), Stroke::new(1.0_f32, p.chrome));
@@ -1733,7 +1779,7 @@ fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     let rgba = i.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
-    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None }
+    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None, notes: Vec::new() }
 }
 
 struct ReadJob {
@@ -1775,13 +1821,34 @@ fn readers() -> &'static Lanes<(ReadJob, Sender<Content>)> {
     })
 }
 
+/// How a file is shown as an image.
+#[derive(Clone, Copy)]
+enum Shown {
+    /// Decoded (by `decoder`).
+    Image,
+    /// Drawn so (by `painter`).
+    Svg(crate::render::View),
+    /// A PDF's first page drawn so (by `painter`), or the thumbnail it
+    /// holds (see `pdf`).
+    Document(crate::render::View),
+}
+
+impl Shown {
+    /// How it is drawn, if it is (not decoded).
+    fn view(self) -> Option<crate::render::View> {
+        match self {
+            Shown::Image => None,
+            Shown::Svg(v) | Shown::Document(v) => Some(v),
+        }
+    }
+}
+
 struct DecodeJob {
     /// The number of this asking, its place in the decoder's queue.
     serial: u64,
     path: PathBuf,
     max_side: u32,
-    /// An SVG, drawn so (by `painter`, not `decoder`).
-    svg: Option<crate::render::View>,
+    shown: Shown,
     /// The channels chosen: it is drawn with them.
     on: [bool; 4],
     tx: Sender<Decode>,
@@ -1812,15 +1879,15 @@ fn next_serial() -> u64 {
 }
 
 /// Reads and decodes the image at `path` off the UI thread (draws it as
-/// `svg` says, if it is an SVG), for the inspector `from`, to be drawn with
-/// the channels `on`: it comes by the receiver, while what is given with
-/// it is kept; the number of the asking lets go of it in the decoder's (or
-/// painter's) queue.
-fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, svg: Option<crate::render::View>, on: [bool; 4], ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
+/// `shown` says, if it is drawn), for the inspector `from`, to be drawn
+/// with the channels `on`: it comes by the receiver, while what is given
+/// with it is kept; the number of the asking lets go of it in the
+/// decoder's (or painter's) queue.
+fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, shown: Shown, on: [bool; 4], ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
     let serial = next_serial();
     let (tx, rx) = channel();
     let wanted = Arc::new(());
-    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, svg, on, tx, ctx, wanted: Arc::downgrade(&wanted) });
+    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, shown, on, tx, ctx, wanted: Arc::downgrade(&wanted) });
     (rx, wanted, serial)
 }
 
@@ -1933,12 +2000,16 @@ fn image_readers() -> &'static Lanes<DecodeJob> {
                     std::thread::sleep(d);
                 }
             }
-            let limit = if job.svg.is_some() { crate::svg::FILE_LIMIT } else { IMAGE_LIMIT };
+            let limit = match job.shown {
+                Shown::Image => IMAGE_LIMIT,
+                Shown::Svg(_) => crate::svg::FILE_LIMIT,
+                Shown::Document(_) => return read_document(job),
+            };
             match read_image(&job.path, limit) {
                 // Each asking has a place of its own in the decoder's queue:
                 // one no longer wanted, if it comes after the next, does not
                 // take that one's place (it is let go of when its turn comes).
-                Ok(Some(bytes)) if job.wanted.strong_count() > 0 && job.svg.is_some() => painter().ask(job.serial, (job, SvgSource::Read(bytes))),
+                Ok(Some(bytes)) if job.wanted.strong_count() > 0 && matches!(job.shown, Shown::Svg(_)) => painters().ask(job.serial, job, PaintSource::Svg(bytes)),
                 Ok(Some(bytes)) if job.wanted.strong_count() > 0 => decoder().ask(job.serial, (job, bytes)),
                 Ok(Some(_)) => {}
                 Ok(None) => job.send(Decode::Broken),
@@ -1957,6 +2028,69 @@ fn read_image(path: &std::path::Path, limit: u64) -> std::io::Result<Option<Vec<
     Ok((bytes.len() as u64 <= limit).then_some(bytes))
 }
 
+/// Opens a PDF or an Illustrator file shown, and reads its first bytes
+/// (`pdf::HEAD`), on its drive's lane, closing it there: a PDF is drawn by
+/// its drive's painter, its worker reading of it what it draws as it draws it
+/// (see `render::Doc::of_file`); an Illustrator file of version 8 or
+/// before shows the thumbnail it holds. What it is is told by its first
+/// bytes, not by its name.
+fn read_document(job: DecodeJob) {
+    use std::io::Read;
+    let read = std::fs::File::open(fsutil::exact(&job.path)).and_then(|file| {
+        let mut head = Vec::with_capacity(crate::pdf::HEAD);
+        (&file).take(crate::pdf::HEAD as u64).read_to_end(&mut head)?;
+        let doc = match crate::pdf::sniff(&head) {
+            crate::pdf::Kind::Pdf => Some(crate::render::Doc::of_file(crate::render::Kind::Pdf, job.path.clone(), &file)?),
+            _ => None,
+        };
+        Ok((doc, head))
+    });
+    let (doc, head) = match read {
+        Ok(read) => read,
+        Err(err) => return job.send(Decode::Unreadable(err.to_string())),
+    };
+    if job.wanted.strong_count() == 0 {
+        return;
+    }
+    match crate::pdf::sniff(&head) {
+        crate::pdf::Kind::Pdf => match doc {
+            Some(doc) => painters().ask(job.serial, job, PaintSource::Pdf(doc, head)),
+            None => job.send(Decode::Broken),
+        },
+        crate::pdf::Kind::PostScript => {
+            // An Illustrator file's only when named so: PostScript of
+            // another name (an EPS, a file named a PDF) may hold the same
+            // thumbnail.
+            let ai = job.path.extension().is_some_and(|x| x.eq_ignore_ascii_case("ai"));
+            let (thumb, none) = match ai {
+                true => ("inspector.thumbnail_ps", "inspector.ps_no_thumbnail"),
+                false => ("inspector.thumbnail_postscript", "inspector.postscript_no_thumbnail"),
+            };
+            let img = match crate::pdf::ai7_thumbnail(&head) {
+                Some(rgb) => thumbnail_shown(image::DynamicImage::ImageRgb8(rgb), &job, tr(thumb)),
+                None => Decode::NotDrawn(tr(none)),
+            };
+            job.send(img);
+        }
+        crate::pdf::Kind::Other => job.send(Decode::NotDrawn(tr("inspector.not_pdf"))),
+    }
+}
+
+/// A thumbnail a file holds, shown in place of what it is of (said in the
+/// footer, `note`).
+fn thumbnail_shown(i: image::DynamicImage, job: &DecodeJob, note: String) -> Decode {
+    let mut d = decoded(i, job.max_side);
+    d.notes.push(note);
+    as_shown(d, job.on)
+}
+
+/// An image decoded (or drawn), with the channels chosen.
+fn as_shown(d: Decoded, on: [bool; 4]) -> Decode {
+    let on = shown_channels(on, d.color, d.alpha);
+    let drawn = composed(&d, on);
+    Decode::Image(Arc::new(d), (on, drawn))
+}
+
 /// Decodes the images read, one at a time. A decoding cannot be stopped:
 /// when the cursor moves on quickly, the images passed over while one is
 /// decoded are not decoded at all.
@@ -1973,12 +2107,7 @@ fn decoder() -> &'static OneAtATime<(DecodeJob, Vec<u8>)> {
                 reader.set_format(format);
             }
             let img = match reader.decode() {
-                Ok(i) => {
-                    let d = decoded(i, job.max_side);
-                    let on = shown_channels(job.on, d.color, d.alpha);
-                    let drawn = composed(&d, on);
-                    Decode::Image(Arc::new(d), (on, drawn))
-                }
+                Ok(i) => as_shown(decoded(i, job.max_side), job.on),
                 Err(_) => Decode::Broken,
             };
             job.send(img);
@@ -1986,60 +2115,195 @@ fn decoder() -> &'static OneAtATime<(DecodeJob, Vec<u8>)> {
     })
 }
 
-/// Where an SVG drawn comes from: the file's bytes read, or the picture
-/// already sent to the worker once (drawn again at another zoom).
-enum SvgSource {
-    Read(Vec<u8>),
+/// Where a picture drawn comes from.
+enum PaintSource {
+    /// An SVG's bytes read (an SVGZ's packed).
+    Svg(Vec<u8>),
+    /// A PDF opened (served to the worker), and the first bytes of its file:
+    /// the thumbnail they may hold is shown if it is not drawn.
+    Pdf(Arc<crate::render::Doc>, Vec<u8>),
+    /// The picture already given to the worker once (drawn again at
+    /// another zoom).
     Kept(Arc<crate::render::Doc>),
 }
 
-/// The SVGs drawn, one at a time, in a worker process (see `render`), on a
-/// thread of their own: one taking seconds holds up no image (decoded by
-/// `decoder`), nor FileR (its worker ends, not FileR, past its memory, its
-/// stack or `render::TIMEOUT`). One no longer wanted (the cursor moved on)
-/// ends its worker: the SVGs passed over meanwhile are not drawn at all.
-/// Made the first time an SVG is shown; its worker is let go of once none
-/// was drawn for `render::IDLE`.
-static PAINTER: OnceLock<OneAtATime<(DecodeJob, SvgSource)>> = OnceLock::new();
+/// The SVGs and PDFs drawn, in worker processes (see `render`), each
+/// painter drawing one at a time on a thread of its own: one taking seconds
+/// holds up no image (decoded by `decoder`), nor FileR (its worker ends,
+/// not FileR, past its memory, its stack or `render::TIMEOUT`). One no
+/// longer wanted (the cursor moved on) ends its worker: the pictures passed
+/// over meanwhile are not drawn at all.
+///
+/// A PDF's worker reads its file as it draws it, and waits on a drive that
+/// does not answer (until `render::TIMEOUT`): the PDFs of each drive (or
+/// server) have a painter of their own, as their files have a lane of their
+/// own (`background::Lanes`), so that such a drive holds up its own PDFs
+/// only. An SVG's bytes are read before it is drawn: the SVGs have a
+/// painter of their own, held up by no drive. A painter is made the first
+/// time it is asked to draw; its workers are let go of once it drew none
+/// for `render::IDLE`, or once a PDF of another drive is drawn (each may
+/// take up to `render::PDF_MEMORY_LIMIT`: no more of them are kept than
+/// draw, as many as the inspectors shown at most).
+struct Painters {
+    lanes: std::sync::Mutex<std::collections::HashMap<String, Lane>>,
+}
 
-fn painter() -> &'static OneAtATime<(DecodeJob, SvgSource)> {
-    PAINTER.get_or_init(|| {
+/// A painter (see `Painters`): what it is asked to draw, drawn one at a
+/// time, and its workers.
+struct Lane {
+    asked: OneAtATime<(DecodeJob, PaintSource)>,
+    worker: Arc<std::sync::Mutex<crate::render::Painter>>,
+    /// It draws PDFs (a drive's).
+    pdf: bool,
+}
+
+static PAINTERS: OnceLock<Painters> = OnceLock::new();
+
+fn painters() -> &'static Painters {
+    PAINTERS.get_or_init(|| Painters { lanes: Default::default() })
+}
+
+impl Painters {
+    /// Asks for `job` drawn from `source` (numbered `serial`) by the
+    /// painter of its kind (its drive's, a PDF's).
+    fn ask(&'static self, serial: u64, job: DecodeJob, source: PaintSource) {
+        let pdf = match &source {
+            PaintSource::Svg(_) => false,
+            PaintSource::Pdf(..) => true,
+            PaintSource::Kept(doc) => doc.kind() == crate::render::Kind::Pdf,
+        };
+        let lane = if pdf { crate::render::drive_of(&job.path) } else { String::new() };
+        let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        lanes.entry(lane.clone()).or_insert_with(|| self.painter(lane, pdf)).asked.ask(serial, (job, source));
+    }
+
+    /// A painter (see `Painters`) for the lane `lane` (of PDFs if `pdf`),
+    /// with workers of its own.
+    fn painter(&'static self, lane: String, pdf: bool) -> Lane {
         let worker = Arc::new(std::sync::Mutex::new(crate::render::Painter::default()));
-        let idle = worker.clone();
+        let (idle, working) = (worker.clone(), worker.clone());
         let stop = move || idle.lock().unwrap_or_else(|e| e.into_inner()).stop();
-        OneAtATime::with_idle(crate::render::IDLE, stop, move |(job, source): (DecodeJob, SvgSource)| {
-            if job.wanted.strong_count() == 0 {
-                return;
+        let asked = OneAtATime::with_idle(crate::render::IDLE, stop, move |(job, source): (DecodeJob, PaintSource)| {
+            if pdf && job.wanted.strong_count() > 0 {
+                self.let_go_of_idle(&lane);
             }
-            let doc = match source {
-                SvgSource::Read(bytes) => match crate::svg::text(bytes) {
-                    Ok(text) => crate::render::Doc::new(crate::render::Kind::Svg, text),
-                    Err(()) => return job.send(Decode::Broken),
-                },
-                SvgSource::Kept(doc) => doc,
+            paint(&working, job, source)
+        });
+        Lane { asked, worker, pdf }
+    }
+
+    /// Ends the workers of the PDFs of the other lanes than `lane` not
+    /// drawing, as a PDF of `lane` is to be drawn. Those drawing (or
+    /// waiting on their drive) are not waited on, nor are the workers
+    /// waited on to end (`render::Painter::stop_later`).
+    fn let_go_of_idle(&self, lane: &str) {
+        let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, other) in lanes.iter().filter(|(k, l)| l.pdf && k.as_str() != lane) {
+            let mut painter = match other.worker.try_lock() {
+                Ok(painter) => painter,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => continue,
             };
-            let view = job.svg.unwrap_or(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
-            #[allow(unused_mut)]
-            let mut ask = crate::render::Ask::new(doc.clone(), view, job.max_side);
-            #[cfg(test)]
-            if let Some((_, pause)) = slow_paints().lock().unwrap().iter().find(|(p, _)| *p == job.path) {
-                ask.pause = *pause;
+            painter.stop_later();
+        }
+    }
+
+    /// The process of the worker of the lane `lane`, while there is one.
+    #[cfg(test)]
+    fn pid(&self, lane: &str) -> Option<u32> {
+        let lanes = self.lanes.lock().unwrap();
+        lanes.get(lane).and_then(|l| l.worker.lock().unwrap_or_else(|e| e.into_inner()).pid())
+    }
+
+    /// Ends the workers of every lane.
+    #[cfg(test)]
+    fn stop(&self) {
+        for lane in self.lanes.lock().unwrap().values() {
+            lane.worker.lock().unwrap_or_else(|e| e.into_inner()).stop();
+        }
+    }
+
+    /// Drops the drawing numbered `serial` still waiting, of any painter.
+    fn forget(&self, serial: u64) {
+        for lane in self.lanes.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            lane.asked.forget(serial);
+        }
+    }
+}
+
+/// Draws `job` from `source` with the workers of `worker`, and sends it
+/// (or why it is not drawn).
+fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, source: PaintSource) {
+    if job.wanted.strong_count() == 0 {
+        return;
+    }
+    let (doc, head) = match source {
+        PaintSource::Svg(bytes) => match crate::svg::text(bytes) {
+            Ok(text) => (crate::render::Doc::new(crate::render::Kind::Svg, text), None),
+            Err(()) => return job.send(Decode::Broken),
+        },
+        PaintSource::Pdf(doc, head) => (doc, Some(head)),
+        PaintSource::Kept(doc) => (doc, None),
+    };
+    let view = job.shown.view().unwrap_or(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
+    #[allow(unused_mut)]
+    let mut ask = crate::render::Ask::new(doc.clone(), view, job.max_side);
+    #[cfg(test)]
+    if let Some((_, pause)) = slow_paints().lock().unwrap().iter().find(|(p, _)| *p == job.path) {
+        ask.pause = *pause;
+    }
+    let outcome = worker.lock().unwrap_or_else(|e| e.into_inner()).draw(&ask, &|| job.wanted.strong_count() > 0);
+    let pdf = doc.kind() == crate::render::Kind::Pdf;
+    let img = match outcome {
+        crate::render::Outcome::Drawn(drawn) => {
+            let mut notes = Vec::new();
+            if pdf {
+                notes.push(trf("inspector.pages", &[("count", &drawn.pages)]));
             }
-            let outcome = worker.lock().unwrap_or_else(|e| e.into_inner()).draw(&ask, &|| job.wanted.strong_count() > 0);
-            let img = match outcome {
-                crate::render::Outcome::Drawn(drawn) => {
-                    let d = svg_decoded(drawn, doc, view);
-                    let on = shown_channels(job.on, d.color, d.alpha);
-                    let shown = composed(&d, on);
-                    Decode::Image(Arc::new(d), (on, shown))
-                }
-                crate::render::Outcome::Broken => Decode::Broken,
-                crate::render::Outcome::Stopped => return,
-                crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why)),
+            if drawn.squeezed {
+                notes.push(tr("inspector.pdf_squeezed"));
+            }
+            as_shown(picture_decoded(drawn, doc, view, notes), job.on)
+        }
+        crate::render::Outcome::Broken(flaw) if pdf => {
+            use crate::render::Flaw;
+            let (short, long) = match flaw {
+                Flaw::Encrypted => ("inspector.thumbnail_encrypted", "inspector.pdf_encrypted"),
+                Flaw::Broken => ("inspector.thumbnail_broken", "inspector.pdf_broken"),
+                Flaw::Unread => ("inspector.thumbnail_unread", "inspector.pdf_unread"),
             };
-            job.send(img);
-        })
-    })
+            not_drawn_pdf(&job, head.as_deref(), tr(short), tr(long))
+        }
+        crate::render::Outcome::Broken(_) => Decode::Broken,
+        crate::render::Outcome::Stopped => return,
+        crate::render::Outcome::Failed(why) if pdf => failed_pdf(&job, head.as_deref(), &why),
+        crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why)),
+    };
+    job.send(img);
+}
+
+/// A PDF whose worker failed (`why`): the thumbnail its first bytes `head`
+/// hold, else why (see `not_drawn_pdf`).
+fn failed_pdf(job: &DecodeJob, head: Option<&[u8]>, why: &crate::render::Failure) -> Decode {
+    use crate::render::Failure;
+    let short = match why {
+        Failure::TooHeavy => tr("inspector.thumbnail_too_heavy"),
+        Failure::TooSlow => tr("inspector.thumbnail_too_slow"),
+        Failure::NoWorker(error) => trf("inspector.thumbnail_no_worker", &[("error", error)]),
+        Failure::OtherVersion => tr("inspector.thumbnail_after_restart"),
+    };
+    not_drawn_pdf(job, head, short, not_drawn(why))
+}
+
+/// A PDF not drawn: the thumbnail its first bytes `head` hold (its XMP
+/// metadata's, as Illustrator writes it), saying why in the footer
+/// (`short`); without one, why it is not shown (`long`). Drawn again at
+/// another zoom (no `head`), why it is not (as an SVG's).
+fn not_drawn_pdf(job: &DecodeJob, head: Option<&[u8]>, short: String, long: String) -> Decode {
+    match head.and_then(crate::pdf::thumbnail) {
+        Some(thumb) => thumbnail_shown(thumb, job, trf("inspector.thumbnail_for", &[("why", &short)])),
+        None => Decode::NotDrawn(long),
+    }
 }
 
 /// Why a picture is not shown, in words.
@@ -2053,13 +2317,15 @@ fn not_drawn(why: &crate::render::Failure) -> String {
     }
 }
 
-/// An SVG drawn, as the inspector shows images: with alpha (what it does
-/// not cover is transparent), in color; of the part of it drawn for `view`.
-fn svg_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: crate::render::View) -> Decoded {
+/// A picture drawn, as the inspector shows images, in color; of the part
+/// of it drawn for `view`. An SVG with alpha (what it does not cover is
+/// transparent); a PDF's page opaque (drawn on white, as it is printed).
+fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: crate::render::View, notes: Vec<String>) -> Decoded {
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(d.size, &d.rgba));
     let full = d.full.map(|v| v.round().max(1.0) as usize);
+    let alpha = doc.kind() == crate::render::Kind::Svg;
     let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view };
-    Decoded { size: d.size, full, all, rgba: Some(d.rgba), color: true, alpha: true, part: Some(part) }
+    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color: true, alpha, part: Some(part), notes }
 }
 
 /// The SVGs the worker waits this long before drawing (as a heavy one).
@@ -2150,8 +2416,14 @@ pub fn composed_on() -> &'static std::sync::Mutex<Vec<(std::thread::ThreadId, us
 /// Reads and decodes the image at `path`, as an inspector does.
 #[cfg(test)]
 fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<()>) {
-    let svg = path.extension().is_some_and(|x| x.eq_ignore_ascii_case("svg")).then_some(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
-    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, svg, [true; 4], egui::Context::default());
+    let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
+    let ext = path.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+    let shown = match ext.as_str() {
+        "svg" | "svgz" => Shown::Svg(view),
+        "pdf" | "ai" => Shown::Document(view),
+        _ => Shown::Image,
+    };
+    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], egui::Context::default());
     (rx, wanted)
 }
 
@@ -2431,5 +2703,196 @@ mod tests {
         let (tx, rx) = channel();
         tx.send(Content::Empty).unwrap();
         assert!(matches!(read_result(&rx), Some(Content::Empty)), "what was read is shown");
+    }
+
+    /// A PDF, or an Illustrator file saved as one, is shown as its first
+    /// page, opaque, its pages told; an Illustrator 8 file as the thumbnail
+    /// it holds, said so. What is not drawn says why, or shows the
+    /// thumbnail its metadata holds, saying why. What a file is is told by
+    /// its first bytes, not by its name (#615).
+    #[test]
+    fn a_pdf_or_an_illustrator_file_is_shown_by_what_it_is() {
+        use super::{decode_for_test, Decode};
+        use crate::i18n::{tr, trf};
+        use crate::pdf::tests::{ai7, ai8, jpeg, Made, RED_BLUE};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("filer_insp_pdf_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let two = Made { pages: &[RED_BLUE, RED_BLUE], ..Default::default() }.bytes();
+        let one = Made::default().bytes();
+        let thumb = Some(jpeg(8, 4, [0, 0, 255]));
+        let files: [(&str, Vec<u8>); 10] = [
+            ("two.pdf", two.clone()),
+            ("saved.ai", two),
+            ("old.ai", ai8(&ai7(4, 2, &[[255, 0, 0], [0, 255, 0]], &[0xfd, 4, 0, 1, 1, 1, 1]), "\r\n")),
+            ("bare.ai", ai8("", "\r\n")),
+            ("named.pdf", ai8("", "\n")),
+            ("named_thumb.pdf", ai8(&ai7(4, 2, &[[255, 0, 0], [0, 255, 0]], &[0xfd, 4, 0, 1, 1, 1, 1]), "\r\n")),
+            ("html.pdf", b"<html><body>not a PDF</body></html>".to_vec()),
+            ("enc.pdf", Made { encrypted: true, ..Default::default() }.bytes()),
+            ("enc_thumb.ai", Made { encrypted: true, thumbnail: thumb, ..Default::default() }.bytes()),
+            ("cut.pdf", one[..one.len() / 2].to_vec()),
+        ];
+        for (name, bytes) in &files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let decode = |k: u64, name: &str| decode_for_test(u64::MAX - 40 - k, &dir.join(name)).0.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let pages = trf("inspector.pages", &[("count", &2)]);
+        for (k, name) in ["two.pdf", "saved.ai"].into_iter().enumerate() {
+            match decode(k as u64, name) {
+                Decode::Image(d, _) => {
+                    assert_eq!((d.full, d.size, d.alpha, &d.notes), ([200, 100], [200, 100], false, &vec![pages.clone()]), "{name}");
+                    assert_eq!(d.all.pixels[70 * 200 + 50], egui::Color32::from_rgb(255, 0, 0), "{name}");
+                    assert!(d.part.is_some(), "{name}: not drawn again for its zoom");
+                }
+                _ => panic!("{name}: not drawn"),
+            }
+        }
+        match decode(2, "old.ai") {
+            Decode::Image(d, _) => {
+                assert_eq!((d.full, &d.notes), ([4, 2], &vec![tr("inspector.thumbnail_ps")]));
+                assert_eq!((d.all.pixels[0], d.all.pixels[4]), (egui::Color32::from_rgb(255, 0, 0), egui::Color32::from_rgb(0, 255, 0)));
+                assert!(d.part.is_none(), "drawn again");
+            }
+            _ => panic!("old.ai: not shown"),
+        }
+        match decode(3, "enc_thumb.ai") {
+            Decode::Image(d, _) => assert_eq!((d.full, &d.notes), ([8, 4], &vec![trf("inspector.thumbnail_for", &[("why", &tr("inspector.thumbnail_encrypted"))])])),
+            _ => panic!("enc_thumb.ai: its thumbnail not shown"),
+        }
+        // Not named as an Illustrator file: said to be PostScript.
+        match decode(10, "named_thumb.pdf") {
+            Decode::Image(d, _) => assert_eq!((d.full, &d.notes), ([4, 2], &vec![tr("inspector.thumbnail_postscript")])),
+            _ => panic!("named_thumb.pdf: not shown"),
+        }
+        let why = [
+            ("bare.ai", "inspector.ps_no_thumbnail"),
+            ("named.pdf", "inspector.postscript_no_thumbnail"),
+            ("html.pdf", "inspector.not_pdf"),
+            ("enc.pdf", "inspector.pdf_encrypted"),
+            ("cut.pdf", "inspector.pdf_broken"),
+        ];
+        for (k, (name, key)) in why.into_iter().enumerate() {
+            match decode(4 + k as u64, name) {
+                Decode::NotDrawn(said) => assert_eq!(said, tr(key), "{name}"),
+                _ => panic!("{name}: not said why"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A PDF not drawn for want of a worker, or as FileR was updated, shows
+    /// the thumbnail it holds, saying why it is not drawn (#615, the third
+    /// review's 8).
+    #[test]
+    fn a_thumbnail_shown_says_why_its_pdf_is_not_drawn() {
+        use super::{failed_pdf, Decode, DecodeJob, Shown};
+        use crate::i18n::{tr, trf};
+        use crate::pdf::tests::{jpeg, Made};
+        use crate::render::Failure;
+        crate::i18n::init(None);
+        let head = Made { thumbnail: Some(jpeg(8, 4, [0, 0, 255])), ..Default::default() }.bytes();
+        let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let wanted = std::sync::Arc::new(());
+        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+        let notes = |why: Failure| match failed_pdf(&job, Some(&head), &why) {
+            Decode::Image(d, _) => d.notes.clone(),
+            _ => panic!("{why:?}: its thumbnail not shown"),
+        };
+        let said = notes(Failure::NoWorker("access is denied".into())).join("  ");
+        assert!(said.contains("access is denied"), "{said}");
+        assert_eq!(notes(Failure::OtherVersion), vec![trf("inspector.thumbnail_for", &[("why", &tr("inspector.thumbnail_after_restart"))])]);
+    }
+
+    /// A PDF drawn on a drive ends the workers of the other drives' PDFs not
+    /// drawing (each may take up to `render::PDF_MEMORY_LIMIT`): no more of
+    /// them are kept than draw (#615, the fourth review's 5). The drives
+    /// are folders taken for drives of their own (`render::own_drives`),
+    /// drawn by painters of their own (not those of the other tests).
+    #[test]
+    fn a_pdf_drawn_on_a_drive_ends_the_idle_workers_of_the_others() {
+        use super::{Decode, DecodeJob, PaintSource, Painters, Shown};
+        use crate::pdf::tests::Made;
+        use std::time::Duration;
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+        use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+        let dir = std::env::temp_dir().join(format!("filer_insp_pdf_idle_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let drives = ["one", "two"].map(|d| dir.join(d));
+        for drive in &drives {
+            std::fs::create_dir_all(drive).unwrap();
+            std::fs::write(drive.join("a.pdf"), Made::default().bytes()).unwrap();
+            crate::render::own_drives().lock().unwrap().push(drive.clone());
+        }
+        let painters: &'static Painters = Box::leak(Box::new(Painters { lanes: Default::default() }));
+        let draw = |k: u64, drive: &std::path::Path| {
+            let path = drive.join("a.pdf");
+            let file = std::fs::File::open(&path).unwrap();
+            let doc = crate::render::Doc::of_file(crate::render::Kind::Pdf, path.clone(), &file).unwrap();
+            let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
+            let (tx, rx) = std::sync::mpsc::channel();
+            let wanted = std::sync::Arc::new(());
+            let job = DecodeJob { serial: k, path, max_side: 4096, shown: Shown::Document(view), on: [true; 4], tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+            painters.ask(k, job, PaintSource::Pdf(doc, Vec::new()));
+            assert!(matches!(rx.recv_timeout(Duration::from_secs(20)), Ok(Decode::Image(..))), "{}: not drawn", drive.display());
+        };
+        let lane = crate::render::drive_of(&drives[0].join("a.pdf"));
+        draw(1, &drives[0]);
+        let pid = painters.pid(&lane).expect("no worker");
+        let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, pid) };
+        assert!(!process.is_null(), "{}", std::io::Error::last_os_error());
+        draw(2, &drives[1]);
+        assert_eq!(painters.pid(&lane), None, "kept");
+        let ended = unsafe { WaitForSingleObject(process, 10_000) } == WAIT_OBJECT_0;
+        unsafe { CloseHandle(process) };
+        assert!(ended, "not ended");
+        painters.stop();
+        crate::render::own_drives().lock().unwrap().retain(|d| !d.starts_with(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PDF on a drive slow to answer holds up that drive's only: an SVG,
+    /// and a PDF on another drive, are drawn while it has not answered
+    /// (#615, the third review's 2). The drives are folders taken for
+    /// drives of their own (`render::own_drives`).
+    #[test]
+    fn a_pdf_on_a_slow_drive_holds_up_no_other_drive() {
+        use super::{decode_for_test, Decode};
+        use crate::pdf::tests::Made;
+        use std::time::{Duration, Instant};
+        let dir = std::env::temp_dir().join(format!("filer_insp_pdf_lanes_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let [slow_drive, quick_drive] = ["slow", "quick"].map(|d| dir.join(d));
+        let pdf = Made::default().bytes();
+        for drive in [&slow_drive, &quick_drive] {
+            std::fs::create_dir_all(drive).unwrap();
+            std::fs::write(drive.join("a.pdf"), &pdf).unwrap();
+            crate::render::own_drives().lock().unwrap().push(drive.clone());
+        }
+        std::fs::write(dir.join("a.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'><rect width='30' height='20' fill='#f00'/></svg>").unwrap();
+        let slow = slow_drive.join("a.pdf");
+        // Its drive answers once the test is over (or in a minute).
+        crate::render::slow_feeds().lock().unwrap().push((slow.clone(), Duration::from_secs(60)));
+        let slowed = || crate::render::slowed().lock().unwrap().iter().any(|(p, _)| *p == slow);
+        let (_slow_rx, slow_wanted) = decode_for_test(u64::MAX - 70, &slow);
+        let start = Instant::now();
+        while !slowed() && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(slowed(), "the slow PDF not read");
+        let (svg_rx, _svg) = decode_for_test(u64::MAX - 71, &dir.join("a.svg"));
+        let (pdf_rx, _pdf) = decode_for_test(u64::MAX - 72, &quick_drive.join("a.pdf"));
+        for (what, rx) in [("the SVG", svg_rx), ("the PDF", pdf_rx)] {
+            match rx.recv_timeout(Duration::from_secs(30)) {
+                Ok(Decode::Image(..)) => {}
+                _ => panic!("{what} not drawn"),
+            }
+        }
+        drop(slow_wanted);
+        crate::render::slow_feeds().lock().unwrap().retain(|(p, _)| *p != slow);
+        crate::render::own_drives().lock().unwrap().retain(|d| !d.starts_with(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -21,6 +21,9 @@ struct Harness {
     ime: bool,
     /// The pointer's look the last frame stepped asked for.
     cursor: egui::CursorIcon,
+    /// The filter each texture was last given whole with, as the frames
+    /// stepped sent it to be drawn.
+    filters: std::collections::HashMap<egui::TextureId, egui::TextureOptions>,
     /// Input goes through `raw_input_hook` first, as eframe does for the
     /// main window (not for the other windows).
     hook: bool,
@@ -138,7 +141,7 @@ impl Harness {
         let dir = TestDir::new();
         let home = TestHome::new();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir.0.clone()));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true, screen: Vec2::new(1100.0, 680.0), max_texture_side: None, repaint_delay: std::time::Duration::MAX, dir, home };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, filters: Default::default(), hook: true, screen: Vec2::new(1100.0, 680.0), max_texture_side: None, repaint_delay: std::time::Duration::MAX, dir, home };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -169,6 +172,11 @@ impl Harness {
             self.repaint_delay = v.repaint_delay;
         }
         self.shapes = out.shapes;
+        for (id, delta) in out.textures_delta.set {
+            if delta.pos.is_none() {
+                self.filters.insert(id, delta.options);
+            }
+        }
         self.ime = out.platform_output.ime.is_some();
         self.cursor = out.platform_output.cursor_icon;
     }
@@ -8369,8 +8377,14 @@ fn redraws(h: &Harness) -> (usize, bool) {
 
 /// The frames asked for within `secs`, stepping as eframe would (or
 /// sooner): how long each asked to wait for the next, those shorter than
-/// `short`.
+/// `short`. The icons asked for are made first (at most 10 s): each asks
+/// for a frame as it is made, later the busier the machine.
 fn frames_asked(h: &mut Harness, secs: f32, short: std::time::Duration) -> Vec<std::time::Duration> {
+    let start = std::time::Instant::now();
+    while h.app.icons.unanswered() > 0 && start.elapsed() < std::time::Duration::from_secs(10) {
+        h.step(Vec::new());
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
     let start = std::time::Instant::now();
     let mut asked = Vec::new();
     while start.elapsed() < std::time::Duration::from_secs_f32(secs) {
@@ -8579,6 +8593,322 @@ fn the_inspector_says_why_an_svg_is_not_drawn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// An Illustrator file saved as a PDF is shown as its first page, of its
+/// own size in points (fitted at first), its size and pages told in the
+/// footer at the inspector's own width; drawn again for the zoom it is
+/// shown at, and not again while nothing changes. An Illustrator 8 file is
+/// shown as the thumbnail it holds, said so in the footer (#615).
+#[test]
+fn the_inspector_shows_a_pdf_as_its_first_page() {
+    use crate::pdf::tests::{ai7, ai8, Made, RED_BLUE};
+    let mut h = Harness::new();
+    h.ctx.set_pixels_per_point(1.25);
+    let dir = file_in_inspector(&mut h, "a.ai", Made { pages: &[RED_BLUE, RED_BLUE, RED_BLUE], ..Default::default() }.bytes());
+    assert_eq!(h.app.inspector_w, crate::app::INSPECTOR_W);
+    let insp = |h: &Harness| -> (Option<[usize; 2]>, usize) {
+        let i = h.app.active().inspector.as_ref().unwrap();
+        (i.drawn_size(), i.redraws())
+    };
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 0.5, |_| false);
+    assert_eq!(insp(&h), (Some([250, 125]), 0), "at 100 %: 200 × 100 points, 250 × 125 pixels at 125 %");
+    assert!(h.text_drawn("200 × 100"), "its size not in the footer");
+    let pages = crate::i18n::trf("inspector.pages", &[("count", &3)]);
+    assert!(h.text_drawn(&pages), "its pages not told");
+    // 1.15 ^ 5: 201 %.
+    zoom_inspector(&mut h, 5);
+    assert!(h.text_drawn("201%"), "not zoomed");
+    let want = (200.0 * 1.15f32.powi(5) * 1.25).ceil() as usize;
+    assert!(step_for(&mut h, 20.0, |h| insp(h).0.is_some_and(|s| s[0] == want)), "drawn {:?}, not {want} wide", insp(&h));
+    assert!(step_for(&mut h, 2.0, |h| svg_shown(h).is_some_and(|s| drawn_as_seen(&s))), "not drawn as seen: {:?}", svg_shown(&h));
+    // egui's tooltips, held back for a while after the wheel, are let be
+    // (in egui's time, a frame's time at each frame).
+    for _ in 0..120 {
+        h.step(Vec::new());
+    }
+    let asked = frames_asked(&mut h, 1.5, std::time::Duration::from_millis(500));
+    assert!(asked.is_empty(), "frames asked for while nothing changes: {asked:?}");
+    assert_eq!(insp(&h).1, 1, "drawn again more than once");
+    assert!(h.text_drawn(&pages), "its pages no longer told");
+    // Where the last frame drew `text` in the footer, and if cut short.
+    fn found(s: &egui::Shape, text: &str, out: &mut Vec<(Rect, bool)>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.text() == text => out.push((t.galley.rect.translate(t.pos.to_vec2()), t.galley.elided)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| found(s, text, out)),
+            _ => {}
+        }
+    }
+    fn texts_in(s: &egui::Shape, out: &mut Vec<(String, Rect, bool)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()), t.galley.elided)),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts_in(s, out)),
+            _ => {}
+        }
+    }
+    // The button of the menu of how it is shown: its channels (a page is
+    // opaque, it has no alpha).
+    let button = "RGB";
+    let in_footer = |h: &Harness, text: &str| -> Option<(Rect, bool)> {
+        let row = h.text_rect(button).expect("no menu button").y_range();
+        let mut out = Vec::new();
+        h.shapes.iter().for_each(|c| found(&c.shape, text, &mut out));
+        out.into_iter().find(|(r, _)| row.contains(r.center().y))
+    };
+    // At the inspector's own width all of it is told; narrower, what the
+    // footer tells is not drawn over the button on its left: its pages are
+    // told, and what is left out said to be, all of it on hover.
+    fn over(s: &egui::Shape, r: Rect, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Text(t) if t.galley.rect.translate(t.pos.to_vec2()).intersects(r) => out.push(t.galley.text().to_string()),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| over(s, r, out)),
+            _ => {}
+        }
+    }
+    let wide = h.app.inspector_w;
+    for share in [crate::app::INSPECTOR_W, 0.25, 0.2] {
+        h.app.inspector_w = share;
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        let at = h.text_rect(button).expect("no menu button").shrink(1.0);
+        let mut drawn = Vec::new();
+        h.shapes.iter().for_each(|c| over(&c.shape, at, &mut drawn));
+        assert_eq!(drawn, [button], "{share}: drawn over the menu button");
+        let told = in_footer(&h, &pages).unwrap_or_else(|| panic!("{share}: its pages not told"));
+        let dots = in_footer(&h, "…");
+        let size = in_footer(&h, "200 × 100");
+        let row = h.text_rect(button).expect("no menu button").y_range();
+        let mut all = Vec::new();
+        h.shapes.iter().for_each(|c| texts_in(&c.shape, &mut all));
+        all.retain(|(_, r, _)| row.contains(r.center().y));
+        if share == crate::app::INSPECTOR_W {
+            assert!(dots.is_none() && !told.1 && size.is_some_and(|s| !s.1), "not all of it told at the inspector's own width: {all:?}");
+        }
+        assert!(size.is_some() != (dots.is_some() || told.1), "{share}: its size neither told nor said to be left out: {all:?}");
+        if let Some((r, _)) = dots.or(Some(told).filter(|t| t.1)) {
+            h.move_to(r.center());
+            for _ in 0..60 {
+                h.step(Vec::new());
+            }
+            assert!(h.text_drawn(&format!("200 × 100  {pages}")), "{share}: all of it not shown on hover");
+            h.move_to(Pos2::ZERO);
+            for _ in 0..3 {
+                h.step(Vec::new());
+            }
+        }
+        assert!(h.text_drawn("201%"), "{share}: its zoom not told");
+    }
+    h.app.inspector_w = wide;
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    std::fs::write(dir.join("b.ai"), ai8(&ai7(4, 2, &[[255, 0, 0], [0, 255, 0]], &[0xfd, 4, 0, 1, 1, 1, 1]), "\r\n")).unwrap();
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().image_size();
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)" && size(h) == [4, 2]), "shows {:?} of {:?}", inspector_shows(&h), size(&h));
+    step_for(&mut h, 0.3, |_| false);
+    assert!(h.text_drawn(&crate::i18n::tr("inspector.thumbnail_ps")), "not said to be a thumbnail");
+    assert!(!h.text_drawn(&pages), "pages told");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The inspector's footer has one menu for how it shows an image: its
+/// channels (its button shows those shown), its filter and its outline.
+/// The channels and the outline are chosen with the menu open, the filter
+/// closes it; the outline says on hover what it is. A picture drawn for
+/// its zoom (an SVG, a PDF's page) has no filter; a PDF's page, opaque, no
+/// alpha to choose (#615).
+#[test]
+fn the_inspectors_image_menu_holds_its_channels_filter_and_outline() {
+    use crate::app::Popup;
+    use crate::i18n::tr;
+    let mut h = Harness::new();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 40])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let dir = file_in_inspector(&mut h, "a.png", png);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let id = h.app.panels[0].id;
+    let insp = |h: &Harness| h.app.panel(id).unwrap().inspector.as_ref().map(|i| (i.channels().map(|c| c.1), i.nearest, i.outline)).unwrap();
+    let open = |h: &Harness| matches!(h.app.overlay.popup, Some(Popup::InspectorImage { .. }));
+    let (nearest, bilinear, outline) = (tr("inspector.nearest"), tr("inspector.bilinear"), tr("inspector.outline"));
+    assert!(!h.text_drawn(&nearest) && !h.text_drawn(&outline), "in the footer");
+    let button = h.text_rect("RGBA").expect("no menu button");
+    h.click(button.center());
+    assert!(open(&h), "not opened by its button");
+    for t in [&nearest, &bilinear, &outline, &tr("inspector.channel_alpha")] {
+        assert!(h.text_drawn(t), "{t} not in the menu");
+    }
+    // The outline, said on hover; chosen, the menu open.
+    let r = h.text_rect(&outline).unwrap();
+    h.move_to(r.center());
+    for _ in 0..60 {
+        h.step(Vec::new());
+    }
+    assert!(h.text_drawn(&tr("inspector.outline_tip")), "the outline not said on hover");
+    h.click(r.center());
+    assert!(open(&h) && insp(&h).2, "the outline: {:?}, open {}", insp(&h), open(&h));
+    // Red alone (its row), the menu open; its button says so.
+    let r = h.text_rect(&tr("inspector.channel_red")).unwrap();
+    h.click(r.center());
+    assert!(open(&h), "closed by a channel");
+    assert_eq!(insp(&h).0, Some([true, false, false, false]));
+    // The filter: chosen, the menu closed.
+    let r = h.text_rect(&nearest).unwrap();
+    h.click(r.center());
+    assert!(!open(&h) && insp(&h).1, "the filter: {:?}, open {}", insp(&h), open(&h));
+    assert!(h.text_drawn("R"), "the button does not show red alone");
+    // An SVG has no filter, its alpha may be chosen; a PDF's page has
+    // neither: from Blue, the next is Alpha, then the outline.
+    std::fs::write(dir.join("b.svg"), RED_SVG).unwrap();
+    std::fs::write(dir.join("c.pdf"), crate::pdf::tests::Made::default().bytes()).unwrap();
+    h.wait_listed(id, 3);
+    for (k, next) in [(1, 5), (2, 7)] {
+        h.app.tab_mut().move_cursor(k, false);
+        assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)" && h.app.active().inspector.as_ref().unwrap().drawn_size().is_some()), "{k}: shows {:?}", inspector_shows(&h));
+        h.app.overlay.popup = Some(Popup::InspectorImage { panel: id, anchor: Pos2::new(300.0, 600.0), sel: 4, drawn: true });
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert!(h.text_drawn(&outline) && !h.text_drawn(&nearest) && !h.text_drawn(&bilinear), "{k}: a filter in the menu");
+        h.key(egui::Key::ArrowDown, Modifiers::NONE);
+        assert!(matches!(h.app.overlay.popup, Some(Popup::InspectorImage { sel, .. }) if sel == next), "{k}: {:?}", h.app.overlay.popup.as_ref().map(|_| ()));
+        h.key(egui::Key::Escape, Modifiers::NONE);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The filter chosen for images (the nearest) shows on them alone: a
+/// picture drawn for its zoom (an SVG's, a PDF's page), whose menu has no
+/// filter, is shown with the bilinear one, and the next image with the
+/// filter chosen (#615, the fourth review's 4).
+#[test]
+fn the_filter_chosen_shows_on_images_alone() {
+    use egui::TextureOptions;
+    let mut h = Harness::new();
+    let mut png = Vec::new();
+    image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 40])).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let dir = file_in_inspector(&mut h, "a.png", png);
+    std::fs::write(dir.join("b.svg"), RED_SVG).unwrap();
+    std::fs::write(dir.join("c.pdf"), crate::pdf::tests::Made::default().bytes()).unwrap();
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 3);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    h.app.panel_mut(id).unwrap().inspector.as_mut().unwrap().nearest = true;
+    // Shown (drawn or not, as `drawn`), and with what filter.
+    let shown = |h: &Harness, drawn: bool| {
+        let insp = h.app.active().inspector.as_ref().unwrap();
+        (insp.channels().is_some() && insp.shows_drawn() == drawn).then(|| insp.texture().and_then(|id| h.filters.get(&id).copied())).flatten()
+    };
+    for (k, drawn, filter) in [(0, false, TextureOptions::NEAREST), (1, true, TextureOptions::LINEAR), (2, true, TextureOptions::LINEAR), (0, false, TextureOptions::NEAREST)] {
+        h.app.tab_mut().move_cursor(k, false);
+        assert!(step_for(&mut h, 20.0, |h| shown(h, drawn).is_some()), "{k}: not shown");
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        assert_eq!(shown(&h, drawn), Some(filter), "{k}");
+    }
+    assert!(h.app.active().inspector.as_ref().unwrap().nearest, "the filter chosen not kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The image menu, open as what it shows changes (an Illustrator file
+/// shown by its thumbnail, then its page drawn, saved meanwhile as a PDF),
+/// goes back to its first item: the item now at the place of the one
+/// chosen with the keys is not chosen in its stead (#615, the fourth
+/// review's 7).
+#[test]
+fn the_image_menu_goes_back_to_its_first_item_as_its_items_change() {
+    use crate::app::Popup;
+    use crate::i18n::tr;
+    use crate::pdf::tests::{ai7, ai8, Made};
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.ai", ai8(&ai7(4, 2, &[[255, 0, 0], [0, 255, 0]], &[0xfd, 4, 0, 1, 1, 1, 1]), "\r\n"));
+    let id = h.app.panels[0].id;
+    let shown = |h: &Harness| h.app.active().inspector.as_ref().filter(|i| i.channels().is_some()).map(|i| i.shows_drawn());
+    assert!(step_for(&mut h, 10.0, |h| shown(h).is_some()), "its thumbnail not shown: {:?}", inspector_shows(&h));
+    assert_eq!(shown(&h), Some(false), "drawn");
+    // The nearest filter, chosen with the keys (not yet taken).
+    h.app.overlay.popup = Some(Popup::InspectorImage { panel: id, anchor: Pos2::new(300.0, 600.0), sel: 7, drawn: false });
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    assert!(h.text_drawn(&tr("inspector.nearest")), "no filter in the menu");
+    std::fs::write(dir.join("a.ai"), Made::default().bytes()).unwrap();
+    h.app.exec(Cmd::Refresh);
+    assert!(step_for(&mut h, 20.0, |h| shown(h) == Some(true)), "its page not drawn: {:?}", inspector_shows(&h));
+    h.step(Vec::new());
+    let sel = |h: &Harness| match &h.app.overlay.popup {
+        Some(Popup::InspectorImage { sel, .. }) => Some(*sel),
+        _ => None,
+    };
+    assert_eq!(sel(&h), Some(0), "the menu");
+    h.key(egui::Key::Enter, Modifiers::NONE);
+    assert!(!h.app.active().inspector.as_ref().unwrap().outline, "the outline chosen in the filter's stead");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The footer of a table tells what fits beside its filter box, and "…"
+/// for the rest: at any width, nothing it tells is drawn over the box or
+/// over another (the room each takes counted with the space after it,
+/// #615, the third review's 7).
+#[test]
+fn the_footer_of_a_table_tells_what_fits_beside_its_filter() {
+    let mut h = Harness::new();
+    // Past what is read of a text (`textload::TEXT_LIMIT`): its encoding,
+    // rows and columns told, and that it was cut short.
+    let mut csv = String::from("a,b,c,d\n");
+    while csv.len() as u64 <= crate::textload::TEXT_LIMIT {
+        csv.push_str("1,2,3,4\n");
+    }
+    let dir = file_in_inspector(&mut h, "t.csv", csv);
+    assert!(step_for(&mut h, 5.0, |h| h.app.active().inspector.as_ref().is_some_and(|i| i.shows_table())), "not shown as a table");
+    let truncated = crate::i18n::tr("inspector.truncated");
+    fn texts_in(s: &egui::Shape, out: &mut Vec<(String, Rect)>) {
+        match s {
+            egui::Shape::Text(t) => out.push((t.galley.text().to_string(), t.galley.rect.translate(t.pos.to_vec2()))),
+            egui::Shape::Vec(v) => v.iter().for_each(|s| texts_in(s, out)),
+            _ => {}
+        }
+    }
+    let mut cut = false;
+    for k in 0..=40 {
+        let share = 0.2 + 0.01 * k as f32;
+        h.app.inspector_w = share;
+        for _ in 0..3 {
+            h.step(Vec::new());
+        }
+        let body = h.app.active().inspector.as_ref().unwrap().body_rect().unwrap();
+        // The filter box (see `Inspector::ui`), and the footer's row.
+        let left = body.left() + 8.0;
+        let filter_right = left + (body.width() * 0.45).min(240.0);
+        let row = body.bottom()..=body.bottom() + 40.0;
+        // Not what the body draws (clipped to it).
+        let footer = Pos2::new(body.center().x, body.bottom() + 17.0);
+        let mut all = Vec::new();
+        h.shapes.iter().filter(|c| c.clip_rect.contains(footer)).for_each(|c| texts_in(&c.shape, &mut all));
+        all.retain(|(_, r)| row.contains(&r.center().y) && r.left() >= body.left() && r.right() <= body.right() + 1.0);
+        // What is drawn in the box: its glyph and its hint.
+        let told: Vec<&(String, Rect)> = all.iter().filter(|(_, r)| r.left() > left + 40.0).collect();
+        assert!(!told.is_empty(), "{share}: nothing told: {all:?}");
+        for (s, r) in &told {
+            assert!(r.left() >= filter_right - 0.5, "{share}: {s:?} drawn over the filter box (to {filter_right}): {all:?}");
+        }
+        for (i, (a, ra)) in told.iter().enumerate() {
+            for (b, rb) in &told[i + 1..] {
+                assert!(!ra.shrink(0.5).intersects(rb.shrink(0.5)), "{share}: {a:?} drawn over {b:?}: {all:?}");
+            }
+        }
+        cut |= told.iter().any(|(s, _)| s == "…");
+        if share > 0.5 {
+            assert!(told.iter().any(|(s, _)| *s == truncated), "{share}: not said to be cut short: {all:?}");
+        }
+    }
+    assert!(cut, "never too narrow for all of it");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_inspector_shows_what_is_added_to_the_folder_it_shows() {
     let mut h = Harness::new();
@@ -8739,40 +9069,58 @@ fn the_inspector_caret_draws_one_frame_each_time_it_blinks() {
     h.key(Key::ArrowDown, Modifiers::NONE);
     assert!(h.app.insp_focus);
     // A frame of the windows drawn at `time`: the delay it asks for the
-    // next.
+    // next, and what asked for the frame before (egui's causes).
     let frame = |h: &mut Harness, time: f64| {
         h.time = time;
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))), time: Some(time), ..Default::default() };
         let app = &mut h.app;
-        h.ctx.run(raw, |ctx| app.frame_with_windows(ctx)).viewport_output[&egui::ViewportId::ROOT].repaint_delay
+        let mut before = Vec::new();
+        let out = h.ctx.run(raw, |ctx| {
+            before = ctx.repaint_causes();
+            app.frame_with_windows(ctx)
+        });
+        (out.viewport_output[&egui::ViewportId::ROOT].repaint_delay, before)
     };
     // The frames asked for at once (by the keys) drawn first.
     let start = std::time::Instant::now();
     loop {
         let next = h.time + 1.0 / 60.0;
-        if !frame(&mut h, next).is_zero() || start.elapsed() > Duration::from_secs(5) {
+        if !frame(&mut h, next).0.is_zero() || start.elapsed() > Duration::from_secs(5) {
             break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
     // Then drawn as eframe draws them: each as the one before asked for it
     // (asked for at once, a few milliseconds later, once that is drawn).
+    // `before[k]`: what asked for frames in the frame before the `k`th
+    // (or since).
+    let unanswered = h.app.icons.unanswered();
     let mut t = h.time;
     let end = t + 3.0;
     let mut waits = Vec::new();
+    let mut before = Vec::new();
     while t < end && waits.len() < 300 {
-        let wait = frame(&mut h, t);
+        let (wait, asked) = frame(&mut h, t);
         assert!(wait <= Duration::from_millis(500) + crate::repaint::FRAME_LATE, "the caret blinks with a frame in {wait:?}");
         t += wait.as_secs_f64().max(0.002);
         waits.push(wait);
+        before.push(asked);
     }
-    // Blinking twice a second: 6 times in 3 seconds, a frame each time. A
-    // frame asked for at once is drawn twice: one asked for by what works
-    // in the background (the places of the sidebar answering late) is let
-    // be, not one at each blink.
-    let at_once = waits.iter().filter(|w| **w < Duration::from_millis(20)).count();
-    assert!((5..=7).contains(&(waits.len() - at_once)), "{} frames drawn in 3 s for the caret, asking for the next in {waits:?}", waits.len());
-    assert!(at_once <= 4, "{at_once} frames asked for the next at once, in {waits:?}");
+    before.push(frame(&mut h, t).1);
+    let at_once = |k: usize| waits[k] < Duration::from_millis(20);
+    // What asks for the caret's frames: what asked for frames in those
+    // that wait for it to blink.
+    let blinking: std::collections::HashSet<_> = (0..waits.len()).filter(|&k| !at_once(k)).flat_map(|k| before[k + 1].iter().cloned()).collect();
+    // Anything else works in the background (an icon made, the places of
+    // the sidebar answering late), later the busier the machine: the
+    // frames it asks for at once are let be (egui draws two, the one it
+    // asked in and the next). None is asked for at once at a blink.
+    let by_caret: Vec<usize> = (0..waits.len()).filter(|&k| at_once(k) && before[k..=k + 1].iter().flatten().all(|c| blinking.contains(c))).collect();
+    let asked: Vec<String> = (0..waits.len()).filter(|&k| at_once(k)).map(|k| format!("{k}: {:?}", before[k + 1])).collect();
+    let blinks = (0..waits.len()).filter(|&k| !at_once(k)).count();
+    // Blinking twice a second: 6 times in 3 seconds, a frame each time.
+    assert!((5..=7).contains(&blinks), "{blinks} frames drawn in 3 s for the caret, asking for the next in {waits:?}; asked by {asked:?}");
+    assert!(by_caret.is_empty(), "frames {by_caret:?} asked for the next at once for the caret, in {waits:?}; asked by {asked:?} ({unanswered} icons being made)");
     assert!(h.app.insp_focus, "the inspector keeps the keys");
 }
 
@@ -10438,11 +10786,11 @@ fn space_on_a_channel_toggles_it_and_keeps_the_menu_open() {
     let shown = |h: &Harness| h.app.active().inspector.as_ref().and_then(|i| i.channels()).map(|(_, s)| s);
     assert_eq!(shown(&h), Some([true; 4]), "the image is shown with all its channels");
     // The item of R (after the item of all channels and the separator).
-    h.app.overlay.popup = Some(Popup::InspectorChannels { panel: id, anchor: Pos2::new(300.0, 600.0), sel: 2 });
+    h.app.overlay.popup = Some(Popup::InspectorImage { panel: id, anchor: Pos2::new(300.0, 600.0), sel: 2, drawn: false });
     h.step(Vec::new());
     h.key(Key::Space, Modifiers::NONE);
     h.step(Vec::new());
-    assert!(matches!(h.app.overlay.popup, Some(Popup::InspectorChannels { sel: 2, .. })), "the menu stays open");
+    assert!(matches!(h.app.overlay.popup, Some(Popup::InspectorImage { sel: 2, .. })), "the menu stays open");
     assert_eq!(shown(&h), Some([false, true, true, true]), "R is turned off");
     let _ = std::fs::remove_dir_all(&dir);
 }

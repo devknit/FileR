@@ -721,6 +721,12 @@ pub fn is_svg(e: &Entry) -> bool {
     !e.is_dir && matches!(e.ext.as_str(), "svg" | "svgz")
 }
 
+/// A PDF or an Illustrator file (shown as its first page, or the thumbnail
+/// it holds: what it is is told by its first bytes, see `pdf::sniff`).
+pub fn is_document(e: &Entry) -> bool {
+    !e.is_dir && matches!(e.ext.as_str(), "pdf" | "ai")
+}
+
 /// Name shown for a path: the last component, or the drive for roots.
 pub fn display_name(path: &Path) -> String {
     if is_this_pc(path) {

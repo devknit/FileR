@@ -16,27 +16,56 @@
 //! A worker is started the first time a picture is to be drawn, kept while
 //! it is well, and let go of once nothing was drawn for `IDLE`.
 //!
+//! A PDF (#615) may be of hundreds of megabytes, of which its first page
+//! uses a part: it is not sent, but served (`Source::File`). The worker
+//! asks FileR for the bytes it reads as it reads them (`fetch`), and FileR
+//! reads them on a thread of the file's drive (`feed`), opened as the lanes
+//! open it (`fsutil::exact`). Neither holds the whole file, and the worker
+//! never waits on a drive: a drive that does not answer (Google Drive's)
+//! holds up a thread of FileR's for that drive, as it holds up its lane,
+//! and the worker waiting for it is ended as any other (a process waiting
+//! on such a drive may not end, #548).
+//!
 //! The kinds of pictures (`Kind`) are drawn alike: a kind is added by
-//! parsing and drawing it in `Picture`.
+//! parsing and drawing it in `Picture`. Each kind has workers of its own,
+//! each in a job of its own (of its kind's memory limit,
+//! `Kind::memory_limit`), alone in it: it starts no process.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 /// The argument FileR is started with to be a worker.
 pub const WORKER_ARG: &str = "--render-worker";
 
-/// The memory a worker may take (its private bytes): past it, what it
-/// asks for is refused and it ends. Four times what the heaviest SVGs
-/// measured for #614 took at their peak (about 120 MB drawn at 2048 ×
+/// The memory a worker drawing SVGs may take (its private bytes): past it,
+/// what it asks for is refused and it ends. Four times what the heaviest
+/// SVGs measured for #614 took at their peak (about 120 MB drawn at 2048 ×
 /// 2048, a blur over a turbulence over the whole of it), and less than a
 /// tenth of the memory of most PCs FileR runs on.
 pub const MEMORY_LIMIT: usize = 512 << 20;
 
+/// The memory a worker drawing PDFs may take. Windows' renderer takes what
+/// the images of a page are decoded to: of the 29 PDFs (Illustrator's)
+/// tried for #615, all but the largest took 262 MB at most drawn 1000
+/// pixels long, and the pixels drawn at most (`MAX_CAP`) take 128 MB three
+/// times over (Direct2D's bitmap, its copy read back, the pixels sent):
+/// about 650 MB. The largest (323 MB) took 2.4 GB with no limit: within
+/// this one it is drawn in 820 MB (8.4 s), the renderer leaving out what it
+/// was refused memory for, and FileR says so (`Drawn::squeezed`). Not more:
+/// a picture is not to take the memory the rest of the PC works with. The
+/// PDFs of each drive have a worker of their own (see `inspector`'s
+/// `Painters`): those not drawing are ended as another drive's PDF is
+/// drawn, no more of them kept than draw (as many as the inspectors shown,
+/// at most).
+pub const PDF_MEMORY_LIMIT: usize = 1 << 30;
+
 /// How long a picture may take to be drawn before it is given up on: three
 /// times what the heaviest SVG measured for #614 took (50,000 curves, 5.9 s
-/// at 1250 × 1250).
+/// at 1250 × 1250). The PDFs tried for #615 took about 2 s at most, the
+/// largest (323 MB) 8.4 s within its memory limit.
 pub const TIMEOUT: Duration = Duration::from_secs(20);
 
 /// How long a worker is kept with nothing to draw (with the picture it
@@ -71,7 +100,7 @@ pub fn cap_for(shows: [f32; 2]) -> u64 {
 const STACK: usize = 64 << 20;
 
 /// What the worker says first: of this version, speaking this protocol.
-const HELLO: &[u8] = concat!("FileR render worker ", env!("CARGO_PKG_VERSION"), " 2\n").as_bytes();
+const HELLO: &[u8] = concat!("FileR render worker ", env!("CARGO_PKG_VERSION"), " 3\n").as_bytes();
 
 /// How long a worker may take to say hello (it is asked nothing until
 /// then): a few hundred milliseconds the first time, a scanner looking at
@@ -91,35 +120,224 @@ const OUT_OF_MEMORY: u32 = 0xF11E_0001;
 pub enum Kind {
     /// An SVG's text (an SVGZ unpacked by FileR).
     Svg,
+    /// A PDF (an `.ai` saved as one), its first page (served, not sent).
+    Pdf,
 }
 
 impl Kind {
     fn code(self) -> u8 {
         match self {
             Kind::Svg => 1,
+            Kind::Pdf => 2,
         }
     }
 
     fn of(code: u8) -> Option<Kind> {
         match code {
             1 => Some(Kind::Svg),
+            2 => Some(Kind::Pdf),
             _ => None,
+        }
+    }
+
+    /// The memory its workers may take.
+    pub fn memory_limit(self) -> usize {
+        match self {
+            Kind::Svg => MEMORY_LIMIT,
+            Kind::Pdf => PDF_MEMORY_LIMIT,
+        }
+    }
+
+    fn index(self) -> usize {
+        usize::from(self.code() - 1)
+    }
+}
+
+/// A picture, given to a worker once (it keeps the picture parsed).
+pub struct Doc {
+    id: u64,
+    kind: Kind,
+    source: Source,
+}
+
+/// Where a worker has a picture from.
+enum Source {
+    /// Its bytes, sent (an SVG's text).
+    Bytes(Vec<u8>),
+    /// The file, its bytes served as the worker reads them (a PDF's).
+    File(Served),
+}
+
+/// A file served to a worker (see `feed`): opened as it is drawn, on its
+/// drive's thread (taken as it was: the same size and time of change), and
+/// closed once it is drawn, not held in between (by a drive to be
+/// removed).
+pub struct Served {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    /// The file while it is open, and the end of the process held off
+    /// meanwhile (a drive's driver may keep a process with a file open from
+    /// ending, #494).
+    file: std::sync::Mutex<Option<Held>>,
+    /// How many of its bytes were sent.
+    #[cfg(test)]
+    fed: std::sync::atomic::AtomicU64,
+}
+
+/// A file served, open, and the end of the process held off while it is.
+/// Dropped in that order.
+type Held = (Arc<std::fs::File>, crate::platform::DriveAsk<'static>);
+
+impl Served {
+    /// The file open, opening it if it is not: not holding the lock
+    /// meanwhile (`close` does not wait on a drive slow to answer), and
+    /// kept open only while `serving` is under way (closed at once if it
+    /// ended meanwhile). None if it is no longer as it was, or the process
+    /// is ending. In the feeding thread of its drive (`feed`).
+    fn file(&self, serving: &Serving) -> io::Result<Arc<std::fs::File>> {
+        if let Some((f, _)) = self.held().as_ref() {
+            return Ok(f.clone());
+        }
+        let hold = crate::platform::path_ask(&self.path).ok_or_else(crate::fsutil::ending)?;
+        #[cfg(test)]
+        slowly(slow_opens(), &self.path);
+        let file = std::fs::File::open(crate::fsutil::exact(&self.path))?;
+        let meta = file.metadata()?;
+        if meta.len() != self.len || meta.modified().ok() != self.modified {
+            return Err(io::Error::other("changed since it was read"));
+        }
+        let file = Arc::new(file);
+        let mut held = self.held();
+        // Under the lock `close` takes: an exchange ended meanwhile let go
+        // of what it had (nothing), and is not left holding this.
+        if !serving.live.load(Ordering::SeqCst) {
+            return Err(io::Error::other("no longer wanted"));
+        }
+        Ok(held.get_or_insert((file, hold)).0.clone())
+    }
+
+    fn held(&self) -> std::sync::MutexGuard<'_, Option<Held>> {
+        self.file.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Lets go of the file: closed on its drive's thread (`feed`), not
+    /// here (closing a file on a drive slow to answer may wait for it). A
+    /// reading under way keeps it until it is done.
+    fn close(&self) {
+        let held = self.held().take();
+        if let Some(held) = held {
+            to_feeder(&self.path, Feeding::Close(held));
         }
     }
 }
 
-/// A picture's bytes, sent to a worker once (it keeps the picture parsed).
-pub struct Doc {
-    id: u64,
-    kind: Kind,
-    bytes: Vec<u8>,
-}
-
 impl Doc {
     pub fn new(kind: Kind, bytes: Vec<u8>) -> Arc<Doc> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Arc::new(Doc { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kind, bytes })
+        Doc::of(kind, Source::Bytes(bytes))
     }
+
+    /// The picture of the file `file` (opened at `path`, by its exact
+    /// name), served to the worker as it reads it: taken as it is now (its
+    /// size, its time of change). Not held open: it is opened again as it
+    /// is drawn, on its drive's thread (see `feed`).
+    pub fn of_file(kind: Kind, path: std::path::PathBuf, file: &std::fs::File) -> io::Result<Arc<Doc>> {
+        let meta = file.metadata()?;
+        let served = Served {
+            path,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            file: std::sync::Mutex::new(None),
+            #[cfg(test)]
+            fed: Default::default(),
+        };
+        Ok(Doc::of(kind, Source::File(served)))
+    }
+
+    fn of(kind: Kind, source: Source) -> Arc<Doc> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Arc::new(Doc { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kind, source })
+    }
+
+    pub fn kind(&self) -> Kind {
+        self.kind
+    }
+
+    /// The file served, if it is (open or not).
+    fn served(&self) -> Option<&Served> {
+        match &self.source {
+            Source::File(s) => Some(s),
+            Source::Bytes(_) => None,
+        }
+    }
+
+    /// Whether the file served is open (it is while it is drawn).
+    #[cfg(test)]
+    pub fn is_open(&self) -> bool {
+        self.served().is_some_and(|s| s.held().is_some())
+    }
+
+    /// How many bytes of the file served were sent to the workers.
+    #[cfg(test)]
+    pub fn fed(&self) -> u64 {
+        self.served().map_or(0, |s| s.fed.load(std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+/// The files whose bytes are read this much later (as on a drive slow to
+/// answer), and the readings of them under way.
+#[cfg(test)]
+pub(crate) fn slow_feeds() -> &'static std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> {
+    static SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> = std::sync::Mutex::new(Vec::new());
+    &SLOW
+}
+
+/// The files this much slower to open (as on a drive slow to answer).
+#[cfg(test)]
+pub(crate) fn slow_opens() -> &'static std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> {
+    static SLOW: std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>> = std::sync::Mutex::new(Vec::new());
+    &SLOW
+}
+
+/// The files made slow (`slow_feeds`, `slow_opens`), and when each started
+/// to be read or opened so.
+#[cfg(test)]
+pub(crate) fn slowed() -> &'static std::sync::Mutex<Vec<(std::path::PathBuf, Instant)>> {
+    static SLOWED: std::sync::Mutex<Vec<(std::path::PathBuf, Instant)>> = std::sync::Mutex::new(Vec::new());
+    &SLOWED
+}
+
+/// Waits as `slow` says for `path`, if it says so, noting it in `slowed`:
+/// for its time, or until it is taken off `slow` (the drive answers then).
+#[cfg(test)]
+fn slowly(slow: &std::sync::Mutex<Vec<(std::path::PathBuf, Duration)>>, path: &std::path::Path) {
+    let listed = || slow.lock().unwrap().iter().find(|(p, _)| p == path).map(|(_, d)| *d);
+    if let Some(d) = listed() {
+        let start = Instant::now();
+        slowed().lock().unwrap().push((path.to_path_buf(), start));
+        while listed().is_some() && start.elapsed() < d {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// Folders each taken for a drive of its own (see `drive_of`): one a test
+/// makes slow to answer holds up no other test's files.
+#[cfg(test)]
+pub(crate) fn own_drives() -> &'static std::sync::Mutex<Vec<std::path::PathBuf>> {
+    static OWN: std::sync::Mutex<Vec<std::path::PathBuf>> = std::sync::Mutex::new(Vec::new());
+    &OWN
+}
+
+/// The drive (or server) of `path`: its files are fed by a thread of their
+/// own (`to_feeder`), its PDFs drawn by a painter of their own (see
+/// `inspector`). In tests, a folder may be taken for one (`own_drives`).
+pub(crate) fn drive_of(path: &std::path::Path) -> String {
+    #[cfg(test)]
+    if let Some(dir) = own_drives().lock().unwrap().iter().find(|dir| path.starts_with(dir)) {
+        return dir.display().to_string();
+    }
+    crate::background::root_of(path)
 }
 
 /// How a picture is drawn.
@@ -174,12 +392,25 @@ pub struct Drawn {
     pub size: [usize; 2],
     /// RGBA, not multiplied by alpha.
     pub rgba: Vec<u8>,
+    /// How many pages it has (a PDF's; 1 for others).
+    pub pages: u32,
+    /// Its worker was refused memory past its limit while it drew it: a
+    /// PDF's renderer leaves out what it could not have memory for.
+    pub squeezed: bool,
 }
 
 /// Without its pixels.
 impl std::fmt::Debug for Drawn {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Drawn").field("full", &self.full).field("asked", &self.asked).field("scale", &self.scale).field("at", &self.at).field("size", &self.size).finish_non_exhaustive()
+        f.debug_struct("Drawn")
+            .field("full", &self.full)
+            .field("asked", &self.asked)
+            .field("scale", &self.scale)
+            .field("at", &self.at)
+            .field("size", &self.size)
+            .field("pages", &self.pages)
+            .field("squeezed", &self.squeezed)
+            .finish_non_exhaustive()
     }
 }
 
@@ -192,11 +423,23 @@ impl Drawn {
     }
 }
 
+/// Why a picture is not drawn, though its worker is well.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flaw {
+    /// Not a picture of its kind, or broken.
+    Broken,
+    /// Protected by a password (a PDF's, to open it).
+    Encrypted,
+    /// Its file could not be read as it was (changed or moved since, or
+    /// failing): told by FileR, which could not serve it.
+    Unread,
+}
+
 #[derive(Debug)]
 pub enum Outcome {
     Drawn(Drawn),
-    /// Not a picture of its kind, or broken.
-    Broken,
+    /// Not drawn: why.
+    Broken(Flaw),
     /// No longer wanted: its worker was ended.
     Stopped,
     /// Its worker ended (or could not be started).
@@ -340,6 +583,10 @@ fn get_u32(r: &mut impl Read) -> io::Result<u32> {
     get(r).map(u32::from_le_bytes)
 }
 
+fn get_u64(r: &mut impl Read) -> io::Result<u64> {
+    get(r).map(u64::from_le_bytes)
+}
+
 fn get_f32(r: &mut impl Read) -> io::Result<f32> {
     get(r).map(f32::from_le_bytes)
 }
@@ -357,7 +604,7 @@ fn invalid(what: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, what.to_string())
 }
 
-/// What FileR asks a worker: to draw the picture `doc` (sent with it, or
+/// What FileR asks a worker: to draw the picture `doc` (given with it, or
 /// the one it keeps).
 struct Request {
     kind: Kind,
@@ -366,7 +613,15 @@ struct Request {
     max_side: u32,
     pause: Duration,
     lang: String,
-    bytes: Option<Vec<u8>>,
+    given: Option<Given>,
+}
+
+/// A picture as the worker is given it.
+enum Given {
+    /// Its bytes.
+    Bytes(Vec<u8>),
+    /// Its length: its bytes are asked for as they are read (`fetch`).
+    Served(u64),
 }
 
 /// The most bytes of a picture sent (an SVG's text, at most
@@ -374,8 +629,8 @@ struct Request {
 const BYTES_LIMIT: usize = 32 << 20;
 
 /// A request for `ask` as it is sent, up to the picture's bytes (sent after
-/// it if `bytes`).
-fn put_request(ask: &Ask, bytes: bool) -> Vec<u8> {
+/// it if it is `given` and they are sent).
+fn put_request(ask: &Ask, given: bool) -> Vec<u8> {
     let mut w = Vec::new();
     let v = &ask.view;
     w.extend([ask.doc.kind.code(), u8::from(v.fit.is_some()) | u8::from(v.part.is_some()) << 1]);
@@ -389,9 +644,10 @@ fn put_request(ask: &Ask, bytes: bool) -> Vec<u8> {
     let _ = put_f32s(&mut w, &[v.scale, fit[0], fit[1], part[0], part[1], part[2], part[3]]);
     let _ = put_u32s(&mut w, &[ask.max_side, cap, pause, lang.len() as u32]);
     w.extend(lang);
-    let _ = match bytes {
-        true => put_u32s(&mut w, &[1, ask.doc.bytes.len() as u32]),
-        false => put_u32s(&mut w, &[0]),
+    let _ = match (given, &ask.doc.source) {
+        (false, _) => put_u32s(&mut w, &[0]),
+        (true, Source::Bytes(bytes)) => put_u32s(&mut w, &[1, bytes.len() as u32]),
+        (true, Source::File(s)) => put_u32s(&mut w, &[2]).and_then(|()| w.write_all(&s.len.to_le_bytes())),
     };
     w
 }
@@ -416,17 +672,19 @@ fn get_request(r: &mut impl Read) -> io::Result<Option<Request>> {
         return Err(invalid("language"));
     }
     let lang = String::from_utf8_lossy(&get_bytes(r, lang_len)?).into_owned();
-    let bytes = match get_u32(r)? {
+    let given = match get_u32(r)? {
         0 => None,
-        _ => {
+        1 => {
             let len = get_u32(r)? as usize;
             if len > BYTES_LIMIT {
                 return Err(invalid("too long"));
             }
-            Some(get_bytes(r, len)?)
+            Some(Given::Bytes(get_bytes(r, len)?))
         }
+        2 => Some(Given::Served(get_u64(r)?)),
+        _ => return Err(invalid("given")),
     };
-    Ok(Some(Request { kind, doc, view, max_side: max_side.max(1), pause: Duration::from_millis(u64::from(pause)), lang, bytes }))
+    Ok(Some(Request { kind, doc, view, max_side: max_side.max(1), pause: Duration::from_millis(u64::from(pause)), lang, given }))
 }
 
 /// What a worker answers.
@@ -434,9 +692,12 @@ enum Reply {
     /// It said hello (it started, and is of this version).
     Ready,
     Drawn(Drawn),
-    Broken,
+    Broken(Flaw),
     /// It does not have the picture asked for (send it).
     Missing,
+    /// It reads the picture served: `len` bytes from `offset` (see
+    /// `fetch`). Not an answer: it answers once it read them.
+    Read { offset: u64, len: u32 },
 }
 
 fn put_reply(w: &mut impl Write, reply: &Reply) -> io::Result<()> {
@@ -444,11 +705,16 @@ fn put_reply(w: &mut impl Write, reply: &Reply) -> io::Result<()> {
         Reply::Drawn(d) => {
             w.write_all(&[1])?;
             put_f32s(w, &[d.full[0], d.full[1], d.asked, d.scale])?;
-            put_u32s(w, &[d.at[0], d.at[1], d.size[0] as u32, d.size[1] as u32])?;
+            put_u32s(w, &[d.at[0], d.at[1], d.size[0] as u32, d.size[1] as u32, d.pages])?;
             w.write_all(&d.rgba)?;
         }
-        Reply::Broken => w.write_all(&[2])?,
+        Reply::Broken(flaw) => w.write_all(&[2, u8::from(*flaw == Flaw::Encrypted)])?,
         Reply::Missing => w.write_all(&[3])?,
+        Reply::Read { offset, len } => {
+            w.write_all(&[4])?;
+            w.write_all(&offset.to_le_bytes())?;
+            put_u32s(w, &[*len])?;
+        }
         Reply::Ready => w.write_all(HELLO)?,
     }
     w.flush()
@@ -459,7 +725,7 @@ fn get_reply(r: &mut impl Read) -> io::Result<Reply> {
     Ok(match tag {
         1 => {
             let f = [get_f32(r)?, get_f32(r)?, get_f32(r)?, get_f32(r)?];
-            let n = [get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?];
+            let n = [get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?];
             let size = [n[2] as usize, n[3] as usize];
             // Read only within what any request lets be drawn: whether it is
             // what was asked for is told by `Painter::draw`.
@@ -467,13 +733,26 @@ fn get_reply(r: &mut impl Read) -> io::Result<Reply> {
                 return Err(invalid("pixels not drawn as asked"));
             }
             let rgba = get_bytes(r, size[0] * size[1] * 4)?;
-            Reply::Drawn(Drawn { full: [f[0], f[1]], asked: f[2], scale: f[3], at: [n[0], n[1]], size, rgba })
+            Reply::Drawn(Drawn { full: [f[0], f[1]], asked: f[2], scale: f[3], at: [n[0], n[1]], size, rgba, pages: n[4], squeezed: false })
         }
-        2 => Reply::Broken,
+        2 => match get::<1>(r)? {
+            [0] => Reply::Broken(Flaw::Broken),
+            [1] => Reply::Broken(Flaw::Encrypted),
+            _ => return Err(invalid("flaw")),
+        },
         3 => Reply::Missing,
+        4 => Reply::Read { offset: get_u64(r)?, len: get_u32(r)? },
         _ => return Err(invalid("reply")),
     })
 }
+
+/// The most bytes FileR sends at once of what a worker reads (`feed`): a
+/// worker's reading of 60 MB (an image of a PDF's) is held by neither.
+const CHUNK: usize = 1 << 20;
+
+/// What ends the bytes FileR sends for a reading (`feed`) before they
+/// all came: they could not be read.
+const UNREAD: u32 = u32::MAX;
 
 /// Reads up to the worker's hello: what comes before it is skipped (the
 /// lines of the test harness the worker is started from in tests). A hello
@@ -500,26 +779,92 @@ fn get_hello(r: &mut impl BufRead) -> io::Result<Result<(), String>> {
 /// A picture parsed, kept by the worker to be drawn again.
 enum Picture {
     Svg(resvg::usvg::Tree),
+    Pdf(crate::pdf::Document),
 }
 
 impl Picture {
-    fn parse(kind: Kind, bytes: &[u8], lang: &str) -> Option<Picture> {
-        match kind {
-            Kind::Svg => crate::svg::parse(bytes, lang).map(Picture::Svg),
+    fn parse(kind: Kind, given: Given, lang: &str) -> Result<Picture, Flaw> {
+        match (kind, given) {
+            (Kind::Svg, Given::Bytes(bytes)) => crate::svg::parse(&bytes, lang).map(Picture::Svg).ok_or(Flaw::Broken),
+            (Kind::Pdf, Given::Served(len)) => crate::pdf::open(len).map(Picture::Pdf),
+            _ => Err(Flaw::Broken),
         }
     }
 
     fn size(&self) -> [f32; 2] {
         match self {
             Picture::Svg(tree) => crate::svg::size(tree),
+            Picture::Pdf(doc) => doc.size(),
+        }
+    }
+
+    fn pages(&self) -> u32 {
+        match self {
+            Picture::Svg(_) => 1,
+            Picture::Pdf(doc) => doc.pages(),
         }
     }
 
     fn draw(&self, at: &Placed) -> Option<Vec<u8>> {
         match self {
             Picture::Svg(tree) => crate::svg::draw(tree, at),
+            Picture::Pdf(doc) => crate::pdf::draw(doc, at),
         }
     }
+}
+
+/// A worker's standard input and output, shared by the thread drawing (the
+/// requests, the answers) and the threads reading a picture served
+/// (`fetch`): each locks one, then the other, in turn.
+struct Pipes {
+    input: std::sync::Mutex<BufReader<std::fs::File>>,
+    output: std::sync::Mutex<BufWriter<std::fs::File>>,
+}
+
+static PIPES: OnceLock<Pipes> = OnceLock::new();
+
+/// While a request is answered: a picture served may be read (`fetch`).
+/// Held for each reading, so that the answer waits for those under way.
+static FETCHING: std::sync::Mutex<bool> = std::sync::Mutex::new(false);
+
+/// Reads `buf.len()` bytes from `offset` of the picture served, asking
+/// FileR for them: how many it had (fewer past its end). Only while a
+/// request is answered (FileR serves them only then). In the worker, from
+/// the threads reading it (Windows').
+pub fn fetch(offset: u64, buf: &mut [u8]) -> io::Result<usize> {
+    let serving = FETCHING.lock().unwrap_or_else(|e| e.into_inner());
+    if !*serving {
+        return Err(io::Error::other("read while no request is answered"));
+    }
+    let pipes = PIPES.get().ok_or_else(|| io::Error::other("no pipes"))?;
+    put_reply(&mut *pipes.output.lock().unwrap_or_else(|e| e.into_inner()), &Reply::Read { offset, len: buf.len() as u32 })?;
+    let mut input = pipes.input.lock().unwrap_or_else(|e| e.into_inner());
+    let mut got = 0;
+    loop {
+        match get_u32(&mut *input)? {
+            0 => return Ok(got),
+            UNREAD => return Err(io::Error::other("FileR could not read it")),
+            n if n as usize > (buf.len() - got).min(CHUNK) => {
+                // What comes next on the pipe is not known: the worker ends
+                // (FileR is told as it is of a worker falling over).
+                std::process::exit(1)
+            }
+            n => {
+                input.read_exact(&mut buf[got..got + n as usize])?;
+                got += n as usize;
+            }
+        }
+    }
+}
+
+/// Ends the worker as out of memory (see `Allocator`): FileR says the
+/// picture is too heavy.
+pub fn out_of_memory() -> ! {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, TerminateProcess};
+    unsafe {
+        TerminateProcess(GetCurrentProcess(), OUT_OF_MEMORY);
+    }
+    std::process::abort()
 }
 
 /// Serves FileR as a worker, by its standard input and output, until it
@@ -542,37 +887,45 @@ pub fn serve() -> i32 {
 
 fn work() -> io::Result<()> {
     use std::os::windows::io::AsHandle;
-    let mut input = io::stdin().lock();
-    // Written as they are (not by lines).
-    let mut out = BufWriter::with_capacity(1 << 16, std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?));
-    put_reply(&mut out, &Reply::Ready)?;
+    // Read and written as they are (not by lines, nor through the standard
+    // streams' locks: `fetch` reads them from other threads).
+    let input = std::fs::File::from(io::stdin().as_handle().try_clone_to_owned()?);
+    let output = std::fs::File::from(io::stdout().as_handle().try_clone_to_owned()?);
+    let pipes = PIPES.get_or_init(|| Pipes { input: BufReader::with_capacity(1 << 16, input).into(), output: BufWriter::with_capacity(1 << 16, output).into() });
+    let out = || pipes.output.lock().unwrap_or_else(|e| e.into_inner());
+    put_reply(&mut *out(), &Reply::Ready)?;
     let mut kept: Option<(u64, Picture)> = None;
-    while let Some(request) = get_request(&mut input)? {
+    loop {
+        let request = get_request(&mut *pipes.input.lock().unwrap_or_else(|e| e.into_inner()))?;
+        let Some(request) = request else { break };
+        *FETCHING.lock().unwrap_or_else(|e| e.into_inner()) = true;
         let reply = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| answer(request, &mut kept))).unwrap_or_else(|_| {
             kept = None;
-            Reply::Broken
+            Reply::Broken(Flaw::Broken)
         });
-        put_reply(&mut out, &reply)?;
+        // Once the readings under way are done.
+        *FETCHING.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        put_reply(&mut *out(), &reply)?;
     }
     Ok(())
 }
 
 fn answer(r: Request, kept: &mut Option<(u64, Picture)>) -> Reply {
     std::thread::sleep(r.pause);
-    if let Some(bytes) = r.bytes {
+    if let Some(given) = r.given {
         // The one kept is let go of first.
         *kept = None;
-        match Picture::parse(r.kind, &bytes, &r.lang) {
-            Some(p) => *kept = Some((r.doc, p)),
-            None => return Reply::Broken,
+        match Picture::parse(r.kind, given, &r.lang) {
+            Ok(p) => *kept = Some((r.doc, p)),
+            Err(flaw) => return Reply::Broken(flaw),
         }
     }
     let Some((_, picture)) = kept.as_ref().filter(|(id, _)| *id == r.doc) else { return Reply::Missing };
     let full = picture.size();
-    let Some(at) = placed(full, &r.view, r.max_side) else { return Reply::Broken };
+    let Some(at) = placed(full, &r.view, r.max_side) else { return Reply::Broken(Flaw::Broken) };
     match picture.draw(&at) {
-        Some(rgba) => Reply::Drawn(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size: at.size.map(|v| v as usize), rgba }),
-        None => Reply::Broken,
+        Some(rgba) => Reply::Drawn(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size: at.size.map(|v| v as usize), rgba, pages: picture.pages(), squeezed: false }),
+        None => Reply::Broken(Flaw::Broken),
     }
 }
 
@@ -617,38 +970,138 @@ unsafe impl std::alloc::GlobalAlloc for Allocator {
     }
 }
 
-/// The job the workers are in: it ends them once FileR ends (its handle is
-/// closed then, and never before), and bounds the memory each may take.
-struct Job(windows_sys::Win32::Foundation::HANDLE);
-
-// A handle, used from any thread.
-unsafe impl Send for Job {}
-unsafe impl Sync for Job {}
-
-fn job() -> Result<&'static Job, String> {
-    use windows_sys::Win32::Foundation::CloseHandle;
-    use windows_sys::Win32::System::JobObjects::*;
-    static JOB: OnceLock<Result<Job, String>> = OnceLock::new();
-    JOB.get_or_init(|| unsafe {
-        // Not inherited: the workers do not hold it (they would keep
-        // themselves from being ended with it).
-        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-        if job.is_null() {
-            return Err(io::Error::last_os_error().to_string());
+/// The port the workers' jobs tell by which of them were refused memory
+/// past their limits (see `refused`).
+fn port() -> Result<usize, String> {
+    static PORT: OnceLock<Result<usize, String>> = OnceLock::new();
+    PORT.get_or_init(|| {
+        use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+        let port = unsafe { windows_sys::Win32::System::IO::CreateIoCompletionPort(INVALID_HANDLE_VALUE, std::ptr::null_mut(), 0, 1) };
+        match port.is_null() {
+            true => Err(io::Error::last_os_error().to_string()),
+            false => Ok(port as usize),
         }
-        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION;
-        limits.ProcessMemoryLimit = MEMORY_LIMIT;
-        let set = SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of_val(&limits) as u32);
-        if set == 0 {
-            let e = io::Error::last_os_error().to_string();
-            CloseHandle(job);
-            return Err(e);
-        }
-        Ok(Job(job))
     })
-    .as_ref()
-    .map_err(Clone::clone)
+    .clone()
+}
+
+/// A worker's job: it ends the worker once FileR ends (its handle is
+/// closed then, and never before) or lets go of it, and bounds the memory
+/// it may take (`Kind::memory_limit`); it holds the worker alone: it can
+/// start no process (one taken over by a picture would start one out of
+/// these bounds). It tells by `port` if the worker was refused memory
+/// (`squeezed`), by a number of its own (`key`): what the job of a worker
+/// let go of tells late is not taken for another's, though the process id
+/// is used again.
+struct Job {
+    handle: std::os::windows::io::OwnedHandle,
+    /// What it tells its port by: a number of its own, never used again.
+    key: usize,
+}
+
+/// What a job's port says of a process refused memory past its limit (its
+/// id in place of the overlapped structure).
+const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
+
+impl Job {
+    fn new(kind: Kind) -> Result<Job, String> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::System::JobObjects::*;
+        let port = port()?;
+        unsafe {
+            // Not inherited: the worker does not hold it (it would keep
+            // itself from being ended with it).
+            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if handle.is_null() {
+                return Err(io::Error::last_os_error().to_string());
+            }
+            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
+            let job = Job { handle: OwnedHandle::from_raw_handle(handle), key: NEXT.fetch_add(1, Ordering::Relaxed) };
+            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
+            limits.BasicLimitInformation.ActiveProcessLimit = 1;
+            limits.ProcessMemoryLimit = kind.memory_limit();
+            let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: job.key as *mut std::ffi::c_void, CompletionPort: port as windows_sys::Win32::Foundation::HANDLE };
+            let set = SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of_val(&limits) as u32) != 0
+                && SetInformationJobObject(handle, JobObjectAssociateCompletionPortInformation, &assoc as *const _ as *const std::ffi::c_void, std::mem::size_of_val(&assoc) as u32) != 0;
+            match set {
+                true => Ok(job),
+                false => Err(io::Error::last_os_error().to_string()),
+            }
+        }
+    }
+
+    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
+        use std::os::windows::io::AsRawHandle;
+        self.handle.as_raw_handle()
+    }
+}
+
+/// The workers refused memory past their limit, as their jobs' port said,
+/// not yet asked about (`refused`): the number each job tells by
+/// (`Job::key`), and the process.
+static REFUSED: std::sync::Mutex<Vec<(usize, u32)>> = std::sync::Mutex::new(Vec::new());
+
+/// Whether the worker of the job telling by `key` was refused memory past
+/// its limit since it was last asked: what the jobs' port says is taken
+/// (of the others, kept for them).
+fn refused(key: usize) -> bool {
+    let mut refused = told();
+    let was = refused.iter().any(|&(k, _)| k == key);
+    refused.retain(|&(k, _)| k != key);
+    was
+}
+
+/// The workers refused memory not yet asked about (`REFUSED`), with those
+/// the jobs' port tells of now.
+fn told() -> std::sync::MutexGuard<'static, Vec<(usize, u32)>> {
+    let mut refused = REFUSED.lock().unwrap_or_else(|e| e.into_inner());
+    let Ok(port) = port() else { return refused };
+    loop {
+        let (mut message, mut key, mut overlapped) = (0u32, 0usize, std::ptr::null_mut());
+        if unsafe { windows_sys::Win32::System::IO::GetQueuedCompletionStatus(port as windows_sys::Win32::Foundation::HANDLE, &mut message, &mut key, &mut overlapped, 0) } == 0 {
+            break;
+        }
+        let told = (key, overlapped as usize as u32);
+        if message == JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT && !refused.contains(&told) {
+            refused.push(told);
+        }
+    }
+    refused
+}
+
+/// How long a worker that found a picture broken is waited on for its job
+/// to tell it was refused memory (see `refused_within`).
+const REFUSAL_WAIT: Duration = Duration::from_millis(500);
+
+/// The worker of the job telling by `key` was refused memory (see
+/// `refused`), its job waited on up to `wait` to tell so, while `wanted`:
+/// a job tells by its port, at times a while after the worker was refused
+/// (and answered).
+fn refused_within(key: usize, wait: Duration, wanted: &dyn Fn() -> bool) -> bool {
+    #[cfg(test)]
+    REFUSAL_WAITS.with(|w| w.set(w.get() + 1));
+    let until = Instant::now() + wait;
+    loop {
+        if refused(key) {
+            return true;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() || !wanted() {
+            return false;
+        }
+        std::thread::sleep(left.min(Duration::from_millis(10)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many times a worker was waited on for its job to tell it was
+    /// refused memory (`refused_within`), on this thread.
+    static REFUSAL_WAITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The exchanges with a worker on this thread fall over (panic) once
+    /// it answers, as a test would have them.
+    static FALL_OVER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// The arguments a worker is started with: `WORKER_ARG`.
@@ -694,6 +1147,11 @@ impl Process {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
         unsafe { WaitForSingleObject(self.raw(), 0) == WAIT_OBJECT_0 }
+    }
+
+    #[cfg(test)]
+    fn id(&self) -> u32 {
+        unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.raw()) }
     }
 
     /// Ends it, at once (waiting a while for it to be gone), and how it
@@ -807,7 +1265,7 @@ fn spawn(exe: &std::path::Path, args: &str, env: &[(String, String)], job: &Job)
     }
     let process = Process { handle: unsafe { OwnedHandle::from_raw_handle(started.hProcess) } };
     let thread = unsafe { OwnedHandle::from_raw_handle(started.hThread) };
-    if unsafe { AssignProcessToJobObject(job.0, process.raw()) } == 0 || unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+    if unsafe { AssignProcessToJobObject(job.raw(), process.raw()) } == 0 || unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
         let why = io::Error::last_os_error();
         process.end();
         return Err(why);
@@ -834,12 +1292,162 @@ type Sent = (Vec<u8>, Option<Arc<Doc>>);
 /// one before) and reading what it answers.
 struct Worker {
     process: Process,
+    /// Its job (closed with it: it ends it, if it did not end).
+    job: Job,
     requests: Sender<Sent>,
+    /// Its input, for the bytes of a picture served (written by `feed`,
+    /// only while it reads them: never as a request is written).
+    input: Arc<std::fs::File>,
     replies: Receiver<Result<Reply, Gone>>,
     /// It said hello: it started, and is of this version.
     ready: bool,
     /// The picture it keeps.
     doc: Option<u64>,
+    /// How many answers were read from it.
+    #[cfg(test)]
+    read: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// A reading of a picture served (`Reply::Read`): `len` bytes from
+/// `offset` of `doc`'s file, sent to the worker's input `to` for the
+/// exchange `serving`.
+struct Feed {
+    doc: Arc<Doc>,
+    offset: u64,
+    len: u32,
+    to: Arc<std::fs::File>,
+    serving: Arc<Serving>,
+}
+
+/// What an exchange with a worker serves it of a picture's file.
+#[derive(Default)]
+struct Serving {
+    /// The exchange is under way: what it asks is sent (and the file kept
+    /// open once opened).
+    live: AtomicBool,
+    /// A reading is under way (asked for, not all sent): the worker asks
+    /// for none other before it read all of it (see `fetch`).
+    reading: AtomicBool,
+    /// A reading could not be done (`UNREAD` was sent).
+    unread: AtomicBool,
+}
+
+/// Reads what workers ask of the files served to them, one reading at a
+/// time on each drive (or server), on a thread of its own, as the lanes
+/// read the images (`background::Lanes`): a drive that does not answer
+/// holds up its own thread only, not the worker (which waits on its pipe,
+/// and is ended as any other), nor FileR. Each reading holds off the end of
+/// the process while it is under way (`platform::path_ask`, #548).
+fn feed(f: Feed) {
+    let Some(served) = f.doc.served() else { return };
+    let path = served.path.clone();
+    to_feeder(&path, Feeding::Read(f));
+}
+
+/// What the thread feeding a drive's files does.
+enum Feeding {
+    Read(Feed),
+    /// Closes a file served (see `Served::close`).
+    Close(Held),
+}
+
+/// The threads feeding each drive (or server), by its root.
+fn feeders() -> &'static std::sync::Mutex<std::collections::HashMap<String, Sender<Feeding>>> {
+    static FEEDERS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, Sender<Feeding>>>> = OnceLock::new();
+    FEEDERS.get_or_init(Default::default)
+}
+
+/// Hands `what` to the thread feeding the drive (or server) of `path`. One
+/// gone (it could not be started, or fell over) is started again, once;
+/// should none be, what it was to do is done here: a reading is told it
+/// could not be done, a file closed.
+fn to_feeder(path: &std::path::Path, what: Feeding) {
+    let root = drive_of(path);
+    let mut feeders = feeders().lock().unwrap_or_else(|e| e.into_inner());
+    let mut what = what;
+    for _ in 0..2 {
+        let feeder = feeders.entry(root.clone()).or_insert_with(start_feeder);
+        match feeder.send(what) {
+            Ok(()) => return,
+            Err(std::sync::mpsc::SendError(back)) => {
+                feeders.remove(&root);
+                what = back;
+            }
+        }
+    }
+    drop(feeders);
+    match what {
+        Feeding::Read(f) => reading_done(&f.serving, &f.to, UNREAD),
+        Feeding::Close(held) => drop(held),
+    }
+}
+
+/// Starts a thread feeding a drive's files (see `feed`): what it is handed,
+/// in turn.
+fn start_feeder() -> Sender<Feeding> {
+    let (tx, rx) = channel::<Feeding>();
+    let _ = std::thread::Builder::new().name("render feed".into()).spawn(move || {
+        for what in rx {
+            match what {
+                Feeding::Read(f) => fed(&f),
+                Feeding::Close(held) => drop(held),
+            }
+        }
+    });
+    tx
+}
+
+/// A reading of `s` done, the length `last` sent to the worker's input
+/// `to` (`UNREAD`: it could not be): so noted before the worker may ask for
+/// another (once it read this).
+fn reading_done(s: &Serving, mut to: &std::fs::File, last: u32) {
+    if last == UNREAD {
+        s.unread.store(true, Ordering::SeqCst);
+    }
+    s.reading.store(false, Ordering::SeqCst);
+    let _ = to.write_all(&last.to_le_bytes());
+}
+
+/// Sends the worker what `f` asks for of its file, `CHUNK` by `CHUNK`,
+/// then a length of none; `UNREAD` if it cannot be read (or is no longer
+/// as it was). Not once it is no longer wanted: the worker is ended then
+/// (and writing to it fails).
+fn fed(f: &Feed) {
+    use std::os::windows::fs::FileExt;
+    let Some(served) = f.doc.served() else { return };
+    let s = &*f.serving;
+    if !s.live.load(Ordering::SeqCst) {
+        return;
+    }
+    let mut to = &*f.to;
+    let done = |to: &std::fs::File, last: u32| reading_done(s, to, last);
+    let Some(_ask) = crate::platform::path_ask(&served.path) else { return done(to, UNREAD) };
+    #[cfg(test)]
+    slowly(slow_feeds(), &served.path);
+    let file = match served.file(s) {
+        Ok(file) => file,
+        Err(_) if !s.live.load(Ordering::SeqCst) => return,
+        Err(_) => return done(to, UNREAD),
+    };
+    let mut buf = vec![0u8; 4 + CHUNK.min(f.len as usize)];
+    let (mut at, end) = (f.offset, f.offset.saturating_add(u64::from(f.len)));
+    while at < end {
+        let want = ((end - at) as usize).min(CHUNK);
+        let n = match file.seek_read(&mut buf[4..4 + want], at) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return done(to, UNREAD),
+        };
+        buf[..4].copy_from_slice(&(n as u32).to_le_bytes());
+        if !s.live.load(Ordering::SeqCst) || to.write_all(&buf[..4 + n]).is_err() {
+            return;
+        }
+        at += n as u64;
+        #[cfg(test)]
+        served.fed.fetch_add(n as u64, Ordering::Relaxed);
+    }
+    done(to, 0);
 }
 
 /// How a request to a worker went.
@@ -856,69 +1464,160 @@ enum Exchange {
 }
 
 impl Worker {
-    fn start(env: &[(String, String)]) -> Result<Worker, String> {
-        let job = job()?;
+    fn start(kind: Kind, env: &[(String, String)]) -> Result<Worker, String> {
+        let job = Job::new(kind)?;
         let exe = running_exe().map_err(|e| e.to_string())?;
         #[cfg(test)]
         let env = &[env, &[(tests::WORKER_VAR.to_string(), "1".to_string())]].concat();
-        let (process, mut to_it, from_it) = spawn(&exe, worker_args(), env, job).map_err(|e| e.to_string())?;
+        let (process, mut to_it, from_it) = spawn(&exe, worker_args(), env, &job).map_err(|e| e.to_string())?;
+        #[cfg(test)]
+        tests::started().lock().unwrap().push((process.id(), job.key));
+        let input = match to_it.try_clone() {
+            Ok(input) => Arc::new(input),
+            Err(e) => {
+                process.end();
+                return Err(e.to_string());
+            }
+        };
         let (requests, asked) = channel::<Sent>();
-        let (tx, replies) = channel();
+        let (tx, replies) = sync_channel(0);
         let threads = std::thread::Builder::new().name("render requests".into()).spawn(move || {
             // Until it is let go of (or no longer reads: it was ended).
             for (head, doc) in asked {
-                let sent = to_it.write_all(&head).and_then(|()| doc.map_or(Ok(()), |d| to_it.write_all(&d.bytes))).and_then(|()| to_it.flush());
+                let bytes: &[u8] = match doc.as_deref().map(|d| &d.source) {
+                    Some(Source::Bytes(b)) => b,
+                    _ => &[],
+                };
+                let sent = to_it.write_all(&head).and_then(|()| to_it.write_all(bytes)).and_then(|()| to_it.flush());
                 if sent.is_err() {
                     return;
                 }
             }
         });
-        let threads = threads.and_then(|_| std::thread::Builder::new().name("render replies".into()).spawn(move || read_replies(from_it, tx)));
+        let read = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        #[cfg(test)]
+        let counted = read.clone();
+        let threads = threads.and_then(|_| std::thread::Builder::new().name("render replies".into()).spawn(move || read_replies(from_it, tx, &read)));
         if let Err(e) = threads {
             process.end();
             return Err(e.to_string());
         }
-        Ok(Worker { process, requests, replies, ready: false, doc: None })
+        Ok(Worker {
+            process,
+            job,
+            requests,
+            input,
+            replies,
+            ready: false,
+            doc: None,
+            #[cfg(test)]
+            read: counted,
+        })
     }
 
-    /// Asks it to draw `ask` (sending the picture with it if `bytes`), once
-    /// it said hello, and waits for its answer while it is wanted, no longer
-    /// than its timeout (nor `HELLO_WAIT` for its hello). Nothing waits on
-    /// the worker: what it is asked is written by a thread of its own.
-    fn exchange(&mut self, ask: &Ask, bytes: bool, wanted: &dyn Fn() -> bool) -> Exchange {
-        let start = Instant::now();
-        let mut sent = false;
-        loop {
-            if self.ready && !sent {
-                if self.requests.send((put_request(ask, bytes), bytes.then(|| ask.doc.clone()))).is_err() {
-                    return Exchange::Ended(None);
+    /// Asks it to draw `ask` (giving it the picture with it if `given`),
+    /// once it said hello, and waits for its answer while it is wanted, no
+    /// longer than its timeout (nor `HELLO_WAIT` for its hello), serving it
+    /// the bytes it reads of a picture served meanwhile (`feed`). Nothing
+    /// waits on the worker: what it is asked is written by a thread of its
+    /// own.
+    fn exchange(&mut self, ask: &Ask, given: bool, wanted: &dyn Fn() -> bool) -> Exchange {
+        // Once it is over, however (should it fall over too): what is
+        // still to be read for it is not, and its file is let go of.
+        struct Over<'a>(&'a Serving, &'a Doc);
+        impl Drop for Over<'_> {
+            fn drop(&mut self) {
+                self.0.live.store(false, Ordering::SeqCst);
+                if let Some(served) = self.1.served() {
+                    served.close();
                 }
-                sent = true;
             }
-            match self.replies.recv_timeout(POLL) {
+        }
+        let serving = Arc::new(Serving { live: AtomicBool::new(true), ..Default::default() });
+        let over = Over(&serving, &ask.doc);
+        let done = self.exchange_feeding(ask, given, wanted, &serving);
+        drop(over);
+        match done {
+            // Its file could not be read as it was (as FileR told it).
+            Exchange::Reply(Reply::Broken(Flaw::Broken)) if serving.unread.load(Ordering::SeqCst) => Exchange::Reply(Reply::Broken(Flaw::Unread)),
+            done => done,
+        }
+    }
+
+    fn exchange_feeding(&mut self, ask: &Ask, given: bool, wanted: &dyn Fn() -> bool, serving: &Arc<Serving>) -> Exchange {
+        let start = Instant::now();
+        // Once the process is ending, a file served is let go of at once:
+        // its drive may keep the process from ending while it is open
+        // (#494).
+        let ending = ask.doc.served().map(|s| crate::platform::PathAsks::new(&s.path));
+        let mut sent = false;
+        // When it was last asked whether the picture is still wanted (and
+        // the times, and the process, looked at): every `POLL`, whatever
+        // the worker says meanwhile (one reading on and on, faster, would
+        // otherwise never be).
+        let mut looked = start;
+        loop {
+            let got = if self.ready && !sent {
+                // Nothing is to come before it is asked: what came is not
+                // taken for the answer (nor was it read on, `read_replies`).
+                match self.replies.try_recv() {
+                    Err(TryRecvError::Empty) => {
+                        // The bytes of a picture served are not written: it
+                        // reads them.
+                        let bytes = (given && matches!(ask.doc.source, Source::Bytes(_))).then(|| ask.doc.clone());
+                        if self.requests.send((put_request(ask, given), bytes)).is_err() {
+                            return Exchange::Ended(None);
+                        }
+                        sent = true;
+                        continue;
+                    }
+                    Err(TryRecvError::Disconnected) => Err(RecvTimeoutError::Disconnected),
+                    Ok(got) => Ok(got),
+                }
+            } else {
+                self.replies.recv_timeout(POLL)
+            };
+            let waited = matches!(got, Err(RecvTimeoutError::Timeout));
+            match got {
                 Ok(Ok(Reply::Ready)) => self.ready = true,
-                Ok(Ok(reply)) if sent => return Exchange::Reply(reply),
+                Ok(Ok(Reply::Read { offset, len })) if sent => match ask.doc.served() {
+                    // A reading at a time: none is asked for before the one
+                    // under way was read (the worker reads it as it asked).
+                    Some(_) if serving.reading.swap(true, Ordering::SeqCst) => return Exchange::Wrong("read again before it was served".into()),
+                    Some(_) => feed(Feed { doc: ask.doc.clone(), offset, len, to: self.input.clone(), serving: serving.clone() }),
+                    None => return Exchange::Wrong("read a picture not served".into()),
+                },
+                Ok(Ok(reply)) if sent => {
+                    #[cfg(test)]
+                    if FALL_OVER.with(std::cell::Cell::get) {
+                        panic!("the exchange falls over, as the test asks");
+                    }
+                    return Exchange::Reply(reply);
+                }
                 Ok(Ok(_)) => return Exchange::Wrong("answered what it was not asked".into()),
                 Ok(Err(Gone::OtherVersion)) => return Exchange::OtherVersion,
                 Ok(Err(Gone::Ended(why))) => return Exchange::Ended(Some(why)),
                 Ok(Err(Gone::Wrong(what))) => return Exchange::Wrong(what),
                 Err(RecvTimeoutError::Disconnected) => return Exchange::Ended(None),
-                Err(RecvTimeoutError::Timeout) => {
-                    if !wanted() {
-                        return Exchange::Stopped;
-                    }
-                    if !self.ready && start.elapsed() >= HELLO_WAIT.min(ask.timeout) {
-                        return Exchange::Ended(Some(format!("no answer within {} seconds", HELLO_WAIT.min(ask.timeout).as_secs())));
-                    }
-                    if start.elapsed() >= ask.timeout {
-                        return Exchange::TooSlow;
-                    }
-                    // Ended, though its pipe is not closed (held by a
-                    // process that started meanwhile, inheriting it).
-                    if self.process.ended() {
-                        return Exchange::Ended(None);
-                    }
-                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if !waited && looked.elapsed() < POLL {
+                continue;
+            }
+            looked = Instant::now();
+            if !wanted() || ending.as_ref().is_some_and(|e| e.ending()) {
+                return Exchange::Stopped;
+            }
+            if !self.ready && start.elapsed() >= HELLO_WAIT.min(ask.timeout) {
+                return Exchange::Ended(Some(format!("no answer within {} seconds", HELLO_WAIT.min(ask.timeout).as_secs())));
+            }
+            if start.elapsed() >= ask.timeout {
+                return Exchange::TooSlow;
+            }
+            // Ended, though its pipe is not closed (held by a process that
+            // started meanwhile, inheriting it).
+            if self.process.ended() {
+                return Exchange::Ended(None);
             }
         }
     }
@@ -929,8 +1628,11 @@ impl Worker {
     }
 }
 
-/// Reads what a worker answers, and hands it on, until it ends.
-fn read_replies(out: std::fs::File, tx: Sender<Result<Reply, Gone>>) {
+/// Reads what a worker answers, and hands it on as it is taken, until it
+/// ends: one at a time (an answer may be of 128 MB), what it answers past
+/// what it is asked not read on meanwhile. Counts in `read` the answers
+/// read.
+fn read_replies(out: std::fs::File, tx: SyncSender<Result<Reply, Gone>>, read: &std::sync::atomic::AtomicUsize) {
     let mut out = BufReader::with_capacity(1 << 16, out);
     let hello = match get_hello(&mut out) {
         Ok(Ok(())) => Ok(Reply::Ready),
@@ -944,6 +1646,7 @@ fn read_replies(out: std::fs::File, tx: Sender<Result<Reply, Gone>>) {
     loop {
         match get_reply(&mut out) {
             Ok(reply) => {
+                read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if tx.send(Ok(reply)).is_err() {
                     return;
                 }
@@ -969,12 +1672,17 @@ fn as_asked(d: &Drawn, ask: &Ask) -> bool {
         && d.rgba.len() == d.size[0] * d.size[1] * 4
 }
 
-/// Draws pictures in a worker process, one at a time: started the first
-/// time one is drawn, kept while it is well, ended once a picture is no
-/// longer wanted while it draws it, takes too long, or when let go of.
+/// Draws pictures in worker processes, one at a time: a worker for each
+/// kind of picture (each in a job of its own, see `Job`), started the first time
+/// one of the kind is drawn, kept while it is well (a folder of SVGs and
+/// PDFs does not start one for each), ended once a picture is no longer
+/// wanted while it draws it, takes too long, or when let go of.
 #[derive(Default)]
 pub struct Painter {
-    worker: Option<Worker>,
+    workers: [Option<Worker>; KINDS],
+    /// The kind last drawn.
+    #[cfg(test)]
+    last: usize,
     /// Variables set for the workers (none but in tests: what they are to
     /// do).
     env: Vec<(String, String)>,
@@ -983,59 +1691,99 @@ pub struct Painter {
     ended: Option<u32>,
 }
 
+/// How many kinds of pictures there are (`Kind`).
+const KINDS: usize = 2;
+
 impl Painter {
     /// Draws `ask`; `wanted` says whether it still is (asked every `POLL`).
     pub fn draw(&mut self, ask: &Ask, wanted: &dyn Fn() -> bool) -> Outcome {
+        let kind = ask.doc.kind;
+        let k = kind.index();
+        #[cfg(test)]
+        {
+            self.last = k;
+        }
         loop {
-            // One that ended meanwhile (ended from outside) is not asked.
-            if self.worker.as_ref().is_some_and(|w| w.process.ended()) {
-                self.stop();
+            // One that ended meanwhile (ended from outside) is not asked;
+            // nor one its job told late (after it answered) it was refused
+            // memory: what it draws would be said to lack what was refused
+            // before.
+            if self.workers[k].as_ref().is_some_and(|w| w.process.ended() || refused(w.job.key)) {
+                self.end(k);
             }
-            let w = match &mut self.worker {
+            let w = match &mut self.workers[k] {
                 Some(w) => w,
-                None => match Worker::start(&self.env) {
-                    Ok(w) => self.worker.insert(w),
+                None => match Worker::start(kind, &self.env) {
+                    Ok(w) => self.workers[k].insert(w),
                     Err(why) => return Outcome::Failed(Failure::NoWorker(why)),
                 },
             };
-            let bytes = w.doc != Some(ask.doc.id);
-            let outcome = match w.exchange(ask, bytes, wanted) {
-                Exchange::Reply(Reply::Drawn(d)) if as_asked(&d, ask) => {
+            let given = w.doc != Some(ask.doc.id);
+            let outcome = match w.exchange(ask, given, wanted) {
+                Exchange::Reply(Reply::Drawn(mut d)) if as_asked(&d, ask) => {
                     w.doc = Some(ask.doc.id);
+                    // Refused memory, it is let go of: what it keeps is not
+                    // left so, nor is the next one drawn so unknown (its
+                    // job tells of a process once).
+                    d.squeezed = refused(w.job.key);
+                    if d.squeezed {
+                        self.end(k);
+                    }
                     Outcome::Drawn(d)
                 }
                 Exchange::Reply(Reply::Drawn(d)) => {
-                    self.stop();
+                    self.end(k);
                     Outcome::Failed(Failure::NoWorker(format!("drew {} × {} pixels, not as asked", d.size[0], d.size[1])))
                 }
-                // Sent again, with the picture.
-                Exchange::Reply(Reply::Missing) if !bytes => {
+                // Given again, with the picture.
+                Exchange::Reply(Reply::Missing) if !given => {
                     w.doc = None;
                     continue;
                 }
+                // Refused memory meanwhile, it is let go of, as when it drew
+                // (what it draws next would be said to lack what this one
+                // was refused): what it found broken may have been short of
+                // memory. Its job may tell so a while after it answered: a
+                // PDF found broken waits for it (`REFUSAL_WAIT`, while
+                // wanted), none other (an SVG's worker refused memory ends
+                // itself, by its allocator: it does not answer).
+                Exchange::Reply(Reply::Broken(flaw)) if refused(w.job.key) || (flaw == Flaw::Broken && kind == Kind::Pdf && refused_within(w.job.key, REFUSAL_WAIT, wanted)) => {
+                    self.end(k);
+                    match flaw {
+                        Flaw::Broken => Outcome::Failed(Failure::TooHeavy),
+                        flaw => Outcome::Broken(flaw),
+                    }
+                }
+                Exchange::Reply(Reply::Broken(flaw)) => {
+                    w.doc = None;
+                    Outcome::Broken(flaw)
+                }
                 Exchange::Reply(_) => {
                     w.doc = None;
-                    Outcome::Broken
+                    if refused(w.job.key) {
+                        self.end(k);
+                    }
+                    Outcome::Broken(Flaw::Broken)
                 }
                 Exchange::Stopped => {
-                    self.stop();
+                    self.end(k);
                     Outcome::Stopped
                 }
                 Exchange::TooSlow => {
-                    self.stop();
+                    self.end(k);
                     Outcome::Failed(Failure::TooSlow)
                 }
                 Exchange::OtherVersion => {
-                    self.stop();
+                    self.end(k);
                     Outcome::Failed(Failure::OtherVersion)
                 }
                 Exchange::Wrong(what) => {
-                    self.stop();
+                    self.end(k);
                     Outcome::Failed(Failure::NoWorker(what))
                 }
                 Exchange::Ended(why) => {
                     let ready = w.ready;
-                    self.stop();
+                    self.end(k);
                     match ready {
                         true => Outcome::Failed(Failure::TooHeavy),
                         false => Outcome::Failed(Failure::NoWorker(why.unwrap_or_else(|| "ended as it started".into()))),
@@ -1046,10 +1794,37 @@ impl Painter {
         }
     }
 
-    /// Ends the worker, if any (it keeps a picture parsed, and its fonts).
+    /// Ends the workers, if any (they keep a picture parsed, and fonts).
     pub fn stop(&mut self) {
-        if let Some(w) = self.worker.take() {
+        for k in 0..KINDS {
+            self.end(k);
+        }
+    }
+
+    /// Ends the workers, if any, on a thread of their own: not waited on
+    /// to end (let go of, should no thread start, they are ended by their
+    /// jobs).
+    pub fn stop_later(&mut self) {
+        let workers: Vec<Worker> = self.workers.iter_mut().filter_map(Option::take).collect();
+        if workers.is_empty() {
+            return;
+        }
+        let _ = std::thread::Builder::new().name("render end".into()).spawn(move || {
+            for w in workers {
+                let key = w.job.key;
+                w.end();
+                refused(key);
+            }
+        });
+    }
+
+    /// Ends the worker of the kind `k`, if any.
+    fn end(&mut self, k: usize) {
+        if let Some(w) = self.workers[k].take() {
+            let key = w.job.key;
             let _ended = w.end();
+            // What its job's port says of it is let go of.
+            refused(key);
             #[cfg(test)]
             {
                 self.ended = _ended;
@@ -1057,16 +1832,36 @@ impl Painter {
         }
     }
 
-    /// The worker's process, while there is one.
+    /// The process of the worker of the kind last drawn, while there is
+    /// one.
     #[cfg(test)]
     pub fn pid(&self) -> Option<u32> {
-        self.worker.as_ref().map(|w| unsafe { windows_sys::Win32::System::Threading::GetProcessId(w.process.raw()) })
+        self.workers[self.last].as_ref().map(|w| w.process.id())
     }
 
-    /// The picture the worker keeps.
+    /// What the job of the worker of the kind last drawn tells its port
+    /// by, while there is one.
+    #[cfg(test)]
+    fn key(&self) -> Option<usize> {
+        self.workers[self.last].as_ref().map(|w| w.job.key)
+    }
+
+    /// The picture the worker of the kind last drawn keeps.
     #[cfg(test)]
     pub fn kept(&self) -> Option<u64> {
-        self.worker.as_ref().and_then(|w| w.doc)
+        self.workers[self.last].as_ref().and_then(|w| w.doc)
+    }
+
+    /// The job of the worker of the kind last drawn, while there is one.
+    #[cfg(test)]
+    fn job(&self) -> Option<windows_sys::Win32::Foundation::HANDLE> {
+        self.workers[self.last].as_ref().map(|w| w.job.raw())
+    }
+
+    /// How many answers were read from the worker of the kind last drawn.
+    #[cfg(test)]
+    fn replies_read(&self) -> usize {
+        self.workers[self.last].as_ref().map_or(0, |w| w.read.load(std::sync::atomic::Ordering::Relaxed))
     }
 }
 
@@ -1108,10 +1903,24 @@ pub mod tests {
 
     /// A worker gone wrong, as `fake` says: `mute` (says nothing), `other`
     /// (says hello as another version), `deaf` (says hello, reads nothing),
-    /// `long`, `empty` or `nan` (answers the first request with pixels not
-    /// as asked: 1 × 4,000,000, none, at a scale not a number). It notes in
-    /// the file `SENT_VAR` names whether it was sent anything (looked at
-    /// once 300 ms passed, and then as it waits, until ended).
+    /// `squeeze` (draws the first picture it is asked for, as it is asked,
+    /// once it is refused memory past its limit, answering 300 ms later: a
+    /// PDF's renderer goes on drawing once refused, its job telling of it
+    /// meanwhile), `squeeze_broken` (says
+    /// the first picture it is asked for is broken once it is refused
+    /// memory, then draws those it is asked for), `told_late` (says the
+    /// first picture it is asked for is broken, noting its process id in
+    /// `<SENT_VAR>.answered` once it answered, then draws those it is asked
+    /// for), `greedy` (asks to read
+    /// the picture served twice, reading neither), `reader` (asks to read
+    /// the picture served on and on for 8 seconds, each time once it read
+    /// what it asked: faster than FileR asks whether it is still wanted), `flood` (draws the first
+    /// picture it is asked for eight times over), `spawn` (starts a process,
+    /// noting in `<SENT_VAR>.spawn` whether it could, then draws the first
+    /// picture), `long`, `empty` or `nan` (answers the first request with
+    /// pixels not as asked: 1 × 4,000,000, none, at a scale not a number).
+    /// It notes in the file `SENT_VAR` names whether it was sent anything
+    /// (looked at once 300 ms passed, and then as it waits, until ended).
     fn fake_worker(fake: &str) -> ! {
         use std::os::windows::io::{AsHandle, AsRawHandle};
         use windows_sys::Win32::System::Pipes::PeekNamedPipe;
@@ -1126,6 +1935,30 @@ pub mod tests {
             }
         };
         let mut out = std::fs::File::from(io::stdout().as_handle().try_clone_to_owned().unwrap());
+        // White, where the request places a picture of `full` units.
+        let white = |r: &Request, full: [f32; 2]| {
+            let at = placed(full, &r.view, r.max_side)?;
+            let size = at.size.map(|v| v as usize);
+            Some(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size, rgba: vec![255; size[0] * size[1] * 4], pages: 1, squeezed: false })
+        };
+        let refused = || {
+            use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
+            unsafe { VirtualAlloc(std::ptr::null(), 3 << 30, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) }.is_null()
+        };
+        // Refused memory, it answers once FileR was told so by its job (see
+        // `tests::let_answer_once_told`): its job tells at times a while
+        // after.
+        let once_told = || {
+            let sent = std::env::var(SENT_VAR).unwrap_or_default();
+            let _ = std::fs::write(format!("{sent}.refused_by"), std::process::id().to_string());
+            let told = std::path::PathBuf::from(format!("{sent}.told"));
+            for _ in 0..3000 {
+                if told.exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
         std::thread::sleep(Duration::from_millis(300));
         sent();
         match fake {
@@ -1135,6 +1968,121 @@ pub mod tests {
             }
             "deaf" => {
                 let _ = out.write_all(HELLO);
+            }
+            "squeeze" => {
+                let _ = out.write_all(HELLO);
+                if let Ok(Some(r)) = get_request(&mut input.lock()) {
+                    // Refused memory past its job's limit (as a PDF's
+                    // renderer is), it draws what it can.
+                    if let Some(d) = white(&r, [30.0, 20.0]).filter(|_| refused()) {
+                        once_told();
+                        let _ = put_reply(&mut out, &Reply::Drawn(d));
+                    }
+                }
+            }
+            "squeeze_broken" => {
+                let _ = out.write_all(HELLO);
+                let _ = out.flush();
+                let once = std::path::PathBuf::from(format!("{}.refused", std::env::var(SENT_VAR).unwrap_or_default()));
+                while let Ok(Some(r)) = get_request(&mut input.lock()) {
+                    let reply = match once.exists() {
+                        false => {
+                            let _ = std::fs::write(&once, "");
+                            match refused() {
+                                true => {
+                                    once_told();
+                                    Reply::Broken(Flaw::Broken)
+                                }
+                                false => Reply::Missing,
+                            }
+                        }
+                        true => white(&r, [30.0, 20.0]).map_or(Reply::Broken(Flaw::Broken), Reply::Drawn),
+                    };
+                    let _ = put_reply(&mut out, &reply);
+                }
+                std::process::exit(0)
+            }
+            "told_late" => {
+                let _ = out.write_all(HELLO);
+                let _ = out.flush();
+                let answered = format!("{}.answered", std::env::var(SENT_VAR).unwrap_or_default());
+                let mut first = true;
+                while let Ok(Some(r)) = get_request(&mut input.lock()) {
+                    let reply = match first {
+                        true => Reply::Broken(Flaw::Broken),
+                        false => white(&r, [30.0, 20.0]).map_or(Reply::Broken(Flaw::Broken), Reply::Drawn),
+                    };
+                    let _ = put_reply(&mut out, &reply);
+                    let _ = out.flush();
+                    if first {
+                        let _ = std::fs::write(&answered, std::process::id().to_string());
+                    }
+                    first = false;
+                }
+                std::process::exit(0)
+            }
+            "reader" => {
+                let _ = out.write_all(HELLO);
+                let _ = out.flush();
+                let mut locked = input.lock();
+                if let Ok(Some(_)) = get_request(&mut locked) {
+                    let until = Instant::now() + Duration::from_secs(8);
+                    'reading: while Instant::now() < until {
+                        if put_reply(&mut out, &Reply::Read { offset: 0, len: 16 }).is_err() {
+                            break;
+                        }
+                        loop {
+                            let Ok(len) = get_u32(&mut locked) else { break 'reading };
+                            if len == 0 || len == UNREAD {
+                                break;
+                            }
+                            if get_bytes(&mut locked, len as usize).is_err() {
+                                break 'reading;
+                            }
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+            "greedy" => {
+                let _ = out.write_all(HELLO);
+                if let Ok(Some(_)) = get_request(&mut input.lock()) {
+                    let _ = put_reply(&mut out, &Reply::Read { offset: 0, len: 16 });
+                    let _ = put_reply(&mut out, &Reply::Read { offset: 16, len: 16 });
+                }
+            }
+            "flood" => {
+                let _ = out.write_all(HELLO);
+                if let Ok(Some(r)) = get_request(&mut input.lock()) {
+                    for _ in 0..8 {
+                        if let Some(d) = white(&r, [30.0, 20.0]) {
+                            let _ = put_reply(&mut out, &Reply::Drawn(d));
+                        }
+                    }
+                }
+            }
+            "spawn" => {
+                use std::os::windows::process::CommandExt;
+                let _ = out.write_all(HELLO);
+                let _ = out.flush();
+                let started = std::process::Command::new(std::env::current_exe().unwrap())
+                    .args(["--list", "--exact", "no_such_test"])
+                    .env_remove(WORKER_VAR)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW)
+                    .status();
+                let said = match started {
+                    Ok(status) => format!("started: {status}"),
+                    Err(e) => format!("refused: {e}"),
+                };
+                let _ = std::fs::write(format!("{}.spawn", std::env::var(SENT_VAR).unwrap_or_default()), said);
+                if let Ok(Some(r)) = get_request(&mut input.lock()) {
+                    if let Some(d) = white(&r, [30.0, 20.0]) {
+                        let _ = put_reply(&mut out, &Reply::Drawn(d));
+                    }
+                }
             }
             _ => {
                 let _ = out.write_all(HELLO);
@@ -1146,7 +2094,7 @@ pub mod tests {
                     };
                     let mut reply = vec![1u8];
                     let _ = put_f32s(&mut reply, &[30.0, 20.0, scale, scale]);
-                    let _ = put_u32s(&mut reply, &[0, 0, size[0], size[1]]);
+                    let _ = put_u32s(&mut reply, &[0, 0, size[0], size[1], 1]);
                     reply.resize(reply.len() + size[0] as usize * size[1] as usize * 4, 0);
                     let _ = out.write_all(&reply);
                 }
@@ -1166,6 +2114,51 @@ pub mod tests {
         let mut p = Painter::default();
         p.env = vec![(FAKE_VAR.into(), fake.into()), (SENT_VAR.into(), sent.display().to_string())];
         p
+    }
+
+    /// Lets a worker of `sent` refused memory answer once its job told FileR
+    /// so (see `fake_worker`): told before it answers, however late.
+    fn let_answer_once_told(sent: &std::path::Path) -> std::thread::JoinHandle<()> {
+        let by = std::path::PathBuf::from(format!("{}.refused_by", sent.display()));
+        let told_file = std::path::PathBuf::from(format!("{}.told", sent.display()));
+        std::thread::spawn(move || {
+            let until = Instant::now() + Duration::from_secs(30);
+            let pid = loop {
+                if let Some(pid) = std::fs::read_to_string(&by).ok().and_then(|s| s.trim().parse::<u32>().ok()) {
+                    break pid;
+                }
+                if Instant::now() > until {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            while !told().iter().any(|&(_, p)| p == pid) && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let _ = std::fs::write(&told_file, "");
+        })
+    }
+
+    /// The workers started, and what their jobs tell their port by.
+    pub(super) fn started() -> &'static Mutex<Vec<(u32, usize)>> {
+        static STARTED: Mutex<Vec<(u32, usize)>> = Mutex::new(Vec::new());
+        &STARTED
+    }
+
+    /// Tells by the jobs' port that the worker `pid` (the last started of
+    /// that id) was refused memory, as its job does (as late as a test
+    /// would have it).
+    fn tell_refused(pid: u32) {
+        let key = started().lock().unwrap().iter().rev().find(|(p, _)| *p == pid).map(|(_, k)| *k).expect("not started");
+        tell_refused_by(key, pid);
+    }
+
+    /// Tells by the jobs' port, as the job telling by `key` does, that its
+    /// worker `pid` was refused memory.
+    fn tell_refused_by(key: usize, pid: u32) {
+        use windows_sys::Win32::System::IO::PostQueuedCompletionStatus;
+        let posted = unsafe { PostQueuedCompletionStatus(port().unwrap() as windows_sys::Win32::Foundation::HANDLE, JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT, key, pid as usize as *mut _) };
+        assert!(posted != 0, "{}", io::Error::last_os_error());
     }
 
     /// The pictures made to be heavy are drawn one at a time (no more than
@@ -1217,7 +2210,7 @@ pub mod tests {
         assert_eq!((d.size, d.asked), ([15, 10], 0.5));
         let d = drawn(&mut p, &svg(RED, View { scale: 1.25, fit: Some([1000.0, 1000.0]), part: None, cap: PIXEL_CAP }));
         assert_eq!((d.size, d.asked), ([38, 25], 1.25), "at 100 %");
-        assert!(matches!(p.draw(&svg("<svg", at(1.0)), &|| true), Outcome::Broken));
+        assert!(matches!(p.draw(&svg("<svg", at(1.0)), &|| true), Outcome::Broken(Flaw::Broken)));
         assert!(matches!(p.draw(&svg(RED, at(1.0)), &|| true), Outcome::Drawn(_)), "the worker serves on once one is broken");
     }
 
@@ -1456,7 +2449,7 @@ pub mod tests {
             let outcome = p.draw(&Ask { timeout: Duration::from_secs(5), ..svg(text, at(1.0)) }, &|| true);
             let took = start.elapsed();
             eprintln!("{name}: {outcome:?} in {took:?}");
-            assert!(matches!(outcome, Outcome::Drawn(_) | Outcome::Broken | Outcome::Failed(Failure::TooHeavy | Failure::TooSlow)), "{name}: {outcome:?}");
+            assert!(matches!(outcome, Outcome::Drawn(_) | Outcome::Broken(_) | Outcome::Failed(Failure::TooHeavy | Failure::TooSlow)), "{name}: {outcome:?}");
             assert!(took < Duration::from_secs(7), "{name} took {took:?}");
         }
         assert_eq!(drawn(&mut p, &svg(RED, at(1.0))).size, [30, 20], "drawn on after them");
@@ -1541,6 +2534,33 @@ pub mod tests {
         dir
     }
 
+    /// `scratch`, taken for a drive of its own (`own_drives`): made slow to
+    /// answer, it holds up no other test's files.
+    fn scratch_drive(name: &str) -> std::path::PathBuf {
+        let dir = scratch(name);
+        own_drives().lock().unwrap().push(dir.clone());
+        dir
+    }
+
+    /// Lets go of `dir`, a drive of its own (`scratch_drive`).
+    fn drop_drive(dir: &std::path::Path) {
+        slow_feeds().lock().unwrap().retain(|(p, _)| !p.starts_with(dir));
+        slow_opens().lock().unwrap().retain(|(p, _)| !p.starts_with(dir));
+        own_drives().lock().unwrap().retain(|d| d != dir);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// How long a drive made slow holds up what it is asked unless the test
+    /// lets it answer (`answers`): past any time a test waits.
+    const HELD: Duration = Duration::from_secs(60);
+
+    /// The drive answers for `path` (made slow by `slow_feeds` or
+    /// `slow_opens`).
+    fn answers(path: &std::path::Path) {
+        slow_feeds().lock().unwrap().retain(|(p, _)| p != path);
+        slow_opens().lock().unwrap().retain(|(p, _)| p != path);
+    }
+
     /// A worker that does not say hello, or that reads nothing, while it is
     /// sent a large picture, does not hold up FileR: it is waited for while
     /// the picture is wanted, for no longer than its time (#614, the second
@@ -1589,7 +2609,7 @@ pub mod tests {
             assert!(placed(full, &at(scale), 16384).is_none(), "{full:?} at {scale}");
         }
         let ask = svg(RED, at(1.0));
-        let d = |full: [f32; 2], asked: f32, size: [usize; 2]| Drawn { full, asked, scale: asked, at: [0, 0], size, rgba: vec![0; size[0] * size[1] * 4] };
+        let d = |full: [f32; 2], asked: f32, size: [usize; 2]| Drawn { full, asked, scale: asked, at: [0, 0], size, rgba: vec![0; size[0] * size[1] * 4], pages: 1, squeezed: false };
         assert!(as_asked(&d([30.0, 20.0], 1.0, [30, 20]), &ask));
         for (full, asked, size) in [([30.0, 20.0], 1.0, [1, 4_000_000]), ([30.0, 20.0], 1.0, [30, 0]), ([30.0, 20.0], f32::NAN, [30, 20]), ([30.0, 20.0], 0.0, [30, 20]), ([0.0, 0.0], 1.0, [30, 20]), ([f32::NAN, 20.0], 1.0, [30, 20])] {
             assert!(!as_asked(&d(full, asked, size), &ask), "{full:?} at {asked}, {size:?}");
@@ -1721,5 +2741,517 @@ pub mod tests {
         }
         assert!(line.ends_with(": drawn [30, 20]"), "{said}");
         assert!(line.to_lowercase().starts_with(&format!("from {}:", old.display()).to_lowercase()), "{line}");
+    }
+
+    /// The PDF `bytes`, written to `name` in `dir`, as FileR serves it to a
+    /// worker, to be drawn as `view` says.
+    fn pdf_at(dir: &std::path::Path, name: &str, bytes: &[u8], view: View) -> Ask {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(&path).unwrap()).unwrap();
+        Ask { lang: "en".into(), ..Ask::new(doc, view, 16384) }
+    }
+
+    /// `ask`'s picture drawn as `view` says.
+    fn again(ask: &Ask, view: View) -> Ask {
+        Ask { lang: "en".into(), ..Ask::new(ask.doc.clone(), view, 16384) }
+    }
+
+    /// A PDF's first page is drawn in a worker at the scale asked (a point
+    /// for each pixel at 100 %), on white, its pages told. The worker reads
+    /// of the file only what it draws, as it draws it (not what the other
+    /// pages use), and draws it again at another zoom, or a part of it,
+    /// from what it read; the file is not held in between (#615).
+    #[test]
+    fn a_pdf_is_drawn_reading_of_it_only_what_it_draws() {
+        use crate::pdf::tests::{Made, RED_BLUE};
+        let dir = scratch("pdf");
+        let made = Made { pages: &[RED_BLUE, "0 1 0 rg 0 0 200 100 re f"], filler: 8 << 20, ..Default::default() }.bytes();
+        let ask = pdf_at(&dir, "two.pdf", &made, at(1.0));
+        assert!(!ask.doc.is_open(), "held before it is drawn");
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &ask);
+        assert_eq!((d.full, d.size, d.pages, d.squeezed), ([200.0, 100.0], [200, 100], 2, false));
+        assert_eq!(pixel(&d.rgba, 200, 50, 70), [255, 0, 0, 255], "red");
+        assert_eq!(pixel(&d.rgba, 200, 150, 35), [0, 0, 255, 255], "blue");
+        assert_eq!(pixel(&d.rgba, 200, 5, 5), [255, 255, 255, 255], "on white");
+        assert!(d.rgba.chunks(4).all(|px| px[3] == 255), "not opaque");
+        let fed = ask.doc.fed();
+        assert!(fed > 0 && fed < 1 << 20, "read {fed} bytes of {}", made.len());
+        assert!(!ask.doc.is_open(), "the file is held");
+        let pid = p.pid();
+        let d = drawn(&mut p, &again(&ask, at(2.5)));
+        assert_eq!((d.size, p.pid()), ([500, 250], pid), "drawn again by the same worker");
+        assert_eq!(pixel(&d.rgba, 500, 125, 175), [255, 0, 0, 255]);
+        let part = drawn(&mut p, &again(&ask, View { scale: 2.5, fit: None, part: Some([100.0, 0.0, 100.0, 100.0]), cap: PIXEL_CAP }));
+        assert_eq!((part.at, part.size), ([250, 0], [250, 250]));
+        for (x, y) in [(0, 0), (60, 60), (100, 100), (200, 200), (249, 249)] {
+            assert_eq!(pixel(&part.rgba, 250, x, y), pixel(&d.rgba, 500, x + 250, y), "({x}, {y}) not as in the whole");
+        }
+        assert_eq!(ask.doc.fed(), fed, "read again");
+        assert!(!ask.doc.is_open(), "the file is held");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PDF protected by a password, or broken, or not one, is told apart;
+    /// the worker serves on.
+    #[test]
+    fn a_broken_or_protected_pdf_says_why_it_is_not_drawn() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("pdf_flaws");
+        let good = Made::default().bytes();
+        let mut p = Painter::default();
+        let enc = Made { encrypted: true, ..Default::default() }.bytes();
+        let outcome = p.draw(&pdf_at(&dir, "enc.pdf", &enc, at(1.0)), &|| true);
+        assert!(matches!(outcome, Outcome::Broken(Flaw::Encrypted)), "{outcome:?}");
+        let mut seed = 7u32;
+        let noise: Vec<u8> = (0..3000)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 24) as u8
+            })
+            .collect();
+        let xref = good.windows(4).position(|w| w == b"xref").unwrap();
+        let broken: [(&str, Vec<u8>); 5] = [
+            ("cut.pdf", good[..good.len() / 2].to_vec()),
+            ("no_xref.pdf", [&good[..xref], b"%%EOF\n"].concat()),
+            ("noise.pdf", [b"%PDF-1.4\n".as_slice(), &noise].concat()),
+            ("html.pdf", b"<html><body>not a PDF</body></html>\n".repeat(10)),
+            ("empty.pdf", Vec::new()),
+        ];
+        for (name, bytes) in broken {
+            let outcome = p.draw(&pdf_at(&dir, name, &bytes, at(1.0)), &|| true);
+            assert!(matches!(outcome, Outcome::Broken(Flaw::Broken)), "{name}: {outcome:?}");
+        }
+        let outcome = p.draw(&pdf_at(&dir, "good.pdf", &good, at(1.0)), &|| true);
+        assert!(matches!(outcome, Outcome::Drawn(_)), "the worker serves on: {outcome:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A PDF is read by its exact name (in a folder `x.`, not `x`), opened
+    /// again so for a new worker; changed since, it is not read from its
+    /// new bytes (taken for the old ones).
+    #[test]
+    fn a_pdf_is_read_by_its_exact_name_and_as_it_was() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("pdf_exact");
+        std::fs::create_dir(crate::fsutil::exact(&dir.join("x."))).unwrap();
+        std::fs::create_dir(dir.join("x")).unwrap();
+        let path = dir.join("x.").join("a.pdf");
+        std::fs::write(crate::fsutil::exact(&path), Made { size: [300, 100], ..Default::default() }.bytes()).unwrap();
+        std::fs::write(dir.join("x").join("a.pdf"), Made::default().bytes()).unwrap();
+        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(crate::fsutil::exact(&path)).unwrap()).unwrap();
+        let ask = Ask { lang: "en".into(), ..Ask::new(doc, at(1.0), 16384) };
+        let mut p = Painter::default();
+        assert_eq!(drawn(&mut p, &ask).full, [300.0, 100.0]);
+        p.stop();
+        assert_eq!(drawn(&mut p, &again(&ask, at(2.0))).full, [300.0, 100.0], "not opened again by its exact name");
+        p.stop();
+        std::fs::write(crate::fsutil::exact(&path), Made { size: [300, 100], pages: &["0 1 0 rg 0 0 300 100 re f"], ..Default::default() }.bytes()).unwrap();
+        let outcome = p.draw(&again(&ask, at(3.0)), &|| true);
+        assert!(matches!(outcome, Outcome::Broken(Flaw::Unread)), "{outcome:?}");
+        let _ = std::fs::remove_dir_all(crate::fsutil::exact(&dir));
+    }
+
+    /// A PDF on a drive slow to answer holds up nothing but its own drive's
+    /// readings: no longer wanted, its worker is ended at once (not waiting
+    /// on the drive), and an SVG is drawn meanwhile; one taking too long to
+    /// read is given up on in time; the next is drawn once the drive
+    /// answers (#615, as #548).
+    #[test]
+    fn a_pdf_read_slowly_holds_up_nothing_once_passed_over() {
+        use crate::pdf::tests::Made;
+        let dir = scratch_drive("pdf_slow");
+        let made = Made::default().bytes();
+        let slow = pdf_at(&dir, "slow.pdf", &made, at(1.0));
+        let slower = pdf_at(&dir, "slower.pdf", &made, at(1.0));
+        slow_feeds().lock().unwrap().extend([(dir.join("slow.pdf"), HELD), (dir.join("slower.pdf"), HELD)]);
+        let mut p = Painter::default();
+        // No longer wanted once its drive is waited on: ended while the
+        // drive has not answered.
+        let outcome = p.draw(&slow, &|| slowed_at(&dir.join("slow.pdf")).is_none());
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+        let waited = slowed_at(&dir.join("slow.pdf")).expect("not read").elapsed();
+        assert!(waited < HELD, "ended once the drive answered");
+        assert_eq!(p.pid(), None, "kept");
+        drawn(&mut p, &svg(RED, at(1.0)));
+        // Once the drive answers.
+        answers(&dir.join("slow.pdf"));
+        assert_eq!(drawn(&mut p, &pdf_at(&dir, "quick.pdf", &made, at(1.0))).size, [200, 100]);
+        let outcome = p.draw(&Ask { timeout: Duration::from_millis(500), ..again(&slower, at(1.0)) }, &|| true);
+        assert!(matches!(outcome, Outcome::Failed(Failure::TooSlow)), "{outcome:?}");
+        let waited = slowed_at(&dir.join("slower.pdf")).expect("not read").elapsed();
+        assert!(waited < HELD, "given up on once the drive answered");
+        answers(&dir.join("slower.pdf"));
+        assert_eq!(drawn(&mut p, &pdf_at(&dir, "next.pdf", &made, at(1.0))).size, [200, 100]);
+        drop_drive(&dir);
+    }
+
+    /// SVGs and PDFs are drawn by workers of their own, each kept while the
+    /// other draws, each in a job of its own: of its kind's memory limit,
+    /// holding it alone.
+    #[test]
+    fn svgs_and_pdfs_are_drawn_by_workers_of_their_own() {
+        use crate::pdf::tests::Made;
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{IsProcessInJob, JobObjectExtendedLimitInformation, QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_ACTIVE_PROCESS};
+        use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+        let dir = scratch("pdf_kinds");
+        let mut p = Painter::default();
+        drawn(&mut p, &svg(RED, at(1.0)));
+        let (svg_pid, svg_job) = (p.pid().unwrap(), p.job().unwrap());
+        drawn(&mut p, &pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)));
+        let (pdf_pid, pdf_job) = (p.pid().unwrap(), p.job().unwrap());
+        assert_ne!(svg_pid, pdf_pid);
+        assert_ne!(svg_job, pdf_job);
+        drawn(&mut p, &svg(RED, at(2.0)));
+        assert_eq!(p.pid(), Some(svg_pid), "the SVGs' worker was ended");
+        for (kind, pid, job, limit) in [(Kind::Svg, svg_pid, svg_job, MEMORY_LIMIT), (Kind::Pdf, pdf_pid, pdf_job, PDF_MEMORY_LIMIT)] {
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+            let got = unsafe { QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut std::ffi::c_void, std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
+            assert!(got != 0 && info.ProcessMemoryLimit == limit, "{kind:?}: {}", info.ProcessMemoryLimit);
+            let basic = info.BasicLimitInformation;
+            assert!(basic.LimitFlags & JOB_OBJECT_LIMIT_ACTIVE_PROCESS != 0 && basic.ActiveProcessLimit == 1, "{kind:?}: not alone in its job");
+            let (mut within, process) = (0, unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) });
+            assert!(!process.is_null());
+            unsafe {
+                IsProcessInJob(process, job, &mut within);
+                CloseHandle(process);
+            }
+            assert!(within != 0, "{kind:?}: not in its job");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker that found a picture broken, whose job tells only a while
+    /// after it answered that it was refused memory, is let go of, the
+    /// picture said to be too heavy (#615, the third review's 5).
+    #[test]
+    fn a_worker_found_a_picture_broken_its_job_telling_late_it_was_refused_memory_is_let_go_of() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("refused_late");
+        let sent = dir.join("sent");
+        let answered = std::path::PathBuf::from(format!("{}.answered", sent.display()));
+        // Its job tells once it answered, as FileR waits on it (asking
+        // meanwhile whether the picture is still wanted).
+        let told = std::cell::Cell::new(false);
+        let wanted = || {
+            if !told.get() {
+                if let Some(pid) = std::fs::read_to_string(&answered).ok().and_then(|s| s.trim().parse().ok()) {
+                    tell_refused(pid);
+                    told.set(true);
+                }
+            }
+            true
+        };
+        let mut p = faked("told_late", &sent);
+        let outcome = p.draw(&pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)), &wanted);
+        assert!(told.get(), "not waited on");
+        assert!(matches!(outcome, Outcome::Failed(Failure::TooHeavy)), "{outcome:?}");
+        assert_eq!(p.pid(), None, "kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker whose job tells only after it drew that it was refused
+    /// memory is let go of before it draws again: the next is not said to
+    /// lack what was refused (#615, the third review's 5).
+    #[test]
+    fn a_worker_its_job_telling_late_it_was_refused_memory_is_let_go_of_before_it_draws_again() {
+        let mut p = Painter::default();
+        drawn(&mut p, &svg(RED, at(1.0)));
+        tell_refused(p.pid().unwrap());
+        let d = drawn(&mut p, &svg(RED, at(2.0)));
+        assert!(!d.squeezed, "the next one said to lack what was refused");
+    }
+
+    /// An SVG found broken is not waited on for its worker's job to tell it
+    /// was refused memory: a worker refused memory as it draws an SVG ends
+    /// itself (its allocator), it does not answer. A PDF found broken is (a
+    /// PDF's renderer answers once refused, see `refused_within`; #615, the
+    /// fourth review's 2).
+    #[test]
+    fn a_broken_svg_is_not_waited_on() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("broken_waits");
+        let waits = || REFUSAL_WAITS.with(std::cell::Cell::get);
+        let mut p = Painter::default();
+        let before = waits();
+        assert!(matches!(p.draw(&svg("<svg", at(1.0)), &|| true), Outcome::Broken(Flaw::Broken)));
+        assert_eq!(waits(), before, "waited on");
+        let made = Made::default().bytes();
+        let outcome = p.draw(&pdf_at(&dir, "cut.pdf", &made[..made.len() / 2], at(1.0)), &|| true);
+        assert!(matches!(outcome, Outcome::Broken(Flaw::Broken)), "{outcome:?}");
+        assert_eq!(waits(), before + 1, "a PDF not waited on");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What the job of a worker let go of tells late is not taken for
+    /// another worker's, though of the process id it has (ids are used
+    /// again): each job tells by a number of its own (#615, the fourth
+    /// review's 3).
+    #[test]
+    fn what_the_job_of_a_worker_let_go_of_tells_late_is_not_taken_for_another() {
+        let mut p = Painter::default();
+        drawn(&mut p, &svg(RED, at(1.0)));
+        let old = p.key().unwrap();
+        p.stop();
+        drawn(&mut p, &svg(RED, at(1.0)));
+        let (pid, key) = (p.pid().unwrap(), p.key().unwrap());
+        assert_ne!(old, key);
+        tell_refused_by(old, pid);
+        let d = drawn(&mut p, &svg(RED, at(2.0)));
+        assert!(!d.squeezed, "said to lack what was refused");
+        assert_eq!(p.pid(), Some(pid), "let go of");
+    }
+
+    /// A worker alone in its job (it may start no process) draws text with
+    /// the system's fonts: an SVG's (read from their files), and a PDF's
+    /// not embedded (found by Windows' renderer; #615, the third review's
+    /// 3).
+    #[test]
+    fn a_worker_alone_in_its_job_draws_text_with_the_systems_fonts() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("worker_fonts");
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &svg("<svg xmlns='http://www.w3.org/2000/svg' width='120' height='40'><text x='4' y='28' font-size='24' font-family='Yu Gothic, sans-serif'>日本 Ab</text></svg>", at(1.0)));
+        let inked = d.rgba.chunks(4).filter(|px| px[3] > 128).count();
+        assert!(inked > 100, "the SVG's: {inked} pixels inked");
+        let font = "/Font << /F1 << /Type /Font /Subtype /Type1 /BaseFont /Helvetica >> >>";
+        let made = Made { size: [120, 40], pages: &["BT /F1 24 Tf 4 10 Td (Ab) Tj ET"], resources: font, ..Default::default() }.bytes();
+        let d = drawn(&mut p, &pdf_at(&dir, "text.pdf", &made, at(1.0)));
+        let inked = d.rgba.chunks(4).filter(|px| px[0] < 128).count();
+        assert!(inked > 50, "the PDF's: {inked} pixels inked");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker refused memory past its job's limit while it drew (a PDF's
+    /// renderer leaves out what it could not have memory for) is told of
+    /// by its job, and let go of; one that was not is not taken for one.
+    #[test]
+    fn a_worker_refused_memory_says_what_it_drew_may_lack() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("pdf_squeezed");
+        let mut p = faked("squeeze", &dir.join("sent"));
+        let teller = let_answer_once_told(&dir.join("sent"));
+        let d = drawn(&mut p, &pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)));
+        teller.join().unwrap();
+        assert!(d.squeezed, "not told");
+        assert_eq!(p.pid(), None, "kept");
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
+        assert!(!d.squeezed, "told");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Past the pixels drawn at once, a PDF's page is drawn at a smaller
+    /// scale (a page of 14,400 points, the most there is, at 400 %).
+    #[test]
+    fn past_the_cap_a_pdf_is_drawn_smaller() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("pdf_cap");
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &pdf_at(&dir, "large.pdf", &Made { size: [14400, 14400], pages: &["1 0 0 rg 0 0 7200 7200 re f"], ..Default::default() }.bytes(), at(4.0)));
+        assert_eq!((d.full, d.asked), ([14400.0, 14400.0], 4.0));
+        assert!(d.size[0] as u64 * d.size[1] as u64 <= PIXEL_CAP, "{:?}", d.size);
+        let [w, h] = [d.size[0] as u32, d.size[1] as u32];
+        assert_eq!((pixel(&d.rgba, w, 1, h - 2), pixel(&d.rgba, w, w - 2, 1)), ([255, 0, 0, 255], [255, 255, 255, 255]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When `path` started to be read or opened slowly (see `slowly`).
+    fn slowed_at(path: &std::path::Path) -> Option<Instant> {
+        slowed().lock().unwrap().iter().rev().find(|(p, _)| p == path).map(|(_, at)| *at)
+    }
+
+    /// A PDF's file opening slowly (on a drive slow to answer) holds up
+    /// nothing once its drawing is no longer wanted: the worker is ended at
+    /// once, not once the file opened; the file opened for it is not kept
+    /// open (#615, the third review's 1 and 4).
+    #[test]
+    fn a_pdf_opening_slowly_holds_up_nothing() {
+        use crate::pdf::tests::Made;
+        let dir = scratch_drive("pdf_slow_open");
+        let path = dir.join("a.pdf");
+        let ask = pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0));
+        let mut p = Painter::default();
+        drawn(&mut p, &ask);
+        // A new worker reads it again: it is opened again.
+        p.stop();
+        slow_opens().lock().unwrap().push((path.clone(), HELD));
+        let outcome = p.draw(&again(&ask, at(2.0)), &|| slowed_at(&path).is_none());
+        let opening = slowed_at(&path).expect("not opened again");
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+        assert!(opening.elapsed() < HELD, "ended once it opened");
+        assert_eq!(p.pid(), None, "kept");
+        // Once it opened: what is read next of its drive is read after.
+        answers(&path);
+        drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
+        assert!(!ask.doc.is_open(), "held once opened");
+        drop_drive(&dir);
+    }
+
+    /// A worker asking to read the picture served again before what it
+    /// asked was sent is not served: it is ended, as one saying what it
+    /// should not (#615, the third review's 3).
+    #[test]
+    fn a_worker_reading_again_before_it_was_served_is_ended() {
+        use crate::pdf::tests::Made;
+        let dir = scratch_drive("greedy");
+        let ask = pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0));
+        // What it asks first is not served until the test is over.
+        slow_feeds().lock().unwrap().push((dir.join("a.pdf"), HELD));
+        let mut p = faked("greedy", &dir.join("sent"));
+        let outcome = p.draw(&ask, &|| true);
+        assert!(matches!(&outcome, Outcome::Failed(Failure::NoWorker(_))), "{outcome:?}");
+        assert_eq!(p.pid(), None, "kept");
+        drop_drive(&dir);
+    }
+
+    /// A worker reading the picture served on and on (asking for the next
+    /// reading at once, faster than FileR asks whether the picture is still
+    /// wanted) is ended as any other once it is no longer wanted, or takes
+    /// too long (#615, the fourth review's 1).
+    #[test]
+    fn a_worker_reading_on_and_on_is_ended_as_any_other() {
+        use crate::pdf::tests::Made;
+        let dir = scratch_drive("reader");
+        let made = Made::default().bytes();
+        let read = 16 * 50;
+        // When it read `read` bytes (it reads on, 16 at a time).
+        let read_by = |doc: Arc<Doc>| {
+            std::thread::spawn(move || {
+                let until = Instant::now() + Duration::from_secs(30);
+                while doc.fed() < read && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Instant::now()
+            })
+        };
+        // No longer wanted once it read that much.
+        let ask = pdf_at(&dir, "a.pdf", &made, at(1.0));
+        let read_at = read_by(ask.doc.clone());
+        let mut p = faked("reader", &dir.join("sent"));
+        let outcome = p.draw(&ask, &|| ask.doc.fed() < read);
+        assert!(matches!(outcome, Outcome::Stopped), "{outcome:?}");
+        assert!(ask.doc.fed() >= read, "not read on: {}", ask.doc.fed());
+        let since = read_at.join().unwrap().elapsed();
+        assert!(since < Duration::from_secs(2), "ended {since:?} after it was no longer wanted");
+        assert_eq!(p.pid(), None, "kept");
+        // Taking too long.
+        let timeout = Duration::from_secs(4);
+        let ask = Ask { timeout, ..pdf_at(&dir, "b.pdf", &made, at(1.0)) };
+        let start = Instant::now();
+        let outcome = p.draw(&ask, &|| true);
+        assert!(matches!(outcome, Outcome::Failed(Failure::TooSlow)), "{outcome:?}");
+        assert!(start.elapsed() < timeout + Duration::from_secs(2), "took {:?}", start.elapsed());
+        assert!(ask.doc.fed() >= read, "not read on: {}", ask.doc.fed());
+        assert_eq!(p.pid(), None, "kept");
+        drop_drive(&dir);
+    }
+
+    /// A drive's feeding thread gone (it could not be started, or fell
+    /// over) is started again: what a worker reads of the drive's files is
+    /// read (#615, the fourth review's 6).
+    #[test]
+    fn a_feeding_thread_gone_is_started_again() {
+        use crate::pdf::tests::Made;
+        let dir = scratch_drive("feeder_gone");
+        let (gone, _) = channel::<Feeding>();
+        feeders().lock().unwrap().insert(drive_of(&dir.join("a.pdf")), gone);
+        let mut p = Painter::default();
+        let ask = Ask { timeout: Duration::from_secs(3), ..pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)) };
+        assert_eq!(drawn(&mut p, &ask).size, [200, 100]);
+        drop_drive(&dir);
+    }
+
+    /// An exchange with a worker falling over (a panic) lets go of the file
+    /// it served all the same (#615, the fourth review's 6).
+    #[test]
+    fn an_exchange_falling_over_lets_go_of_its_file() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("exchange_falls");
+        let ask = pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0));
+        let mut p = Painter::default();
+        FALL_OVER.with(|f| f.set(true));
+        let fell = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| p.draw(&ask, &|| true))).is_err();
+        FALL_OVER.with(|f| f.set(false));
+        assert!(fell, "did not fall over");
+        assert!(!ask.doc.is_open(), "held");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a worker answers past what it was asked is not read on (an
+    /// answer of 128 MB each), and it is ended once it is asked again
+    /// (#615, the third review's 3).
+    #[test]
+    fn a_worker_answering_what_it_was_not_asked_is_not_read_on() {
+        let dir = scratch("flood");
+        let mut p = faked("flood", &dir.join("sent"));
+        drawn(&mut p, &svg(RED, at(1.0)));
+        // The next answer read (held until it is taken), none past it.
+        let start = Instant::now();
+        while p.replies_read() < 2 && start.elapsed() < Duration::from_secs(30) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(p.replies_read(), 2, "answers read");
+        let outcome = p.draw(&svg(RED, at(1.0)), &|| true);
+        assert!(matches!(&outcome, Outcome::Failed(Failure::NoWorker(_))), "{outcome:?}");
+        assert_eq!(p.pid(), None, "kept");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker cannot start a process (one taken over by a picture would
+    /// otherwise start one out of its job's bounds): its job holds it
+    /// alone (#615, the third review's 3).
+    #[test]
+    fn a_worker_cannot_start_a_process() {
+        let dir = scratch("spawn");
+        let mut p = faked("spawn", &dir.join("sent"));
+        drawn(&mut p, &svg(RED, at(1.0)));
+        let said = std::fs::read_to_string(dir.join("sent.spawn")).unwrap_or_default();
+        assert!(said.starts_with("refused"), "{said}");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker refused memory while it found it could not draw a picture
+    /// is let go of: what it draws next is not said to lack what it was
+    /// refused (#615, the third review's 5).
+    #[test]
+    fn a_worker_refused_memory_saying_it_cannot_draw_is_let_go_of() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("pdf_squeezed_broken");
+        let mut p = faked("squeeze_broken", &dir.join("sent"));
+        let teller = let_answer_once_told(&dir.join("sent"));
+        let outcome = p.draw(&pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)), &|| true);
+        teller.join().unwrap();
+        let kept = p.pid();
+        let d = drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
+        assert!(!d.squeezed, "the next one said to lack what was refused");
+        assert_eq!(kept, None, "kept");
+        assert!(matches!(outcome, Outcome::Failed(Failure::TooHeavy)), "{outcome:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A page long and narrow, zoomed in, is drawn as long as a texture
+    /// of FileR's may be (32,768 pixels with some graphics cards), past a
+    /// Direct3D 11 texture's 16,384: all of it, not said to be broken (the
+    /// renderer's bitmaps may be longer, see
+    /// `pdf::tests::a_page_is_drawn_as_long_as_a_texture_may_be`; #615, the
+    /// third review's 6).
+    #[test]
+    fn a_long_narrow_pdf_is_drawn_as_long_as_a_texture_may_be() {
+        use crate::pdf::tests::Made;
+        let dir = scratch("pdf_long");
+        let made = Made { size: [10, 14400], pages: &["1 0 0 rg 0 0 10 14400 re f"], ..Default::default() }.bytes();
+        let ask = Ask { max_side: 32768, ..pdf_at(&dir, "long.pdf", &made, at(2.2)) };
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &ask);
+        assert_eq!((d.full, d.asked, d.scale, d.size), ([10.0, 14400.0], 2.2, 2.2, [22, 31680]));
+        for y in [1, 15840, 31678] {
+            assert_eq!(pixel(&d.rgba, 22, 11, y), [255, 0, 0, 255], "at {y}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

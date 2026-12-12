@@ -206,10 +206,10 @@ pub enum Popup {
     PanelMenu { panel: u64, pos: Pos2, sel: usize },
     ViewMenu { panel: u64, pos: Pos2, sel: usize },
     TabList { panel: u64, pos: Pos2, sel: usize },
-    /// The inspector's image filter, opened above the button at `anchor`.
-    InspectorFilter { panel: u64, anchor: Pos2, sel: usize },
-    /// The inspector's image channels, opened above the button at `anchor`.
-    InspectorChannels { panel: u64, anchor: Pos2, sel: usize },
+    /// How the inspector shows its image (its channels, filter and
+    /// outline), opened above the button at `anchor`; `drawn`: its items
+    /// are those of a picture drawn (see `Inspector::shows_drawn`).
+    InspectorImage { panel: u64, anchor: Pos2, sel: usize, drawn: bool },
     /// The theme of the Markdown preview, opened above the button at `anchor`.
     MarkdownTheme { anchor: Pos2, sel: usize },
     /// Editing a bookmark: the name shown, the path and the arguments.
