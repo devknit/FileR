@@ -43,11 +43,13 @@ struct DItem {
     /// A click on the checkbox (or Space) toggles it apart from choosing the
     /// item (`DResult::Toggled`).
     check_apart: bool,
+    /// Said on hover.
+    tip: Option<String>,
 }
 
 impl DItem {
     fn new(label: impl Into<String>) -> Self {
-        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false, indent: 0.0, check_apart: false }
+        Self { glyph: None, tex: None, label: label.into(), shortcut: String::new(), enabled: true, sep: false, check: None, radio: None, checkbox: None, swatch: None, movable: false, indent: 0.0, check_apart: false, tip: None }
     }
     fn sep() -> Self {
         Self { sep: true, enabled: false, ..Self::new("") }
@@ -104,6 +106,10 @@ impl DItem {
     }
     fn swatch(mut self, c: Color32) -> Self {
         self.swatch = Some(c);
+        self
+    }
+    fn tip(mut self, tip: String) -> Self {
+        self.tip = Some(tip);
         self
     }
 }

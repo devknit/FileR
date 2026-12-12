@@ -1,8 +1,8 @@
 use super::*;
 
-/// How long the zoom and the part of an SVG shown stay the same before it
-/// is drawn again for them: not at each step of a zoom or a scroll, nor
-/// while it is scrolled past what was drawn.
+/// How long the zoom and the part of an SVG (a PDF) shown stay the same
+/// before it is drawn again for them: not at each step of a zoom or a
+/// scroll, nor while it is scrolled past what was drawn.
 const REDRAW_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl Inspector {
@@ -68,6 +68,9 @@ impl Inspector {
                 }
             }
             f.status.push(format!("{} × {}", w.round() as u32, h.round() as u32));
+            if let Some(src) = &self.source {
+                f.status.extend(src.notes.iter().cloned());
+            }
             f.zoom_label = Some(format!("{}%", (z * 100.0).round() as u32));
         } else {
             bui.painter().text(body.center(), Align2::CENTER_CENTER, tr("status.loading"), FontId::proportional(12.0), p.text_dim);
@@ -147,8 +150,12 @@ impl Inspector {
         let (tx, rx) = channel();
         let wanted = Arc::new(());
         let serial = next_serial();
-        let job = DecodeJob { serial, path, max_side, svg: Some(want.0), on: self.channels, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
-        painter().ask(serial, (job, SvgSource::Kept(part.doc.clone())));
+        let shown = match part.doc.kind() {
+            crate::render::Kind::Svg => Shown::Svg(want.0),
+            crate::render::Kind::Pdf => Shown::Document(want.0),
+        };
+        let job = DecodeJob { serial, path, max_side, shown, on: self.channels, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
+        painters().ask(serial, job, PaintSource::Kept(part.doc.clone()));
         self.redraw_rx = Some((rx, wanted, serial, want.0));
         #[cfg(test)]
         {

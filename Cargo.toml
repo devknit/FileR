@@ -60,8 +60,21 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Shutdown",
 ] }
 windows-core = "0.58"
+# Also PDFs drawn in the inspector, in a worker process (#615), with
+# Windows' renderer: Windows.Data.Pdf, into Direct2D on WARP.
 windows = { version = "0.58", features = [
     "implement",
+    "Foundation",
+    "Data_Pdf",
+    "Storage_Streams",
+    "Win32_System_WinRT",
+    "Win32_System_WinRT_Pdf",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
     "Win32_Foundation",
     "Win32_Storage_FileSystem",
     "Win32_UI_Controls",

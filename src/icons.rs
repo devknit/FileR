@@ -602,6 +602,13 @@ impl IconCache {
         self.textures.values().filter(|t| t.is_none()).count()
     }
 
+    /// How many images asked for the workers have not answered yet (those
+    /// given none left out): each asks for a frame once it is answered.
+    #[cfg(test)]
+    pub(crate) fn unanswered(&self) -> usize {
+        self.textures.iter().filter(|(k, t)| t.is_none() && !self.failed.contains_key(*k)).count()
+    }
+
     pub fn clear(&mut self) {
         self.textures.clear();
         self.overlay_index.lock().unwrap_or_else(|e| e.into_inner()).states.clear();

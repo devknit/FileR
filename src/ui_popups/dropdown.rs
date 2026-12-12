@@ -181,6 +181,10 @@ impl App {
                                 let can_move = d.movable && d.enabled;
                                 let sense = if can_move { Sense::click_and_drag() } else if d.enabled { Sense::click() } else { Sense::hover() };
                                 let (r, resp) = ui.allocate_exact_size(Vec2::new(row_w, row_h), sense);
+                                let resp = match &d.tip {
+                                    Some(tip) => resp.on_hover_text(tip.as_str()),
+                                    None => resp,
+                                };
                                 rows.push(r);
                                 let mut draw_r = r;
                                 if can_move {
@@ -793,56 +797,55 @@ impl App {
                     DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::PanelMenu { panel, pos, sel }),
                 }
             }
-            Popup::InspectorFilter { panel, anchor, mut sel } => {
-                let nearest = self.panel(panel).and_then(|p| p.inspector.as_ref()).map(|i| i.nearest).unwrap_or(false);
-                let items = [DItem::new(tr("inspector.nearest")).check(nearest), DItem::new(tr("inspector.bilinear")).check(!nearest)];
-                match self.dropdown_above(ctx, "inspector_filter", anchor, &mut sel, &items, 120.0) {
-                    DResult::Close => None,
-                    DResult::Chose(i) => {
-                        if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
-                            insp.nearest = i == 0;
-                        }
-                        None
-                    }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) | DResult::Toggled(_) => Some(Popup::InspectorFilter { panel, anchor, sel }),
+            Popup::InspectorImage { panel, anchor, mut sel, drawn: was } => {
+                let Some(insp) = self.panel(panel).and_then(|p| p.inspector.as_ref()) else { return None };
+                let Some((available, shown)) = insp.channels() else { return None };
+                let (nearest, outline, drawn) = (insp.nearest, insp.outline, insp.shows_drawn());
+                // Its items changed (a picture drawn has no filter): it goes
+                // back to the first, the one now at the place of the one
+                // chosen with the keys not taken for it.
+                if drawn != was {
+                    sel = 0;
                 }
-            }
-            Popup::InspectorChannels { panel, anchor, mut sel } => {
-                let Some((available, shown)) = self.panel(panel).and_then(|p| p.inspector.as_ref()).and_then(|i| i.channels()) else {
-                    return None;
-                };
                 let names = ["inspector.channel_red", "inspector.channel_green", "inspector.channel_blue", "inspector.channel_alpha"];
                 let all: String = "RGBA".chars().zip(available).filter(|(_, on)| *on).map(|(c, _)| c).collect();
                 let all = if all.is_empty() { "RGB".to_string() } else if available[..3].iter().all(|&on| !on) { format!("RGB{all}") } else { all };
                 let every = shown.iter().zip(available).all(|(&s, a)| s || !a) && shown[..3].iter().any(|&on| on);
+                // The channels and the outline are chosen with the menu
+                // open (to see them change); the filter closes it.
                 let mut items = vec![DItem::new(all).checkbox(every).check_apart(), DItem::sep()];
                 items.extend(names.iter().enumerate().map(|(c, n)| DItem::new(tr(n)).checkbox(shown[c]).on(available[c]).check_apart()));
-                match self.dropdown_above(ctx, "inspector_channels", anchor, &mut sel, &items, 140.0) {
-                    DResult::Close => None,
-                    DResult::Chose(0) => {
-                        if let Some(i) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
-                            i.all_channels();
-                        }
-                        None
+                items.push(DItem::sep());
+                // Not of a picture drawn (an SVG's, a PDF's page): drawn
+                // again for the zoom it is shown at, its pixels are not
+                // scaled.
+                let filter = (!drawn).then(|| {
+                    items.extend([DItem::new(tr("inspector.nearest")).check(nearest), DItem::new(tr("inspector.bilinear")).check(!nearest), DItem::sep()]);
+                    items.len() - 3
+                });
+                let outline_at = items.len();
+                items.push(DItem::new(tr("inspector.outline")).checkbox(outline).check_apart().tip(tr("inspector.outline_tip")));
+                let chosen = match self.dropdown_above(ctx, "inspector_image", anchor, &mut sel, &items, 140.0) {
+                    DResult::Close => return None,
+                    DResult::Chose(i) => Some((i, false)),
+                    DResult::Toggled(i) => Some((i, true)),
+                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => None,
+                };
+                let open = Some(Popup::InspectorImage { panel, anchor, sel, drawn });
+                let Some((i, toggled)) = chosen else { return open };
+                let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) else { return None };
+                match i {
+                    0 => insp.all_channels(),
+                    2..=5 if toggled => insp.toggle_channel(i - 2),
+                    2..=5 => insp.solo_channel(i - 2),
+                    i if i == outline_at => insp.outline = !insp.outline,
+                    i if filter.is_some_and(|f| i == f || i == f + 1) => {
+                        insp.nearest = filter == Some(i);
+                        return None;
                     }
-                    DResult::Chose(i) => {
-                        if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
-                            insp.solo_channel(i - 2);
-                        }
-                        None
-                    }
-                    DResult::Toggled(i) => {
-                        if let Some(insp) = self.panel_mut(panel).and_then(|p| p.inspector.as_mut()) {
-                            if i == 0 {
-                                insp.all_channels();
-                            } else {
-                                insp.toggle_channel(i - 2);
-                            }
-                        }
-                        Some(Popup::InspectorChannels { panel, anchor, sel })
-                    }
-                    DResult::None | DResult::Moved(..) | DResult::Reordered(_) => Some(Popup::InspectorChannels { panel, anchor, sel }),
+                    _ => {}
                 }
+                open
             }
             Popup::MarkdownTheme { anchor, mut sel } => {
                 use crate::markdown::{label, LIGHT_END, THEMES};

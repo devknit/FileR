@@ -185,12 +185,9 @@ impl App {
                     let below = !insp.below;
                     panels[pi].toggle_inspector(below);
                 }
-                crate::inspector::Event::FilterMenu(anchor) => {
-                    let sel = usize::from(!insp.nearest);
-                    self.acts.push(Act::Popup(Popup::InspectorFilter { panel: id, anchor, sel }));
-                }
-                crate::inspector::Event::ChannelMenu(anchor) => {
-                    self.acts.push(Act::Popup(Popup::InspectorChannels { panel: id, anchor, sel: 0 }));
+                crate::inspector::Event::ImageMenu(anchor) => {
+                    let drawn = insp.shows_drawn();
+                    self.acts.push(Act::Popup(Popup::InspectorImage { panel: id, anchor, sel: 0, drawn }));
                 }
                 crate::inspector::Event::ThemeMenu(anchor) => {
                     self.acts.push(Act::Popup(Popup::MarkdownTheme { anchor, sel: 0 }));

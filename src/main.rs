@@ -24,6 +24,7 @@ mod ops;
 mod overlay;
 mod palette;
 mod persist;
+mod pdf;
 mod platform;
 mod probe;
 mod render;
