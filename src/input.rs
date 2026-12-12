@@ -235,18 +235,25 @@ impl App {
     }
 
     /// The keys of the inspector: the arrows, the page keys, Home and End
-    /// scroll it; Ctrl+A chooses all its text and Ctrl+C copies what is
-    /// chosen; Esc lets go of what is chosen, then gives the keys back to
-    /// the listing.
+    /// scroll it; Ctrl+PageUp and Ctrl+PageDown turn a PDF's pages; Ctrl+A
+    /// chooses all its text and Ctrl+C copies what is chosen; Esc lets go
+    /// of what is chosen, then gives the keys back to the listing.
     fn insp_keys(&mut self, ctx: &Context) {
         use crate::inspector::Nav;
         let mut navs = Vec::new();
+        let paged = self.active().inspector.as_ref().is_some_and(|i| i.page_nav().is_some());
+        let mut turn = 0;
         let (all, esc, copy) = ctx.input_mut(|i| {
             // The moving keys with Shift and Ctrl, in order; not with Alt
-            // (Alt+Left is Back), nor Ctrl+PageUp and Ctrl+PageDown (the tabs).
+            // (Alt+Left is Back), nor Ctrl+PageUp and Ctrl+PageDown (the
+            // tabs), but where they turn a PDF's pages (#618).
             i.events.retain(|e| {
                 let Event::Key { key, pressed: true, modifiers: m, .. } = e else { return true };
                 let ctrl = m.ctrl || m.command;
+                if paged && ctrl && !m.shift && !m.alt && matches!(key, Key::PageUp | Key::PageDown) {
+                    turn += if *key == Key::PageUp { -1 } else { 1 };
+                    return false;
+                }
                 let n = match key {
                     Key::ArrowUp => Nav::Up,
                     Key::ArrowDown => Nav::Down,
@@ -271,6 +278,9 @@ impl App {
         let Some(insp) = self.active_mut().inspector.as_mut() else { return };
         for (n, shift, ctrl) in navs {
             insp.nav(n, shift, ctrl);
+        }
+        if turn != 0 {
+            insp.turn_page(turn);
         }
         if all {
             insp.select_all();

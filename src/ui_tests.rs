@@ -5138,6 +5138,20 @@ impl Harness {
         }
         self.shapes.iter().find_map(|c| find(&c.shape, text))
     }
+
+    /// Where the last frame stepped drew `text` (as one piece), each time.
+    fn text_rects(&self, text: &str) -> Vec<egui::Rect> {
+        fn find(s: &egui::Shape, text: &str, out: &mut Vec<egui::Rect>) {
+            match s {
+                egui::Shape::Text(t) if t.galley.text() == text => out.push(t.galley.rect.translate(t.pos.to_vec2())),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| find(s, text, out)),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        self.shapes.iter().for_each(|c| find(&c.shape, text, &mut out));
+        out
+    }
 }
 
 /// FileR asked to close while a job runs asks first (the job, ended with
@@ -8709,11 +8723,95 @@ fn the_inspector_says_a_picture_needs_more_memory_and_reads_it_again_with_more()
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A PDF's pages are turned in the inspector with the buttons beside the
+/// one shown, and with Ctrl+PageUp and Ctrl+PageDown while it has the
+/// keys: the page shown is let go of at once, said to be loading until the
+/// other is drawn, and that one drawn again for its zoom. No further than
+/// its first and last pages. Another file is shown from its first page; one
+/// of a single page says so, with no buttons (#618).
+#[test]
+fn the_inspector_turns_a_pdfs_pages() {
+    use crate::i18n::{tr, trf};
+    use crate::pdf::tests::Made;
+    let mut h = Harness::new();
+    let (red, green, blue) = ("1 0 0 rg 0 0 200 100 re f", "0 1 0 rg 0 0 200 100 re f", "0 0 1 rg 0 0 200 100 re f");
+    let dir = file_in_inspector(&mut h, "a.pdf", Made { pages: &[red, green, blue], ..Default::default() }.bytes());
+    let insp = |h: &Harness| h.app.active().inspector.as_ref().unwrap().drawn_pixel(100, 50);
+    let nav = |h: &Harness| h.app.active().inspector.as_ref().unwrap().page_nav();
+    let told = |page: u32, count: u32| trf("inspector.page", &[("page", &page), ("count", &count)]);
+    let color = |c: [u8; 3]| Some(egui::Color32::from_rgb(c[0], c[1], c[2]));
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!((insp(&h), nav(&h)), (color([255, 0, 0]), Some((0, 3))));
+    // The buttons, on the row of the pages told (the path bar has the same
+    // chevrons).
+    let beside = |h: &Harness, g: char, count: u32| -> Option<Rect> {
+        let row = h.text_rect(&told(1, count)).or_else(|| h.text_rect("200 × 100"))?.y_range();
+        h.text_rects(&g.to_string()).into_iter().find(|r| row.contains(r.center().y))
+    };
+    use crate::theme::glyph::{CHEVRON_LEFT, CHEVRON_RIGHT};
+    let pages = h.text_rect(&told(1, 3)).expect("its pages not told");
+    let next = beside(&h, CHEVRON_RIGHT, 3).expect("no button to the next page");
+    let back = beside(&h, CHEVRON_LEFT, 3).expect("no button to the page before");
+    assert!(back.right() <= pages.left() && pages.right() <= next.left(), "not beside its pages: {back:?} {pages:?} {next:?}");
+    // Each says what it does, and its key, on hover.
+    for (r, tip) in [(next, "inspector.next_page"), (back, "inspector.prev_page")] {
+        h.move_to(r.center());
+        for _ in 0..60 {
+            h.step(Vec::new());
+        }
+        assert!(h.text_drawn(&tr(tip)), "{tip} not said on hover");
+    }
+    // At the first page, none before it.
+    h.click(back.center());
+    step_for(&mut h, 0.3, |_| false);
+    assert_eq!((insp(&h), nav(&h)), (color([255, 0, 0]), Some((0, 3))), "turned back past the first page");
+    h.click(next.center());
+    assert_eq!(inspector_shows(&h), "(loading)", "the first page still shown");
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!((insp(&h), nav(&h)), (color([0, 255, 0]), Some((1, 3))));
+    assert!(h.text_drawn(&told(2, 3)), "not told it is the second");
+    // Drawn again for its zoom: the same page.
+    let wide = |h: &Harness| h.app.active().inspector.as_ref().unwrap().drawn_size().map_or(0, |s| s[0]);
+    let fitted = wide(&h);
+    zoom_inspector(&mut h, 5);
+    assert!(step_for(&mut h, 20.0, |h| wide(h) > fitted), "not drawn again: {}", wide(&h));
+    assert_eq!(insp(&h), color([0, 255, 0]), "another page drawn for its zoom");
+    // The keys, while the inspector has them; no further than its last page.
+    h.app.insp_focus = true;
+    h.key(egui::Key::PageDown, Modifiers::CTRL);
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)" && nav(h) == Some((2, 3))), "shows {:?} of {:?}", inspector_shows(&h), nav(&h));
+    assert_eq!(insp(&h), color([0, 0, 255]));
+    h.key(egui::Key::PageDown, Modifiers::CTRL);
+    step_for(&mut h, 0.3, |_| false);
+    assert_eq!((inspector_shows(&h).as_str(), nav(&h)), ("(image)", Some((2, 3))), "turned past the last page");
+    h.key(egui::Key::PageUp, Modifiers::CTRL);
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)" && nav(h) == Some((1, 3))), "shows {:?} of {:?}", inspector_shows(&h), nav(&h));
+    assert_eq!(insp(&h), color([0, 255, 0]));
+    h.app.insp_focus = false;
+    // Another file, from its first page; one of a single page.
+    std::fs::write(dir.join("b.pdf"), Made { pages: &[blue, red], ..Default::default() }.bytes()).unwrap();
+    std::fs::write(dir.join("c.pdf"), Made { pages: &[green], ..Default::default() }.bytes()).unwrap();
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 3);
+    h.app.tab_mut().move_cursor(1, false);
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)" && insp(h) == color([0, 0, 255])), "shows {:?}", inspector_shows(&h));
+    assert_eq!(nav(&h), Some((0, 2)));
+    assert!(h.text_drawn(&told(1, 2)), "its pages not told");
+    h.app.tab_mut().move_cursor(2, false);
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == "(image)" && insp(h) == color([0, 255, 0])), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 0.3, |_| false);
+    assert_eq!(nav(&h), None);
+    assert!(h.text_drawn(&told(1, 1)), "its one page not told");
+    assert!(beside(&h, CHEVRON_RIGHT, 1).is_none() && beside(&h, CHEVRON_LEFT, 1).is_none(), "buttons to other pages");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An Illustrator file saved as a PDF is shown as its first page, of its
-/// own size in points (fitted at first), its size and pages told in the
-/// footer at the inspector's own width; drawn again for the zoom it is
-/// shown at, and not again while nothing changes. An Illustrator 8 file is
-/// shown as the thumbnail it holds, said so in the footer (#615).
+/// own size in points (fitted at first), its size told in the footer at the
+/// inspector's own width and its pages beside its menu button (#618);
+/// drawn again for the zoom it is shown at, and not again while nothing
+/// changes. An Illustrator 8 file is shown as the thumbnail it holds, said
+/// so in the footer (#615).
 #[test]
 fn the_inspector_shows_a_pdf_as_its_first_page() {
     use crate::pdf::tests::{ai7, ai8, Made, RED_BLUE};
@@ -8729,7 +8827,7 @@ fn the_inspector_shows_a_pdf_as_its_first_page() {
     step_for(&mut h, 0.5, |_| false);
     assert_eq!(insp(&h), (Some([250, 125]), 0), "at 100 %: 200 × 100 points, 250 × 125 pixels at 125 %");
     assert!(h.text_drawn("200 × 100"), "its size not in the footer");
-    let pages = crate::i18n::trf("inspector.pages", &[("count", &3)]);
+    let pages = crate::i18n::trf("inspector.page", &[("page", &1), ("count", &3)]);
     assert!(h.text_drawn(&pages), "its pages not told");
     // 1.15 ^ 5: 201 %.
     zoom_inspector(&mut h, 5);
@@ -8771,8 +8869,9 @@ fn the_inspector_shows_a_pdf_as_its_first_page() {
         out.into_iter().find(|(r, _)| row.contains(r.center().y))
     };
     // At the inspector's own width all of it is told; narrower, what the
-    // footer tells is not drawn over the button on its left: its pages are
-    // told, and what is left out said to be, all of it on hover.
+    // footer tells is not drawn over the buttons on its left: its pages are
+    // told beside them, and what is left out said to be, all of it on
+    // hover.
     fn over(s: &egui::Shape, r: Rect, out: &mut Vec<String>) {
         match s {
             egui::Shape::Text(t) if t.galley.rect.translate(t.pos.to_vec2()).intersects(r) => out.push(t.galley.text().to_string()),
@@ -8797,16 +8896,20 @@ fn the_inspector_shows_a_pdf_as_its_first_page() {
         let mut all = Vec::new();
         h.shapes.iter().for_each(|c| texts_in(&c.shape, &mut all));
         all.retain(|(_, r, _)| row.contains(r.center().y));
+        let mut on_pages = Vec::new();
+        h.shapes.iter().for_each(|c| over(&c.shape, told.0.shrink(1.0), &mut on_pages));
+        assert_eq!(on_pages, [pages.as_str()], "{share}: drawn over its pages");
+        assert!(!told.1, "{share}: its pages cut short");
         if share == crate::app::INSPECTOR_W {
-            assert!(dots.is_none() && !told.1 && size.is_some_and(|s| !s.1), "not all of it told at the inspector's own width: {all:?}");
+            assert!(dots.is_none() && size.is_some_and(|s| !s.1), "not all of it told at the inspector's own width: {all:?}");
         }
-        assert!(size.is_some() != (dots.is_some() || told.1), "{share}: its size neither told nor said to be left out: {all:?}");
-        if let Some((r, _)) = dots.or(Some(told).filter(|t| t.1)) {
+        assert!(size.is_some() != dots.is_some(), "{share}: its size neither told nor said to be left out: {all:?}");
+        if let Some((r, _)) = dots {
             h.move_to(r.center());
             for _ in 0..60 {
                 h.step(Vec::new());
             }
-            assert!(h.text_drawn(&format!("200 × 100  {pages}")), "{share}: all of it not shown on hover");
+            assert!(h.text_drawn("200 × 100"), "{share}: all of it not shown on hover");
             h.move_to(Pos2::ZERO);
             for _ in 0..3 {
                 h.step(Vec::new());

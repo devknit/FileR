@@ -86,6 +86,10 @@ impl Inspector {
                 }
             }
             f.status.push(format!("{} × {}", w.round() as u32, h.round() as u32));
+            // One page: told (more are turned in the footer).
+            if self.pages == Some(1) {
+                f.status.push(trf("inspector.page", &[("page", &1), ("count", &1)]));
+            }
             if let Some(src) = &self.source {
                 f.status.extend(src.notes.iter().cloned());
             }
@@ -172,7 +176,7 @@ impl Inspector {
             crate::render::Kind::Svg => Shown::Svg(want.0),
             crate::render::Kind::Pdf => Shown::Document(want.0),
         };
-        let job = DecodeJob { serial, path, max_side, shown, on: self.channels, memory: self.memory, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
+        let job = DecodeJob { serial, path, max_side, shown, on: self.channels, memory: self.memory, page: self.page, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
         painters().ask(serial, job, PaintSource::Kept(part.doc.clone()));
         self.redraw_rx = Some((rx, wanted, serial, want.0));
         self.redraw_memory = self.memory;
