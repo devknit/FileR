@@ -716,6 +716,11 @@ pub fn is_image(e: &Entry) -> bool {
     IMAGE_EXT.contains(&e.ext.as_str())
 }
 
+/// An SVG or SVGZ file (drawn by `svg`, not decoded as the images are).
+pub fn is_svg(e: &Entry) -> bool {
+    !e.is_dir && matches!(e.ext.as_str(), "svg" | "svgz")
+}
+
 /// Name shown for a path: the last component, or the drive for roots.
 pub fn display_name(path: &Path) -> String {
     if is_this_pc(path) {

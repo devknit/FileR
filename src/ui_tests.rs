@@ -24,6 +24,12 @@ struct Harness {
     /// Input goes through `raw_input_hook` first, as eframe does for the
     /// main window (not for the other windows).
     hook: bool,
+    /// The size of the main window, in points (1100 × 680).
+    screen: Vec2,
+    /// The longest side of a texture (none: egui's, 2048).
+    max_texture_side: Option<usize>,
+    /// How long the last frame stepped asked to wait for the next one.
+    repaint_delay: std::time::Duration,
     /// The empty folder of this test the main window starts in (removed
     /// after the app is gone).
     dir: TestDir,
@@ -132,7 +138,7 @@ impl Harness {
         let dir = TestDir::new();
         let home = TestHome::new();
         let app = App::with_context(ctx.clone(), 0, Options::default(), State::default(), Some(dir.0.clone()));
-        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true, dir, home };
+        let mut h = Self { _guard: guard, ctx, app, time: 0.0, mods: Modifiers::NONE, pointer: Pos2::ZERO, commands: Vec::new(), shapes: Vec::new(), ime: false, cursor: egui::CursorIcon::Default, hook: true, screen: Vec2::new(1100.0, 680.0), max_texture_side: None, repaint_delay: std::time::Duration::MAX, dir, home };
         for _ in 0..3 {
             h.step(Vec::new());
         }
@@ -142,7 +148,8 @@ impl Harness {
     fn step(&mut self, events: Vec<Event>) {
         self.time += 1.0 / 60.0;
         let mut raw = RawInput {
-            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100.0, 680.0))),
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.screen)),
+            max_texture_side: self.max_texture_side,
             time: Some(self.time),
             modifiers: self.mods,
             events,
@@ -159,6 +166,7 @@ impl Harness {
         });
         if let Some(v) = out.viewport_output.get(&egui::ViewportId::ROOT) {
             self.commands.extend(v.commands.iter().cloned());
+            self.repaint_delay = v.repaint_delay;
         }
         self.shapes = out.shapes;
         self.ime = out.platform_output.ime.is_some();
@@ -8165,6 +8173,409 @@ fn the_inspector_shows_an_image_once_it_is_written_whole() {
     std::fs::write(dir.join("w.png"), "broken again, longer").unwrap();
     assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(binary)"), "shows {:?}", inspector_shows(&h));
     assert!(h.app.active().inspector.as_ref().unwrap().channels().is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An SVG of 30 × 20 filled red.
+const RED_SVG: &str = "<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'><rect width='30' height='20' fill='red'/></svg>";
+
+/// `data` as gzip, stored (not compressed): an SVGZ made without a
+/// compressor.
+fn gzip_stored(data: &[u8]) -> Vec<u8> {
+    let mut crc = !0u32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 0xff];
+    let blocks: Vec<&[u8]> = data.chunks(65535).collect();
+    for (k, block) in blocks.iter().enumerate() {
+        let len = block.len() as u16;
+        out.push(u8::from(k + 1 == blocks.len()));
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend_from_slice(block);
+    }
+    out.extend((!crc).to_le_bytes());
+    out.extend((data.len() as u32).to_le_bytes());
+    out
+}
+
+/// An SVG is shown as a picture of its own size (with the button showing
+/// its text); larger than is drawn, as its text (#614).
+#[test]
+fn the_inspector_shows_an_svg_as_a_picture() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.svg", RED_SVG);
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().image_size();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(size(&h), [30, 20], "its own size");
+    assert!(h.text_drawn("30 × 20"), "its size not in the footer");
+    assert!(h.text_drawn(&crate::theme::glyph::EYE.to_string()), "no button for its text");
+    // 17.5 MB.
+    let big = format!("<svg xmlns='http://www.w3.org/2000/svg' width='30' height='20'><!--{}--></svg>", "x".repeat(crate::textload::TEXT_LIMIT as usize * 70));
+    std::fs::write(dir.join("a.svg"), big).unwrap();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h).starts_with("<svg")), "shows {:?}", inspector_shows(&h).chars().take(20).collect::<String>());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An SVGZ is unpacked and shown as a picture: it has no text to show.
+#[test]
+fn the_inspector_shows_an_svgz_as_a_picture() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.svgz", gzip_stored(RED_SVG.as_bytes()));
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(h.app.active().inspector.as_ref().unwrap().image_size(), [30, 20]);
+    assert!(!h.text_drawn(&crate::theme::glyph::EYE.to_string()), "a button for text it does not have");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A broken SVG is shown as a broken image is; its text can be shown.
+#[test]
+fn the_inspector_shows_a_broken_svg_as_a_broken_image() {
+    let broken = "<svg xmlns='http://www.w3.org/2000/svg' width='30'";
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.svg", broken);
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(binary)"), "shows {:?}", inspector_shows(&h));
+    let eye = h.text_rect(&crate::theme::glyph::EYE.to_string()).expect("no button for its text");
+    h.click(eye.center());
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == broken), "shows {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The button of an SVG shows its text or its picture, and stays as it is
+/// for the next SVG, as Markdown's preview does (#614).
+#[test]
+fn an_svg_is_shown_as_its_picture_or_its_text() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.svg", RED_SVG);
+    let eye = |h: &Harness| h.text_rect(&crate::theme::glyph::EYE.to_string()).expect("no button for its text").center();
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    h.click(eye(&h));
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == RED_SVG), "shows {:?}", inspector_shows(&h));
+    h.click(eye(&h));
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    // As text, the next SVG is shown as text too.
+    h.click(eye(&h));
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == RED_SVG), "shows {:?}", inspector_shows(&h));
+    let blue = RED_SVG.replace("red", "blue");
+    std::fs::write(dir.join("b.svg"), &blue).unwrap();
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    assert!(step_for(&mut h, 5.0, |h| inspector_shows(h) == blue), "shows {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Steps with Ctrl+wheel over the inspector's body, `notches` up (zooming
+/// in) or down.
+fn zoom_inspector(h: &mut Harness, notches: i32) {
+    let body = h.app.active().inspector.as_ref().unwrap().body_rect().expect("no body");
+    h.move_to(body.center());
+    h.mods = Modifiers::CTRL;
+    for _ in 0..notches.abs() {
+        let delta = Vec2::new(0.0, 50.0 * notches.signum() as f32);
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta, modifiers: Modifiers::CTRL }]);
+    }
+    h.mods = Modifiers::NONE;
+    h.step(Vec::new());
+}
+
+/// An SVG is shown at the zoom chosen, its own size being 100 %: drawn
+/// again for that zoom (sharp, not scaled), once the zoom stays a while,
+/// what was drawn shown scaled until then; not drawn again while the zoom
+/// stays the same (#614).
+#[test]
+fn an_svg_is_drawn_again_for_the_zoom_it_is_shown_at() {
+    let mut h = Harness::new();
+    h.ctx.set_pixels_per_point(1.25);
+    let icon = "<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16'><rect width='16' height='16' fill='red'/><rect x='4' y='4' width='8' height='8' fill='blue'/></svg>";
+    let dir = file_in_inspector(&mut h, "icon.svg", icon);
+    let insp = |h: &Harness| -> (Option<[usize; 2]>, usize) {
+        let i = h.app.active().inspector.as_ref().unwrap();
+        (i.drawn_size(), i.redraws())
+    };
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 0.5, |_| false);
+    assert_eq!(insp(&h), (Some([20, 20]), 0), "at 100 %: 16 points, 20 pixels at 125 %");
+    // 1.15 ^ 15: 814 %.
+    zoom_inspector(&mut h, 15);
+    assert!(h.text_drawn("814%"), "not zoomed");
+    assert_eq!(insp(&h), (Some([20, 20]), 0), "drawn again at each step");
+    assert_eq!(inspector_shows(&h), "(image)", "what was drawn is not shown until then");
+    let want = (16.0 * 1.15f32.powi(15) * 1.25).ceil() as usize;
+    assert!(step_for(&mut h, 10.0, |h| insp(h).0 == Some([want, want])), "drawn {:?}, not {want}", insp(&h));
+    step_for(&mut h, 1.0, |_| false);
+    assert_eq!(insp(&h), (Some([want, want]), 1), "drawn again once");
+    // Back to 100 %.
+    zoom_inspector(&mut h, -15);
+    assert!(step_for(&mut h, 10.0, |h| insp(h).0 == Some([20, 20])), "drawn {:?}", insp(&h));
+    assert_eq!(insp(&h).1, 2);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Zoomed in past the pixels drawn at once, an SVG is drawn as the part of
+/// it seen (and some around); scrolled away, drawn again as the part then
+/// seen (#614).
+#[test]
+fn an_svg_zoomed_in_far_is_drawn_as_the_part_seen() {
+    let mut h = Harness::new();
+    let grid: String = (0..20).map(|k| format!("<rect x='{}' width='25' height='1000' fill='#{:02x}0080'/>", k * 50, k * 12)).collect();
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>{grid}</svg>");
+    let dir = file_in_inspector(&mut h, "big.svg", svg);
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().drawn_size();
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let fitted = size(&h).unwrap();
+    assert!(fitted[0] < 1000, "not fitted: {fitted:?}");
+    zoom_inspector(&mut h, 20);
+    let part = |h: &Harness| size(h).filter(|s| s[0] > fitted[0]);
+    assert!(step_for(&mut h, 10.0, |h| part(h).is_some()), "not drawn again: {:?}", size(&h));
+    let [w, ht] = part(&h).unwrap();
+    assert!((w * ht) as u64 <= crate::render::PIXEL_CAP, "{w} × {ht}");
+    assert!(step_for(&mut h, 2.0, |h| svg_shown(h).is_some_and(|s| drawn_as_seen(&s))), "not drawn as seen: {:?}", svg_shown(&h));
+    let redraws = h.app.active().inspector.as_ref().unwrap().redraws();
+    // Scrolled far down: drawn again.
+    let body = h.app.active().inspector.as_ref().unwrap().body_rect().unwrap();
+    h.move_to(body.center());
+    for _ in 0..10 {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -2000.0), modifiers: Modifiers::NONE }]);
+    }
+    assert!(step_for(&mut h, 10.0, |h| h.app.active().inspector.as_ref().unwrap().redraws() > redraws), "not drawn again once scrolled");
+    assert!(step_for(&mut h, 10.0, |h| svg_shown(h).is_some_and(|s| drawn_as_seen(&s) && s.seen[1] > 500.0)), "not drawn as seen: {:?}", svg_shown(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of the SVG the active panel's inspector shows: what is seen, and what
+/// is drawn.
+fn svg_shown(h: &Harness) -> Option<crate::inspector::SvgShown> {
+    h.app.active().inspector.as_ref().and_then(|i| i.svg_shown())
+}
+
+/// Whether the SVG an inspector shows is drawn for how it is seen: the
+/// part drawn covers what is seen, at the scale it is shown at (not
+/// smaller).
+fn drawn_as_seen(s: &crate::inspector::SvgShown) -> bool {
+    let at = |k: usize| (s.size[k] as f32 / s.shows[k + 2] / s.scale - 1.0).abs() < 0.01;
+    crate::render::covers(s.shows, s.seen) && (s.asked / s.scale - 1.0).abs() < 0.002 && at(0) && at(1)
+}
+
+/// How many times the active panel's inspector asked for the SVG it shows
+/// to be drawn again, and whether it is being drawn again.
+fn redraws(h: &Harness) -> (usize, bool) {
+    h.app.active().inspector.as_ref().map(|i| (i.redraws(), i.redrawing())).unwrap_or_default()
+}
+
+/// The frames asked for within `secs`, stepping as eframe would (or
+/// sooner): how long each asked to wait for the next, those shorter than
+/// `short`.
+fn frames_asked(h: &mut Harness, secs: f32, short: std::time::Duration) -> Vec<std::time::Duration> {
+    let start = std::time::Instant::now();
+    let mut asked = Vec::new();
+    while start.elapsed() < std::time::Duration::from_secs_f32(secs) {
+        h.step(Vec::new());
+        if h.repaint_delay < short {
+            asked.push(h.repaint_delay);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    asked
+}
+
+/// Zoomed in on an SVG 500,000 units across and scrolled to its right and
+/// bottom edges, at one zoom after another, it is drawn again for what is
+/// seen once, not again and again: once drawn, the inspector asks for no
+/// frame while nothing changes (#614, the second review's 5: what is seen
+/// came out past the picture's edge by an `f32`'s last bit at some zooms).
+#[test]
+fn an_svg_drawn_again_at_the_far_edges_of_a_large_picture_is_left_so() {
+    let mut h = Harness::new();
+    h.ctx.set_pixels_per_point(1.25);
+    let svg = "<svg xmlns='http://www.w3.org/2000/svg' width='500000' height='500000'><rect width='500000' height='500000' fill='#08f'/><circle cx='499990' cy='499990' r='8' fill='red'/></svg>";
+    let dir = file_in_inspector(&mut h, "edge.svg", svg);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    // At least 2 % (the first step), then 1.15 times as much at each.
+    zoom_inspector(&mut h, 22);
+    let body = h.app.active().inspector.as_ref().unwrap().body_rect().unwrap();
+    let settled = |h: &Harness| !redraws(h).1 && svg_shown(h).is_some_and(|s| drawn_as_seen(&s) && s.seen[0] + s.seen[2] >= 499_999.0 && s.seen[1] + s.seen[3] >= 499_999.0);
+    for step in 0..6 {
+        if step > 0 {
+            zoom_inspector(&mut h, 1);
+        }
+        h.move_to(body.center());
+        for _ in 0..20 {
+            h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(-1e5, -1e5), modifiers: Modifiers::NONE }]);
+        }
+        assert!(step_for(&mut h, 15.0, settled), "step {step}: not drawn at the edges: {:?}, {:?}", svg_shown(&h), redraws(&h));
+        // What the wheel set going comes to rest, and egui's tooltips, held
+        // back for a while after a scroll, are let be (in egui's time, going
+        // on a frame's time at each frame).
+        for _ in 0..120 {
+            h.step(Vec::new());
+        }
+        let after = redraws(&h).0;
+        let asked = frames_asked(&mut h, 0.8, std::time::Duration::from_millis(500));
+        assert!(asked.is_empty(), "step {step}: frames asked for while nothing changed: {asked:?}, {:?}", svg_shown(&h));
+        assert_eq!(redraws(&h), (after, false), "step {step}: drawn again, nothing having changed: {:?}", svg_shown(&h));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Scrolled on past what was drawn of it, an SVG zoomed in is drawn again
+/// once the scrolling stops (and stays so for a while), not as it goes on
+/// (#614, the second review's 7).
+#[test]
+fn an_svg_scrolled_on_is_drawn_again_once_the_scrolling_stops() {
+    let mut h = Harness::new();
+    let grid: String = (0..20).map(|k| format!("<rect x='{}' width='25' height='1000' fill='#{:02x}0080'/>", k * 50, k * 12)).collect();
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1000' height='1000'>{grid}</svg>");
+    let dir = file_in_inspector(&mut h, "big.svg", svg);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    zoom_inspector(&mut h, 20);
+    assert!(step_for(&mut h, 10.0, |h| redraws(h) == (1, false) && svg_shown(h).is_some_and(|s| drawn_as_seen(&s))), "not drawn again: {:?}", redraws(&h));
+    let before = svg_shown(&h).unwrap();
+    // Scrolled down a little every 30 ms, for 1.5 s: past what was drawn.
+    let body = h.app.active().inspector.as_ref().unwrap().body_rect().unwrap();
+    h.move_to(body.center());
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_millis(1500) {
+        h.step(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: Vec2::new(0.0, -40.0), modifiers: Modifiers::NONE }]);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+    let scrolled = svg_shown(&h).unwrap();
+    assert!(!crate::render::covers(before.shows, scrolled.seen), "not scrolled past what was drawn: {before:?}, {scrolled:?}");
+    assert_eq!(redraws(&h).0, 1, "drawn again as it was scrolled");
+    assert!(step_for(&mut h, 10.0, |h| redraws(h) == (2, false) && svg_shown(h).is_some_and(|s| drawn_as_seen(&s))), "not drawn again once it stopped: {:?}", redraws(&h));
+    step_for(&mut h, 0.5, |_| false);
+    assert_eq!(redraws(&h), (2, false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An SVG being drawn again for its zoom when the cursor moves on is not
+/// shown: the next file is, as it is drawn (#614, the second review's 9).
+#[test]
+fn an_svg_drawn_again_once_the_cursor_moved_on_is_not_shown() {
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.svg", RED_SVG);
+    let blue = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'><rect width='40' height='10' fill='blue'/></svg>";
+    std::fs::write(dir.join("b.svg"), blue).unwrap();
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().drawn_size();
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert_eq!(size(&h), Some([30, 20]));
+    // Drawn again in 1.5 s.
+    crate::inspector::slow_paints().lock().unwrap().push((dir.join("a.svg"), std::time::Duration::from_millis(1500)));
+    zoom_inspector(&mut h, 10);
+    assert!(step_for(&mut h, 2.0, |h| redraws(h) == (1, true)), "not being drawn again: {:?}", redraws(&h));
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    assert!(step_for(&mut h, 10.0, |h| size(h) == Some([40, 10])), "the next file not shown: {:?}", size(&h));
+    // Past when the first would have been drawn.
+    step_for(&mut h, 2.5, |_| false);
+    assert_eq!(size(&h), Some([40, 10]), "the first file drawn again shown");
+    assert_eq!(inspector_shows(&h), "(image)");
+    crate::inspector::slow_paints().lock().unwrap().retain(|(p, _)| !p.starts_with(&dir));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Two inspectors showing SVGs are each drawn again for their own zoom,
+/// one after the other (#614, the second review's 9).
+#[test]
+fn two_inspectors_have_their_svgs_drawn_again_each_for_its_zoom() {
+    let mut h = Harness::new();
+    h.app.exec(Cmd::SplitRight);
+    h.step(Vec::new());
+    let mut ids = Vec::new();
+    h.app.root.leaves(&mut ids);
+    assert_eq!(ids.len(), 2);
+    let blue = "<svg xmlns='http://www.w3.org/2000/svg' width='40' height='10'><rect width='40' height='10' fill='blue'/></svg>";
+    let mut dirs = Vec::new();
+    for (&id, (name, text)) in ids.iter().zip([("a.svg", RED_SVG), ("b.svg", blue)]) {
+        let dir = inspector_dir(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), text).unwrap();
+        h.app.active_panel = id;
+        h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+        h.wait_listed(id, 1);
+        h.app.tab_mut().move_cursor(0, false);
+        h.app.exec(Cmd::ToggleInspector);
+        assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "{name} shows {:?}", inspector_shows(&h));
+        dirs.push(dir);
+    }
+    let at = |h: &Harness, id: u64| h.app.panel(id).unwrap().inspector.as_ref().map(|i| (i.drawn_size(), i.redraws()));
+    assert_eq!((at(&h, ids[0]), at(&h, ids[1])), (Some((Some([30, 20]), 0)), Some((Some([40, 10]), 0))));
+    // 1.15 ^ 10 (405 %) and 1.15 ^ 5 (201 %), one zoomed right after the
+    // other.
+    for (&id, notches) in ids.iter().zip([10, 5]) {
+        h.app.active_panel = id;
+        h.step(Vec::new());
+        zoom_inspector(&mut h, notches);
+    }
+    let want = |w: f32, h: f32, n: i32| [(w * 1.15f32.powi(n)).ceil() as usize, (h * 1.15f32.powi(n)).ceil() as usize];
+    let both = |h: &Harness| (at(h, ids[0]), at(h, ids[1])) == (Some((Some(want(30.0, 20.0, 10)), 1)), Some((Some(want(40.0, 10.0, 5)), 1)));
+    assert!(step_for(&mut h, 10.0, both), "drawn {:?}, {:?}", at(&h, ids[0]), at(&h, ids[1]));
+    step_for(&mut h, 0.5, |_| false);
+    assert!(both(&h), "drawn again: {:?}, {:?}", at(&h, ids[0]), at(&h, ids[1]));
+    for dir in dirs {
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// An inspector showing more pixels than `render::PIXEL_CAP` (a large
+/// window on a 4K screen at 200 %) shows an SVG drawn for its pixels: whole
+/// when it fits, zoomed in, at the scale it is shown at (#614, the second
+/// review's 4).
+#[test]
+fn a_large_inspector_shows_an_svg_drawn_for_its_pixels() {
+    let mut h = Harness::new();
+    h.screen = Vec2::new(3200.0, 2400.0);
+    h.max_texture_side = Some(16384);
+    h.ctx.set_pixels_per_point(2.0);
+    for _ in 0..3 {
+        h.step(Vec::new());
+    }
+    let grid: String = (0..24).map(|k| format!("<rect x='{}' width='25' height='1800' fill='#{:02x}0080'/>", k * 50, k * 10)).collect();
+    let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='1200' height='1800'>{grid}</svg>");
+    let dir = file_in_inspector(&mut h, "tall.svg", svg);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let body = h.app.active().inspector.as_ref().unwrap().body_rect().unwrap();
+    let z = (body.width() / 1200.0).min(body.height() / 1800.0).min(1.0);
+    let want = [(1200.0 * z * 2.0).ceil() as usize, (1800.0 * z * 2.0).ceil() as usize];
+    assert!((want[0] * want[1]) as u64 > crate::render::PIXEL_CAP, "the body is not large: {body:?}");
+    let size = |h: &Harness| h.app.active().inspector.as_ref().unwrap().drawn_size();
+    assert!(step_for(&mut h, 5.0, |h| size(h) == Some(want)), "drawn {:?}, not {want:?} (the body {body:?})", size(&h));
+    // Zoomed in a step.
+    zoom_inspector(&mut h, 1);
+    assert!(step_for(&mut h, 10.0, |h| redraws(h) == (1, false) && svg_shown(h).is_some_and(|s| drawn_as_seen(&s))), "not drawn as seen: {:?}", svg_shown(&h));
+    let s = svg_shown(&h).unwrap();
+    assert!((s.size[0] * s.size[1]) as u64 > crate::render::PIXEL_CAP, "{s:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An SVG whose drawing ends its worker (masks of masks overflowing its
+/// stack) is not shown, and the inspector says why; FileR goes on, and the
+/// next file is shown at once (#614).
+#[test]
+fn the_inspector_says_why_an_svg_is_not_drawn() {
+    let _heavy = crate::render::tests::heavy();
+    let mut masks = String::from("<svg xmlns='http://www.w3.org/2000/svg' width='8' height='8'><mask id='m0'><rect width='8' height='8' fill='white'/></mask>");
+    for k in 1..40_000 {
+        masks.push_str(&format!("<mask id='m{k}'><rect width='8' height='8' fill='white' mask='url(#m{})'/></mask>", k - 1));
+    }
+    masks.push_str("<rect width='8' height='8' mask='url(#m39999)'/></svg>");
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.svg", masks);
+    std::fs::write(dir.join("b.svg"), RED_SVG).unwrap();
+    let why = format!("(not drawn) {}", crate::i18n::tr("inspector.picture_too_heavy"));
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == why), "shows {:?}", inspector_shows(&h).chars().take(60).collect::<String>());
+    assert!(h.text_drawn(&crate::i18n::tr("inspector.picture_too_heavy")), "why not drawn");
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    let start = std::time::Instant::now();
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    assert!(start.elapsed() < std::time::Duration::from_secs(3), "the next one took {:?}", start.elapsed());
     let _ = std::fs::remove_dir_all(&dir);
 }
 

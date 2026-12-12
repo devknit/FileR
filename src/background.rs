@@ -14,6 +14,7 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::time::Duration;
 
 /// Work done on one thread, an item at a time. Asked for while it works, an
 /// item replaces the one waiting from the same asker: only the last one each
@@ -25,26 +26,62 @@ pub struct OneAtATime<J: Send + 'static> {
 
 impl<J: Send + 'static> OneAtATime<J> {
     pub fn new(work: impl Fn(J) + Send + 'static) -> Self {
+        Self::start(work, None)
+    }
+
+    /// One that calls `idle` on its thread once it has had nothing to do
+    /// for `after` since its last item (to let go of what it keeps for the
+    /// next ones).
+    pub fn with_idle(after: Duration, idle: impl Fn() + Send + 'static, work: impl Fn(J) + Send + 'static) -> Self {
+        Self::start(work, Some((after, Box::new(idle))))
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn start(work: impl Fn(J) + Send + 'static, idle: Option<(Duration, Box<dyn Fn() + Send>)>) -> Self {
         let next = Arc::new((Mutex::new((VecDeque::<(u64, J)>::new(), false)), Condvar::new()));
         let shared = next.clone();
-        std::thread::spawn(move || loop {
-            let job = {
-                let (lock, wake) = &*shared;
-                let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    if slot.1 {
-                        return;
+        std::thread::spawn(move || {
+            // An item was worked on since `idle` was last called.
+            let mut worked = false;
+            loop {
+                let job = {
+                    let (lock, wake) = &*shared;
+                    let mut slot = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if slot.1 {
+                            return;
+                        }
+                        if let Some((_, job)) = slot.0.pop_front() {
+                            break Some(job);
+                        }
+                        match &idle {
+                            Some((after, _)) if worked => {
+                                let (s, waited) = wake.wait_timeout(slot, *after).unwrap_or_else(|e| e.into_inner());
+                                slot = s;
+                                if waited.timed_out() && slot.0.is_empty() && !slot.1 {
+                                    break None;
+                                }
+                            }
+                            _ => slot = wake.wait(slot).unwrap_or_else(|e| e.into_inner()),
+                        }
                     }
-                    if let Some((_, job)) = slot.0.pop_front() {
-                        break job;
+                };
+                match job {
+                    // An item that panics (a decoder falling over a broken
+                    // image) is dropped, its asker told by its channel
+                    // closing: the thread goes on with the others.
+                    Some(job) => {
+                        worked = true;
+                        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
                     }
-                    slot = wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+                    None => {
+                        worked = false;
+                        if let Some((_, idle)) = &idle {
+                            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(idle));
+                        }
+                    }
                 }
-            };
-            // An item that panics (a decoder falling over a broken image)
-            // is dropped, its asker told by its channel closing: the thread
-            // goes on with the others.
-            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(job)));
+            }
         });
         Self { next }
     }
@@ -229,6 +266,39 @@ mod tests {
         go_tx.send(()).unwrap();
         let done: Vec<(u64, u32)> = (0..3).map(|_| done_rx.recv_timeout(Duration::from_secs(10)).expect("decoded")).collect();
         assert_eq!(done, [(1, 0), (2, 1), (3, 3)], "neither takes the place of the other; each one's last is decoded");
+    }
+
+    /// `idle` is called once a while has passed with nothing to do after an
+    /// item: not before the first, and once for each time it is idle.
+    #[test]
+    fn idle_is_called_once_nothing_was_asked_for_a_while_after_an_item() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc::channel;
+        use std::time::{Duration, Instant};
+        let idled = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = channel();
+        let counted = idled.clone();
+        let work = OneAtATime::with_idle(Duration::from_millis(100), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        }, move |n: u32| tx.send(n).unwrap());
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(idled.load(Ordering::SeqCst), 0, "idle before any item");
+        let wait_for = |n: usize| {
+            let start = Instant::now();
+            while idled.load(Ordering::SeqCst) < n && start.elapsed() < Duration::from_secs(10) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        for (k, n) in [1u32, 2].into_iter().enumerate() {
+            let asked = Instant::now();
+            work.ask(0, n);
+            assert_eq!(rx.recv_timeout(Duration::from_secs(10)), Ok(n));
+            wait_for(k + 1);
+            assert_eq!(idled.load(Ordering::SeqCst), k + 1, "not idle after item {n}");
+            assert!(asked.elapsed() >= Duration::from_millis(100), "idle at once");
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(idled.load(Ordering::SeqCst), 2, "idle again with no item between");
     }
 
     #[test]
