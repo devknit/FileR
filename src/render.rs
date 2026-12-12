@@ -1172,6 +1172,12 @@ impl Process {
         unsafe { windows_sys::Win32::System::Threading::GetProcessId(self.raw()) }
     }
 
+    /// Its integrity level (the last part of its label: `SECURITY_MANDATORY_*_RID`).
+    #[cfg(test)]
+    fn integrity(&self) -> Option<u32> {
+        token_integrity(self.raw())
+    }
+
     /// Ends it, at once (waiting a while for it to be gone), and how it
     /// ended.
     fn end(&self) -> Option<u32> {
@@ -1185,13 +1191,71 @@ impl Process {
     }
 }
 
+/// The integrity level of the process `process` (the last part of its
+/// token's label: `SECURITY_MANDATORY_*_RID`).
+#[cfg(test)]
+fn token_integrity(process: windows_sys::Win32::Foundation::HANDLE) -> Option<u32> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::{GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TokenIntegrityLevel, TOKEN_MANDATORY_LABEL, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    let mut token = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+        return None;
+    }
+    let token = unsafe { OwnedHandle::from_raw_handle(token) };
+    let mut label = [0usize; 16];
+    let mut size = 0u32;
+    if unsafe { GetTokenInformation(token.as_raw_handle(), TokenIntegrityLevel, label.as_mut_ptr().cast(), std::mem::size_of_val(&label) as u32, &mut size) } == 0 {
+        return None;
+    }
+    let sid = unsafe { (*label.as_ptr().cast::<TOKEN_MANDATORY_LABEL>()).Label.Sid };
+    unsafe { Some(*GetSidSubAuthority(sid, u32::from(*GetSidSubAuthorityCount(sid)) - 1)) }
+}
+
+/// FileR's token at the low integrity level, a worker's: whatever a picture
+/// makes of it, it may write, open for writing or send messages only to what
+/// a low process may, not to FileR's files, to FileR, nor to the user's
+/// other programs (#617). It may read what FileR may (its own file, the
+/// fonts the user installed).
+fn low_token() -> io::Result<std::os::windows::io::OwnedHandle> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Security::*;
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    let mut own = std::ptr::null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_DUPLICATE | TOKEN_QUERY, &mut own) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let own = unsafe { OwnedHandle::from_raw_handle(own) };
+    let mut low = std::ptr::null_mut();
+    let access = TOKEN_QUERY | TOKEN_DUPLICATE | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT;
+    if unsafe { DuplicateTokenEx(own.as_raw_handle(), access, std::ptr::null(), SecurityImpersonation, TokenPrimary, &mut low) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let low = unsafe { OwnedHandle::from_raw_handle(low) };
+    // windows-sys has it under a feature FileR does not take.
+    const SE_GROUP_INTEGRITY: u32 = 0x20;
+    let mut sid = [0usize; SECURITY_MAX_SID_SIZE as usize / std::mem::size_of::<usize>() + 1];
+    let mut size = std::mem::size_of_val(&sid) as u32;
+    if unsafe { CreateWellKnownSid(WinLowLabelSid, std::ptr::null_mut(), sid.as_mut_ptr().cast(), &mut size) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let label = TOKEN_MANDATORY_LABEL { Label: SID_AND_ATTRIBUTES { Sid: sid.as_mut_ptr().cast(), Attributes: SE_GROUP_INTEGRITY } };
+    let len = std::mem::size_of::<TOKEN_MANDATORY_LABEL>() as u32 + size;
+    if unsafe { SetTokenInformation(low.as_raw_handle(), TokenIntegrityLevel, (&label as *const TOKEN_MANDATORY_LABEL).cast(), len) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(low)
+}
+
 /// Starts `exe` with `args` (and `env` added to FileR's variables) as a
-/// worker: with no window, and no "working in background" pointer (it shows
-/// none, and never takes messages: Windows would show the pointer for
-/// seconds); put in `job` before it runs; given the two pipes as its
-/// standard input and output, and no other handle (none FileR's shell
-/// extensions or the program that started FileR left inheritable). The
-/// process, and the pipes to its input and from its output.
+/// worker: at the low integrity level (`low_token`); with no window, and no
+/// "working in background" pointer (it shows none, and never takes
+/// messages: Windows would show the pointer for seconds); put in `job`
+/// before it runs; given the two pipes as its standard input and output,
+/// and no other handle (none FileR's shell extensions or the program that
+/// started FileR left inheritable). Not started at all if it cannot be
+/// started so. The process, and the pipes to its input and from its
+/// output.
 fn spawn(exe: &std::path::Path, args: &str, env: &[(String, String)], job: &Job) -> io::Result<(Process, std::fs::File, std::fs::File)> {
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -1259,9 +1323,11 @@ fn spawn(exe: &std::path::Path, args: &str, env: &[(String, String)], job: &Job)
         block
     });
     let flags = CREATE_NO_WINDOW | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT | if block.is_some() { CREATE_UNICODE_ENVIRONMENT } else { 0 };
+    let token = low_token()?;
     let mut started: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
     let made = unsafe {
-        CreateProcessW(
+        CreateProcessAsUserW(
+            token.as_raw_handle(),
             application.as_ptr(),
             line.as_mut_ptr(),
             std::ptr::null(),
@@ -1917,6 +1983,10 @@ pub mod tests {
     /// The file a fake worker writes once it was sent something.
     const SENT_VAR: &str = "FILER_RENDER_SENT";
 
+    /// The folder a `trespass` worker tries to write in, and the process it
+    /// tries to open (`<folder>|<process id>`).
+    const TRESPASS_VAR: &str = "FILER_RENDER_TRESPASS";
+
     /// The worker, in a process of its own (see `worker_args`): not a test.
     #[test]
     #[ignore]
@@ -2113,6 +2183,35 @@ pub mod tests {
                     }
                 }
             }
+            "trespass" => {
+                // What it may do of what FileR may (read and write in the
+                // folder `TRESPASS_VAR` names, open its process), noted in
+                // `<SENT_VAR>.trespass`.
+                use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_VM_OPERATION, PROCESS_VM_WRITE};
+                let _ = out.write_all(HELLO);
+                let _ = out.flush();
+                let asked = std::env::var(TRESPASS_VAR).unwrap_or_default();
+                let (dir, pid) = asked.split_once('|').unwrap_or_default();
+                let read = match std::fs::read_to_string(std::path::Path::new(dir).join("readable.txt")) {
+                    Ok(text) => format!("read {text:?}"),
+                    Err(e) => format!("not read ({})", e.raw_os_error().unwrap_or_default()),
+                };
+                let wrote = match std::fs::write(std::path::Path::new(dir).join("written.txt"), "by a worker") {
+                    Ok(()) => "written".to_string(),
+                    Err(e) => format!("refused ({})", e.raw_os_error().unwrap_or_default()),
+                };
+                let parent = unsafe { OpenProcess(PROCESS_VM_WRITE | PROCESS_VM_OPERATION, 0, pid.parse().unwrap_or_default()) };
+                let opened = match parent.is_null() {
+                    true => format!("refused ({})", io::Error::last_os_error().raw_os_error().unwrap_or_default()),
+                    false => "opened".to_string(),
+                };
+                let _ = std::fs::write(format!("{}.trespass", std::env::var(SENT_VAR).unwrap_or_default()), format!("{read}, {wrote}, {opened}"));
+                if let Ok(Some(r)) = get_request(&mut input.lock()) {
+                    if let Some(d) = white(&r, [30.0, 20.0]) {
+                        let _ = put_reply(&mut out, &Reply::Drawn(d));
+                    }
+                }
+            }
             _ => {
                 let _ = out.write_all(HELLO);
                 if get_request(&mut input.lock()).is_ok() {
@@ -2138,11 +2237,32 @@ pub mod tests {
     }
 
     /// A painter whose workers do as `fake` says (see `fake_worker`), noting
-    /// whether they were sent anything in `sent`.
+    /// whether they were sent anything in `sent`: its folder is let be
+    /// written by them (they are at the low integrity level).
     fn faked(fake: &str, sent: &std::path::Path) -> Painter {
+        low_may_write(sent.parent().unwrap());
         let mut p = Painter::default();
         p.env = vec![(FAKE_VAR.into(), fake.into()), (SENT_VAR.into(), sent.display().to_string())];
         p
+    }
+
+    /// Lets a process at the low integrity level (a worker) write in `dir`
+    /// and in what is made in it, as one may in the user's LocalLow (#617).
+    fn low_may_write(dir: &std::path::Path) {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Foundation::LocalFree;
+        use windows_sys::Win32::Security::Authorization::{ConvertStringSecurityDescriptorToSecurityDescriptorW, SetNamedSecurityInfoW, SDDL_REVISION_1, SE_FILE_OBJECT};
+        use windows_sys::Win32::Security::{GetSecurityDescriptorSacl, ACL, LABEL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR};
+        // Labelled low, inherited by files and folders: no writing up from below it.
+        let sddl: Vec<u16> = "S:(ML;OICI;NW;;;LW)".encode_utf16().chain([0]).collect();
+        let mut sd: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
+        assert_ne!(unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl.as_ptr(), SDDL_REVISION_1, &mut sd, std::ptr::null_mut()) }, 0, "{}", io::Error::last_os_error());
+        let (mut present, mut defaulted, mut sacl) = (0, 0, std::ptr::null_mut::<ACL>());
+        assert_ne!(unsafe { GetSecurityDescriptorSacl(sd, &mut present, &mut sacl, &mut defaulted) }, 0);
+        let path: Vec<u16> = dir.as_os_str().encode_wide().chain([0]).collect();
+        let set = unsafe { SetNamedSecurityInfoW(path.as_ptr(), SE_FILE_OBJECT, LABEL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null(), sacl) };
+        unsafe { LocalFree(sd) };
+        assert_eq!(set, 0, "{} not let be written from below", dir.display());
     }
 
     /// Lets a worker of `sent` refused memory answer once its job told FileR
@@ -3293,6 +3413,43 @@ pub mod tests {
         assert!(matches!(&outcome, Outcome::Failed(Failure::NoWorker(_))), "{outcome:?}");
         assert_eq!(p.pid(), None, "kept");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker runs at the low integrity level, below FileR's: one taken
+    /// over by a picture cannot write in FileR's folders (nor in the
+    /// user's), nor open FileR to write in its memory; it may write where a
+    /// low process may. It reads what FileR may (its own file, the fonts
+    /// the user installed; #617).
+    #[test]
+    fn a_worker_cannot_write_to_what_filer_may() {
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId};
+        const LOW: u32 = 0x1000;
+        let dir = scratch("trespass");
+        let theirs = dir.join("filer's");
+        std::fs::create_dir_all(&theirs).unwrap();
+        std::fs::create_dir_all(dir.join("low")).unwrap();
+        std::fs::write(theirs.join("readable.txt"), "FileR's").unwrap();
+        let mut p = faked("trespass", &dir.join("low").join("sent"));
+        p.env.push((TRESPASS_VAR.into(), format!("{}|{}", theirs.display(), unsafe { GetCurrentProcessId() })));
+        drawn(&mut p, &svg(RED, at(1.0)));
+        let said = std::fs::read_to_string(dir.join("low").join("sent.trespass")).unwrap_or_default();
+        assert_eq!(said, "read \"FileR's\", refused (5), refused (5)", "not read, written where a low process may not, or FileR opened");
+        assert!(!theirs.join("written.txt").exists());
+        let worker = p.workers[p.last].as_ref().unwrap().process.integrity();
+        let own = token_integrity(unsafe { GetCurrentProcess() }).unwrap();
+        assert_eq!(worker, Some(LOW), "FileR's is {own:#x}");
+        assert!(own > LOW, "FileR is low itself: {own:#x}");
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A worker drawing for real is as low (the other tests draw SVGs with
+    /// text, and PDFs with fonts not in them, with such workers).
+    #[test]
+    fn a_real_worker_is_low() {
+        let mut p = Painter::default();
+        drawn(&mut p, &svg(RED, at(1.0)));
+        assert_eq!(p.workers[p.last].as_ref().unwrap().process.integrity(), Some(0x1000));
     }
 
     /// A worker cannot start a process (one taken over by a picture would
