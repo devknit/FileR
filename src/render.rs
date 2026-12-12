@@ -3,7 +3,7 @@
 //! FileR starts itself again as a worker (`WORKER_ARG`, handled first thing
 //! in `main`: no window, no session, no other instance asked), in a job
 //! that ends it with FileR, even when FileR is ended from outside or falls
-//! over, and bounds the memory it may take (`MEMORY_LIMIT`). A picture made
+//! over, and bounds the memory it may take (`Ask::memory`). A picture made
 //! to be heavy (overflowing the stack, taking all the memory, taking
 //! forever) ends the worker, not FileR: FileR says why it is not shown and
 //! starts another worker for the next one. One no longer wanted (the
@@ -28,8 +28,8 @@
 //!
 //! The kinds of pictures (`Kind`) are drawn alike: a kind is added by
 //! parsing and drawing it in `Picture`. Each kind has workers of its own,
-//! each in a job of its own (of its kind's memory limit,
-//! `Kind::memory_limit`), alone in it: it starts no process.
+//! each in a job of its own (of the memory the pictures it draws may take),
+//! alone in it: it starts no process.
 
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -40,27 +40,34 @@ use std::time::{Duration, Instant};
 /// The argument FileR is started with to be a worker.
 pub const WORKER_ARG: &str = "--render-worker";
 
-/// The memory a worker drawing SVGs may take (its private bytes): past it,
-/// what it asks for is refused and it ends. Four times what the heaviest
-/// SVGs measured for #614 took at their peak (about 120 MB drawn at 2048 ×
-/// 2048, a blur over a turbulence over the whole of it), and less than a
-/// tenth of the memory of most PCs FileR runs on.
-pub const MEMORY_LIMIT: usize = 512 << 20;
+/// The memory a worker may take (its private bytes) unless asked otherwise
+/// (`Ask::memory`, the Preview Memory of the options, #623): past it, what
+/// it asks for is refused. A worker drawing an SVG then ends (FileR's
+/// allocator ends it); one drawing a PDF draws on, Windows' renderer
+/// leaving out what it was refused memory for: what it draws so is not
+/// shown (`Failure::OutOfMemory`).
+///
+/// The heaviest SVGs measured for #614 took about 120 MB at their peak
+/// (drawn at 2048 × 2048, a blur over a turbulence over the whole of it).
+/// Windows' PDF renderer takes what the images of a page are decoded to: of
+/// the 29 PDFs (Illustrator's) tried for #615, all but the largest took 262
+/// MB at most drawn 1000 pixels long, and the pixels drawn at most
+/// (`MAX_CAP`) take 128 MB three times over (Direct2D's bitmap, its copy
+/// read back, the pixels sent): about 650 MB. The largest (323 MB) took 2.4
+/// GB. Not more by default: a picture is not to take the memory the rest of
+/// the PC works with. The PDFs of each drive have a worker of their own
+/// (see `inspector`'s `Painters`): those not drawing are ended as another
+/// drive's PDF is drawn, no more of them kept than draw (as many as the
+/// inspectors shown, at most).
+pub const MEMORY: usize = 1 << 30;
 
-/// The memory a worker drawing PDFs may take. Windows' renderer takes what
-/// the images of a page are decoded to: of the 29 PDFs (Illustrator's)
-/// tried for #615, all but the largest took 262 MB at most drawn 1000
-/// pixels long, and the pixels drawn at most (`MAX_CAP`) take 128 MB three
-/// times over (Direct2D's bitmap, its copy read back, the pixels sent):
-/// about 650 MB. The largest (323 MB) took 2.4 GB with no limit: within
-/// this one it is drawn in 820 MB (8.4 s), the renderer leaving out what it
-/// was refused memory for, and FileR says so (`Drawn::squeezed`). Not more:
-/// a picture is not to take the memory the rest of the PC works with. The
-/// PDFs of each drive have a worker of their own (see `inspector`'s
-/// `Painters`): those not drawing are ended as another drive's PDF is
-/// drawn, no more of them kept than draw (as many as the inspectors shown,
-/// at most).
-pub const PDF_MEMORY_LIMIT: usize = 1 << 30;
+/// The least memory a worker may be given (`Ask::memory`): four times the
+/// most pixels drawn at once (`MAX_CAP`), the rest left for what is drawn
+/// on the way.
+pub const MEMORY_MIN: usize = 512 << 20;
+
+/// The most memory a worker may be given (`Ask::memory`).
+pub const MEMORY_MAX: usize = 16 << 30;
 
 /// How long a picture may take to be drawn before it is given up on: three
 /// times what the heaviest SVG measured for #614 took (50,000 curves, 5.9 s
@@ -79,7 +86,7 @@ pub const IDLE: Duration = Duration::from_secs(60);
 pub const PIXEL_CAP: u64 = 2048 * 2048;
 
 /// The most pixels a picture is drawn with at once, however large the
-/// inspector (8192 × 4096, 128 MB): a quarter of `MEMORY_LIMIT`, the rest
+/// inspector (8192 × 4096, 128 MB): a quarter of `MEMORY_MIN`, the rest
 /// left for what is drawn on the way (a layer for each group with opacity,
 /// a mask, a filter's results). An inspector of a 4K screen shows a third
 /// of it; one larger shows the picture drawn smaller, scaled up.
@@ -137,14 +144,6 @@ impl Kind {
             1 => Some(Kind::Svg),
             2 => Some(Kind::Pdf),
             _ => None,
-        }
-    }
-
-    /// The memory its workers may take.
-    pub fn memory_limit(self) -> usize {
-        match self {
-            Kind::Svg => MEMORY_LIMIT,
-            Kind::Pdf => PDF_MEMORY_LIMIT,
         }
     }
 
@@ -369,11 +368,20 @@ pub struct Ask {
     pub timeout: Duration,
     /// How long the worker waits before drawing it (tests: a heavy one).
     pub pause: Duration,
+    /// The memory its worker may take (`MEMORY`, or as the options say):
+    /// taken between `MEMORY_MIN` and `MEMORY_MAX`. A worker started with
+    /// another is ended, and one started with it.
+    pub memory: usize,
 }
 
 impl Ask {
     pub fn new(doc: Arc<Doc>, view: View, max_side: u32) -> Ask {
-        Ask { doc, view, max_side: max_side.max(1), lang: crate::i18n::current(), timeout: TIMEOUT, pause: Duration::ZERO }
+        Ask { doc, view, max_side: max_side.max(1), lang: crate::i18n::current(), timeout: TIMEOUT, pause: Duration::ZERO, memory: MEMORY }
+    }
+
+    /// The memory its worker is given.
+    fn memory(&self) -> usize {
+        self.memory.clamp(MEMORY_MIN, MEMORY_MAX)
     }
 }
 
@@ -394,9 +402,6 @@ pub struct Drawn {
     pub rgba: Vec<u8>,
     /// How many pages it has (a PDF's; 1 for others).
     pub pages: u32,
-    /// Its worker was refused memory past its limit while it drew it: a
-    /// PDF's renderer leaves out what it could not have memory for.
-    pub squeezed: bool,
 }
 
 /// Without its pixels.
@@ -409,7 +414,6 @@ impl std::fmt::Debug for Drawn {
             .field("at", &self.at)
             .field("size", &self.size)
             .field("pages", &self.pages)
-            .field("squeezed", &self.squeezed)
             .finish_non_exhaustive()
     }
 }
@@ -448,9 +452,13 @@ pub enum Outcome {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// Too large or complex: its worker ended drawing it (out of memory or
-    /// stack, or fallen over).
+    /// Too large or complex: its worker ended drawing it (out of stack, or
+    /// fallen over).
     TooHeavy,
+    /// Its worker was refused memory past what it was given (`Ask::memory`)
+    /// drawing it: it ended, or drew it lacking what it was refused (a
+    /// PDF's), not shown.
+    OutOfMemory,
     /// Not drawn within `Ask::timeout`: its worker was ended.
     TooSlow,
     /// No worker could be started, and why (or it answered what it was not
@@ -733,7 +741,7 @@ fn get_reply(r: &mut impl Read) -> io::Result<Reply> {
                 return Err(invalid("pixels not drawn as asked"));
             }
             let rgba = get_bytes(r, size[0] * size[1] * 4)?;
-            Reply::Drawn(Drawn { full: [f[0], f[1]], asked: f[2], scale: f[3], at: [n[0], n[1]], size, rgba, pages: n[4], squeezed: false })
+            Reply::Drawn(Drawn { full: [f[0], f[1]], asked: f[2], scale: f[3], at: [n[0], n[1]], size, rgba, pages: n[4] })
         }
         2 => match get::<1>(r)? {
             [0] => Reply::Broken(Flaw::Broken),
@@ -924,7 +932,7 @@ fn answer(r: Request, kept: &mut Option<(u64, Picture)>) -> Reply {
     let full = picture.size();
     let Some(at) = placed(full, &r.view, r.max_side) else { return Reply::Broken(Flaw::Broken) };
     match picture.draw(&at) {
-        Some(rgba) => Reply::Drawn(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size: at.size.map(|v| v as usize), rgba, pages: picture.pages(), squeezed: false }),
+        Some(rgba) => Reply::Drawn(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size: at.size.map(|v| v as usize), rgba, pages: picture.pages() }),
         None => Reply::Broken(Flaw::Broken),
     }
 }
@@ -987,16 +995,18 @@ fn port() -> Result<usize, String> {
 
 /// A worker's job: it ends the worker once FileR ends (its handle is
 /// closed then, and never before) or lets go of it, and bounds the memory
-/// it may take (`Kind::memory_limit`); it holds the worker alone: it can
-/// start no process (one taken over by a picture would start one out of
-/// these bounds). It tells by `port` if the worker was refused memory
-/// (`squeezed`), by a number of its own (`key`): what the job of a worker
+/// it may take (`memory`, as asked: `Ask::memory`); it holds the worker
+/// alone: it can start no process (one taken over by a picture would start
+/// one out of these bounds). It tells by `port` if the worker was refused
+/// memory (`refused`), by a number of its own (`key`): what the job of a worker
 /// let go of tells late is not taken for another's, though the process id
 /// is used again.
 struct Job {
     handle: std::os::windows::io::OwnedHandle,
     /// What it tells its port by: a number of its own, never used again.
     key: usize,
+    /// The memory its worker may take.
+    memory: usize,
 }
 
 /// What a job's port says of a process refused memory past its limit (its
@@ -1004,7 +1014,7 @@ struct Job {
 const JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT: u32 = 9;
 
 impl Job {
-    fn new(kind: Kind) -> Result<Job, String> {
+    fn new(memory: usize) -> Result<Job, String> {
         use std::os::windows::io::{FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::*;
         let port = port()?;
@@ -1016,11 +1026,11 @@ impl Job {
                 return Err(io::Error::last_os_error().to_string());
             }
             static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
-            let job = Job { handle: OwnedHandle::from_raw_handle(handle), key: NEXT.fetch_add(1, Ordering::Relaxed) };
+            let job = Job { handle: OwnedHandle::from_raw_handle(handle), key: NEXT.fetch_add(1, Ordering::Relaxed), memory };
             let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
             limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_ACTIVE_PROCESS;
             limits.BasicLimitInformation.ActiveProcessLimit = 1;
-            limits.ProcessMemoryLimit = kind.memory_limit();
+            limits.ProcessMemoryLimit = memory;
             let assoc = JOBOBJECT_ASSOCIATE_COMPLETION_PORT { CompletionKey: job.key as *mut std::ffi::c_void, CompletionPort: port as windows_sys::Win32::Foundation::HANDLE };
             let set = SetInformationJobObject(handle, JobObjectExtendedLimitInformation, &limits as *const _ as *const std::ffi::c_void, std::mem::size_of_val(&limits) as u32) != 0
                 && SetInformationJobObject(handle, JobObjectAssociateCompletionPortInformation, &assoc as *const _ as *const std::ffi::c_void, std::mem::size_of_val(&assoc) as u32) != 0;
@@ -1464,8 +1474,8 @@ enum Exchange {
 }
 
 impl Worker {
-    fn start(kind: Kind, env: &[(String, String)]) -> Result<Worker, String> {
-        let job = Job::new(kind)?;
+    fn start(memory: usize, env: &[(String, String)]) -> Result<Worker, String> {
+        let job = Job::new(memory)?;
         let exe = running_exe().map_err(|e| e.to_string())?;
         #[cfg(test)]
         let env = &[env, &[(tests::WORKER_VAR.to_string(), "1".to_string())]].concat();
@@ -1707,29 +1717,35 @@ impl Painter {
             // One that ended meanwhile (ended from outside) is not asked;
             // nor one its job told late (after it answered) it was refused
             // memory: what it draws would be said to lack what was refused
-            // before.
-            if self.workers[k].as_ref().is_some_and(|w| w.process.ended() || refused(w.job.key)) {
+            // before. Nor one given other memory than this one may take
+            // (the options changed, #623).
+            let memory = ask.memory();
+            if self.workers[k].as_ref().is_some_and(|w| w.process.ended() || w.job.memory != memory || refused(w.job.key)) {
                 self.end(k);
             }
             let w = match &mut self.workers[k] {
                 Some(w) => w,
-                None => match Worker::start(kind, &self.env) {
+                None => match Worker::start(memory, &self.env) {
                     Ok(w) => self.workers[k].insert(w),
                     Err(why) => return Outcome::Failed(Failure::NoWorker(why)),
                 },
             };
             let given = w.doc != Some(ask.doc.id);
             let outcome = match w.exchange(ask, given, wanted) {
-                Exchange::Reply(Reply::Drawn(mut d)) if as_asked(&d, ask) => {
+                Exchange::Reply(Reply::Drawn(d)) if as_asked(&d, ask) => {
                     w.doc = Some(ask.doc.id);
-                    // Refused memory, it is let go of: what it keeps is not
-                    // left so, nor is the next one drawn so unknown (its
-                    // job tells of a process once).
-                    d.squeezed = refused(w.job.key);
-                    if d.squeezed {
-                        self.end(k);
+                    // Refused memory, what it drew lacks what it was
+                    // refused (a PDF's renderer leaves it out): not shown
+                    // (#623). It is let go of: what it keeps is not left
+                    // so, nor is the next one drawn so unknown (its job
+                    // tells of a process once).
+                    match refused(w.job.key) {
+                        true => {
+                            self.end(k);
+                            Outcome::Failed(Failure::OutOfMemory)
+                        }
+                        false => Outcome::Drawn(d),
                     }
-                    Outcome::Drawn(d)
                 }
                 Exchange::Reply(Reply::Drawn(d)) => {
                     self.end(k);
@@ -1750,7 +1766,7 @@ impl Painter {
                 Exchange::Reply(Reply::Broken(flaw)) if refused(w.job.key) || (flaw == Flaw::Broken && kind == Kind::Pdf && refused_within(w.job.key, REFUSAL_WAIT, wanted)) => {
                     self.end(k);
                     match flaw {
-                        Flaw::Broken => Outcome::Failed(Failure::TooHeavy),
+                        Flaw::Broken => Outcome::Failed(Failure::OutOfMemory),
                         flaw => Outcome::Broken(flaw),
                     }
                 }
@@ -1781,10 +1797,14 @@ impl Painter {
                     self.end(k);
                     Outcome::Failed(Failure::NoWorker(what))
                 }
+                // Ended by its allocator, refused memory (an SVG's), or
+                // refused memory as it ended: out of memory; else out of
+                // stack, or fallen over.
                 Exchange::Ended(why) => {
-                    let ready = w.ready;
-                    self.end(k);
+                    let (ready, refused) = (w.ready, refused(w.job.key));
+                    let code = self.end(k);
                     match ready {
+                        true if refused || code == Some(OUT_OF_MEMORY) => Outcome::Failed(Failure::OutOfMemory),
                         true => Outcome::Failed(Failure::TooHeavy),
                         false => Outcome::Failed(Failure::NoWorker(why.unwrap_or_else(|| "ended as it started".into()))),
                     }
@@ -1818,18 +1838,19 @@ impl Painter {
         });
     }
 
-    /// Ends the worker of the kind `k`, if any.
-    fn end(&mut self, k: usize) {
-        if let Some(w) = self.workers[k].take() {
-            let key = w.job.key;
-            let _ended = w.end();
-            // What its job's port says of it is let go of.
-            refused(key);
-            #[cfg(test)]
-            {
-                self.ended = _ended;
-            }
+    /// Ends the worker of the kind `k`, if any, and how it ended (its exit
+    /// code), if known.
+    fn end(&mut self, k: usize) -> Option<u32> {
+        let w = self.workers[k].take()?;
+        let key = w.job.key;
+        let ended = w.end();
+        // What its job's port says of it is let go of.
+        refused(key);
+        #[cfg(test)]
+        {
+            self.ended = ended;
         }
+        ended
     }
 
     /// The process of the worker of the kind last drawn, while there is
@@ -1939,7 +1960,7 @@ pub mod tests {
         let white = |r: &Request, full: [f32; 2]| {
             let at = placed(full, &r.view, r.max_side)?;
             let size = at.size.map(|v| v as usize);
-            Some(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size, rgba: vec![255; size[0] * size[1] * 4], pages: 1, squeezed: false })
+            Some(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size, rgba: vec![255; size[0] * size[1] * 4], pages: 1 })
         };
         let refused = || {
             use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
@@ -2168,8 +2189,10 @@ pub mod tests {
         HEAVY.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// An SVG to draw, its worker given the least memory (`MEMORY_MIN`):
+    /// those made to take all of it take no more.
     fn svg(text: impl Into<Vec<u8>>, view: View) -> Ask {
-        Ask { lang: "en".into(), ..Ask::new(Doc::new(Kind::Svg, text.into()), view, 16384) }
+        Ask { lang: "en".into(), memory: MEMORY_MIN, ..Ask::new(Doc::new(Kind::Svg, text.into()), view, 16384) }
     }
 
     fn at(scale: f32) -> View {
@@ -2224,7 +2247,7 @@ pub mod tests {
         drawn(&mut p, &ask);
         let pid = p.pid();
         assert_eq!(p.kept(), Some(ask.doc.id));
-        let again = Ask { lang: "en".into(), ..Ask::new(ask.doc.clone(), at(3.0), 16384) };
+        let again = Ask { lang: "en".into(), memory: ask.memory, ..Ask::new(ask.doc.clone(), at(3.0), 16384) };
         let d = drawn(&mut p, &again);
         assert_eq!((d.size, p.pid()), ([90, 60], pid), "drawn again by the same worker");
         p.stop();
@@ -2385,7 +2408,7 @@ pub mod tests {
         let start = Instant::now();
         let outcome = p.draw(&Ask { timeout: Duration::from_secs(10), ..svg(bomb, at(1.0)) }, &|| true);
         eprintln!("{outcome:?} in {:?}", start.elapsed());
-        assert!(matches!(outcome, Outcome::Failed(Failure::TooHeavy)), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::Failed(Failure::OutOfMemory)), "{outcome:?}");
         assert!(start.elapsed() < Duration::from_secs(12), "took {:?}", start.elapsed());
         // Ended by FileR's allocator, not aborting (which calls Windows
         // Error Reporting, #614, the second review).
@@ -2449,7 +2472,7 @@ pub mod tests {
             let outcome = p.draw(&Ask { timeout: Duration::from_secs(5), ..svg(text, at(1.0)) }, &|| true);
             let took = start.elapsed();
             eprintln!("{name}: {outcome:?} in {took:?}");
-            assert!(matches!(outcome, Outcome::Drawn(_) | Outcome::Broken(_) | Outcome::Failed(Failure::TooHeavy | Failure::TooSlow)), "{name}: {outcome:?}");
+            assert!(matches!(outcome, Outcome::Drawn(_) | Outcome::Broken(_) | Outcome::Failed(Failure::TooHeavy | Failure::OutOfMemory | Failure::TooSlow)), "{name}: {outcome:?}");
             assert!(took < Duration::from_secs(7), "{name} took {took:?}");
         }
         assert_eq!(drawn(&mut p, &svg(RED, at(1.0))).size, [30, 20], "drawn on after them");
@@ -2467,7 +2490,7 @@ pub mod tests {
         let start = Instant::now();
         let outcome = p.draw(&Ask { timeout: Duration::from_secs(10), ..svg(text, at(1.0)) }, &|| true);
         eprintln!("{outcome:?} in {:?}", start.elapsed());
-        assert!(matches!(outcome, Outcome::Drawn(_) | Outcome::Failed(Failure::TooHeavy)), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::Drawn(_) | Outcome::Failed(Failure::OutOfMemory)), "{outcome:?}");
         assert!(start.elapsed() < Duration::from_secs(12));
     }
 
@@ -2609,7 +2632,7 @@ pub mod tests {
             assert!(placed(full, &at(scale), 16384).is_none(), "{full:?} at {scale}");
         }
         let ask = svg(RED, at(1.0));
-        let d = |full: [f32; 2], asked: f32, size: [usize; 2]| Drawn { full, asked, scale: asked, at: [0, 0], size, rgba: vec![0; size[0] * size[1] * 4], pages: 1, squeezed: false };
+        let d = |full: [f32; 2], asked: f32, size: [usize; 2]| Drawn { full, asked, scale: asked, at: [0, 0], size, rgba: vec![0; size[0] * size[1] * 4], pages: 1 };
         assert!(as_asked(&d([30.0, 20.0], 1.0, [30, 20]), &ask));
         for (full, asked, size) in [([30.0, 20.0], 1.0, [1, 4_000_000]), ([30.0, 20.0], 1.0, [30, 0]), ([30.0, 20.0], f32::NAN, [30, 20]), ([30.0, 20.0], 0.0, [30, 20]), ([0.0, 0.0], 1.0, [30, 20]), ([f32::NAN, 20.0], 1.0, [30, 20])] {
             assert!(!as_asked(&d(full, asked, size), &ask), "{full:?} at {asked}, {size:?}");
@@ -2771,7 +2794,7 @@ pub mod tests {
         assert!(!ask.doc.is_open(), "held before it is drawn");
         let mut p = Painter::default();
         let d = drawn(&mut p, &ask);
-        assert_eq!((d.full, d.size, d.pages, d.squeezed), ([200.0, 100.0], [200, 100], 2, false));
+        assert_eq!((d.full, d.size, d.pages), ([200.0, 100.0], [200, 100], 2));
         assert_eq!(pixel(&d.rgba, 200, 50, 70), [255, 0, 0, 255], "red");
         assert_eq!(pixel(&d.rgba, 200, 150, 35), [0, 0, 255, 255], "blue");
         assert_eq!(pixel(&d.rgba, 200, 5, 5), [255, 255, 255, 255], "on white");
@@ -2888,7 +2911,7 @@ pub mod tests {
     }
 
     /// SVGs and PDFs are drawn by workers of their own, each kept while the
-    /// other draws, each in a job of its own: of its kind's memory limit,
+    /// other draws, each in a job of its own: of the memory asked for,
     /// holding it alone.
     #[test]
     fn svgs_and_pdfs_are_drawn_by_workers_of_their_own() {
@@ -2906,7 +2929,7 @@ pub mod tests {
         assert_ne!(svg_job, pdf_job);
         drawn(&mut p, &svg(RED, at(2.0)));
         assert_eq!(p.pid(), Some(svg_pid), "the SVGs' worker was ended");
-        for (kind, pid, job, limit) in [(Kind::Svg, svg_pid, svg_job, MEMORY_LIMIT), (Kind::Pdf, pdf_pid, pdf_job, PDF_MEMORY_LIMIT)] {
+        for (kind, pid, job, limit) in [(Kind::Svg, svg_pid, svg_job, MEMORY_MIN), (Kind::Pdf, pdf_pid, pdf_job, MEMORY)] {
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
             let got = unsafe { QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut std::ffi::c_void, std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
             assert!(got != 0 && info.ProcessMemoryLimit == limit, "{kind:?}: {}", info.ProcessMemoryLimit);
@@ -2923,9 +2946,41 @@ pub mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The memory the job `job` lets its process take.
+    fn limit_of(job: windows_sys::Win32::Foundation::HANDLE) -> usize {
+        use windows_sys::Win32::System::JobObjects::{JobObjectExtendedLimitInformation, QueryInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION};
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        let got = unsafe { QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &mut info as *mut _ as *mut std::ffi::c_void, std::mem::size_of_val(&info) as u32, std::ptr::null_mut()) };
+        assert!(got != 0);
+        info.ProcessMemoryLimit
+    }
+
+    /// A worker is given the memory asked for (within `MEMORY_MIN` and
+    /// `MEMORY_MAX`); asked for a picture with other memory (the options
+    /// changed), it is ended, and the picture drawn by one given that
+    /// (#623).
+    #[test]
+    fn a_worker_is_started_again_with_the_memory_asked_for() {
+        let mut p = Painter::default();
+        drawn(&mut p, &svg(RED, at(1.0)));
+        let pid = p.pid().unwrap();
+        assert_eq!(limit_of(p.job().unwrap()), MEMORY_MIN);
+        drawn(&mut p, &svg(RED, at(2.0)));
+        assert_eq!(p.pid(), Some(pid), "not kept with the same memory");
+        drawn(&mut p, &Ask { memory: 2 << 30, ..svg(RED, at(1.0)) });
+        let again = p.pid().unwrap();
+        assert_ne!(again, pid, "kept with other memory");
+        assert_eq!(limit_of(p.job().unwrap()), 2 << 30);
+        for (asked, given) in [(1, MEMORY_MIN), (usize::MAX, MEMORY_MAX)] {
+            drawn(&mut p, &Ask { memory: asked, ..svg(RED, at(1.0)) });
+            assert_eq!(limit_of(p.job().unwrap()), given, "{asked}");
+        }
+        assert!(Ask::new(Doc::new(Kind::Svg, RED.into()), at(1.0), 16384).memory == MEMORY, "not the default");
+    }
+
     /// A worker that found a picture broken, whose job tells only a while
     /// after it answered that it was refused memory, is let go of, the
-    /// picture said to be too heavy (#615, the third review's 5).
+    /// picture said to need more memory (#615, the third review's 5; #623).
     #[test]
     fn a_worker_found_a_picture_broken_its_job_telling_late_it_was_refused_memory_is_let_go_of() {
         use crate::pdf::tests::Made;
@@ -2947,7 +3002,7 @@ pub mod tests {
         let mut p = faked("told_late", &sent);
         let outcome = p.draw(&pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)), &wanted);
         assert!(told.get(), "not waited on");
-        assert!(matches!(outcome, Outcome::Failed(Failure::TooHeavy)), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::Failed(Failure::OutOfMemory)), "{outcome:?}");
         assert_eq!(p.pid(), None, "kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2960,8 +3015,8 @@ pub mod tests {
         let mut p = Painter::default();
         drawn(&mut p, &svg(RED, at(1.0)));
         tell_refused(p.pid().unwrap());
-        let d = drawn(&mut p, &svg(RED, at(2.0)));
-        assert!(!d.squeezed, "the next one said to lack what was refused");
+        // Drawn: not said to lack what was refused.
+        drawn(&mut p, &svg(RED, at(2.0)));
     }
 
     /// An SVG found broken is not waited on for its worker's job to tell it
@@ -2999,8 +3054,8 @@ pub mod tests {
         let (pid, key) = (p.pid().unwrap(), p.key().unwrap());
         assert_ne!(old, key);
         tell_refused_by(old, pid);
-        let d = drawn(&mut p, &svg(RED, at(2.0)));
-        assert!(!d.squeezed, "said to lack what was refused");
+        // Drawn: not said to lack what was refused.
+        drawn(&mut p, &svg(RED, at(2.0)));
         assert_eq!(p.pid(), Some(pid), "let go of");
     }
 
@@ -3026,20 +3081,20 @@ pub mod tests {
 
     /// A worker refused memory past its job's limit while it drew (a PDF's
     /// renderer leaves out what it could not have memory for) is told of
-    /// by its job, and let go of; one that was not is not taken for one.
+    /// by its job, and let go of: what it drew is not given, said to need
+    /// more memory (#623); one that was not is not taken for one.
     #[test]
-    fn a_worker_refused_memory_says_what_it_drew_may_lack() {
+    fn a_worker_refused_memory_does_not_give_what_it_drew() {
         use crate::pdf::tests::Made;
         let dir = scratch("pdf_squeezed");
         let mut p = faked("squeeze", &dir.join("sent"));
         let teller = let_answer_once_told(&dir.join("sent"));
-        let d = drawn(&mut p, &pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)));
+        let outcome = p.draw(&pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)), &|| true);
         teller.join().unwrap();
-        assert!(d.squeezed, "not told");
+        assert!(matches!(outcome, Outcome::Failed(Failure::OutOfMemory)), "{outcome:?}");
         assert_eq!(p.pid(), None, "kept");
         let mut p = Painter::default();
-        let d = drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
-        assert!(!d.squeezed, "told");
+        drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3227,10 +3282,10 @@ pub mod tests {
         let outcome = p.draw(&pdf_at(&dir, "a.pdf", &Made::default().bytes(), at(1.0)), &|| true);
         teller.join().unwrap();
         let kept = p.pid();
-        let d = drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
-        assert!(!d.squeezed, "the next one said to lack what was refused");
+        // Drawn: not said to lack what was refused.
+        drawn(&mut p, &pdf_at(&dir, "b.pdf", &Made::default().bytes(), at(1.0)));
         assert_eq!(kept, None, "kept");
-        assert!(matches!(outcome, Outcome::Failed(Failure::TooHeavy)), "{outcome:?}");
+        assert!(matches!(outcome, Outcome::Failed(Failure::OutOfMemory)), "{outcome:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

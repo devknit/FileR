@@ -63,7 +63,7 @@ impl Inspector {
                     self.svg_seen = Some((seen, scale));
                 }
                 self.redraw(bui.ctx(), &part, scale, seen);
-                if let Some((_, why)) = self.redraw_failed.as_ref().filter(|(s, _)| same_scale(*s, scale)) {
+                if let Some((_, why, _)) = self.redraw_failed.as_ref().filter(|(s, _, _)| same_scale(*s, scale)) {
                     f.status.push(why.clone());
                 }
             }
@@ -95,12 +95,12 @@ impl Inspector {
                     ctx.request_repaint();
                     return;
                 }
-                Ok(Decode::NotDrawn(why)) => {
-                    self.redraw_failed = Some((view.scale, why));
+                Ok(Decode::NotDrawn(why, short_of)) => {
+                    self.redraw_failed = Some((view.scale, why, short_of));
                     self.redraw_rx = None;
                 }
                 Ok(_) | Err(TryRecvError::Disconnected) => {
-                    self.redraw_failed = Some((view.scale, tr("inspector.picture_too_heavy")));
+                    self.redraw_failed = Some((view.scale, tr("inspector.picture_too_heavy"), None));
                     self.redraw_rx = None;
                 }
                 Err(TryRecvError::Empty) => {}
@@ -120,7 +120,7 @@ impl Inspector {
         let whole = crate::render::whole_fits(part.full, scale, cap, max_side);
         let view = crate::render::View { scale, fit: None, part: (!whole).then(|| crate::render::part_around(part.full, seen, scale, cap, max_side)), cap };
         let asked = self.redraw_rx.as_ref().map(|(_, _, _, v)| *v);
-        if asked.is_some_and(|v| v == view || does(v.scale, v.part)) || self.redraw_failed.as_ref().is_some_and(|(s, _)| same_scale(*s, scale)) {
+        if asked.is_some_and(|v| v == view || does(v.scale, v.part)) || self.redraw_failed.as_ref().is_some_and(|(s, _, _)| same_scale(*s, scale)) {
             return;
         }
         // Drawn so, it is what is shown (to the last bits of an `f32`, it
@@ -154,9 +154,10 @@ impl Inspector {
             crate::render::Kind::Svg => Shown::Svg(want.0),
             crate::render::Kind::Pdf => Shown::Document(want.0),
         };
-        let job = DecodeJob { serial, path, max_side, shown, on: self.channels, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
+        let job = DecodeJob { serial, path, max_side, shown, on: self.channels, memory: self.memory, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
         painters().ask(serial, job, PaintSource::Kept(part.doc.clone()));
         self.redraw_rx = Some((rx, wanted, serial, want.0));
+        self.redraw_memory = self.memory;
         #[cfg(test)]
         {
             self.redraws += 1;

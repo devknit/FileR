@@ -8593,6 +8593,40 @@ fn the_inspector_says_why_an_svg_is_not_drawn() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A picture taking more memory than the options give it (entities
+/// expanding to gigabytes) is not shown: the inspector says so, with the
+/// memory given. Given more, the inspector reads it again (#623); the next
+/// file is not held up meanwhile.
+#[test]
+fn the_inspector_says_a_picture_needs_more_memory_and_reads_it_again_with_more() {
+    let _heavy = crate::render::tests::heavy();
+    let bomb = format!(
+        "<!DOCTYPE svg [<!ENTITY big \"{}\"><!ENTITY x \"{}\">]><svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><desc>{}</desc><!-- <!ENTITY y \"a\"> --><rect width='4' height='4' fill='red'/></svg>",
+        "a".repeat(1000),
+        "&big;".repeat(255),
+        "&x;".repeat(4000)
+    );
+    let mut h = Harness::new();
+    h.app.opts.preview_mb = 512;
+    let dir = file_in_inspector(&mut h, "a.svg", bomb);
+    std::fs::write(dir.join("b.svg"), RED_SVG).unwrap();
+    let said = crate::i18n::trf("inspector.picture_out_of_memory", &[("limit", &"512 MiB")]);
+    let why = format!("(not drawn) {said}");
+    assert!(step_for(&mut h, 20.0, |h| inspector_shows(h) == why), "shows {:?}", inspector_shows(&h).chars().take(80).collect::<String>());
+    assert!(h.text_drawn(&said), "why not drawn");
+    let memory = |h: &Harness| h.app.active().inspector.as_ref().unwrap().preview_memory();
+    assert_eq!(memory(&h), 512 << 20);
+    let reads = inspector_reads(&h);
+    h.app.opts.preview_mb = 1024;
+    assert!(step_for(&mut h, 5.0, |h| inspector_reads(h) > reads), "not read again");
+    assert_eq!(memory(&h), 1 << 30);
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// An Illustrator file saved as a PDF is shown as its first page, of its
 /// own size in points (fitted at first), its size and pages told in the
 /// footer at the inspector's own width; drawn again for the zoom it is

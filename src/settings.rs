@@ -109,6 +109,19 @@ pub enum StoreRecents {
 pub const CACHE_MB_MIN: u32 = 128;
 pub const CACHE_MB_MAX: u32 = 4096;
 
+/// The memory a picture drawn in the inspector may take, in MiB (#623):
+/// from this up to `PREVIEW_MB_MAX`, doubling (see `render::MEMORY`).
+pub const PREVIEW_MB_MIN: u32 = (crate::render::MEMORY_MIN >> 20) as u32;
+pub const PREVIEW_MB_MAX: u32 = (crate::render::MEMORY_MAX >> 20) as u32;
+
+/// `mb` MiB in words: in GiB when whole ("1 GiB"), else in MiB ("512 MiB").
+pub fn mib_text(mb: u32) -> String {
+    match mb % 1024 {
+        0 if mb > 0 => format!("{} GiB", mb / 1024),
+        _ => format!("{mb} MiB"),
+    }
+}
+
 /// The version of the options this FileR saves (`Options::migrated`).
 const OPTIONS_VERSION: u32 = 1;
 
@@ -163,6 +176,9 @@ pub struct Options {
     pub folder_sizes: bool,
     pub thumbnails: Thumbnails,
     pub cache_mb: u32,
+    /// The memory a picture drawn in the inspector (an SVG, a PDF) may
+    /// take, in MiB; taken between `PREVIEW_MB_MIN` and `PREVIEW_MB_MAX`.
+    pub preview_mb: u32,
     pub store_recents: StoreRecents,
     pub show_selection_boxes: bool,
     pub single_click_open: bool,
@@ -268,6 +284,7 @@ impl Default for Options {
             folder_sizes: true,
             thumbnails: Thumbnails::LocalDisk,
             cache_mb: 256,
+            preview_mb: (crate::render::MEMORY >> 20) as u32,
             store_recents: StoreRecents::Persistent,
             show_selection_boxes: true,
             single_click_open: false,
@@ -951,6 +968,20 @@ mod tests {
         let merged = save_merged("missing.json", &mine, |disk| merge_changes(disk, &mine, &base), save("missing.json")).unwrap();
         assert!(merged.double_click_parent);
         assert!(read_config("missing.json.bad").is_err(), "nothing to set aside");
+    }
+
+    /// A picture drawn in the inspector may take 1 GiB unless another is
+    /// chosen (the options saved before it was offered have none), told in
+    /// GiB when whole (#623).
+    #[test]
+    fn the_preview_memory_is_a_gib_unless_chosen() {
+        assert_eq!(Options::default().preview_mb, 1024);
+        let read: Options = serde_json::from_str(r#"{"cache_mb": 512}"#).unwrap();
+        assert_eq!(read.preview_mb, 1024);
+        let read: Options = serde_json::from_str(r#"{"preview_mb": 4096}"#).unwrap();
+        assert_eq!(read.preview_mb, 4096);
+        assert_eq!((PREVIEW_MB_MIN, PREVIEW_MB_MAX), (512, 16384));
+        assert_eq!([mib_text(512), mib_text(1024), mib_text(16384), mib_text(1536)], ["512 MiB", "1 GiB", "16 GiB", "1536 MiB"]);
     }
 
     /// The options in `name` as FileR loads them at startup, saved there.

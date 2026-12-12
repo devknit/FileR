@@ -203,7 +203,7 @@ t("inspector.picture_too_slow", "Not shown as a picture: drawing it took longer 
 t("inspector.picture_no_worker", "Could not start drawing the picture: {error}", "絵を描く処理を開始できませんでした: {error}")
 t("inspector.picture_after_restart", "FileR has been updated: restart it to show this as a picture", "FileR を更新したため、再起動するまで絵として表示できません")
 t("inspector.pages", "Page 1 of {count}", "1 / {count} ページ")
-t("inspector.pdf_squeezed", "Parts may be missing (out of memory)", "メモリー不足で一部が欠けているおそれがあります")
+t("inspector.picture_out_of_memory", "Not shown: drawing it needs more memory than {limit} (Preview Memory in the options)", "描くのに {limit} より多くのメモリーが要るため、表示できません（オプションの「プレビューのメモリー」で変えられます）")
 t("inspector.pdf_broken", "Not shown: the PDF is broken, or in a form Windows cannot read", "PDF が壊れているか、Windows で読めない形式のため、表示できません")
 t("inspector.pdf_encrypted", "Not shown: the PDF is protected by a password", "パスワードで保護された PDF のため、表示できません")
 t("inspector.pdf_unread", "Not shown: the file could not be read (it may have been changed or moved)", "ファイルを読めなかったため、表示できません（変更または移動されたおそれがあります）")
@@ -214,6 +214,7 @@ t("inspector.thumbnail_postscript", "Thumbnail (PostScript format)", "サムネ�
 t("inspector.postscript_no_thumbnail", "Not shown: a PostScript file holding no thumbnail", "サムネイルを含まない PostScript 形式のため、表示できません")
 t("inspector.thumbnail_for", "Thumbnail ({why})", "サムネイル（{why}）")
 t("inspector.thumbnail_too_heavy", "too heavy to draw", "重すぎて描けません")
+t("inspector.thumbnail_out_of_memory", "{limit} of memory is not enough to draw it", "メモリーが {limit} では足りません")
 t("inspector.thumbnail_too_slow", "not drawn in time", "時間内に描けません")
 t("inspector.thumbnail_broken", "the PDF is broken", "PDF が壊れています")
 t("inspector.thumbnail_encrypted", "password protected", "パスワードで保護されています")
@@ -367,6 +368,7 @@ opts = {
     "overscroll": ("Scroll Past Last Item", "最後の項目より先までスクロール", "Lets the file list scroll past its last item, so the end of the list is not stuck at the bottom edge.", "ファイルの一覧で最後の項目より先までスクロールできるようにし、一覧の終わりが下端に張り付かないようにします。"),
     "thumbnails": ("Load Thumbnails", "サムネイルを読み込む", "Where to make thumbnails of images, videos and documents. Making one reads the file, which is slow on network drives.", "画像や動画、文書のサムネイルを作る場所です。サムネイルを作るにはファイルを読むため、ネットワーク ドライブでは時間がかかります。"),
     "cache_size": ("Thumbnail Cache Size", "サムネイルのキャッシュ サイズ", "Memory kept for thumbnails. Beyond it, those shown longest ago are let go.", "サムネイルのために使うメモリーの上限です。超えると、表示してから時間のたったものから手放します。"),
+    "preview_memory": ("Preview Memory", "プレビューのメモリー", "Memory a picture drawn in the inspector (SVG, PDF, Illustrator) may take. One needing more is not shown: its embedded thumbnail is, if it has one.", "インスペクターで絵（SVG・PDF・Illustrator など）を描くときに使えるメモリーの上限です。これより多く要るものは表示せず、埋め込みのサムネイルがあればそれを表示します。"),
     "store_recents": ("Store Recents", "最近使った項目の保存", "How the folders you visit are kept for Recents.", "最近使った項目に、開いたフォルダーをどう残すかです。"),
     "reverse_scroll": ("Reverse Scroll Direction", "スクロール方向を反転", "Reverses the scroll direction in scrollable views.", "スクロールできる表示でスクロールの向きを逆にします。"),
     "smooth_scroll": ("Smooth Scrolling In Panels", "パネルを滑らかにスクロール", "Scrolls the file list smoothly with the mouse wheel. When off, the wheel moves the list by whole rows, as many as set in the Windows mouse settings, like Explorer.", "マウスのホイールでファイルの一覧を滑らかにスクロールします。オフにすると、エクスプローラーのように行単位で動かします（1 回に動く行数は Windows のマウスの設定に従います）。"),
