@@ -9312,7 +9312,10 @@ fn the_inspector_caret_draws_one_frame_each_time_it_blinks() {
     // Then drawn as eframe draws them: each as the one before asked for it
     // (asked for at once, a few milliseconds later, once that is drawn).
     // `before[k]`: what asked for frames in the frame before the `k`th
-    // (or since).
+    // (or since). The `JOSTLED`th is asked for at once by another thread
+    // between it and the one before, as the icons' threads ask when they
+    // make one late on a busy machine (#631).
+    const JOSTLED: usize = 4;
     let unanswered = h.app.icons.unanswered();
     let mut t = h.time;
     let end = t + 3.0;
@@ -9324,18 +9327,28 @@ fn the_inspector_caret_draws_one_frame_each_time_it_blinks() {
         t += wait.as_secs_f64().max(0.002);
         waits.push(wait);
         before.push(asked);
+        if waits.len() == JOSTLED {
+            let ctx = h.ctx.clone();
+            std::thread::spawn(move || ctx.request_repaint()).join().unwrap();
+        }
     }
     before.push(frame(&mut h, t).1);
     let at_once = |k: usize| waits[k] < Duration::from_millis(20);
-    // What asks for the caret's frames: what asked for frames in those
-    // that wait for it to blink.
-    let blinking: std::collections::HashSet<_> = (0..waits.len()).filter(|&k| !at_once(k)).flat_map(|k| before[k + 1].iter().cloned()).collect();
+    assert!(at_once(JOSTLED), "a frame asked for by another thread is drawn at once: {waits:?}");
+    // What asks for the caret's frames: what asked for frames in each of
+    // those that wait for it to blink. What asked in only some asked
+    // between one and the next (as the other thread did after the
+    // `JOSTLED - 1`th), for something else.
+    let mut each = (0..waits.len()).filter(|&k| !at_once(k)).map(|k| before[k + 1].iter().cloned().collect::<std::collections::HashSet<_>>());
+    let first = each.next().unwrap_or_default();
+    let blinking = each.fold(first, |all, these| all.intersection(&these).cloned().collect());
+    assert!(!blinking.is_empty(), "nothing asked for frames in each that waits for the caret to blink, in {waits:?}");
     // Anything else works in the background (an icon made, the places of
     // the sidebar answering late), later the busier the machine: the
     // frames it asks for at once are let be (egui draws two, the one it
     // asked in and the next). None is asked for at once at a blink.
     let by_caret: Vec<usize> = (0..waits.len()).filter(|&k| at_once(k) && before[k..=k + 1].iter().flatten().all(|c| blinking.contains(c))).collect();
-    let asked: Vec<String> = (0..waits.len()).filter(|&k| at_once(k)).map(|k| format!("{k}: {:?}", before[k + 1])).collect();
+    let asked: Vec<String> = (0..waits.len()).filter(|&k| at_once(k)).map(|k| format!("{k}: {:?} before it, {:?} in it", before[k], before[k + 1])).collect();
     let blinks = (0..waits.len()).filter(|&k| !at_once(k)).count();
     // Blinking twice a second: 6 times in 3 seconds, a frame each time.
     assert!((5..=7).contains(&blinks), "{blinks} frames drawn in 3 s for the caret, asking for the next in {waits:?}; asked by {asked:?}");
