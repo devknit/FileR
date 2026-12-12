@@ -252,6 +252,8 @@ struct Decoded {
     /// Shown in place of a picture not drawn with the memory it was given
     /// (a thumbnail, #623): that memory.
     short_of: Option<usize>,
+    /// A PDF's page drawn: how many pages it has (#618).
+    pages: Option<u32>,
 }
 
 /// Of the SVG an inspector shows (see `Inspector::svg_shown`).
@@ -382,6 +384,11 @@ pub struct Inspector {
     /// The memory the picture being drawn again (`redraw_rx`) was asked to
     /// be drawn with.
     redraw_memory: usize,
+    /// The page shown of the PDF shown (from 0), how many it has once one
+    /// was drawn, and whether another was asked for (`turn_page`; #618).
+    page: u32,
+    pages: Option<u32>,
+    page_asked: bool,
     /// How many times an SVG shown was asked to be drawn again.
     #[cfg(test)]
     redraws: usize,
@@ -477,6 +484,9 @@ impl Inspector {
             short_of: None,
             asked_memory: usize::MAX,
             redraw_memory: usize::MAX,
+            page: 0,
+            pages: None,
+            page_asked: false,
             #[cfg(test)]
             redraws: 0,
             #[cfg(test)]
@@ -620,6 +630,13 @@ impl Inspector {
     #[cfg(test)]
     pub fn drawn_size(&self) -> Option<[usize; 2]> {
         self.source.as_ref().map(|s| s.size)
+    }
+
+    /// The pixel at (`x`, `y`) of the image shown, as drawn.
+    #[cfg(test)]
+    pub fn drawn_pixel(&self, x: usize, y: usize) -> Option<Color32> {
+        let all = &self.source.as_ref()?.all;
+        (x < all.size[0] && y < all.size[1]).then(|| all.pixels[y * all.size[0] + x])
     }
 
     /// How many times an SVG shown was asked to be drawn again.
@@ -798,6 +815,34 @@ impl Inspector {
     /// Reads what is shown again when drawn next (F5), changed or not.
     pub fn refresh(&mut self) {
         self.read_again = self.path.is_some();
+    }
+
+    /// The page shown of the PDF shown (from 0) and how many it has, when
+    /// it has more than one (#618).
+    pub fn page_nav(&self) -> Option<(u32, u32)> {
+        self.pages.filter(|&n| n > 1).map(|n| (self.page, n))
+    }
+
+    /// Shows the page `by` pages after the one shown (before it, if
+    /// negative), as far as there are pages.
+    pub fn turn_page(&mut self, by: i32) {
+        let Some((page, count)) = self.page_nav() else { return };
+        let to = (i64::from(page) + i64::from(by)).clamp(0, i64::from(count) - 1) as u32;
+        if to != page {
+            self.page = to;
+            self.page_asked = true;
+        }
+    }
+
+    /// Shows the page asked for (`turn_page`): what was shown is let go of
+    /// at once, said to be loading until the page is drawn, at the zoom it
+    /// was shown at.
+    fn show_page(&mut self, ctx: &egui::Context, e: &Entry) {
+        self.forget_image();
+        self.let_go_of_image();
+        self.short_of = None;
+        self.content = Content::Image;
+        self.decode_later(ctx, e);
     }
 
     /// Pictures are drawn with `mb` MiB at most (the options' Preview
@@ -997,7 +1042,7 @@ impl Inspector {
             Shown::Image
         };
         self.asked_memory = if matches!(shown, Shown::Image) { usize::MAX } else { self.memory };
-        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, shown, self.channels, self.memory, ctx.clone()));
+        self.image_rx = Some(ask_to_decode(self.id, e.path.clone(), max_side, shown, self.channels, self.memory, self.page, ctx.clone()));
     }
 
     /// How an SVG (a PDF) is drawn when read: at first fitted into the body
@@ -1180,6 +1225,9 @@ impl Inspector {
         if moved {
             self.path = path;
             self.short_of = None;
+            self.page = 0;
+            self.pages = None;
+            self.page_asked = false;
             self.forget_stamp();
             self.stamp = entry.and_then(stamp_of);
             self.listed = self.stamp;
@@ -1211,6 +1259,9 @@ impl Inspector {
                             self.forget_redraw();
                             self.image_size = img.full;
                             self.short_of = img.short_of;
+                            if img.pages.is_some() {
+                                self.pages = img.pages;
+                            }
                             self.source = Some(img);
                             self.drawn = Some(drawn);
                             self.content = Content::Image;
@@ -1244,6 +1295,11 @@ impl Inspector {
                         }
                     }
                 }
+            }
+        }
+        if std::mem::take(&mut self.page_asked) {
+            if let Some(e) = entry.filter(|_| !moved) {
+                self.show_page(ui.ctx(), e);
             }
         }
         if let Some(e) = entry.filter(|_| !moved) {
@@ -1477,6 +1533,19 @@ impl Inspector {
             let resp = dropdown_button(&mut fui, p, round, label, &["RGBA".to_string()], tr("inspector.image_options"));
             if resp.clicked() {
                 ev = Event::ImageMenu(resp.rect.left_top());
+            }
+        }
+        // A PDF's pages, turned with the buttons beside the one shown (and
+        // Ctrl+PageUp, Ctrl+PageDown; #618).
+        if let Some((page, count)) = self.page_nav() {
+            let side = 22.0 + grow;
+            let back = widgets::icon_button(&mut fui, p, glyph::CHEVRON_LEFT, side, page > 0, false, round).on_hover_text(tr("inspector.prev_page"));
+            fui.label(egui::RichText::new(trf("inspector.page", &[("page", &(page + 1)), ("count", &count)])).color(p.text));
+            let next = widgets::icon_button(&mut fui, p, glyph::CHEVRON_RIGHT, side, page + 1 < count, false, round).on_hover_text(tr("inspector.next_page"));
+            let by = i32::from(next.clicked()) - i32::from(back.clicked());
+            if by != 0 {
+                self.turn_page(by);
+                ui.ctx().request_repaint();
             }
         }
         let failing = self.cannot_read_again_why();
@@ -1848,7 +1917,7 @@ fn decoded(i: image::DynamicImage, max_side: u32) -> Decoded {
     let rgba = i.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()));
-    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None, notes: Vec::new(), short_of: None }
+    Decoded { size, full, all, rgba: ct.has_alpha().then(|| rgba.into_raw()), color: ct.has_color(), alpha: ct.has_alpha(), part: None, notes: Vec::new(), short_of: None, pages: None }
 }
 
 struct ReadJob {
@@ -1922,6 +1991,8 @@ struct DecodeJob {
     on: [bool; 4],
     /// The memory a picture drawn may take (`render::Ask::memory`).
     memory: usize,
+    /// The page drawn of a PDF (from 0).
+    page: u32,
     tx: Sender<Decode>,
     ctx: egui::Context,
     /// Gone once the inspector no longer waits for it.
@@ -1954,11 +2025,12 @@ fn next_serial() -> u64 {
 /// with the channels `on`: it comes by the receiver, while what is given
 /// with it is kept; the number of the asking lets go of it in the
 /// decoder's (or painter's) queue.
-fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, shown: Shown, on: [bool; 4], memory: usize, ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
+#[allow(clippy::too_many_arguments)]
+fn ask_to_decode(from: u64, path: PathBuf, max_side: u32, shown: Shown, on: [bool; 4], memory: usize, page: u32, ctx: egui::Context) -> (Receiver<Decode>, Arc<()>, u64) {
     let serial = next_serial();
     let (tx, rx) = channel();
     let wanted = Arc::new(());
-    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, shown, on, memory, tx, ctx, wanted: Arc::downgrade(&wanted) });
+    image_readers().ask(&path.clone(), from, DecodeJob { serial, path, max_side, shown, on, memory, page, tx, ctx, wanted: Arc::downgrade(&wanted) });
     (rx, wanted, serial)
 }
 
@@ -2111,7 +2183,7 @@ fn read_document(job: DecodeJob) {
         let mut head = Vec::with_capacity(crate::pdf::HEAD);
         (&file).take(crate::pdf::HEAD as u64).read_to_end(&mut head)?;
         let doc = match crate::pdf::sniff(&head) {
-            crate::pdf::Kind::Pdf => Some(crate::render::Doc::of_file(crate::render::Kind::Pdf, job.path.clone(), &file)?),
+            crate::pdf::Kind::Pdf => Some(crate::render::Doc::of_file(crate::render::Kind::Pdf, job.path.clone(), &file, job.page)?),
             _ => None,
         };
         Ok((doc, head))
@@ -2328,13 +2400,7 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
     let outcome = worker.lock().unwrap_or_else(|e| e.into_inner()).draw(&ask, &|| job.wanted.strong_count() > 0);
     let pdf = doc.kind() == crate::render::Kind::Pdf;
     let img = match outcome {
-        crate::render::Outcome::Drawn(drawn) => {
-            let mut notes = Vec::new();
-            if pdf {
-                notes.push(trf("inspector.pages", &[("count", &drawn.pages)]));
-            }
-            as_shown(picture_decoded(drawn, doc, view, notes), job.on)
-        }
+        crate::render::Outcome::Drawn(drawn) => as_shown(picture_decoded(drawn, doc, view, Vec::new()), job.on),
         crate::render::Outcome::Broken(flaw) if pdf => {
             use crate::render::Flaw;
             let (short, long) = match flaw {
@@ -2381,7 +2447,8 @@ fn mib_of(memory: usize) -> String {
 /// (`short`); without one, why it is not shown (`long`). Drawn again at
 /// another zoom (no `head`), why it is not (as an SVG's).
 fn not_drawn_pdf(job: &DecodeJob, head: Option<&[u8]>, short: String, long: String, short_of: Option<usize>) -> Decode {
-    match head.and_then(crate::pdf::thumbnail) {
+    // The thumbnail is of its first page.
+    match head.filter(|_| job.page == 0).and_then(crate::pdf::thumbnail) {
         Some(thumb) => thumbnail_shown(thumb, job, trf("inspector.thumbnail_for", &[("why", &short)]), short_of),
         None => Decode::NotDrawn(long, short_of),
     }
@@ -2406,8 +2473,9 @@ fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: 
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(d.size, &d.rgba));
     let full = d.full.map(|v| v.round().max(1.0) as usize);
     let alpha = doc.kind() == crate::render::Kind::Svg;
+    let pages = (doc.kind() == crate::render::Kind::Pdf).then_some(d.pages);
     let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view };
-    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color: true, alpha, part: Some(part), notes, short_of: None }
+    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color: true, alpha, part: Some(part), notes, short_of: None, pages }
 }
 
 /// The SVGs the worker waits this long before drawing (as a heavy one).
@@ -2505,7 +2573,7 @@ fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<
         "pdf" | "ai" => Shown::Document(view),
         _ => Shown::Image,
     };
-    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], crate::render::MEMORY, egui::Context::default());
+    let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], crate::render::MEMORY, 0, egui::Context::default());
     (rx, wanted)
 }
 
@@ -2820,11 +2888,10 @@ mod tests {
             std::fs::write(dir.join(name), bytes).unwrap();
         }
         let decode = |k: u64, name: &str| decode_for_test(u64::MAX - 40 - k, &dir.join(name)).0.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|e| panic!("{name}: {e}"));
-        let pages = trf("inspector.pages", &[("count", &2)]);
         for (k, name) in ["two.pdf", "saved.ai"].into_iter().enumerate() {
             match decode(k as u64, name) {
                 Decode::Image(d, _) => {
-                    assert_eq!((d.full, d.size, d.alpha, &d.notes), ([200, 100], [200, 100], false, &vec![pages.clone()]), "{name}");
+                    assert_eq!((d.full, d.size, d.alpha, d.notes.len(), d.pages), ([200, 100], [200, 100], false, 0, Some(2)), "{name}");
                     assert_eq!(d.all.pixels[70 * 200 + 50], egui::Color32::from_rgb(255, 0, 0), "{name}");
                     assert!(d.part.is_some(), "{name}: not drawn again for its zoom");
                 }
@@ -2878,7 +2945,7 @@ mod tests {
         let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
         let (tx, _rx) = std::sync::mpsc::channel();
         let wanted = std::sync::Arc::new(());
-        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: crate::render::MEMORY, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: crate::render::MEMORY, page: 0, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
         let notes = |why: Failure| match failed_pdf(&job, Some(&head), &why) {
             Decode::Image(d, _) => d.notes.clone(),
             _ => panic!("{why:?}: its thumbnail not shown"),
@@ -2906,7 +2973,7 @@ mod tests {
         let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
         let (tx, _rx) = std::sync::mpsc::channel();
         let wanted = std::sync::Arc::new(());
-        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: 2 << 30, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+        let job = DecodeJob { serial: 0, path: "a.pdf".into(), max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: 2 << 30, page: 0, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
         match failed_pdf(&job, Some(&with), &Failure::OutOfMemory) {
             Decode::Image(d, _) => {
                 let short = trf("inspector.thumbnail_out_of_memory", &[("limit", &"2 GiB")]);
@@ -3001,11 +3068,11 @@ mod tests {
         let draw = |k: u64, drive: &std::path::Path| {
             let path = drive.join("a.pdf");
             let file = std::fs::File::open(&path).unwrap();
-            let doc = crate::render::Doc::of_file(crate::render::Kind::Pdf, path.clone(), &file).unwrap();
+            let doc = crate::render::Doc::of_file(crate::render::Kind::Pdf, path.clone(), &file, 0).unwrap();
             let view = crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP };
             let (tx, rx) = std::sync::mpsc::channel();
             let wanted = std::sync::Arc::new(());
-            let job = DecodeJob { serial: k, path, max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: crate::render::MEMORY, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
+            let job = DecodeJob { serial: k, path, max_side: 4096, shown: Shown::Document(view), on: [true; 4], memory: crate::render::MEMORY, page: 0, tx, ctx: egui::Context::default(), wanted: std::sync::Arc::downgrade(&wanted) };
             painters.ask(k, job, PaintSource::Pdf(doc, Vec::new()));
             assert!(matches!(rx.recv_timeout(Duration::from_secs(20)), Ok(Decode::Image(..))), "{}: not drawn", drive.display());
         };

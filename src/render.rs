@@ -127,7 +127,7 @@ const OUT_OF_MEMORY: u32 = 0xF11E_0001;
 pub enum Kind {
     /// An SVG's text (an SVGZ unpacked by FileR).
     Svg,
-    /// A PDF (an `.ai` saved as one), its first page (served, not sent).
+    /// A PDF (an `.ai` saved as one), a page of it (served, not sent).
     Pdf,
 }
 
@@ -157,6 +157,9 @@ pub struct Doc {
     id: u64,
     kind: Kind,
     source: Source,
+    /// The page drawn of it (a PDF's, from 0; #618): another is another
+    /// picture, parsed again.
+    page: u32,
 }
 
 /// Where a worker has a picture from.
@@ -233,14 +236,15 @@ impl Served {
 
 impl Doc {
     pub fn new(kind: Kind, bytes: Vec<u8>) -> Arc<Doc> {
-        Doc::of(kind, Source::Bytes(bytes))
+        Doc::of(kind, Source::Bytes(bytes), 0)
     }
 
     /// The picture of the file `file` (opened at `path`, by its exact
-    /// name), served to the worker as it reads it: taken as it is now (its
-    /// size, its time of change). Not held open: it is opened again as it
-    /// is drawn, on its drive's thread (see `feed`).
-    pub fn of_file(kind: Kind, path: std::path::PathBuf, file: &std::fs::File) -> io::Result<Arc<Doc>> {
+    /// name), its page `page` (from 0), served to the worker as it reads
+    /// it: taken as it is now (its size, its time of change). Not held
+    /// open: it is opened again as it is drawn, on its drive's thread (see
+    /// `feed`).
+    pub fn of_file(kind: Kind, path: std::path::PathBuf, file: &std::fs::File, page: u32) -> io::Result<Arc<Doc>> {
         let meta = file.metadata()?;
         let served = Served {
             path,
@@ -250,12 +254,12 @@ impl Doc {
             #[cfg(test)]
             fed: Default::default(),
         };
-        Ok(Doc::of(kind, Source::File(served)))
+        Ok(Doc::of(kind, Source::File(served), page))
     }
 
-    fn of(kind: Kind, source: Source) -> Arc<Doc> {
+    fn of(kind: Kind, source: Source, page: u32) -> Arc<Doc> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        Arc::new(Doc { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kind, source })
+        Arc::new(Doc { id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed), kind, source, page })
     }
 
     pub fn kind(&self) -> Kind {
@@ -628,8 +632,9 @@ struct Request {
 enum Given {
     /// Its bytes.
     Bytes(Vec<u8>),
-    /// Its length: its bytes are asked for as they are read (`fetch`).
-    Served(u64),
+    /// Its length: its bytes are asked for as they are read (`fetch`);
+    /// and the page drawn of it.
+    Served(u64, u32),
 }
 
 /// The most bytes of a picture sent (an SVG's text, at most
@@ -655,7 +660,7 @@ fn put_request(ask: &Ask, given: bool) -> Vec<u8> {
     let _ = match (given, &ask.doc.source) {
         (false, _) => put_u32s(&mut w, &[0]),
         (true, Source::Bytes(bytes)) => put_u32s(&mut w, &[1, bytes.len() as u32]),
-        (true, Source::File(s)) => put_u32s(&mut w, &[2]).and_then(|()| w.write_all(&s.len.to_le_bytes())),
+        (true, Source::File(s)) => put_u32s(&mut w, &[2, ask.doc.page]).and_then(|()| w.write_all(&s.len.to_le_bytes())),
     };
     w
 }
@@ -689,7 +694,10 @@ fn get_request(r: &mut impl Read) -> io::Result<Option<Request>> {
             }
             Some(Given::Bytes(get_bytes(r, len)?))
         }
-        2 => Some(Given::Served(get_u64(r)?)),
+        2 => {
+            let page = get_u32(r)?;
+            Some(Given::Served(get_u64(r)?, page))
+        }
         _ => return Err(invalid("given")),
     };
     Ok(Some(Request { kind, doc, view, max_side: max_side.max(1), pause: Duration::from_millis(u64::from(pause)), lang, given }))
@@ -794,7 +802,7 @@ impl Picture {
     fn parse(kind: Kind, given: Given, lang: &str) -> Result<Picture, Flaw> {
         match (kind, given) {
             (Kind::Svg, Given::Bytes(bytes)) => crate::svg::parse(&bytes, lang).map(Picture::Svg).ok_or(Flaw::Broken),
-            (Kind::Pdf, Given::Served(len)) => crate::pdf::open(len).map(Picture::Pdf),
+            (Kind::Pdf, Given::Served(len, page)) => crate::pdf::open(len, page).map(Picture::Pdf),
             _ => Err(Flaw::Broken),
         }
     }
@@ -2771,7 +2779,15 @@ pub mod tests {
     fn pdf_at(dir: &std::path::Path, name: &str, bytes: &[u8], view: View) -> Ask {
         let path = dir.join(name);
         std::fs::write(&path, bytes).unwrap();
-        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(&path).unwrap()).unwrap();
+        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(&path).unwrap(), 0).unwrap();
+        Ask { lang: "en".into(), ..Ask::new(doc, view, 16384) }
+    }
+
+    /// The page `page` of the PDF `ask` asks for, to be drawn as `view`
+    /// says.
+    fn page_of(ask: &Ask, page: u32, view: View) -> Ask {
+        let path = ask.doc.served().unwrap().path.clone();
+        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(&path).unwrap(), page).unwrap();
         Ask { lang: "en".into(), ..Ask::new(doc, view, 16384) }
     }
 
@@ -2813,6 +2829,29 @@ pub mod tests {
         }
         assert_eq!(ask.doc.fed(), fed, "read again");
         assert!(!ask.doc.is_open(), "the file is held");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Any page of a PDF is drawn, asked for (another picture of the same
+    /// file, by the same worker); one past the last is not, and the worker
+    /// serves on (#618).
+    #[test]
+    fn a_pdfs_other_pages_are_drawn() {
+        use crate::pdf::tests::{Made, RED_BLUE};
+        let dir = scratch("pdf_pages");
+        let made = Made { pages: &[RED_BLUE, "0 1 0 rg 0 0 200 100 re f"], ..Default::default() }.bytes();
+        let first = pdf_at(&dir, "two.pdf", &made, at(1.0));
+        let mut p = Painter::default();
+        assert_eq!(pixel(&drawn(&mut p, &first).rgba, 200, 50, 70), [255, 0, 0, 255], "the first page");
+        let pid = p.pid();
+        let second = page_of(&first, 1, at(1.0));
+        let d = drawn(&mut p, &second);
+        assert_eq!((d.full, d.size, d.pages, p.pid()), ([200.0, 100.0], [200, 100], 2, pid));
+        assert_eq!(pixel(&d.rgba, 200, 50, 70), [0, 255, 0, 255], "the second page");
+        assert_eq!(pixel(&drawn(&mut p, &again(&second, at(2.0))).rgba, 400, 300, 150), [0, 255, 0, 255], "the second page drawn again");
+        let outcome = p.draw(&page_of(&first, 2, at(1.0)), &|| true);
+        assert!(matches!(outcome, Outcome::Broken(Flaw::Broken)), "a third page: {outcome:?}");
+        assert_eq!(pixel(&drawn(&mut p, &first).rgba, 200, 150, 35), [0, 0, 255, 255], "the first page again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2863,7 +2902,7 @@ pub mod tests {
         let path = dir.join("x.").join("a.pdf");
         std::fs::write(crate::fsutil::exact(&path), Made { size: [300, 100], ..Default::default() }.bytes()).unwrap();
         std::fs::write(dir.join("x").join("a.pdf"), Made::default().bytes()).unwrap();
-        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(crate::fsutil::exact(&path)).unwrap()).unwrap();
+        let doc = Doc::of_file(Kind::Pdf, path.clone(), &std::fs::File::open(crate::fsutil::exact(&path)).unwrap(), 0).unwrap();
         let ask = Ask { lang: "en".into(), ..Ask::new(doc, at(1.0), 16384) };
         let mut p = Painter::default();
         assert_eq!(drawn(&mut p, &ask).full, [300.0, 100.0]);

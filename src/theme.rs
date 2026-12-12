@@ -122,6 +122,7 @@ pub mod glyph {
     pub const FORWARD: char = '\u{E72A}';
     pub const UP: char = '\u{E74A}';
     pub const CHEVRON_DOWN: char = '\u{E70D}';
+    pub const CHEVRON_LEFT: char = '\u{E76B}';
     pub const CHEVRON_RIGHT: char = '\u{E76C}';
     pub const CHEVRON_RIGHT_SMALL: char = '\u{E970}';
     pub const CHEVRON_DOWN_SMALL: char = '\u{E96E}';

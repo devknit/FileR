@@ -179,14 +179,14 @@ pub fn thumbnail(head: &[u8]) -> Option<image::DynamicImage> {
     xmp.or_else(|| ai7_thumbnail(head).map(image::DynamicImage::ImageRgb8))
 }
 
-/// A PDF opened by the worker, to draw its first page (again, at other
+/// A PDF opened by the worker, to draw a page of it (again, at other
 /// zooms).
 pub struct Document {
     _doc: windows::Data::Pdf::PdfDocument,
     page: windows::Data::Pdf::PdfPage,
     pages: u32,
-    /// The first page's size, in points (as Illustrator and PDF readers
-    /// give it): Windows gives it in DIPs, 96 to the inch.
+    /// The page's size, in points (as Illustrator and PDF readers give it):
+    /// Windows gives it in DIPs, 96 to the inch.
     size: [f32; 2],
 }
 
@@ -194,8 +194,9 @@ pub struct Document {
 const DIPS: f32 = 96.0 / 72.0;
 
 /// Opens in this thread's apartment the PDF of `len` bytes FileR serves
-/// (see `render::fetch`). In the worker.
-pub fn open(len: u64) -> Result<Document, Flaw> {
+/// (see `render::fetch`), to draw its page `page` (from 0; past its last,
+/// broken). In the worker.
+pub fn open(len: u64, page: u32) -> Result<Document, Flaw> {
     use windows::Win32::System::Com::IStream;
     use windows::Win32::System::WinRT::{CreateRandomAccessStreamOverStream, BSOS_DEFAULT};
     use windows::Storage::Streams::IRandomAccessStream;
@@ -204,10 +205,10 @@ pub fn open(len: u64) -> Result<Document, Flaw> {
     let stream: IRandomAccessStream = unsafe { CreateRandomAccessStreamOverStream(&stream, BSOS_DEFAULT) }.map_err(|e| flaw(&e))?;
     let doc = windows::Data::Pdf::PdfDocument::LoadFromStreamAsync(&stream).and_then(|op| op.get()).map_err(|e| flaw(&e))?;
     let pages = doc.PageCount().map_err(|e| flaw(&e))?;
-    if pages == 0 {
+    if page >= pages {
         return Err(Flaw::Broken);
     }
-    let page = doc.GetPage(0).map_err(|e| flaw(&e))?;
+    let page = doc.GetPage(page).map_err(|e| flaw(&e))?;
     let size = page.Size().map_err(|e| flaw(&e))?;
     // To a thousandth of a point (as PDFs give it): a page of 200 points is
     // of 200, not of 200.00002 (as its DIPs, an `f32`, make it).
@@ -254,7 +255,7 @@ fn winrt() {
     JOINED.with(|_| {});
 }
 
-/// Draws the first page of `doc` as `at` places it (its units points): its
+/// Draws the page of `doc` as `at` places it (its units points): its
 /// pixels, RGBA, on white (as a page is shown), opaque. None if it could
 /// not be. In the worker.
 pub fn draw(doc: &Document, at: &Placed) -> Option<Vec<u8>> {
