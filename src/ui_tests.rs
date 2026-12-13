@@ -12602,6 +12602,50 @@ fn an_item_named_as_a_device_is_not_handed_to_the_shell() {
     assert_eq!(h.app.tab().path, q_nul);
 }
 
+/// An item in a folder named as a device alone (`AUX\in.txt`) is opened
+/// by the shell, and a terminal started in a folder in it (#610), where
+/// Win32 takes `nul` alone ending a path for a device (Windows 11): the
+/// shell opens it by its path, as in any folder. Not in the folder itself,
+/// nor an item in `nul`; elsewhere (Windows of before), as before. Its menu
+/// stays FileR's own (the shell takes no item by such a name).
+#[test]
+fn an_item_in_a_folder_named_as_a_device_is_opened() {
+    let mut h = Harness::new();
+    let dir = h.dir.0.clone();
+    make_exactly(&dir, &["AUX\\", "AUX\\in.txt", "AUX\\sub\\", "q\\", "q\\nul\\", "q\\nul\\in.txt"]);
+    let opened = !crate::platform::devices_end_paths();
+    let device = |name: &str| Some((crate::i18n::trf("error.shell_device_name", &[("name", &name)]), true));
+    let toast = |h: &mut Harness| h.app.overlay.toast.take().map(|(m, e, _)| (m, e));
+    let id = h.app.panels[0].id;
+    let aux = dir.join("AUX");
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(aux.clone());
+    h.wait_listed(id, 2);
+    let in_aux = aux.join("in.txt");
+    h.app.open_file(&in_aux);
+    assert!(step_for(&mut h, 5.0, |h| h.app.overlay.toast.is_some() || h.app.state.recents.contains(&in_aux)));
+    assert_eq!(toast(&mut h), if opened { None } else { device("AUX") }, "opened");
+    assert_eq!(h.app.state.recents.contains(&in_aux), opened);
+    let t = h.app.tab_mut();
+    t.sel.set.clear();
+    t.sel.set.insert(in_aux.clone());
+    h.app.open_context_menu(id, false);
+    assert!(h.app.pending_menu.is_none(), "a menu asked for an item in AUX");
+    assert_eq!(toast(&mut h), device("AUX"));
+    h.app.overlay.popup = None;
+    // A terminal: in AUX itself not, in a folder in it.
+    h.app.exec(Cmd::OpenConsole);
+    assert_eq!(toast(&mut h), device("AUX"), "a terminal in AUX");
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(aux.join("sub"));
+    h.wait_listed(id, 0);
+    h.app.exec(Cmd::OpenConsole);
+    assert_eq!(toast(&mut h), if opened { None } else { device("AUX") }, "a terminal in AUX\\sub");
+    // In nul, not.
+    let in_nul = dir.join("q").join("nul").join("in.txt");
+    h.app.open_file(&in_nul);
+    assert!(step_for(&mut h, 5.0, |h| h.app.overlay.toast.is_some() || h.app.state.recents.contains(&in_nul)));
+    assert_eq!(toast(&mut h), device("nul"), "opened in nul");
+}
+
 /// Items other programs would take for others (`dragme.`, #592) are not
 /// handed to them as the drag leaves the window: the drag stays FileR's,
 /// told why, and goes on back in the window, as one handed and brought back

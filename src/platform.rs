@@ -123,6 +123,52 @@ pub fn shell_takes<'a>(paths: impl IntoIterator<Item = &'a Path>) -> Result<(), 
     }
 }
 
+/// Whether the shell may open `item`, show its Properties or start a
+/// terminal in it, a program it starts starting in `start_in`: else the
+/// first name it is not handed for (`fsutil::unopened_name`). Fewer than
+/// `shell_takes` refuses: an item in a folder named as a device alone
+/// (`CON\in.txt`, `AUX\in.cmd`) is, on Windows 11, opened and its
+/// Properties shown as in any folder, and a program starts in such a
+/// folder (#610). Not where Win32 takes such a name ending a path for the
+/// device (see `devices_end_paths`): there, as `shell_takes`.
+pub fn shell_opens(item: &Path, start_in: Option<&Path>) -> Result<(), NotHanded> {
+    shell_opens_where(item, start_in, devices_end_paths())
+}
+
+/// `shell_opens`, Win32 taking a device's name ending a path for the
+/// device or not (`devices_end`).
+fn shell_opens_where(item: &Path, start_in: Option<&Path>, devices_end: bool) -> Result<(), NotHanded> {
+    if devices_end {
+        return shell_takes([item].into_iter().chain(start_in));
+    }
+    let name = crate::fsutil::unopened_name(item, true).or_else(|| start_in.and_then(|dir| crate::fsutil::unopened_name(dir, false)));
+    match name {
+        Some(name) => Err(NotHanded(name.to_string_lossy().into_owned())),
+        None => Ok(()),
+    }
+}
+
+/// Whether Win32 takes a device's name alone ending a path for the device
+/// (`C:\a\CON` for `\\.\CON`), as Windows of before is told to by "Naming
+/// Files, Paths, and Namespaces": a folder so named, the one an item opened
+/// is in, would be the device (a serial port's, `COM3`) to start a program
+/// in. Windows 11 takes `nul` alone so (#608), which `fsutil::unopened_name`
+/// refuses in any case. Asked once, of the spelling alone:
+/// `GetFullPathNameW` asks nothing of the file system.
+pub(crate) fn devices_end_paths() -> bool {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Storage::FileSystem::GetFullPathNameW;
+    static TAKEN: OnceLock<bool> = OnceLock::new();
+    *TAKEN.get_or_init(|| {
+        ["CON", "AUX", "PRN", "COM1", "LPT1", "CONIN$"].iter().any(|name| {
+            let path = wide(format!(r"C:\a\{name}"));
+            let mut buf = [0u16; 64];
+            let n = unsafe { GetFullPathNameW(path.as_ptr(), buf.len() as u32, buf.as_mut_ptr(), null_mut()) } as usize;
+            n > 0 && n < buf.len() && String::from_utf16_lossy(&buf[..n]).starts_with(r"\\.\")
+        })
+    })
+}
+
 /// Why a file was not opened (`shell_open`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Unopened {
@@ -173,10 +219,10 @@ pub fn shell_open(path: &Path, extra: &str) -> Result<(), Unopened> {
     };
     // What the shell is handed: the file, or where a shortcut leads and
     // the folder it starts in (the shortcut itself is read as it is named,
-    // see `read_shortcut`). One it would take for another is not; nor
-    // looked for there when nothing is by that name, asked of such a name
-    // alone.
-    if let Err(n) = shell_takes([target.as_path()].into_iter().chain(dir.as_deref())) {
+    // see `read_shortcut`). One it would not open is not (`shell_opens`);
+    // nor looked for there when nothing is by that name, asked of such a
+    // name alone.
+    if let Err(n) = shell_opens(&target, dir.as_deref()) {
         let there = crate::fsutil::asked(&target, || std::fs::symlink_metadata(crate::fsutil::exact(&target)));
         return Err(match there {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Unopened::Missing,
@@ -224,9 +270,9 @@ fn join_args(own: &str, extra: &str) -> String {
 }
 
 /// Shows the shell "Properties" dialog of a file or folder; not of one
-/// the shell would take for another (see `NotHanded`).
+/// the shell would take for another (see `NotHanded`, `shell_opens`).
 pub fn show_properties(path: &Path) -> Result<(), NotHanded> {
-    shell_takes([path])?;
+    shell_opens(path, None)?;
     let file = wide(path);
     let verb = wide("properties");
     unsafe {
@@ -254,9 +300,9 @@ pub fn open_in_explorer(dir: &Path) -> Result<(), NotHanded> {
 }
 
 /// Opens a terminal in `dir`; not in one Windows would take for another
-/// (see `NotHanded`): it would start in `x` for `x.`.
+/// (see `NotHanded`, `shell_opens`): it would start in `x` for `x.`.
 pub fn open_terminal(dir: &Path) -> Result<(), NotHanded> {
-    shell_takes([dir])?;
+    shell_opens(dir, None)?;
     // Tests never start a terminal.
     if cfg!(test) {
         return Ok(());
@@ -1976,12 +2022,15 @@ mod tests {
     /// and the terminal are refused first, so that nothing is shown where
     /// they are not. Opening tells apart a name that is not there. With an
     /// extension (`CON.txt`), the shell takes the item (Windows 11): handed.
+    /// An item in `CON` is opened, and a terminal started in a folder in
+    /// it, where Win32 takes `nul` alone ending a path for a device
+    /// (Windows 11, #610). Properties are not shown here: they would be.
     #[test]
     fn the_shell_is_handed_no_name_kept_for_a_device_alone() {
         let dir = std::env::temp_dir().join(format!("filer_device_not_handed_{}", std::process::id()));
         let exactly = |p: &Path| crate::fsutil::verbatim(p).into_owned();
         let _ = std::fs::remove_dir_all(exactly(&dir));
-        for sub in ["CON", "e", "nul.d"] {
+        for sub in ["CON\\sub", "e", "nul.d"] {
             std::fs::create_dir_all(exactly(&dir.join(sub))).unwrap();
         }
         for file in ["nul", "CON.txt", "CON\\in.txt"] {
@@ -1992,15 +2041,51 @@ mod tests {
         assert_eq!(open_in_explorer(&con), refused("CON"));
         assert_eq!(open_terminal(&con), refused("CON"));
         assert_eq!(show_properties(&dir.join("nul")), refused("nul"));
-        assert_eq!(show_properties(&con.join("in.txt")), refused("CON"));
         assert_eq!(shell_open(&dir.join("nul"), ""), Err(Unopened::NotHanded(NotHanded("nul".into()))));
-        assert_eq!(shell_open(&con.join("in.txt"), ""), Err(Unopened::NotHanded(NotHanded("CON".into()))));
         assert_eq!(shell_open(&dir.join("e").join("nul"), ""), Err(Unopened::Missing), "no nul in e");
+        let in_con = con.join("in.txt");
+        if devices_end_paths() {
+            assert_eq!(shell_opens(&in_con, None), refused("CON"));
+            assert_eq!(shell_open(&in_con, ""), Err(Unopened::NotHanded(NotHanded("CON".into()))));
+            assert_eq!(open_terminal(&con.join("sub")), refused("CON"));
+        } else {
+            assert_eq!(shell_opens(&in_con, None), Ok(()), "Properties");
+            assert_eq!(shell_open(&in_con, ""), Ok(()));
+            assert_eq!(open_terminal(&con.join("sub")), Ok(()));
+        }
+        assert_eq!(shell_takes([in_con.as_path()]), refused("CON"), "its menu");
         // With an extension, as before.
         assert_eq!(shell_takes([dir.join("CON.txt").as_path(), dir.join("nul.d").as_path()]), Ok(()));
         assert_eq!(open_in_explorer(&dir.join("nul.d")), Ok(()));
         assert_eq!(shell_open(&dir.join("CON.txt"), ""), Ok(()));
         std::fs::remove_dir_all(exactly(&dir)).unwrap();
+    }
+
+    /// Opening, Properties and a terminal are refused fewer names than the
+    /// rest (#610) where Win32 takes no device's name alone but `nul` ending
+    /// a path for the device (Windows 11): an item in `AUX` is opened, a
+    /// program starts in `AUX`. Not `AUX` itself, nor an item in `nul`, nor
+    /// in one ending in a dot. Where Win32 takes each ending a path for the
+    /// device (Windows of before), as the rest. Spelling alone: nothing is
+    /// made.
+    #[test]
+    fn opening_is_refused_fewer_names_where_win32_takes_nul_alone_for_a_device() {
+        let at = |p: &str| PathBuf::from(p);
+        let refused = |name: &str| Err(NotHanded(name.to_string()));
+        let (aux, in_aux) = (at(r"C:\a\AUX"), at(r"C:\a\AUX\in.cmd"));
+        assert_eq!(shell_opens_where(&in_aux, Some(&aux), false), Ok(()));
+        assert_eq!(shell_opens_where(&in_aux, Some(&aux), true), refused("AUX"));
+        assert_eq!(shell_opens_where(&at(r"C:\a\com3\b\in.txt"), Some(&at(r"C:\a\com3\b")), false), Ok(()));
+        assert_eq!(shell_opens_where(&aux, None, false), refused("AUX"), "AUX itself");
+        assert_eq!(shell_opens_where(&at(r"C:\a\q\nul\in.txt"), Some(&at(r"C:\a\q\nul")), false), refused("nul"));
+        assert_eq!(shell_opens_where(&at(r"C:\a\x.\in.txt"), Some(&at(r"C:\a\x.")), false), refused("x."));
+        // A shortcut's: where it leads, and the folder it starts in.
+        let b = at(r"C:\a\b.txt");
+        assert_eq!(shell_opens_where(&b, Some(&at(r"C:\a\CON")), false), Ok(()), "starting in CON");
+        assert_eq!(shell_opens_where(&b, Some(&at(r"C:\a\CON")), true), refused("CON"));
+        assert_eq!(shell_opens_where(&b, Some(&at(r"C:\a\Nul")), false), refused("Nul"));
+        assert_eq!(shell_opens_where(&b, Some(&at(r"C:\a\d ")), false), refused("d "));
+        assert_eq!(shell_takes([in_aux.as_path()]), refused("AUX"), "the menus and the rest, as before");
     }
 
     /// A shortcut in a folder whose name ends in a dot (`d.`) is read

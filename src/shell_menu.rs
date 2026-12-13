@@ -571,9 +571,9 @@ impl MenuService {
 
     /// The Properties dialog, from a thread of its own; not of an item the
     /// shell would take for another, refused here to be told at once (see
-    /// `platform::NotHanded`), and there too.
+    /// `platform::NotHanded`, `platform::shell_opens`), and there too.
     pub fn properties(&mut self, path: PathBuf) -> Result<(), crate::platform::NotHanded> {
-        crate::platform::shell_takes([path.as_path()])?;
+        crate::platform::shell_opens(&path, None)?;
         shell::spawn_sta(Duration::from_secs(2), move || {
             let _ = crate::platform::show_properties(&path);
         });
