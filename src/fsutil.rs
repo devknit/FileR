@@ -926,6 +926,36 @@ pub fn altered_name(path: &Path) -> Option<&std::ffi::OsStr> {
     })
 }
 
+/// The first name in `path` the shell is not to open it by, show its
+/// Properties by or start a program in it by (`platform::shell_opens`),
+/// as spelled there (#610): one ending in a dot or a space (as
+/// `altered_name`), `nul` alone in any folder of it (the shell fails to
+/// open an item in that folder, ERROR_BAD_DEVICE, and no program starts in
+/// it, Win32 taking it for the device NUL), or, of the item itself
+/// (`item`), a device's name alone (the shell takes no item by it, and
+/// Properties of `nul` are the device's). Another device's name in a folder
+/// above (`CON\in.txt`, `AUX\in.cmd`) is not: on Windows 11 the shell
+/// opens such an item and shows its Properties, and a program starts in
+/// such a folder, as in any other (the menus and the rest, which take the
+/// item by its name, do not: `altered_name`). Only the spelling is looked
+/// along.
+pub fn unopened_name(path: &Path, item: bool) -> Option<&std::ffi::OsStr> {
+    let mut names = path
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(name) => Some(name),
+            _ => None,
+        })
+        .peekable();
+    while let Some(name) = names.next() {
+        let last = names.peek().is_none();
+        if ends_altered(name) || name.eq_ignore_ascii_case("nul") || (item && last && device_alone(name)) {
+            return Some(name);
+        }
+    }
+    None
+}
+
 /// Whether `name` ends in a dot or a space, which Win32 and the shell
 /// take away (`x` for `x.`, #583).
 fn ends_altered(name: &std::ffi::OsStr) -> bool {
@@ -1331,6 +1361,27 @@ mod tests {
             assert!(!whole(p), "{p}");
         }
         assert_eq!(exact(Path::new(r"C:\a\nul")).to_string_lossy(), r"\\?\C:\a\nul");
+    }
+
+    /// Opening, Properties and a terminal are refused fewer names (#610):
+    /// one ending in a dot or a space, and `nul`, in any folder; a device's
+    /// name alone of the item itself (`item`) only. Spelling alone.
+    #[test]
+    fn the_names_opening_is_refused_by_are_told_by_their_spelling() {
+        let unopened = |p: &str, item: bool| unopened_name(Path::new(p), item).map(|n| n.to_string_lossy().into_owned());
+        for (p, name) in [(r"C:\a\CON", "CON"), (r"C:\a\aux", "aux"), (r"C:\a\Com1", "Com1"), (r"C:\a\CONIN$", "CONIN$"), (r"C:\a\nul", "nul"), (r"C:\a\NUL\in.txt", "NUL"), (r"C:\a\x.\CON", "x."), (r"C:\a\CON\x \in.txt", "x "), (r"\\?\C:\a\b\PRN", "PRN"), ("C:\\a\\lpt\u{b9}", "lpt\u{b9}")] {
+            assert_eq!(unopened(p, true).as_deref(), Some(name), "{p}");
+        }
+        for p in [r"C:\a\CON\in.txt", r"C:\a\AUX\b\c.cmd", r"C:\a\COM3\in.txt", r"C:\a\CONIN$\x", r"C:\a\CON.txt", r"C:\a\nul.tar.gz", r"C:\a\nul.d\in.txt", r"C:\a\NULL\x", r"C:\a\b.txt"] {
+            assert_eq!(unopened(p, true), None, "{p}");
+        }
+        // A folder a program starts in: named as a device or not, but `nul`.
+        for p in [r"C:\a\CON", r"C:\a\COM3", r"C:\a\CON\sub", r"C:\a\conout$"] {
+            assert_eq!(unopened(p, false), None, "{p}");
+        }
+        for (p, name) in [(r"C:\a\nul", "nul"), (r"C:\a\q\Nul\sub", "Nul"), (r"C:\a\d.", "d."), (r"C:\a\CON\d \x", "d ")] {
+            assert_eq!(unopened(p, false).as_deref(), Some(name), "{p}");
+        }
     }
 
     #[test]
