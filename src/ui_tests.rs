@@ -8338,6 +8338,39 @@ fn an_svg_is_drawn_again_for_the_zoom_it_is_shown_at() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A PSD's image is drawn no larger than its pixels: at 100 %, its own
+/// pixels (shown scaled to the points they take); zoomed in, it is not
+/// drawn again (its pixels shown scaled); zoomed out, it is drawn again
+/// smaller, as an SVG is (#636).
+#[test]
+fn a_psd_is_drawn_again_only_smaller_than_its_pixels() {
+    use crate::psd::tests::{plane8, Made};
+    let mut h = Harness::new();
+    h.ctx.set_pixels_per_point(1.25);
+    let made = Made { size: [40, 30], channels: vec![plane8(40, 30, |x, _| (x * 6) as u8), plane8(40, 30, |_, y| (y * 8) as u8), plane8(40, 30, |_, _| 9)], ..Default::default() };
+    let dir = file_in_inspector(&mut h, "a.psd", made.bytes());
+    let insp = |h: &Harness| -> (Option<[usize; 2]>, usize) {
+        let i = h.app.active().inspector.as_ref().unwrap();
+        (i.drawn_size(), i.redraws())
+    };
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 0.5, |_| false);
+    assert_eq!(insp(&h), (Some([40, 30]), 0), "at 100 %: its 40 pixels, not the 50 of 125 %");
+    // 1.15 ^ 5: 201 %.
+    zoom_inspector(&mut h, 5);
+    assert!(h.text_drawn("201%"), "not zoomed");
+    step_for(&mut h, 1.0, |_| false);
+    assert_eq!(insp(&h), (Some([40, 30]), 0), "drawn again larger than its pixels");
+    // 1.15 ^ -5: 50 %.
+    zoom_inspector(&mut h, -10);
+    let z = 1.15f32.powi(5) / 1.15f32.powi(10) * 1.25;
+    let want = [(40.0 * z - 0.01).ceil() as usize, (30.0 * z - 0.01).ceil() as usize];
+    assert!(step_for(&mut h, 10.0, |h| insp(h).0 == Some(want)), "drawn {:?}, not {want:?}", insp(&h));
+    step_for(&mut h, 1.0, |_| false);
+    assert_eq!(insp(&h).1, 1, "drawn again once");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One notch of the wheel with Ctrl over the inspector, where the pointer
 /// is: in if `up`.
 fn wheel_zoom(h: &mut Harness, up: bool) {
@@ -9001,7 +9034,9 @@ fn the_inspectors_image_menu_holds_its_channels_filter_and_outline() {
 /// The filter chosen for images (the nearest) shows on them alone: a
 /// picture drawn for its zoom (an SVG's, a PDF's page), whose menu has no
 /// filter, is shown with the bilinear one, and the next image with the
-/// filter chosen (#615, the fourth review's 4).
+/// filter chosen (#615, the fourth review's 4). A PSD's image, drawn no
+/// larger than its pixels, is scaled as an image is: with the filter
+/// chosen (#636).
 #[test]
 fn the_filter_chosen_shows_on_images_alone() {
     use egui::TextureOptions;
@@ -9011,8 +9046,10 @@ fn the_filter_chosen_shows_on_images_alone() {
     let dir = file_in_inspector(&mut h, "a.png", png);
     std::fs::write(dir.join("b.svg"), RED_SVG).unwrap();
     std::fs::write(dir.join("c.pdf"), crate::pdf::tests::Made::default().bytes()).unwrap();
+    let psd = crate::psd::tests::Made { size: [4, 4], channels: vec![vec![90; 16]; 3], ..Default::default() };
+    std::fs::write(dir.join("d.psd"), psd.bytes()).unwrap();
     let id = h.app.panels[0].id;
-    h.wait_listed(id, 3);
+    h.wait_listed(id, 4);
     assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
     h.app.panel_mut(id).unwrap().inspector.as_mut().unwrap().nearest = true;
     // Shown (drawn or not, as `drawn`), and with what filter.
@@ -9020,7 +9057,7 @@ fn the_filter_chosen_shows_on_images_alone() {
         let insp = h.app.active().inspector.as_ref().unwrap();
         (insp.channels().is_some() && insp.shows_drawn() == drawn).then(|| insp.texture().and_then(|id| h.filters.get(&id).copied())).flatten()
     };
-    for (k, drawn, filter) in [(0, false, TextureOptions::NEAREST), (1, true, TextureOptions::LINEAR), (2, true, TextureOptions::LINEAR), (0, false, TextureOptions::NEAREST)] {
+    for (k, drawn, filter) in [(0, false, TextureOptions::NEAREST), (1, true, TextureOptions::LINEAR), (2, true, TextureOptions::LINEAR), (3, false, TextureOptions::NEAREST), (0, false, TextureOptions::NEAREST)] {
         h.app.tab_mut().move_cursor(k, false);
         assert!(step_for(&mut h, 20.0, |h| shown(h, drawn).is_some()), "{k}: not shown");
         for _ in 0..3 {

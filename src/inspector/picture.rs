@@ -75,7 +75,9 @@ impl Inspector {
             });
             self.image_at = drawn_at.map(|r| (r, z, shown.inner_rect));
             if let (Some(part), Some(seen)) = (part, seen) {
+                // A PSD's no larger than its pixels: past them, scaled.
                 let scale = z * bui.ctx().pixels_per_point();
+                let scale = part.doc.kind().most_scale().map_or(scale, |most| scale.min(most));
                 #[cfg(test)]
                 {
                     self.svg_seen = Some((seen, scale));
@@ -175,9 +177,10 @@ impl Inspector {
         let shown = match part.doc.kind() {
             crate::render::Kind::Svg => Shown::Svg(want.0),
             crate::render::Kind::Pdf => Shown::Document(want.0),
+            crate::render::Kind::Psd => Shown::Psd(want.0),
         };
         let job = DecodeJob { serial, path, max_side, shown, on: self.channels, memory: self.memory, page: self.page, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
-        painters().ask(serial, job, PaintSource::Kept(part.doc.clone()));
+        painters().ask(serial, job, PaintSource::Kept(part.doc.clone(), part.look.clone()));
         self.redraw_rx = Some((rx, wanted, serial, want.0));
         self.redraw_memory = self.memory;
         #[cfg(test)]
