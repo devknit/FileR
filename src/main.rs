@@ -27,6 +27,7 @@ mod persist;
 mod pdf;
 mod platform;
 mod probe;
+mod psd;
 mod render;
 mod repaint;
 mod settings;

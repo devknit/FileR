@@ -129,6 +129,8 @@ pub enum Kind {
     Svg,
     /// A PDF (an `.ai` saved as one), a page of it (served, not sent).
     Pdf,
+    /// Photoshop's (PSD, PSB): the image it holds merged (served).
+    Psd,
 }
 
 impl Kind {
@@ -136,6 +138,7 @@ impl Kind {
         match self {
             Kind::Svg => 1,
             Kind::Pdf => 2,
+            Kind::Psd => 3,
         }
     }
 
@@ -143,12 +146,25 @@ impl Kind {
         match code {
             1 => Some(Kind::Svg),
             2 => Some(Kind::Pdf),
+            3 => Some(Kind::Psd),
             _ => None,
         }
     }
 
     fn index(self) -> usize {
         usize::from(self.code() - 1)
+    }
+
+    /// Its file served to the worker as it reads it (not sent).
+    pub fn served(self) -> bool {
+        self != Kind::Svg
+    }
+
+    /// The most pixels it is drawn with for each of its units: an image's
+    /// (a PSD's) are not drawn larger than they are (they are shown so,
+    /// scaled as images are).
+    pub fn most_scale(self) -> Option<f32> {
+        (self == Kind::Psd).then_some(1.0)
     }
 }
 
@@ -796,6 +812,7 @@ fn get_hello(r: &mut impl BufRead) -> io::Result<Result<(), String>> {
 enum Picture {
     Svg(resvg::usvg::Tree),
     Pdf(crate::pdf::Document),
+    Psd(crate::psd::Picture),
 }
 
 impl Picture {
@@ -803,6 +820,7 @@ impl Picture {
         match (kind, given) {
             (Kind::Svg, Given::Bytes(bytes)) => crate::svg::parse(&bytes, lang).map(Picture::Svg).ok_or(Flaw::Broken),
             (Kind::Pdf, Given::Served(len, page)) => crate::pdf::open(len, page).map(Picture::Pdf),
+            (Kind::Psd, Given::Served(len, _)) => crate::psd::open(len).map(Picture::Psd),
             _ => Err(Flaw::Broken),
         }
     }
@@ -811,12 +829,13 @@ impl Picture {
         match self {
             Picture::Svg(tree) => crate::svg::size(tree),
             Picture::Pdf(doc) => doc.size(),
+            Picture::Psd(pic) => pic.size(),
         }
     }
 
     fn pages(&self) -> u32 {
         match self {
-            Picture::Svg(_) => 1,
+            Picture::Svg(_) | Picture::Psd(_) => 1,
             Picture::Pdf(doc) => doc.pages(),
         }
     }
@@ -825,6 +844,7 @@ impl Picture {
         match self {
             Picture::Svg(tree) => crate::svg::draw(tree, at),
             Picture::Pdf(doc) => crate::pdf::draw(doc, at),
+            Picture::Psd(pic) => crate::psd::draw(pic, at),
         }
     }
 }
@@ -1776,7 +1796,7 @@ pub struct Painter {
 }
 
 /// How many kinds of pictures there are (`Kind`).
-const KINDS: usize = 2;
+const KINDS: usize = 3;
 
 impl Painter {
     /// Draws `ask`; `wanted` says whether it still is (asked every `POLL`).
@@ -3503,6 +3523,58 @@ pub mod tests {
         for y in [1, 15840, 31678] {
             assert_eq!(pixel(&d.rgba, 22, 11, y), [255, 0, 0, 255], "at {y}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The Photoshop file `bytes`, written to `name` in `dir`, as FileR
+    /// serves it to a worker, to be drawn as `view` says.
+    fn psd_at(dir: &std::path::Path, name: &str, bytes: &[u8], view: View) -> Ask {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let doc = Doc::of_file(Kind::Psd, path.clone(), &std::fs::File::open(&path).unwrap(), 0).unwrap();
+        Ask { lang: "en".into(), ..Ask::new(doc, view, 16384) }
+    }
+
+    /// The image a PSD holds merged is drawn in a worker, at the scale asked
+    /// (a pixel for each of its own), opaque. The worker reads of the file
+    /// the rows it draws, each time it draws it (not its layers): drawn
+    /// again, of a part, only those of the part. A CMYK one is drawn through
+    /// Windows' color management, in the worker (low as it is), as it is in
+    /// FileR (#636).
+    #[test]
+    fn a_psd_is_drawn_in_a_worker_reading_of_it_the_rows_it_draws() {
+        use crate::psd::tests::{plane8, Made};
+        let dir = scratch("psd");
+        let (w, h) = (300, 200);
+        let channels = vec![plane8(w, h, |x, _| (x % 256) as u8), plane8(w, h, |_, y| y as u8), plane8(w, h, |x, y| ((x * 3 + y) % 256) as u8)];
+        let made = Made { size: [w, h], channels, layers: Some(4), filler: 8 << 20, ..Default::default() }.bytes();
+        let ask = psd_at(&dir, "a.psd", &made, at(1.0));
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &ask);
+        assert_eq!((d.full, d.size, d.pages), ([300.0, 200.0], [300, 200], 1));
+        assert_eq!(pixel(&d.rgba, 300, 10, 20), [10, 20, 50, 255]);
+        assert_eq!(pixel(&d.rgba, 300, 299, 199), [43, 199, (299 * 3 + 199) % 256, 255].map(|v: u32| v as u8));
+        let fed = ask.doc.fed();
+        assert!(fed > 0 && fed < 1 << 20, "read {fed} bytes of {}", made.len());
+        assert!(!ask.doc.is_open(), "the file is held");
+        let pid = p.pid();
+        let half = drawn(&mut p, &again(&ask, at(0.5)));
+        assert_eq!((half.size, p.pid()), ([150, 100], pid), "drawn again by the same worker");
+        assert_eq!(pixel(&half.rgba, 150, 5, 10), [11, 20 + 1, ((10 * 3 + 20) + (11 * 3 + 20) + (10 * 3 + 21) + (11 * 3 + 21) + 2) / 4, 255].map(|v: u32| v as u8), "not the mean of the four");
+        let before = ask.doc.fed();
+        let part = drawn(&mut p, &again(&ask, View { scale: 1.0, fit: None, part: Some([0.0, 100.0, 300.0, 20.0]), cap: PIXEL_CAP }));
+        assert_eq!((part.at, part.size), ([0, 100], [300, 20]));
+        assert_eq!(pixel(&part.rgba, 300, 10, 5), pixel(&d.rgba, 300, 10, 105));
+        let read = ask.doc.fed() - before;
+        assert!(read < 200 << 10, "read {read} bytes for 20 rows");
+        // Paper and black.
+        let inks: Vec<Vec<u8>> = vec![vec![255, 255], vec![255, 255], vec![255, 255], vec![255, 0]];
+        let cmyk = Made { mode: 4, size: [2, 1], channels: inks, ..Default::default() }.bytes();
+        let d = drawn(&mut p, &psd_at(&dir, "cmyk.psd", &cmyk, at(1.0)));
+        let (paper, black) = (pixel(&d.rgba, 2, 0, 0), pixel(&d.rgba, 2, 1, 0));
+        assert!(paper[..3].iter().all(|&v| v >= 235) && black[..3].iter().all(|&v| v <= 70), "paper {paper:?}, black {black:?}: not through a profile");
+        // Black ink alone prints dark gray, not the black of pure inks.
+        assert!(black[..3].iter().all(|&v| v > 0), "black {black:?}: as pure inks, not through a profile");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

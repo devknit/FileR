@@ -282,6 +282,8 @@ struct Part {
     shows: [f32; 4],
     /// How it was asked to be drawn (not asked again).
     view: crate::render::View,
+    /// What FileR read of it (a PSD's).
+    look: Option<Arc<Look>>,
 }
 
 impl Decoded {
@@ -787,8 +789,10 @@ impl Inspector {
 
     /// Whether the image shown is a picture drawn (an SVG's, a PDF's page),
     /// drawn again for the zoom it is shown at: its filter does not show.
+    /// A PSD's is not drawn larger than its pixels: shown larger, it is
+    /// scaled as an image is, with the filter chosen.
     pub fn shows_drawn(&self) -> bool {
-        self.source.as_ref().is_some_and(|s| s.part.is_some())
+        self.source.as_ref().and_then(|s| s.part.as_ref()).is_some_and(|p| p.doc.kind().most_scale().is_none())
     }
 
     /// Turns channel `c` on or off, unless it is missing or the last one on.
@@ -983,7 +987,7 @@ impl Inspector {
     fn shown_as_image(&self, e: &Entry) -> bool {
         let size = self.stamp.map_or(e.size, |(size, _)| size);
         // Of any size: read as it is drawn, not into memory.
-        if fsutil::is_document(e) {
+        if fsutil::is_document(e) || fsutil::is_psd(e) {
             return true;
         }
         if fsutil::is_svg(e) {
@@ -1036,6 +1040,10 @@ impl Inspector {
         let max_side = ctx.input(|i| i.max_texture_side).max(1) as u32;
         let shown = if fsutil::is_document(e) {
             Shown::Document(self.svg_view(ctx))
+        } else if fsutil::is_psd(e) {
+            let mut view = self.svg_view(ctx);
+            view.scale = crate::render::Kind::Psd.most_scale().map_or(view.scale, |most| view.scale.min(most));
+            Shown::Psd(view)
         } else if fsutil::is_svg(e) {
             Shown::Svg(self.svg_view(ctx))
         } else {
@@ -1969,6 +1977,9 @@ enum Shown {
     /// A PDF's first page drawn so (by `painter`), or the thumbnail it
     /// holds (see `pdf`).
     Document(crate::render::View),
+    /// The image a Photoshop file holds merged drawn so (by `painter`), or
+    /// the thumbnail it holds (see `psd`).
+    Psd(crate::render::View),
 }
 
 impl Shown {
@@ -1976,7 +1987,7 @@ impl Shown {
     fn view(self) -> Option<crate::render::View> {
         match self {
             Shown::Image => None,
-            Shown::Svg(v) | Shown::Document(v) => Some(v),
+            Shown::Svg(v) | Shown::Document(v) | Shown::Psd(v) => Some(v),
         }
     }
 }
@@ -2147,6 +2158,7 @@ fn image_readers() -> &'static Lanes<DecodeJob> {
                 Shown::Image => IMAGE_LIMIT,
                 Shown::Svg(_) => crate::svg::FILE_LIMIT,
                 Shown::Document(_) => return read_document(job),
+                Shown::Psd(_) => return read_psd(job),
             };
             match read_image(&job.path, limit) {
                 // Each asking has a place of its own in the decoder's queue:
@@ -2219,6 +2231,86 @@ fn read_document(job: DecodeJob) {
     }
 }
 
+/// What FileR read of a Photoshop file shown (see `read_psd`).
+enum PsdRead {
+    /// Not one (its first bytes say so).
+    Other,
+    Broken,
+    /// Its head, the thumbnail it holds, and the file opened to be drawn
+    /// (if it is drawn).
+    Head(crate::psd::Head, Option<crate::psd::ThumbRead>, Option<Arc<crate::render::Doc>>),
+}
+
+/// Opens a Photoshop file shown and reads its head (`psd::Head`) and the
+/// thumbnail it holds, on its drive's lane, closing it there: the image it
+/// holds merged is drawn by its drive's painter, its worker reading of it
+/// the rows it draws as it draws them (see `render::Doc::of_file`); one
+/// holding none (or one FileR does not draw) shows the thumbnail. What it
+/// is is told by its first bytes, not by its name.
+fn read_psd(job: DecodeJob) {
+    use std::io::Read;
+    let read = std::fs::File::open(fsutil::exact(&job.path)).and_then(|file| {
+        let len = file.metadata()?.len();
+        let mut r = std::io::BufReader::new(&file);
+        let mut sig = [0u8; 4];
+        if r.read_exact(&mut sig).is_err() || &sig != b"8BPS" {
+            return Ok(PsdRead::Other);
+        }
+        let head = match crate::psd::Head::read(&mut r, len) {
+            Ok(head) => head,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) => return Ok(PsdRead::Broken),
+            Err(e) => return Err(e),
+        };
+        let thumb = crate::psd::read_thumbnail(&mut r, &head);
+        let doc = match head.undrawn() {
+            None => Some(crate::render::Doc::of_file(crate::render::Kind::Psd, job.path.clone(), &file, 0)?),
+            Some(_) => None,
+        };
+        Ok(PsdRead::Head(head, thumb, doc))
+    });
+    let (head, thumb, doc) = match read {
+        Ok(PsdRead::Head(head, thumb, doc)) => (head, thumb, doc),
+        Ok(PsdRead::Other) => return job.send(Decode::NotDrawn(tr("inspector.not_psd"), None)),
+        Ok(PsdRead::Broken) => return job.send(Decode::NotDrawn(tr("inspector.psd_broken"), None)),
+        Err(err) => return job.send(Decode::Unreadable(err.to_string())),
+    };
+    if job.wanted.strong_count() == 0 {
+        return;
+    }
+    let mut notes = Vec::new();
+    if head.mode == crate::psd::Mode::Duotone {
+        notes.push(tr("inspector.psd_duotone"));
+    }
+    if head.mode == crate::psd::Mode::Cmyk && !head.has_icc() {
+        notes.push(tr("inspector.psd_cmyk_no_profile"));
+    }
+    let look = Arc::new(Look { color: head.mode.color(), alpha: head.has_alpha(), notes, thumb });
+    match (doc, head.undrawn()) {
+        (Some(doc), _) => painters().ask(job.serial, job, PaintSource::Psd(doc, look)),
+        (None, why) => {
+            use crate::psd::Undrawn;
+            let (short, long) = match why {
+                Some(Undrawn::NotMerged) => ("inspector.thumbnail_not_merged", "inspector.psd_not_merged"),
+                Some(Undrawn::Multichannel) => ("inspector.thumbnail_multichannel", "inspector.psd_multichannel"),
+                _ => ("inspector.thumbnail_psd_unknown", "inspector.psd_unknown"),
+            };
+            let thumb = look.thumb.as_ref().and_then(|t| t.decode());
+            let img = not_drawn_with(&job, thumb, tr(short), tr(long), None);
+            job.send(img);
+        }
+    }
+}
+
+/// What FileR read of a Photoshop file before it is drawn (see `read_psd`):
+/// whether it is in color and transparent, what the footer says of it, and
+/// the thumbnail it holds (shown if it is not drawn).
+struct Look {
+    color: bool,
+    alpha: bool,
+    notes: Vec<String>,
+    thumb: Option<crate::psd::ThumbRead>,
+}
+
 /// A thumbnail a file holds, shown in place of what it is of (said in the
 /// footer, `note`).
 fn thumbnail_shown(i: image::DynamicImage, job: &DecodeJob, note: String, short_of: Option<usize>) -> Decode {
@@ -2266,28 +2358,33 @@ enum PaintSource {
     /// A PDF opened (served to the worker), and the first bytes of its file:
     /// the thumbnail they may hold is shown if it is not drawn.
     Pdf(Arc<crate::render::Doc>, Vec<u8>),
+    /// A Photoshop file opened (served to the worker), and what FileR read
+    /// of it: the thumbnail it holds is shown if it is not drawn.
+    Psd(Arc<crate::render::Doc>, Arc<Look>),
     /// The picture already given to the worker once (drawn again at
-    /// another zoom).
-    Kept(Arc<crate::render::Doc>),
+    /// another zoom), and what FileR read of it (a PSD's).
+    Kept(Arc<crate::render::Doc>, Option<Arc<Look>>),
 }
 
-/// The SVGs and PDFs drawn, in worker processes (see `render`), each
+/// The SVGs, PDFs and PSDs drawn, in worker processes (see `render`), each
 /// painter drawing one at a time on a thread of its own: one taking seconds
 /// holds up no image (decoded by `decoder`), nor FileR (its worker ends,
 /// not FileR, past its memory, its stack or `render::TIMEOUT`). One no
 /// longer wanted (the cursor moved on) ends its worker: the pictures passed
 /// over meanwhile are not drawn at all.
 ///
-/// A PDF's worker reads its file as it draws it, and waits on a drive that
-/// does not answer (until `render::TIMEOUT`): the PDFs of each drive (or
-/// server) have a painter of their own, as their files have a lane of their
-/// own (`background::Lanes`), so that such a drive holds up its own PDFs
-/// only. An SVG's bytes are read before it is drawn: the SVGs have a
-/// painter of their own, held up by no drive. A painter is made the first
-/// time it is asked to draw; its workers are let go of once it drew none
-/// for `render::IDLE`, or once a PDF of another drive is drawn (each may
-/// take up to the memory given, `render::Ask::memory`: no more of them are kept than
-/// draw, as many as the inspectors shown at most).
+/// A PDF's worker reads its file as it draws it (a PSD's too), and waits
+/// on a drive that does not answer (until `render::TIMEOUT`): the PDFs and
+/// PSDs of each drive (or server) have a painter of their own, as their
+/// files have a lane of their own (`background::Lanes`), so that such a
+/// drive holds up its own only. An SVG's bytes are read before it is
+/// drawn: the SVGs have a painter of their own, held up by no drive. A
+/// painter is made the first time it is asked to draw; its workers (one
+/// for each kind) are let go of once it drew none for `render::IDLE`, or
+/// once a PDF or a PSD of another drive is drawn (each may take up to the
+/// memory given, `render::Ask::memory`: no more of them are kept than
+/// draw, as many as the inspectors shown at most; a PSD's worker keeps
+/// little once it drew, the pixels it sent let go of).
 struct Painters {
     lanes: std::sync::Mutex<std::collections::HashMap<String, Lane>>,
 }
@@ -2297,8 +2394,8 @@ struct Painters {
 struct Lane {
     asked: OneAtATime<(DecodeJob, PaintSource)>,
     worker: Arc<std::sync::Mutex<crate::render::Painter>>,
-    /// It draws PDFs (a drive's).
-    pdf: bool,
+    /// It draws files served (a drive's PDFs and PSDs).
+    served: bool,
 }
 
 static PAINTERS: OnceLock<Painters> = OnceLock::new();
@@ -2309,40 +2406,40 @@ fn painters() -> &'static Painters {
 
 impl Painters {
     /// Asks for `job` drawn from `source` (numbered `serial`) by the
-    /// painter of its kind (its drive's, a PDF's).
+    /// painter of its kind (its drive's, a PDF's or a PSD's).
     fn ask(&'static self, serial: u64, job: DecodeJob, source: PaintSource) {
-        let pdf = match &source {
+        let served = match &source {
             PaintSource::Svg(_) => false,
-            PaintSource::Pdf(..) => true,
-            PaintSource::Kept(doc) => doc.kind() == crate::render::Kind::Pdf,
+            PaintSource::Pdf(..) | PaintSource::Psd(..) => true,
+            PaintSource::Kept(doc, _) => doc.kind().served(),
         };
-        let lane = if pdf { crate::render::drive_of(&job.path) } else { String::new() };
+        let lane = if served { crate::render::drive_of(&job.path) } else { String::new() };
         let mut lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        lanes.entry(lane.clone()).or_insert_with(|| self.painter(lane, pdf)).asked.ask(serial, (job, source));
+        lanes.entry(lane.clone()).or_insert_with(|| self.painter(lane, served)).asked.ask(serial, (job, source));
     }
 
-    /// A painter (see `Painters`) for the lane `lane` (of PDFs if `pdf`),
-    /// with workers of its own.
-    fn painter(&'static self, lane: String, pdf: bool) -> Lane {
+    /// A painter (see `Painters`) for the lane `lane` (of files served if
+    /// `served`), with workers of its own.
+    fn painter(&'static self, lane: String, served: bool) -> Lane {
         let worker = Arc::new(std::sync::Mutex::new(crate::render::Painter::default()));
         let (idle, working) = (worker.clone(), worker.clone());
         let stop = move || idle.lock().unwrap_or_else(|e| e.into_inner()).stop();
         let asked = OneAtATime::with_idle(crate::render::IDLE, stop, move |(job, source): (DecodeJob, PaintSource)| {
-            if pdf && job.wanted.strong_count() > 0 {
+            if served && job.wanted.strong_count() > 0 {
                 self.let_go_of_idle(&lane);
             }
             paint(&working, job, source)
         });
-        Lane { asked, worker, pdf }
+        Lane { asked, worker, served }
     }
 
-    /// Ends the workers of the PDFs of the other lanes than `lane` not
-    /// drawing, as a PDF of `lane` is to be drawn. Those drawing (or
+    /// Ends the workers of the files served of the other lanes than `lane`
+    /// not drawing, as a file of `lane` is to be drawn. Those drawing (or
     /// waiting on their drive) are not waited on, nor are the workers
     /// waited on to end (`render::Painter::stop_later`).
     fn let_go_of_idle(&self, lane: &str) {
         let lanes = self.lanes.lock().unwrap_or_else(|e| e.into_inner());
-        for (_, other) in lanes.iter().filter(|(k, l)| l.pdf && k.as_str() != lane) {
+        for (_, other) in lanes.iter().filter(|(k, l)| l.served && k.as_str() != lane) {
             let mut painter = match other.worker.try_lock() {
                 Ok(painter) => painter,
                 Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
@@ -2381,13 +2478,16 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
     if job.wanted.strong_count() == 0 {
         return;
     }
-    let (doc, head) = match source {
+    // Drawn the first time, a PSD not drawn shows the thumbnail it holds.
+    let first = matches!(source, PaintSource::Psd(..));
+    let (doc, head, look) = match source {
         PaintSource::Svg(bytes) => match crate::svg::text(bytes) {
-            Ok(text) => (crate::render::Doc::new(crate::render::Kind::Svg, text), None),
+            Ok(text) => (crate::render::Doc::new(crate::render::Kind::Svg, text), None, None),
             Err(()) => return job.send(Decode::Broken),
         },
-        PaintSource::Pdf(doc, head) => (doc, Some(head)),
-        PaintSource::Kept(doc) => (doc, None),
+        PaintSource::Pdf(doc, head) => (doc, Some(head), None),
+        PaintSource::Psd(doc, look) => (doc, None, Some(look)),
+        PaintSource::Kept(doc, look) => (doc, None, look),
     };
     let view = job.shown.view().unwrap_or(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
     #[allow(unused_mut)]
@@ -2399,8 +2499,10 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
     }
     let outcome = worker.lock().unwrap_or_else(|e| e.into_inner()).draw(&ask, &|| job.wanted.strong_count() > 0);
     let pdf = doc.kind() == crate::render::Kind::Pdf;
+    let psd = doc.kind() == crate::render::Kind::Psd;
+    let thumb = || look.as_ref().filter(|_| first).and_then(|l| l.thumb.as_ref()).and_then(|t| t.decode());
     let img = match outcome {
-        crate::render::Outcome::Drawn(drawn) => as_shown(picture_decoded(drawn, doc, view, Vec::new()), job.on),
+        crate::render::Outcome::Drawn(drawn) => as_shown(picture_decoded(drawn, doc, view, look), job.on),
         crate::render::Outcome::Broken(flaw) if pdf => {
             use crate::render::Flaw;
             let (short, long) = match flaw {
@@ -2410,9 +2512,17 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
             };
             not_drawn_pdf(&job, head.as_deref(), tr(short), tr(long), None)
         }
+        crate::render::Outcome::Broken(flaw) if psd => {
+            let (short, long) = match flaw {
+                crate::render::Flaw::Unread => ("inspector.thumbnail_unread", "inspector.pdf_unread"),
+                _ => ("inspector.thumbnail_psd_broken", "inspector.psd_broken"),
+            };
+            not_drawn_with(&job, thumb(), tr(short), tr(long), None)
+        }
         crate::render::Outcome::Broken(_) => Decode::Broken,
         crate::render::Outcome::Stopped => return,
         crate::render::Outcome::Failed(why) if pdf => failed_pdf(&job, head.as_deref(), &why),
+        crate::render::Outcome::Failed(why) if psd => not_drawn_with(&job, thumb(), failed_short(&why, job.memory), not_drawn(&why, job.memory), short_of(&why, job.memory)),
         crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why, job.memory), short_of(&why, job.memory)),
     };
     job.send(img);
@@ -2421,15 +2531,20 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
 /// A PDF whose worker failed (`why`): the thumbnail its first bytes `head`
 /// hold, else why (see `not_drawn_pdf`).
 fn failed_pdf(job: &DecodeJob, head: Option<&[u8]>, why: &crate::render::Failure) -> Decode {
+    not_drawn_pdf(job, head, failed_short(why, job.memory), not_drawn(why, job.memory), short_of(why, job.memory))
+}
+
+/// Why a picture whose worker failed (`why`, given `memory`) is shown as
+/// its thumbnail, in words.
+fn failed_short(why: &crate::render::Failure, memory: usize) -> String {
     use crate::render::Failure;
-    let short = match why {
+    match why {
         Failure::TooHeavy => tr("inspector.thumbnail_too_heavy"),
-        Failure::OutOfMemory => trf("inspector.thumbnail_out_of_memory", &[("limit", &mib_of(job.memory))]),
+        Failure::OutOfMemory => trf("inspector.thumbnail_out_of_memory", &[("limit", &mib_of(memory))]),
         Failure::TooSlow => tr("inspector.thumbnail_too_slow"),
         Failure::NoWorker(error) => trf("inspector.thumbnail_no_worker", &[("error", error)]),
         Failure::OtherVersion => tr("inspector.thumbnail_after_restart"),
-    };
-    not_drawn_pdf(job, head, short, not_drawn(why, job.memory), short_of(why, job.memory))
+    }
 }
 
 /// The memory a picture was given, if it failed (`why`) short of it.
@@ -2448,7 +2563,13 @@ fn mib_of(memory: usize) -> String {
 /// another zoom (no `head`), why it is not (as an SVG's).
 fn not_drawn_pdf(job: &DecodeJob, head: Option<&[u8]>, short: String, long: String, short_of: Option<usize>) -> Decode {
     // The thumbnail is of its first page.
-    match head.filter(|_| job.page == 0).and_then(crate::pdf::thumbnail) {
+    not_drawn_with(job, head.filter(|_| job.page == 0).and_then(crate::pdf::thumbnail), short, long, short_of)
+}
+
+/// A picture not drawn: the thumbnail `thumb` its file holds, saying why
+/// in the footer (`short`); without one, why it is not shown (`long`).
+fn not_drawn_with(job: &DecodeJob, thumb: Option<image::DynamicImage>, short: String, long: String, short_of: Option<usize>) -> Decode {
+    match thumb {
         Some(thumb) => thumbnail_shown(thumb, job, trf("inspector.thumbnail_for", &[("why", &short)]), short_of),
         None => Decode::NotDrawn(long, short_of),
     }
@@ -2468,14 +2589,17 @@ fn not_drawn(why: &crate::render::Failure, memory: usize) -> String {
 
 /// A picture drawn, as the inspector shows images, in color; of the part
 /// of it drawn for `view`. An SVG with alpha (what it does not cover is
-/// transparent); a PDF's page opaque (drawn on white, as it is printed).
-fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: crate::render::View, notes: Vec<String>) -> Decoded {
+/// transparent); a PDF's page opaque (drawn on white, as it is printed); a
+/// PSD's as FileR read of it (`look`).
+fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: crate::render::View, look: Option<Arc<Look>>) -> Decoded {
     let all = Arc::new(ColorImage::from_rgba_unmultiplied(d.size, &d.rgba));
     let full = d.full.map(|v| v.round().max(1.0) as usize);
-    let alpha = doc.kind() == crate::render::Kind::Svg;
+    let alpha = look.as_ref().map_or(doc.kind() == crate::render::Kind::Svg, |l| l.alpha);
+    let color = look.as_ref().is_none_or(|l| l.color);
+    let notes = look.as_ref().map_or_else(Vec::new, |l| l.notes.clone());
     let pages = (doc.kind() == crate::render::Kind::Pdf).then_some(d.pages);
-    let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view };
-    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color: true, alpha, part: Some(part), notes, short_of: None, pages }
+    let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view, look };
+    Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color, alpha, part: Some(part), notes, short_of: None, pages }
 }
 
 /// The SVGs the worker waits this long before drawing (as a heavy one).
@@ -2571,6 +2695,7 @@ fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<
     let shown = match ext.as_str() {
         "svg" | "svgz" => Shown::Svg(view),
         "pdf" | "ai" => Shown::Document(view),
+        "psd" | "psb" => Shown::Psd(view),
         _ => Shown::Image,
     };
     let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], crate::render::MEMORY, 0, egui::Context::default());
@@ -2924,6 +3049,84 @@ mod tests {
         ];
         for (k, (name, key)) in why.into_iter().enumerate() {
             match decode(4 + k as u64, name) {
+                Decode::NotDrawn(said, _) => assert_eq!(said, tr(key), "{name}"),
+                _ => panic!("{name}: not said why"),
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A Photoshop file shows the image it holds merged, drawn again for
+    /// its zoom, in color or in gray, transparent as it is, saying what it is
+    /// shown as (a duotone in gray, CMYK without a profile). Saved without
+    /// it, of channels that are no colors, or broken, it shows the thumbnail
+    /// it holds, saying why; without one, why it is not shown. What it is is
+    /// told by its first bytes (#636).
+    #[test]
+    fn a_photoshop_file_is_shown_as_its_image_merged_or_its_thumbnail() {
+        use super::{decode_for_test, Decode};
+        use crate::i18n::{tr, trf};
+        use crate::psd::tests::{jpeg, plane8, Made};
+        use std::time::Duration;
+        let dir = std::env::temp_dir().join(format!("filer_insp_psd_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let color = |w, h| vec![plane8(w, h, |_, _| 200), plane8(w, h, |_, _| 100), plane8(w, h, |_, _| 50)];
+        let a = Made { size: [20, 10], channels: color(20, 10), ..Default::default() };
+        let thumb = Some((jpeg(16, 9), 1036));
+        let with_thumb = Made { thumb: thumb.clone(), ..a.clone() }.bytes();
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(2, 2).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        let mut clear = color(4, 2);
+        clear.push(plane8(4, 2, |x, _| if x == 0 { 0 } else { 255 }));
+        let files: Vec<(&str, Vec<u8>)> = vec![
+            ("a.psd", a.bytes()),
+            ("clear.psb", Made { psb: true, size: [4, 2], channels: clear, layers: Some(-2), ..Default::default() }.bytes()),
+            ("gray.psd", Made { mode: 1, size: [3, 3], channels: vec![plane8(3, 3, |_, _| 90)], ..Default::default() }.bytes()),
+            ("duo.psd", Made { mode: 8, size: [3, 3], channels: vec![plane8(3, 3, |_, _| 90)], ..Default::default() }.bytes()),
+            ("cmyk.psd", Made { mode: 4, size: [3, 3], channels: vec![plane8(3, 3, |_, _| 255); 4], ..Default::default() }.bytes()),
+            ("off.psd", Made { merged: Some(false), thumb: thumb.clone(), ..a.clone() }.bytes()),
+            ("multi.psd", Made { mode: 7, thumb: thumb.clone(), ..a.clone() }.bytes()),
+            ("cut_thumb.psd", with_thumb[..with_thumb.len() - 10].to_vec()),
+            ("off_bare.psd", Made { merged: Some(false), ..a.clone() }.bytes()),
+            ("multi_bare.psd", Made { mode: 7, ..a.clone() }.bytes()),
+            ("unknown.psd", Made { packing: 9, ..a.clone() }.bytes()),
+            ("png.psd", png),
+            ("cut.psd", a.bytes()[..40].to_vec()),
+        ];
+        for (name, bytes) in &files {
+            std::fs::write(dir.join(name), bytes).unwrap();
+        }
+        let decode = |k: u64, name: &str| decode_for_test(u64::MAX - 80 - k, &dir.join(name)).0.recv_timeout(Duration::from_secs(20)).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let drawn = |k: u64, name: &str| match decode(k, name) {
+            Decode::Image(d, _) => d,
+            _ => panic!("{name}: not shown"),
+        };
+        let d = drawn(0, "a.psd");
+        assert_eq!((d.full, d.size, d.alpha, d.color, d.notes.len(), d.pages), ([20, 10], [20, 10], false, true, 0, None));
+        assert_eq!(d.all.pixels[5 * 20 + 7], egui::Color32::from_rgb(200, 100, 50));
+        assert!(d.part.is_some(), "not drawn again for its zoom");
+        let d = drawn(1, "clear.psb");
+        assert!(d.alpha && d.color, "not transparent");
+        assert_eq!(d.rgba.as_ref().map(|p| (p[3], p[7])), Some((0, 255)));
+        let d = drawn(2, "gray.psd");
+        assert!(!d.color && d.notes.is_empty(), "{:?}", d.notes);
+        assert_eq!(drawn(3, "duo.psd").notes, vec![tr("inspector.psd_duotone")]);
+        assert_eq!(drawn(4, "cmyk.psd").notes, vec![tr("inspector.psd_cmyk_no_profile")]);
+        for (k, (name, why)) in [("off.psd", "inspector.thumbnail_not_merged"), ("multi.psd", "inspector.thumbnail_multichannel"), ("cut_thumb.psd", "inspector.thumbnail_psd_broken")].into_iter().enumerate() {
+            let d = drawn(5 + k as u64, name);
+            assert_eq!((d.full, &d.notes), ([16, 9], &vec![trf("inspector.thumbnail_for", &[("why", &tr(why))])]), "{name}");
+            assert!(d.part.is_none(), "{name}: drawn again");
+        }
+        let why = [
+            ("off_bare.psd", "inspector.psd_not_merged"),
+            ("multi_bare.psd", "inspector.psd_multichannel"),
+            ("unknown.psd", "inspector.psd_unknown"),
+            ("png.psd", "inspector.not_psd"),
+            ("cut.psd", "inspector.psd_broken"),
+        ];
+        for (k, (name, key)) in why.into_iter().enumerate() {
+            match decode(10 + k as u64, name) {
                 Decode::NotDrawn(said, _) => assert_eq!(said, tr(key), "{name}"),
                 _ => panic!("{name}: not said why"),
             }

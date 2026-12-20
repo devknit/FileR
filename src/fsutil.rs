@@ -727,6 +727,12 @@ pub fn is_document(e: &Entry) -> bool {
     !e.is_dir && matches!(e.ext.as_str(), "pdf" | "ai")
 }
 
+/// A Photoshop file, PSD or PSB (shown as the image it holds merged, or
+/// the thumbnail it holds, see `psd`).
+pub fn is_psd(e: &Entry) -> bool {
+    !e.is_dir && matches!(e.ext.as_str(), "psd" | "psb")
+}
+
 /// Name shown for a path: the last component, or the drive for roots.
 pub fn display_name(path: &Path) -> String {
     if is_this_pc(path) {
