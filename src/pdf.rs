@@ -197,11 +197,10 @@ const DIPS: f32 = 96.0 / 72.0;
 /// (see `render::fetch`), to draw its page `page` (from 0; past its last,
 /// broken). In the worker.
 pub fn open(len: u64, page: u32) -> Result<Document, Flaw> {
-    use windows::Win32::System::Com::IStream;
     use windows::Win32::System::WinRT::{CreateRandomAccessStreamOverStream, BSOS_DEFAULT};
     use windows::Storage::Streams::IRandomAccessStream;
     winrt();
-    let stream: IStream = Fed { len, pos: std::sync::Mutex::new(0) }.into();
+    let stream = served(len);
     let stream: IRandomAccessStream = unsafe { CreateRandomAccessStreamOverStream(&stream, BSOS_DEFAULT) }.map_err(|e| flaw(&e))?;
     let doc = windows::Data::Pdf::PdfDocument::LoadFromStreamAsync(&stream).and_then(|op| op.get()).map_err(|e| flaw(&e))?;
     let pages = doc.PageCount().map_err(|e| flaw(&e))?;
@@ -377,9 +376,15 @@ fn unmultiplied(p: [u8; 4]) -> [u8; 4] {
     }
 }
 
-/// The stream of a PDF, its bytes asked of FileR as they are read (see
-/// `render::fetch`): `Windows.Data.Pdf` reads it through
-/// `CreateRandomAccessStreamOverStream`.
+/// The stream of the file of `len` bytes FileR serves (see `render::fetch`).
+pub(crate) fn served(len: u64) -> windows::Win32::System::Com::IStream {
+    Fed { len, pos: std::sync::Mutex::new(0) }.into()
+}
+
+/// The stream of a file served, its bytes asked of FileR as they are read
+/// (see `render::fetch`): `Windows.Data.Pdf` reads a PDF's through
+/// `CreateRandomAccessStreamOverStream`, Media Foundation a video's through
+/// `MFCreateMFByteStreamOnStream`.
 #[windows::core::implement(windows::Win32::System::Com::IStream)]
 struct Fed {
     len: u64,

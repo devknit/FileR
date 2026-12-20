@@ -107,7 +107,7 @@ pub fn cap_for(shows: [f32; 2]) -> u64 {
 const STACK: usize = 64 << 20;
 
 /// What the worker says first: of this version, speaking this protocol.
-const HELLO: &[u8] = concat!("FileR render worker ", env!("CARGO_PKG_VERSION"), " 3\n").as_bytes();
+const HELLO: &[u8] = concat!("FileR render worker ", env!("CARGO_PKG_VERSION"), " 4\n").as_bytes();
 
 /// How long a worker may take to say hello (it is asked nothing until
 /// then): a few hundred milliseconds the first time, a scanner looking at
@@ -131,6 +131,8 @@ pub enum Kind {
     Pdf,
     /// Photoshop's (PSD, PSB): the image it holds merged (served).
     Psd,
+    /// A video: its first frame (served, see `video`).
+    Video,
 }
 
 impl Kind {
@@ -139,6 +141,7 @@ impl Kind {
             Kind::Svg => 1,
             Kind::Pdf => 2,
             Kind::Psd => 3,
+            Kind::Video => 4,
         }
     }
 
@@ -147,6 +150,7 @@ impl Kind {
             1 => Some(Kind::Svg),
             2 => Some(Kind::Pdf),
             3 => Some(Kind::Psd),
+            4 => Some(Kind::Video),
             _ => None,
         }
     }
@@ -161,10 +165,10 @@ impl Kind {
     }
 
     /// The most pixels it is drawn with for each of its units: an image's
-    /// (a PSD's) are not drawn larger than they are (they are shown so,
-    /// scaled as images are).
+    /// (a PSD's, a video's frame) are not drawn larger than they are (they
+    /// are shown so, scaled as images are).
     pub fn most_scale(self) -> Option<f32> {
-        (self == Kind::Psd).then_some(1.0)
+        matches!(self, Kind::Psd | Kind::Video).then_some(1.0)
     }
 }
 
@@ -422,6 +426,17 @@ pub struct Drawn {
     pub rgba: Vec<u8>,
     /// How many pages it has (a PDF's; 1 for others).
     pub pages: u32,
+    /// What is told of it as a video (a video's; none of others).
+    pub media: Media,
+}
+
+/// What is told of a video drawn, besides its picture.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Media {
+    /// How long it plays, in 100 ns (0 if it is not told).
+    pub duration: u64,
+    /// Its codec's FourCC (see `video::codec_name`): 0 if it is not told.
+    pub codec: u32,
 }
 
 /// Without its pixels.
@@ -434,6 +449,7 @@ impl std::fmt::Debug for Drawn {
             .field("at", &self.at)
             .field("size", &self.size)
             .field("pages", &self.pages)
+            .field("media", &self.media)
             .finish_non_exhaustive()
     }
 }
@@ -454,6 +470,8 @@ pub enum Flaw {
     Broken,
     /// Protected by a password (a PDF's, to open it).
     Encrypted,
+    /// In a form Windows does not read (a video's: no codec for it).
+    Unsupported,
     /// Its file could not be read as it was (changed or moved since, or
     /// failing): told by FileR, which could not serve it.
     Unread,
@@ -737,10 +755,19 @@ fn put_reply(w: &mut impl Write, reply: &Reply) -> io::Result<()> {
         Reply::Drawn(d) => {
             w.write_all(&[1])?;
             put_f32s(w, &[d.full[0], d.full[1], d.asked, d.scale])?;
-            put_u32s(w, &[d.at[0], d.at[1], d.size[0] as u32, d.size[1] as u32, d.pages])?;
+            put_u32s(w, &[d.at[0], d.at[1], d.size[0] as u32, d.size[1] as u32, d.pages, d.media.codec])?;
+            w.write_all(&d.media.duration.to_le_bytes())?;
             w.write_all(&d.rgba)?;
         }
-        Reply::Broken(flaw) => w.write_all(&[2, u8::from(*flaw == Flaw::Encrypted)])?,
+        Reply::Broken(flaw) => {
+            let code = match flaw {
+                Flaw::Encrypted => 1,
+                Flaw::Unsupported => 2,
+                // Told by FileR (it could not serve it), not by the worker.
+                Flaw::Broken | Flaw::Unread => 0,
+            };
+            w.write_all(&[2, code])?
+        }
         Reply::Missing => w.write_all(&[3])?,
         Reply::Read { offset, len } => {
             w.write_all(&[4])?;
@@ -757,7 +784,8 @@ fn get_reply(r: &mut impl Read) -> io::Result<Reply> {
     Ok(match tag {
         1 => {
             let f = [get_f32(r)?, get_f32(r)?, get_f32(r)?, get_f32(r)?];
-            let n = [get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?];
+            let n = [get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?, get_u32(r)?];
+            let media = Media { duration: get_u64(r)?, codec: n[5] };
             let size = [n[2] as usize, n[3] as usize];
             // Read only within what any request lets be drawn: whether it is
             // what was asked for is told by `Painter::draw`.
@@ -765,11 +793,12 @@ fn get_reply(r: &mut impl Read) -> io::Result<Reply> {
                 return Err(invalid("pixels not drawn as asked"));
             }
             let rgba = get_bytes(r, size[0] * size[1] * 4)?;
-            Reply::Drawn(Drawn { full: [f[0], f[1]], asked: f[2], scale: f[3], at: [n[0], n[1]], size, rgba, pages: n[4] })
+            Reply::Drawn(Drawn { full: [f[0], f[1]], asked: f[2], scale: f[3], at: [n[0], n[1]], size, rgba, pages: n[4], media })
         }
         2 => match get::<1>(r)? {
             [0] => Reply::Broken(Flaw::Broken),
             [1] => Reply::Broken(Flaw::Encrypted),
+            [2] => Reply::Broken(Flaw::Unsupported),
             _ => return Err(invalid("flaw")),
         },
         3 => Reply::Missing,
@@ -813,6 +842,7 @@ enum Picture {
     Svg(resvg::usvg::Tree),
     Pdf(crate::pdf::Document),
     Psd(crate::psd::Picture),
+    Video(crate::video::Video),
 }
 
 impl Picture {
@@ -821,6 +851,7 @@ impl Picture {
             (Kind::Svg, Given::Bytes(bytes)) => crate::svg::parse(&bytes, lang).map(Picture::Svg).ok_or(Flaw::Broken),
             (Kind::Pdf, Given::Served(len, page)) => crate::pdf::open(len, page).map(Picture::Pdf),
             (Kind::Psd, Given::Served(len, _)) => crate::psd::open(len).map(Picture::Psd),
+            (Kind::Video, Given::Served(len, _)) => crate::video::open(len).map(Picture::Video),
             _ => Err(Flaw::Broken),
         }
     }
@@ -830,12 +861,13 @@ impl Picture {
             Picture::Svg(tree) => crate::svg::size(tree),
             Picture::Pdf(doc) => doc.size(),
             Picture::Psd(pic) => pic.size(),
+            Picture::Video(video) => video.size(),
         }
     }
 
     fn pages(&self) -> u32 {
         match self {
-            Picture::Svg(_) | Picture::Psd(_) => 1,
+            Picture::Svg(_) | Picture::Psd(_) | Picture::Video(_) => 1,
             Picture::Pdf(doc) => doc.pages(),
         }
     }
@@ -845,6 +877,14 @@ impl Picture {
             Picture::Svg(tree) => crate::svg::draw(tree, at),
             Picture::Pdf(doc) => crate::pdf::draw(doc, at),
             Picture::Psd(pic) => crate::psd::draw(pic, at),
+            Picture::Video(video) => crate::video::draw(video, at),
+        }
+    }
+
+    fn media(&self) -> Media {
+        match self {
+            Picture::Video(video) => video.media(),
+            _ => Media::default(),
         }
     }
 }
@@ -960,7 +1000,7 @@ fn answer(r: Request, kept: &mut Option<(u64, Picture)>) -> Reply {
     let full = picture.size();
     let Some(at) = placed(full, &r.view, r.max_side) else { return Reply::Broken(Flaw::Broken) };
     match picture.draw(&at) {
-        Some(rgba) => Reply::Drawn(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size: at.size.map(|v| v as usize), rgba, pages: picture.pages() }),
+        Some(rgba) => Reply::Drawn(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size: at.size.map(|v| v as usize), rgba, pages: picture.pages(), media: picture.media() }),
         None => Reply::Broken(Flaw::Broken),
     }
 }
@@ -1796,7 +1836,7 @@ pub struct Painter {
 }
 
 /// How many kinds of pictures there are (`Kind`).
-const KINDS: usize = 3;
+const KINDS: usize = 4;
 
 impl Painter {
     /// Draws `ask`; `wanted` says whether it still is (asked every `POLL`).
@@ -2058,7 +2098,7 @@ pub mod tests {
         let white = |r: &Request, full: [f32; 2]| {
             let at = placed(full, &r.view, r.max_side)?;
             let size = at.size.map(|v| v as usize);
-            Some(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size, rgba: vec![255; size[0] * size[1] * 4], pages: 1 })
+            Some(Drawn { full, asked: at.asked, scale: at.scale, at: at.at, size, rgba: vec![255; size[0] * size[1] * 4], pages: 1, media: Media::default() })
         };
         let refused = || {
             use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE};
@@ -2242,7 +2282,8 @@ pub mod tests {
                     };
                     let mut reply = vec![1u8];
                     let _ = put_f32s(&mut reply, &[30.0, 20.0, scale, scale]);
-                    let _ = put_u32s(&mut reply, &[0, 0, size[0], size[1], 1]);
+                    let _ = put_u32s(&mut reply, &[0, 0, size[0], size[1], 1, 0]);
+                    reply.extend(0u64.to_le_bytes());
                     reply.resize(reply.len() + size[0] as usize * size[1] as usize * 4, 0);
                     let _ = out.write_all(&reply);
                 }
@@ -2780,7 +2821,7 @@ pub mod tests {
             assert!(placed(full, &at(scale), 16384).is_none(), "{full:?} at {scale}");
         }
         let ask = svg(RED, at(1.0));
-        let d = |full: [f32; 2], asked: f32, size: [usize; 2]| Drawn { full, asked, scale: asked, at: [0, 0], size, rgba: vec![0; size[0] * size[1] * 4], pages: 1 };
+        let d = |full: [f32; 2], asked: f32, size: [usize; 2]| Drawn { full, asked, scale: asked, at: [0, 0], size, rgba: vec![0; size[0] * size[1] * 4], pages: 1, media: Media::default() };
         assert!(as_asked(&d([30.0, 20.0], 1.0, [30, 20]), &ask));
         for (full, asked, size) in [([30.0, 20.0], 1.0, [1, 4_000_000]), ([30.0, 20.0], 1.0, [30, 0]), ([30.0, 20.0], f32::NAN, [30, 20]), ([30.0, 20.0], 0.0, [30, 20]), ([0.0, 0.0], 1.0, [30, 20]), ([f32::NAN, 20.0], 1.0, [30, 20])] {
             assert!(!as_asked(&d(full, asked, size), &ask), "{full:?} at {asked}, {size:?}");
@@ -3575,6 +3616,94 @@ pub mod tests {
         assert!(paper[..3].iter().all(|&v| v >= 235) && black[..3].iter().all(|&v| v <= 70), "paper {paper:?}, black {black:?}: not through a profile");
         // Black ink alone prints dark gray, not the black of pure inks.
         assert!(black[..3].iter().all(|&v| v > 0), "black {black:?}: as pure inks, not through a profile");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A video written to `name` in `dir` (see `video::tests::made`), as
+    /// FileR serves it to a worker, to be drawn as `view` says. None where
+    /// Windows cannot write one (GitHub's CI).
+    fn video_at(dir: &std::path::Path, name: &str, size: [u32; 2], par: [u32; 2], turned: u32, view: View) -> Option<Ask> {
+        let path = dir.join(name);
+        if !crate::video::tests::made(&path, size, par, turned) {
+            return None;
+        }
+        let doc = Doc::of_file(Kind::Video, path.clone(), &std::fs::File::open(&path).unwrap(), 0).unwrap();
+        Some(Ask { lang: "en".into(), ..Ask::new(doc, view, 16384) })
+    }
+
+    /// A video's first frame is drawn in a worker (read by Windows' Media
+    /// Foundation from what FileR serves it, low as the worker is), as it
+    /// is shown: its pixels as wide as they are shown, turned as it is
+    /// (clockwise, as Windows' thumbnails turn it); and how long it plays
+    /// and its codec are told. Drawn again smaller, by the same worker. One
+    /// fading in from black is shown by a frame further in. One Windows does
+    /// not read is told so (#640).
+    #[test]
+    fn a_video_is_drawn_in_a_worker_as_it_is_shown() {
+        use crate::video::tests::{near, QUARTERS};
+        let [red, green, blue, white] = QUARTERS;
+        let dir = scratch("video");
+        let Some(ask) = video_at(&dir, "plain.mp4", [320, 180], [1, 1], 0, at(1.0)) else { return };
+        let mut p = Painter::default();
+        let d = drawn(&mut p, &ask);
+        assert_eq!((d.full, d.size), ([320.0, 180.0], [320, 180]));
+        let corners = |d: &Drawn| {
+            let [w, h] = d.size.map(|v| v as u32);
+            [(w / 4, h / 4), (w * 3 / 4, h / 4), (w / 4, h * 3 / 4), (w * 3 / 4, h * 3 / 4)].map(|(x, y)| pixel(&d.rgba, w, x, y))
+        };
+        let quarters = |d: &Drawn, want: [[u8; 3]; 4], what: &str| {
+            let got = corners(d);
+            assert!((0..4).all(|i| near(got[i], want[i])), "{what}: {got:?}, not {want:?}");
+        };
+        quarters(&d, [red, green, blue, white], "as it is");
+        assert!((4_000_000..=6_000_000).contains(&d.media.duration), "plays {}", d.media.duration);
+        assert_eq!(crate::video::codec_name(d.media.codec).as_deref(), Some("H.264"));
+        assert!(!ask.doc.is_open(), "the file is held");
+        let pid = p.pid();
+        let half = drawn(&mut p, &again(&ask, at(0.5)));
+        assert_eq!((half.size, p.pid()), ([160, 90], pid), "drawn again by the same worker");
+        quarters(&half, [red, green, blue, white], "drawn smaller");
+        // Pixels 32:27 as wide as high: 360 of them are shown as 426.7.
+        let d = drawn(&mut p, &video_at(&dir, "par.mp4", [360, 240], [32, 27], 0, at(1.0)).unwrap());
+        assert!((d.full[0] - 360.0 * 32.0 / 27.0).abs() < 0.01 && d.full[1] == 240.0, "{:?}", d.full);
+        assert_eq!(d.size, [427, 240]);
+        quarters(&d, [red, green, blue, white], "wide pixels");
+        for (turned, full, want) in [(90, [180.0, 320.0], [blue, red, white, green]), (180, [320.0, 180.0], [white, blue, green, red]), (270, [180.0, 320.0], [green, white, red, blue])] {
+            let d = drawn(&mut p, &video_at(&dir, &format!("turned{turned}.mp4"), [320, 180], [1, 1], turned, at(1.0)).unwrap());
+            assert_eq!(d.full, full, "turned {turned}");
+            quarters(&d, want, &format!("turned {turned}"));
+        }
+        // Of a size not of blocks of 16 (H.264 codes it in such blocks):
+        // none of the blocks' pixels past it are drawn.
+        let d = drawn(&mut p, &video_at(&dir, "odd.mp4", [162, 90], [1, 1], 0, at(1.0)).unwrap());
+        assert_eq!(d.size, [162, 90]);
+        for (x, y) in [(161, 89), (100, 89), (161, 60)] {
+            assert!(near(pixel(&d.rgba, 162, x, y), white), "at ({x}, {y}): {:?}", pixel(&d.rgba, 162, x, y));
+        }
+        // Fading in from black (its first 12 frames of 30, a key frame
+        // every 5): the first key frame further in showing something (at
+        // half of it, the 16th frame); drawn again, the same.
+        let path = dir.join("fading.mp4");
+        assert!(crate::video::tests::made_fading(&path, [320, 180]));
+        let doc = Doc::of_file(Kind::Video, path.clone(), &std::fs::File::open(&path).unwrap(), 0).unwrap();
+        let ask = Ask { lang: "en".into(), ..Ask::new(doc, at(1.0), 16384) };
+        quarters(&drawn(&mut p, &ask), [red, green, blue, white], "fading in");
+        quarters(&drawn(&mut p, &again(&ask, at(0.5))), [red, green, blue, white], "fading in, drawn again");
+        // The same in HEVC, its decoder decoding every frame: sought.
+        let path = dir.join("fading_hevc.mp4");
+        if crate::video::tests::made_fading_hevc(&path, [320, 180]) {
+            let doc = Doc::of_file(Kind::Video, path.clone(), &std::fs::File::open(&path).unwrap(), 0).unwrap();
+            let ask = Ask { lang: "en".into(), ..Ask::new(doc, at(1.0), 16384) };
+            let d = drawn(&mut p, &ask);
+            assert_eq!(crate::video::codec_name(d.media.codec).as_deref(), Some("HEVC"));
+            quarters(&d, [red, green, blue, white], "fading in, HEVC");
+            quarters(&drawn(&mut p, &again(&ask, at(0.5))), [red, green, blue, white], "fading in, HEVC, drawn again");
+        }
+        let not = dir.join("not.mp4");
+        std::fs::write(&not, b"not a video at all, nothing Windows reads as one".repeat(100)).unwrap();
+        let doc = Doc::of_file(Kind::Video, not.clone(), &std::fs::File::open(&not).unwrap(), 0).unwrap();
+        let outcome = p.draw(&Ask { lang: "en".into(), ..Ask::new(doc, at(1.0), 16384) }, &|| true);
+        assert!(matches!(outcome, Outcome::Broken(Flaw::Unsupported)), "{outcome:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -119,7 +119,7 @@ impl Inspector {
                     ctx.request_repaint();
                     return;
                 }
-                Ok(Decode::NotDrawn(why, short_of)) => {
+                Ok(Decode::NotDrawn(why, short_of) | Decode::Shell(why, short_of)) => {
                     self.redraw_failed = Some((view.scale, why, short_of));
                     self.redraw_rx = None;
                 }
@@ -178,6 +178,7 @@ impl Inspector {
             crate::render::Kind::Svg => Shown::Svg(want.0),
             crate::render::Kind::Pdf => Shown::Document(want.0),
             crate::render::Kind::Psd => Shown::Psd(want.0),
+            crate::render::Kind::Video => Shown::Video(want.0),
         };
         let job = DecodeJob { serial, path, max_side, shown, on: self.channels, memory: self.memory, page: self.page, tx, ctx: ctx.clone(), wanted: Arc::downgrade(&wanted) };
         painters().ask(serial, job, PaintSource::Kept(part.doc.clone(), part.look.clone()));

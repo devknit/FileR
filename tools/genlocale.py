@@ -232,6 +232,8 @@ t("inspector.psd_multichannel", "Not shown: a multichannel image", "マルチチ
 t("inspector.thumbnail_multichannel", "a multichannel image", "マルチチャンネルの画像です")
 t("inspector.psd_unknown", "Not shown: a color mode, bit depth or compression FileR does not draw", "FileR が描けないカラーモード・ビット数・圧縮のため、表示できません")
 t("inspector.thumbnail_psd_unknown", "in a form FileR does not draw", "FileR が描けない形式です")
+t("inspector.thumbnail_video_unsupported", "in a form Windows cannot read", "Windows で読めない形式です")
+t("inspector.thumbnail_video_broken", "its picture could not be read", "映像を読めませんでした")
 t("inspector.psd_duotone", "Duotone, shown in grayscale", "ダブルトーン（グレースケールで表示）")
 t("inspector.psd_cmyk_no_profile", "CMYK with no profile: colors approximate", "CMYK（プロファイルなし。色は目安）")
 t("inspector.row_numbers", "Row numbers", "行番号")

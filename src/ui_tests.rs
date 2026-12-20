@@ -8371,6 +8371,48 @@ fn a_psd_is_drawn_again_only_smaller_than_its_pixels() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A video is shown as its first frame: at 100 %, its own pixels, as wide
+/// as they are shown (pixels 32:27 as wide as high, 120 of them shown as
+/// 142.2); zoomed in, not drawn again larger. The footer tells how long it
+/// plays and its codec. One Windows does not read is shown as a file not
+/// shown (the thumbnail Windows makes, if any), the footer saying why
+/// (#640).
+#[test]
+fn a_video_is_shown_as_its_first_frame() {
+    let made = std::env::temp_dir().join(format!("filer_video_made_{}.mp4", std::process::id()));
+    if !crate::video::tests::made(&made, [120, 80], [32, 27], 0) {
+        return;
+    }
+    let bytes = std::fs::read(&made).unwrap();
+    let _ = std::fs::remove_file(&made);
+    let mut h = Harness::new();
+    h.ctx.set_pixels_per_point(1.25);
+    let dir = file_in_inspector(&mut h, "a.mp4", bytes);
+    let insp = |h: &Harness| -> (Option<[usize; 2]>, usize) {
+        let i = h.app.active().inspector.as_ref().unwrap();
+        (i.drawn_size(), i.redraws())
+    };
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 0.5, |_| false);
+    assert_eq!(insp(&h), (Some([143, 80]), 0), "at 100 %: its 80 rows, not the 100 of 125 %");
+    assert!(h.text_drawn("142 × 80"), "its size as shown");
+    assert!(h.text_drawn("0:01") && h.text_drawn("H.264"), "how long it plays, its codec");
+    // 1.15 ^ 5: 201 %.
+    zoom_inspector(&mut h, 5);
+    assert!(h.text_drawn("201%"), "not zoomed");
+    step_for(&mut h, 1.0, |_| false);
+    assert_eq!(insp(&h), (Some([143, 80]), 0), "drawn again larger than its pixels");
+    // Not a video Windows reads.
+    std::fs::write(dir.join("b.mp4"), b"not a video".repeat(100)).unwrap();
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    let why = "(binary) in a form Windows cannot read";
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == why), "shows {:?}", inspector_shows(&h));
+    assert!(h.text_drawn("in a form Windows cannot read") || h.text_drawn("Thumbnail (in a form Windows cannot read)"), "why, in the footer");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One notch of the wheel with Ctrl over the inspector, where the pointer
 /// is: in if `up`.
 fn wheel_zoom(h: &mut Harness, up: bool) {
