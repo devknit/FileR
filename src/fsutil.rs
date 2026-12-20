@@ -733,6 +733,13 @@ pub fn is_psd(e: &Entry) -> bool {
     !e.is_dir && matches!(e.ext.as_str(), "psd" | "psb")
 }
 
+/// A video of a form Windows may read (shown as its first frame, see
+/// `video`; what it is is told by its bytes). Not `.ts`, more often
+/// TypeScript's than a stream's.
+pub fn is_video(e: &Entry) -> bool {
+    !e.is_dir && matches!(e.ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "webm" | "avi" | "wmv" | "asf" | "mpg" | "mpeg" | "m2ts" | "mts" | "3gp" | "3g2")
+}
+
 /// Name shown for a path: the last component, or the drive for roots.
 pub fn display_name(path: &Path) -> String {
     if is_this_pc(path) {

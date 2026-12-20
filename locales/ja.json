@@ -227,6 +227,8 @@
   "inspector.thumbnail_multichannel": "マルチチャンネルの画像です",
   "inspector.psd_unknown": "FileR が描けないカラーモード・ビット数・圧縮のため、表示できません",
   "inspector.thumbnail_psd_unknown": "FileR が描けない形式です",
+  "inspector.thumbnail_video_unsupported": "Windows で読めない形式です",
+  "inspector.thumbnail_video_broken": "映像を読めませんでした",
   "inspector.psd_duotone": "ダブルトーン（グレースケールで表示）",
   "inspector.psd_cmyk_no_profile": "CMYK（プロファイルなし。色は目安）",
   "inspector.row_numbers": "行番号",

@@ -610,7 +610,7 @@ impl Seek for Fed {
 /// The source pixels each of `n` pixels drawn from `from` covers, of a side
 /// of `side` pixels drawn at `scale`: smaller, those it covers (added up);
 /// larger, the one under its middle.
-fn spans(from: u32, n: usize, side: u32, scale: f64) -> Vec<(u32, u32)> {
+pub(crate) fn spans(from: u32, n: usize, side: u32, scale: f64) -> Vec<(u32, u32)> {
     let last = f64::from(side) - 1.0;
     (0..n)
         .map(|i| {

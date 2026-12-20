@@ -227,6 +227,8 @@
   "inspector.thumbnail_multichannel": "a multichannel image",
   "inspector.psd_unknown": "Not shown: a color mode, bit depth or compression FileR does not draw",
   "inspector.thumbnail_psd_unknown": "in a form FileR does not draw",
+  "inspector.thumbnail_video_unsupported": "in a form Windows cannot read",
+  "inspector.thumbnail_video_broken": "its picture could not be read",
   "inspector.psd_duotone": "Duotone, shown in grayscale",
   "inspector.psd_cmyk_no_profile": "CMYK with no profile: colors approximate",
   "inspector.row_numbers": "Row numbers",

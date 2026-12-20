@@ -59,6 +59,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Pipes",
     "Win32_System_RemoteDesktop",
     "Win32_System_Shutdown",
+    "Win32_System_LibraryLoader",
 ] }
 windows-core = "0.58"
 # Also PDFs drawn in the inspector, in a worker process (#615), with
@@ -91,6 +92,7 @@ windows = { version = "0.58", features = [
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Media_MediaFoundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

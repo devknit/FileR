@@ -42,7 +42,9 @@ enum Content {
     },
     Image,
     Folder(Vec<Entry>),
-    Binary,
+    /// Not shown (the thumbnail Windows makes of it, if any), and why if it
+    /// is said (a video not drawn).
+    Binary(Option<String>),
     Error(String),
     /// A picture not drawn (too large or complex, see `render`), and why.
     NotDrawn(String),
@@ -79,7 +81,7 @@ fn stamp_now(path: &std::path::Path) -> Option<Stamp> {
 fn read_result(rx: &Receiver<Content>) -> Option<Content> {
     match rx.try_recv() {
         Ok(content) => Some(content),
-        Err(TryRecvError::Disconnected) => Some(Content::Binary),
+        Err(TryRecvError::Disconnected) => Some(Content::Binary(None)),
         Err(TryRecvError::Empty) => None,
     }
 }
@@ -106,7 +108,7 @@ fn read_content(path: &std::path::Path, is_dir: bool, ext: &str) -> Content {
             table: crate::csv::delimiter(ext).map(|d| crate::csv::Table::parse(&text, d)),
             wrapped: Default::default(),
         },
-        Ok(None) => Content::Binary,
+        Ok(None) => Content::Binary(None),
         Err(err) => Content::Error(err.to_string()),
     }
 }
@@ -227,6 +229,10 @@ enum Decode {
     /// A picture whose worker ended or gave up (see `render`), and why;
     /// and the memory it was given, when that was not enough (#623).
     NotDrawn(String, Option<usize>),
+    /// A video not drawn (see `video`), shown as the thumbnail Windows
+    /// makes of it (as a file not shown): why, and the memory it was
+    /// given, when that was not enough.
+    Shell(String, Option<usize>),
 }
 
 /// A decoded image: as drawn with every channel it has, and which channels
@@ -621,7 +627,8 @@ impl Inspector {
             Content::Folder(list) => list.iter().map(|e| e.name.as_str()).collect::<Vec<_>>().join("\n"),
             Content::Image if self.source.is_some() => "(image)".into(),
             Content::Image | Content::Loading(_) => "(loading)".into(),
-            Content::Binary => "(binary)".into(),
+            Content::Binary(None) => "(binary)".into(),
+            Content::Binary(Some(why)) => format!("(binary) {why}"),
             Content::Error(_) => "(error)".into(),
             Content::NotDrawn(why) => format!("(not drawn) {why}"),
             Content::Empty => "(none)".into(),
@@ -987,7 +994,7 @@ impl Inspector {
     fn shown_as_image(&self, e: &Entry) -> bool {
         let size = self.stamp.map_or(e.size, |(size, _)| size);
         // Of any size: read as it is drawn, not into memory.
-        if fsutil::is_document(e) || fsutil::is_psd(e) {
+        if fsutil::is_document(e) || fsutil::is_psd(e) || fsutil::is_video(e) {
             return true;
         }
         if fsutil::is_svg(e) {
@@ -1009,7 +1016,7 @@ impl Inspector {
         let image = self.shown_as_image(e);
         // Why it could not be read, or that it is not shown, stays until
         // it is read (and then is no longer read for nothing).
-        let nothing_kept = matches!(self.content, Content::Error(_) | Content::Binary | Content::NotDrawn(_));
+        let nothing_kept = matches!(self.content, Content::Error(_) | Content::Binary(_) | Content::NotDrawn(_));
         if image != was_image && !nothing_kept {
             self.load(ctx, Some(e));
             return;
@@ -1044,6 +1051,10 @@ impl Inspector {
             let mut view = self.svg_view(ctx);
             view.scale = crate::render::Kind::Psd.most_scale().map_or(view.scale, |most| view.scale.min(most));
             Shown::Psd(view)
+        } else if fsutil::is_video(e) {
+            let mut view = self.svg_view(ctx);
+            view.scale = crate::render::Kind::Video.most_scale().map_or(view.scale, |most| view.scale.min(most));
+            Shown::Video(view)
         } else if fsutil::is_svg(e) {
             Shown::Svg(self.svg_view(ctx))
         } else {
@@ -1279,9 +1290,14 @@ impl Inspector {
                             self.short_of = short_of;
                             self.content = Content::NotDrawn(why);
                         }
+                        Decode::Shell(why, short_of) => {
+                            self.let_go_of_image();
+                            self.short_of = short_of;
+                            self.content = Content::Binary(Some(why));
+                        }
                         _ => {
                             self.let_go_of_image();
-                            self.content = Content::Binary;
+                            self.content = Content::Binary(None);
                         }
                     }
                 }
@@ -1485,15 +1501,24 @@ impl Inspector {
                     bui.ctx().request_repaint_after(crate::repaint::once_due(LOADING_SHOWN_AFTER.saturating_sub(since.elapsed())));
                 }
             }
-            Content::Binary => {
+            Content::Binary(why) => {
                 if let Some(e) = entry {
-                    if let Some(t) = f.icons.entry_thumb(e, thumb_px(bui.ctx().pixels_per_point())) {
+                    let thumb = f.icons.entry_thumb(e, thumb_px(bui.ctx().pixels_per_point()));
+                    if let Some(t) = thumb {
                         let side = (body.width().min(body.height()) * 0.8).min(THUMB_PT);
                         let size = bui.ctx().tex_manager().read().meta(t).map_or([1, 1], |m| m.size);
                         bui.painter().image(t, thumb_rect(body.center(), side, size), Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
                     }
                     f.status.push(fsutil::type_label(e));
                     f.status.push(fsutil::format_size(e.size));
+                    // Why it is not drawn: of the thumbnail shown in its
+                    // place, if there is one.
+                    if let Some(why) = why {
+                        f.status.push(match thumb {
+                            Some(_) => trf("inspector.thumbnail_for", &[("why", why)]),
+                            None => why.clone(),
+                        });
+                    }
                 }
             }
             Content::Folder(list) => self.folder_body(&mut bui, &mut f, list),
@@ -1980,6 +2005,9 @@ enum Shown {
     /// The image a Photoshop file holds merged drawn so (by `painter`), or
     /// the thumbnail it holds (see `psd`).
     Psd(crate::render::View),
+    /// A video's first frame drawn so (by `painter`), or the thumbnail
+    /// Windows makes of it (see `video`).
+    Video(crate::render::View),
 }
 
 impl Shown {
@@ -1987,7 +2015,7 @@ impl Shown {
     fn view(self) -> Option<crate::render::View> {
         match self {
             Shown::Image => None,
-            Shown::Svg(v) | Shown::Document(v) | Shown::Psd(v) => Some(v),
+            Shown::Svg(v) | Shown::Document(v) | Shown::Psd(v) | Shown::Video(v) => Some(v),
         }
     }
 }
@@ -2159,6 +2187,7 @@ fn image_readers() -> &'static Lanes<DecodeJob> {
                 Shown::Svg(_) => crate::svg::FILE_LIMIT,
                 Shown::Document(_) => return read_document(job),
                 Shown::Psd(_) => return read_psd(job),
+                Shown::Video(_) => return read_video(job),
             };
             match read_image(&job.path, limit) {
                 // Each asking has a place of its own in the decoder's queue:
@@ -2301,6 +2330,19 @@ fn read_psd(job: DecodeJob) {
     }
 }
 
+/// Opens a video shown, on its drive's lane, closing it there: its first
+/// frame is drawn by its drive's painter, its worker reading of it what it
+/// reads as it draws it (see `render::Doc::of_file`). What it is is told
+/// by its bytes, not by its name.
+fn read_video(job: DecodeJob) {
+    let doc = std::fs::File::open(fsutil::exact(&job.path)).and_then(|file| crate::render::Doc::of_file(crate::render::Kind::Video, job.path.clone(), &file, 0));
+    match doc {
+        Ok(doc) if job.wanted.strong_count() > 0 => painters().ask(job.serial, job, PaintSource::Video(doc)),
+        Ok(_) => {}
+        Err(err) => job.send(Decode::Unreadable(err.to_string())),
+    }
+}
+
 /// What FileR read of a Photoshop file before it is drawn (see `read_psd`):
 /// whether it is in color and transparent, what the footer says of it, and
 /// the thumbnail it holds (shown if it is not drawn).
@@ -2361,6 +2403,9 @@ enum PaintSource {
     /// A Photoshop file opened (served to the worker), and what FileR read
     /// of it: the thumbnail it holds is shown if it is not drawn.
     Psd(Arc<crate::render::Doc>, Arc<Look>),
+    /// A video opened (served to the worker): the thumbnail Windows makes
+    /// of it is shown if it is not drawn.
+    Video(Arc<crate::render::Doc>),
     /// The picture already given to the worker once (drawn again at
     /// another zoom), and what FileR read of it (a PSD's).
     Kept(Arc<crate::render::Doc>, Option<Arc<Look>>),
@@ -2410,7 +2455,7 @@ impl Painters {
     fn ask(&'static self, serial: u64, job: DecodeJob, source: PaintSource) {
         let served = match &source {
             PaintSource::Svg(_) => false,
-            PaintSource::Pdf(..) | PaintSource::Psd(..) => true,
+            PaintSource::Pdf(..) | PaintSource::Psd(..) | PaintSource::Video(_) => true,
             PaintSource::Kept(doc, _) => doc.kind().served(),
         };
         let lane = if served { crate::render::drive_of(&job.path) } else { String::new() };
@@ -2487,6 +2532,7 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
         },
         PaintSource::Pdf(doc, head) => (doc, Some(head), None),
         PaintSource::Psd(doc, look) => (doc, None, Some(look)),
+        PaintSource::Video(doc) => (doc, None, None),
         PaintSource::Kept(doc, look) => (doc, None, look),
     };
     let view = job.shown.view().unwrap_or(crate::render::View { scale: 1.0, fit: None, part: None, cap: crate::render::PIXEL_CAP });
@@ -2500,6 +2546,7 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
     let outcome = worker.lock().unwrap_or_else(|e| e.into_inner()).draw(&ask, &|| job.wanted.strong_count() > 0);
     let pdf = doc.kind() == crate::render::Kind::Pdf;
     let psd = doc.kind() == crate::render::Kind::Psd;
+    let video = doc.kind() == crate::render::Kind::Video;
     let thumb = || look.as_ref().filter(|_| first).and_then(|l| l.thumb.as_ref()).and_then(|t| t.decode());
     let img = match outcome {
         crate::render::Outcome::Drawn(drawn) => as_shown(picture_decoded(drawn, doc, view, look), job.on),
@@ -2507,7 +2554,7 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
             use crate::render::Flaw;
             let (short, long) = match flaw {
                 Flaw::Encrypted => ("inspector.thumbnail_encrypted", "inspector.pdf_encrypted"),
-                Flaw::Broken => ("inspector.thumbnail_broken", "inspector.pdf_broken"),
+                Flaw::Broken | Flaw::Unsupported => ("inspector.thumbnail_broken", "inspector.pdf_broken"),
                 Flaw::Unread => ("inspector.thumbnail_unread", "inspector.pdf_unread"),
             };
             not_drawn_pdf(&job, head.as_deref(), tr(short), tr(long), None)
@@ -2519,10 +2566,19 @@ fn paint(worker: &std::sync::Mutex<crate::render::Painter>, job: DecodeJob, sour
             };
             not_drawn_with(&job, thumb(), tr(short), tr(long), None)
         }
+        crate::render::Outcome::Broken(flaw) if video => Decode::Shell(
+            tr(match flaw {
+                crate::render::Flaw::Unread => "inspector.thumbnail_unread",
+                crate::render::Flaw::Unsupported => "inspector.thumbnail_video_unsupported",
+                _ => "inspector.thumbnail_video_broken",
+            }),
+            None,
+        ),
         crate::render::Outcome::Broken(_) => Decode::Broken,
         crate::render::Outcome::Stopped => return,
         crate::render::Outcome::Failed(why) if pdf => failed_pdf(&job, head.as_deref(), &why),
         crate::render::Outcome::Failed(why) if psd => not_drawn_with(&job, thumb(), failed_short(&why, job.memory), not_drawn(&why, job.memory), short_of(&why, job.memory)),
+        crate::render::Outcome::Failed(why) if video => Decode::Shell(failed_short(&why, job.memory), short_of(&why, job.memory)),
         crate::render::Outcome::Failed(why) => Decode::NotDrawn(not_drawn(&why, job.memory), short_of(&why, job.memory)),
     };
     job.send(img);
@@ -2596,10 +2652,20 @@ fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: 
     let full = d.full.map(|v| v.round().max(1.0) as usize);
     let alpha = look.as_ref().map_or(doc.kind() == crate::render::Kind::Svg, |l| l.alpha);
     let color = look.as_ref().is_none_or(|l| l.color);
-    let notes = look.as_ref().map_or_else(Vec::new, |l| l.notes.clone());
+    let mut notes = look.as_ref().map_or_else(Vec::new, |l| l.notes.clone());
+    if doc.kind() == crate::render::Kind::Video {
+        notes.extend(video_notes(d.media));
+    }
     let pages = (doc.kind() == crate::render::Kind::Pdf).then_some(d.pages);
     let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view, look };
     Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color, alpha, part: Some(part), notes, short_of: None, pages }
+}
+
+/// What the footer says of a video drawn: how long it plays and its codec
+/// (what is told of them).
+fn video_notes(media: crate::render::Media) -> Vec<String> {
+    let duration = (media.duration > 0).then(|| crate::video::duration_shown(media.duration));
+    duration.into_iter().chain(crate::video::codec_name(media.codec)).collect()
 }
 
 /// The SVGs the worker waits this long before drawing (as a heavy one).
@@ -2696,6 +2762,7 @@ fn decode_for_test(from: u64, path: &std::path::Path) -> (Receiver<Decode>, Arc<
         "svg" | "svgz" => Shown::Svg(view),
         "pdf" | "ai" => Shown::Document(view),
         "psd" | "psb" => Shown::Psd(view),
+        "mp4" | "mov" | "mkv" | "webm" | "wmv" | "avi" => Shown::Video(view),
         _ => Shown::Image,
     };
     let (rx, wanted, _) = ask_to_decode(from, path.to_path_buf(), 4096, shown, [true; 4], crate::render::MEMORY, 0, egui::Context::default());
@@ -2974,7 +3041,7 @@ mod tests {
             panic!("a reading falling over a file");
         });
         assert!(reading.join().is_err());
-        assert!(matches!(read_result(&rx), Some(Content::Binary)), "shown as not shown, not loading");
+        assert!(matches!(read_result(&rx), Some(Content::Binary(None))), "shown as not shown, not loading");
         let (tx, rx) = channel();
         tx.send(Content::Empty).unwrap();
         assert!(matches!(read_result(&rx), Some(Content::Empty)), "what was read is shown");

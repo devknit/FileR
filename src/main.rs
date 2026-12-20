@@ -99,6 +99,7 @@ mod ui_chrome;
 mod ui_panel;
 mod ui_popups;
 mod update;
+mod video;
 mod views;
 mod widgets;
 mod win;
