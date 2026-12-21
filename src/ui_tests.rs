@@ -8413,6 +8413,57 @@ fn a_video_is_shown_as_its_first_frame() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A video shown is played from the bar under it (#641): its player is
+/// started once it is played, its frames shown in place of its still, of
+/// the size it is shown at, to its end; stopped, its player is let go of
+/// and its still shown again; clicked along, it is shown there, paused; its
+/// sound is muted and unmuted.
+#[test]
+fn a_video_shown_is_played_from_its_bar() {
+    let made = std::env::temp_dir().join(format!("filer_video_played_{}.mp4", std::process::id()));
+    if !crate::video::tests::made(&made, [120, 80], [1, 1], 0) {
+        return;
+    }
+    let bytes = std::fs::read(&made).unwrap();
+    let _ = std::fs::remove_file(&made);
+    let mut h = Harness::new();
+    let dir = file_in_inspector(&mut h, "a.mp4", bytes);
+    let played = |h: &Harness| h.app.active().inspector.as_ref().unwrap().played();
+    assert!(step_for(&mut h, 10.0, |h| inspector_shows(h) == "(image)"), "shows {:?}", inspector_shows(&h));
+    step_for(&mut h, 0.3, |_| false);
+    let bar = h.app.active().inspector.as_ref().unwrap().video_bar_at().expect("no bar under it");
+    assert!(h.text_drawn("0:00 / 0:01"), "where it is, and how long it plays");
+    assert_eq!(played(&h).map(|p| p.4), Some(None), "a player before it is played");
+    h.click(bar[0].center());
+    assert!(step_for(&mut h, 20.0, |h| played(h).is_some_and(|p| p.1.is_some())), "no frame shown: {:?}", played(&h));
+    assert_eq!(played(&h).unwrap().1, Some([120, 80]), "of the size it is shown at");
+    assert!(played(&h).unwrap().4.is_some());
+    assert!(step_for(&mut h, 20.0, |h| played(h).is_some_and(|p| p.2.ended && !p.0)), "not played to its end: {:?}", played(&h));
+    // Stopped.
+    h.click(bar[1].center());
+    let p = played(&h);
+    assert!(p.as_ref().is_none_or(|p| p.1.is_none() && p.4.is_none()), "{p:?}");
+    // Its middle clicked.
+    let bar = h.app.active().inspector.as_ref().unwrap().video_bar_at().unwrap();
+    h.click(bar[2].center());
+    assert!(step_for(&mut h, 20.0, |h| played(h).is_some_and(|p| p.1.is_some() && p.2.ready)), "not shown there: {:?}", played(&h));
+    let p = played(&h).unwrap();
+    assert!(!p.0 && !p.2.playing && (p.2.at - 0.25).abs() < 0.08, "{p:?}");
+    let (volume, muted) = crate::render::play::volume();
+    h.click(bar[3].center());
+    assert_eq!(crate::render::play::volume(), (volume, !muted), "muted");
+    h.click(bar[3].center());
+    assert_eq!(crate::render::play::volume(), (volume, muted), "unmuted");
+    assert!(played(&h).unwrap().3.is_none(), "{:?}", played(&h));
+    // Another file shown: its player let go of.
+    std::fs::write(dir.join("b.txt"), "text").unwrap();
+    let id = h.app.panels[0].id;
+    h.wait_listed(id, 2);
+    h.app.tab_mut().move_cursor(1, false);
+    assert!(step_for(&mut h, 10.0, |h| played(h).is_none()), "{:?}", played(&h));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// One notch of the wheel with Ctrl over the inspector, where the pointer
 /// is: in if `up`.
 fn wheel_zoom(h: &mut Harness, up: bool) {

@@ -533,7 +533,7 @@ fn flaw(e: &windows::core::Error) -> Flaw {
 /// Windows has none. Its DLLs are loaded as they are used (see `build.rs`):
 /// loaded first here, from System32 only, they are found loaded (not
 /// looked for elsewhere, nor called if they are not there).
-fn started() -> bool {
+pub(crate) fn started() -> bool {
     thread_local! {
         static JOINED: () = unsafe {
             let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);

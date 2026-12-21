@@ -6,7 +6,28 @@ use super::*;
 const REDRAW_AFTER: std::time::Duration = std::time::Duration::from_millis(150);
 
 impl Inspector {
+    /// The image shown; a video's with its bar under it (`playing`).
     pub(super) fn image_body(&mut self, bui: &mut Ui, f: &mut View) {
+        let body = f.body;
+        let Some(part) = self.video_part() else { return self.picture_body(bui, f) };
+        // No room for its bar: not played.
+        if body.height() <= super::playing::BAR * 2.0 {
+            self.playing = None;
+            return self.picture_body(bui, f);
+        }
+        self.take_played(bui.ctx());
+        let bar = Rect::from_min_max(Pos2::new(body.left(), body.bottom() - super::playing::BAR), body.max);
+        let area = Rect::from_min_max(body.min, Pos2::new(body.right(), bar.top()));
+        let mut iui = bui.new_child(egui::UiBuilder::new().max_rect(area).layout(egui::Layout::top_down(egui::Align::Min)));
+        iui.set_clip_rect(area.intersect(bui.clip_rect()));
+        f.body = area;
+        self.picture_body(&mut iui, f);
+        f.body = body;
+        self.resize_played(bui.ctx(), &part);
+        self.video_bar(bui, f, bar, &part);
+    }
+
+    fn picture_body(&mut self, bui: &mut Ui, f: &mut View) {
         let (p, body) = (f.p, f.body);
         let delta = f.delta;
         let scroll_by_keys = |ui: &Ui| scroll_with(ui, delta);
@@ -40,6 +61,8 @@ impl Inspector {
             }
             let z = if self.fit { fit_zoom } else { self.zoom };
             let size = Vec2::new(w * z, h * z);
+            // A video played: its last frame, whole.
+            let frame = self.played_frame();
             let outline = self.outline;
             let mut seen = None;
             let mut drawn_at = None;
@@ -59,7 +82,11 @@ impl Inspector {
                     }
                     None => img_rect,
                 };
-                ui.painter().image(tex.id(), tex_rect, Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)), Color32::WHITE);
+                let uv = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));
+                match frame {
+                    Some(frame) => ui.painter().image(frame, img_rect, uv, Color32::WHITE),
+                    None => ui.painter().image(tex.id(), tex_rect, uv, Color32::WHITE),
+                };
                 if outline {
                     ui.painter().rect_stroke(img_rect, 0.0, Stroke::new(1.0_f32, p.accent), egui::StrokeKind::Outside);
                 }

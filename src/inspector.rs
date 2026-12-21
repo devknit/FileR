@@ -14,6 +14,7 @@ use std::sync::{Arc, OnceLock};
 mod folder;
 mod markdown;
 mod picture;
+mod playing;
 mod table;
 mod text;
 
@@ -290,6 +291,8 @@ struct Part {
     view: crate::render::View,
     /// What FileR read of it (a PSD's).
     look: Option<Arc<Look>>,
+    /// How long it plays, in seconds (a video's; 0 if it is not told).
+    duration: f64,
 }
 
 impl Decoded {
@@ -392,6 +395,8 @@ pub struct Inspector {
     /// The memory the picture being drawn again (`redraw_rx`) was asked to
     /// be drawn with.
     redraw_memory: usize,
+    /// The video shown, played (#641).
+    playing: Option<playing::Playing>,
     /// The page shown of the PDF shown (from 0), how many it has once one
     /// was drawn, and whether another was asked for (`turn_page`; #618).
     page: u32,
@@ -492,6 +497,7 @@ impl Inspector {
             short_of: None,
             asked_memory: usize::MAX,
             redraw_memory: usize::MAX,
+            playing: None,
             page: 0,
             pages: None,
             page_asked: false,
@@ -921,6 +927,7 @@ impl Inspector {
         self.source = None;
         self.drawn = None;
         self.uploaded = None;
+        self.playing = None;
     }
 
     /// No longer waits for the image asked for: still waiting to be read or
@@ -2657,7 +2664,8 @@ fn picture_decoded(d: crate::render::Drawn, doc: Arc<crate::render::Doc>, view: 
         notes.extend(video_notes(d.media));
     }
     let pages = (doc.kind() == crate::render::Kind::Pdf).then_some(d.pages);
-    let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view, look };
+    let duration = d.media.duration as f64 / 1e7;
+    let part = Part { doc, full: d.full, asked: d.asked, of: view.part, shows: d.part(), view, look, duration };
     Decoded { size: d.size, full, all, rgba: alpha.then_some(d.rgba), color, alpha, part: Some(part), notes, short_of: None, pages }
 }
 

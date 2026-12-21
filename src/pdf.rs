@@ -378,7 +378,13 @@ fn unmultiplied(p: [u8; 4]) -> [u8; 4] {
 
 /// The stream of the file of `len` bytes FileR serves (see `render::fetch`).
 pub(crate) fn served(len: u64) -> windows::Win32::System::Com::IStream {
-    Fed { len, pos: std::sync::Mutex::new(0) }.into()
+    served_by(len, crate::render::fetch)
+}
+
+/// A file of `len` bytes, read from FileR by `fetch` (see `served`): a
+/// video played's (`render::play::fetch`).
+pub(crate) fn served_by(len: u64, fetch: fn(u64, &mut [u8]) -> std::io::Result<usize>) -> windows::Win32::System::Com::IStream {
+    Fed { len, pos: std::sync::Mutex::new(0), fetch }.into()
 }
 
 /// The stream of a file served, its bytes asked of FileR as they are read
@@ -389,6 +395,7 @@ pub(crate) fn served(len: u64) -> windows::Win32::System::Com::IStream {
 struct Fed {
     len: u64,
     pos: std::sync::Mutex<u64>,
+    fetch: fn(u64, &mut [u8]) -> std::io::Result<usize>,
 }
 
 impl windows::Win32::System::Com::ISequentialStream_Impl for Fed_Impl {
@@ -402,7 +409,7 @@ impl windows::Win32::System::Com::ISequentialStream_Impl for Fed_Impl {
         let buf = unsafe { std::slice::from_raw_parts_mut(pv as *mut u8, want) };
         let got = match want {
             0 => 0,
-            _ => match crate::render::fetch(*pos, buf) {
+            _ => match (self.fetch)(*pos, buf) {
                 Ok(n) => n,
                 Err(_) => return STG_E_READFAULT,
             },

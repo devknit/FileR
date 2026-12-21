@@ -171,6 +171,11 @@ pub mod glyph {
     pub const CLOUD: char = '\u{E753}';
     pub const LOCK: char = '\u{E72E}';
     pub const KEYBOARD: char = '\u{E765}';
+    pub const PLAY: char = '\u{E768}';
+    pub const PAUSE: char = '\u{E769}';
+    pub const STOP: char = '\u{E71A}';
+    pub const VOLUME: char = '\u{E767}';
+    pub const MUTE: char = '\u{E74F}';
     // Private-use codes drawn by `widgets::paint_glyph`.
     pub const SPLIT_V: char = '\u{F0001}';
     pub const SPLIT_H: char = '\u{F0002}';
