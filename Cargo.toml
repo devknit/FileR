@@ -33,6 +33,9 @@ encoding_rs = "0.8"
 ureq = "2.12"
 sha2 = "0.10"
 raw-window-handle = "0.6"
+# The winit eframe uses: its messages looked at before they are dispatched
+# (the keys the IME takes, #646), and a test on its own event loop (#531).
+winit = { version = "0.30.13", default-features = false }
 windows-sys = { version = "0.59", features = [
     "Wdk_Foundation",
     "Wdk_Storage_FileSystem",
@@ -96,10 +99,6 @@ windows = { version = "0.58", features = [
     "Win32_Media_MediaFoundation",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-# The winit eframe uses, for a test on its own event loop (#531).
-winit = { version = "0.30.13", default-features = false }
 
 [build-dependencies]
 winresource = "0.1"

@@ -2079,6 +2079,7 @@ impl App {
 
     /// One UI frame.
     pub fn frame(&mut self, ctx: &Context) {
+        crate::widgets::clear_cancelled_conversion(ctx);
         self.activate(0);
         self.put_adopted(ctx);
         // The main window's last tab went to another window: filled first,

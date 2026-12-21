@@ -650,6 +650,7 @@ impl App {
             }
             let (vid, builder) = (self.wins.list[i].vid, self.wins.list[i].builder.clone());
             ctx.show_viewport_immediate(vid, builder, |ctx, _| {
+                crate::widgets::clear_cancelled_conversion(ctx);
                 self.settle_place(ctx, i);
                 self.activate(i);
                 if self.hwnd == 0 {
