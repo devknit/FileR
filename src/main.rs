@@ -222,6 +222,11 @@ fn main() -> eframe::Result {
             // Drops are FileR's own (see `shell::accept_drops`).
             .with_drag_and_drop(false)
             .with_icon(app_icon()),
+        // The keys the IME takes are its alone (see `platform::ime_takes`).
+        event_loop_builder: Some(Box::new(|builder| {
+            use winit::platform::windows::EventLoopBuilderExtWindows;
+            builder.with_msg_hook(platform::ime_takes);
+        })),
         ..Default::default()
     };
     // Back where it was when last closed, if that is still on a screen:

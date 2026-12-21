@@ -10455,6 +10455,45 @@ fn the_ime_is_on_from_the_frame_a_rename_field_is_shown() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A conversion cancelled in a rename field clears what it showed, the
+/// rename going on; one committed stays (#646). The events as egui-winit
+/// tells them on Windows.
+#[test]
+fn a_conversion_cancelled_in_a_rename_field_is_cleared() {
+    use egui::ImeEvent;
+    let dir = std::env::temp_dir().join(format!("filer_rename_cancel_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("a.txt"), b"x").unwrap();
+    let mut h = Harness::new();
+    let id = h.app.panels[0].id;
+    h.app.panel_mut(id).unwrap().tab_mut().navigate(dir.clone());
+    h.wait_listed(id, 1);
+    h.app.side_focus = false;
+    h.app.tab_mut().move_cursor(0, false);
+    h.step(Vec::new());
+    h.app.tab_mut().start_rename();
+    h.step(Vec::new());
+    h.step(Vec::new());
+    assert!(h.app.tab().renaming.is_some(), "renamed");
+    let text = |h: &Harness| h.app.tab().renaming.as_ref().map(|r| r.text.clone());
+    let ime = |e: ImeEvent| Event::Ime(e);
+    h.step(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("かん".into()))]);
+    assert_eq!(text(&h), Some("かん.txt".to_string()), "shown being converted");
+    h.step(vec![ime(ImeEvent::Disabled), ime(ImeEvent::Disabled)]);
+    assert_eq!(text(&h), Some(".txt".to_string()), "cleared once cancelled");
+    h.step(vec![ime(ImeEvent::Enabled), ime(ImeEvent::Preedit("か".into()))]);
+    h.step(vec![ime(ImeEvent::Disabled), ime(ImeEvent::Commit("可".into())), ime(ImeEvent::Disabled)]);
+    assert_eq!(text(&h), Some("可.txt".to_string()), "committed");
+    h.step(vec![ime(ImeEvent::Disabled)]);
+    assert_eq!(text(&h), Some("可.txt".to_string()), "kept as the IME is turned off");
+    h.key(egui::Key::Escape, Modifiers::NONE);
+    h.step(Vec::new());
+    assert!(h.app.tab().renaming.is_none());
+    assert!(dir.join("a.txt").exists(), "the name is kept");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_sidebar_wheel_moves_by_whole_rows_unless_smooth() {
     use crate::bookmarks::{Bm, Link};

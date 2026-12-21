@@ -301,6 +301,45 @@ pub fn keep_ime(ctx: &egui::Context, layer: egui::LayerId, rect: Rect) {
     ctx.output_mut(|o| o.ime = Some(egui::output::IMEOutput { rect: to_global * rect, cursor_rect: to_global * cursor }));
 }
 
+/// In the input of the window `ctx` draws, before its fields see it: what
+/// the IME showed being converted is cleared as the conversion is cancelled
+/// (Escape, or its letters all deleted; #646). winit tells that as letters
+/// converted of none and no cursor, which egui-winit takes for the IME
+/// turned off (`ImeEvent::Disabled`) and tells nothing more of: the field
+/// kept the letters shown, as if typed. Called once a frame, first.
+pub fn clear_cancelled_conversion(ctx: &egui::Context) {
+    let id = egui::Id::new(("conversion shown", ctx.viewport_id()));
+    let mut shown = ctx.data(|d| d.get_temp::<bool>(id)).unwrap_or(false);
+    ctx.input_mut(|i| cleared_if_cancelled(&mut i.events, &mut shown));
+    ctx.data_mut(|d| d.insert_temp(id, shown));
+}
+
+/// `events` with letters converted of none told before the IME is turned
+/// off while letters are `shown` being converted (as egui-winit tells a
+/// conversion cancelled), unless the letters are committed (as it tells a
+/// conversion committed: turned off, then the letters committed). `shown`
+/// is kept from one frame's events to the next.
+fn cleared_if_cancelled(events: &mut Vec<egui::Event>, shown: &mut bool) {
+    use egui::{Event, ImeEvent};
+    let mut i = 0;
+    while i < events.len() {
+        match &events[i] {
+            Event::Ime(ImeEvent::Preedit(text)) => *shown = !text.is_empty(),
+            Event::Ime(ImeEvent::Commit(_)) => *shown = false,
+            Event::Ime(ImeEvent::Disabled) if *shown => {
+                *shown = false;
+                let committed = matches!(events.get(i + 1), Some(Event::Ime(ImeEvent::Commit(text))) if !text.is_empty());
+                if !committed {
+                    events.insert(i, Event::Ime(ImeEvent::Preedit(String::new())));
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// Gives the focus to the field of `resp` while `focus` says so, in a frame
 /// without an arrow (an arrow pressed as the field is shown is dropped).
 /// egui moves the focus with an arrow (to a widget beside the field) in the
@@ -483,6 +522,43 @@ mod tests {
     use egui::{Pos2, Vec2};
 
     const SLOP: Vec2 = Vec2::new(2.0, 2.0);
+
+    /// A conversion cancelled is cleared, one committed is not (#646): as
+    /// egui-winit tells them on Windows.
+    #[test]
+    fn a_conversion_cancelled_is_cleared() {
+        use super::cleared_if_cancelled;
+        use egui::{Event, ImeEvent};
+        let ime = |e: ImeEvent| Event::Ime(e);
+        let pre = |t: &str| ime(ImeEvent::Preedit(t.into()));
+        let mut shown = false;
+        let mut typed = vec![ime(ImeEvent::Enabled), pre("か")];
+        cleared_if_cancelled(&mut typed, &mut shown);
+        assert_eq!(typed, vec![ime(ImeEvent::Enabled), pre("か")]);
+        assert!(shown, "kept for the next frame");
+        let mut cancelled = vec![ime(ImeEvent::Disabled), ime(ImeEvent::Disabled)];
+        cleared_if_cancelled(&mut cancelled, &mut shown);
+        assert_eq!(cancelled, vec![pre(""), ime(ImeEvent::Disabled), ime(ImeEvent::Disabled)]);
+        assert!(!shown);
+        let mut shown = true;
+        let committed = vec![ime(ImeEvent::Disabled), ime(ImeEvent::Commit("漢字".into())), ime(ImeEvent::Disabled)];
+        let mut events = committed.clone();
+        cleared_if_cancelled(&mut events, &mut shown);
+        assert_eq!(events, committed, "committed, not cleared");
+        assert!(!shown);
+        let mut shown = true;
+        let mut none = vec![ime(ImeEvent::Disabled), ime(ImeEvent::Commit(String::new())), ime(ImeEvent::Disabled)];
+        cleared_if_cancelled(&mut none, &mut shown);
+        assert_eq!(none[0], pre(""), "nothing committed: cleared");
+        let mut shown = false;
+        let mut off = vec![ime(ImeEvent::Disabled)];
+        cleared_if_cancelled(&mut off, &mut shown);
+        assert_eq!(off, vec![ime(ImeEvent::Disabled)], "nothing shown: as it was");
+        let mut shown = true;
+        let mut emptied = vec![pre(""), ime(ImeEvent::Disabled)];
+        cleared_if_cancelled(&mut emptied, &mut shown);
+        assert_eq!(emptied, vec![pre(""), ime(ImeEvent::Disabled)], "cleared by the IME itself");
+    }
 
     #[test]
     fn quick_double_clicks_each_count() {

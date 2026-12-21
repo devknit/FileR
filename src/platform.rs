@@ -103,6 +103,40 @@ pub fn init_process() {
     crate::shell::keep_process();
 }
 
+/// What the event loop is about to dispatch, looked at first (winit's
+/// `with_msg_hook`): whether it is taken here, and not dispatched.
+///
+/// A key the IME took (`VK_PROCESSKEY`: a letter of what is being
+/// converted, or the Enter, Tab, Escape or arrow converting, choosing or
+/// ending it) is the IME's alone (#646). winit tells it as the key it was
+/// (by its scan code), and FileR took it too: egui ends a field's input on
+/// its Enter (a rename done as its conversion is), moves the focus on its
+/// Tab (choosing a prediction, the conversion going on in the next field),
+/// lets go of the field on its Escape (the rename undone, not the
+/// conversion), and the palette's and the address bar's lists move on its
+/// arrows and run on its Enter. So it is translated for the IME (what it
+/// makes of it comes as `WM_IME_COMPOSITION`, told by winit as before) and
+/// not dispatched: winit never sees it. Its release is told: a key pressed
+/// before the IME took it is seen released.
+pub fn ime_takes(msg: *const std::ffi::c_void) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{TranslateMessage, MSG};
+    let msg = unsafe { &*(msg as *const MSG) };
+    if !ime_took(msg.message, msg.wParam) {
+        return false;
+    }
+    unsafe {
+        TranslateMessage(msg);
+    }
+    true
+}
+
+/// Whether `message` (with `wparam`) is a key pressed that the IME took.
+fn ime_took(message: u32, wparam: usize) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_PROCESSKEY;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN};
+    (message == WM_KEYDOWN || message == WM_SYSKEYDOWN) && wparam == VK_PROCESSKEY as usize
+}
+
 /// A path the shell is not handed: a name in it ends in a dot or a space
 /// (`fsutil::win32_alters`). The shell takes `x.` for `x`, with or without
 /// `\\?\`: its menu, Properties, opening it, Explorer or a terminal there
@@ -1821,6 +1855,26 @@ thread_local! {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only a key pressed that the IME took is its alone (#646): the keys
+    /// it did not take, its keys' releases and the characters are told.
+    #[test]
+    fn only_the_keys_the_ime_took_are_kept_from_winit() {
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_DOWN, VK_PROCESSKEY, VK_RETURN};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN};
+        let process = VK_PROCESSKEY as usize;
+        assert!(ime_took(WM_KEYDOWN, process));
+        assert!(ime_took(WM_SYSKEYDOWN, process));
+        assert!(!ime_took(WM_KEYUP, process), "its release is told");
+        assert!(!ime_took(WM_KEYDOWN, VK_RETURN as usize), "an Enter it did not take is told");
+        assert!(!ime_took(WM_KEYDOWN, VK_DOWN as usize));
+        assert!(!ime_took(WM_CHAR, process));
+        let msg = |message, wparam| windows_sys::Win32::UI::WindowsAndMessaging::MSG { hwnd: std::ptr::null_mut(), message, wParam: wparam, lParam: 0, time: 0, pt: windows_sys::Win32::Foundation::POINT { x: 0, y: 0 } };
+        let taken = msg(WM_KEYDOWN, process);
+        assert!(ime_takes(&taken as *const _ as *const std::ffi::c_void));
+        let told = msg(WM_KEYDOWN, VK_RETURN as usize);
+        assert!(!ime_takes(&told as *const _ as *const std::ffi::c_void));
+    }
 
     /// Ending waits for the drives being asked, and no ask starts after
     /// (#494).
