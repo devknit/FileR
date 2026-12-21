@@ -31,6 +31,8 @@
 //! each in a job of its own (of the memory the pictures it draws may take),
 //! alone in it: it starts no process.
 
+pub mod play;
+
 use std::io::{self, BufRead, BufReader, BufWriter, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
@@ -819,17 +821,17 @@ const UNREAD: u32 = u32::MAX;
 /// lines of the test harness the worker is started from in tests). A hello
 /// of another version (FileR.exe replaced by an update meanwhile) is not
 /// taken: `Ok(Err)`, with what it said.
-fn get_hello(r: &mut impl BufRead) -> io::Result<Result<(), String>> {
+fn get_hello(r: &mut impl BufRead, hello: &[u8]) -> io::Result<Result<(), String>> {
     let mut line = Vec::new();
     for _ in 0..64 {
         line.clear();
         if (&mut *r).take(4096).read_until(b'\n', &mut line)? == 0 {
             return Err(io::ErrorKind::UnexpectedEof.into());
         }
-        if line.ends_with(HELLO) {
+        if line.ends_with(hello) {
             return Ok(Ok(()));
         }
-        let name = &HELLO[..HELLO.iter().position(|&b| b.is_ascii_digit()).unwrap_or(0)];
+        let name = &hello[..hello.iter().position(|&b| b.is_ascii_digit()).unwrap_or(0)];
         if line.windows(name.len()).any(|w| w == name) {
             return Ok(Err(String::from_utf8_lossy(&line).trim().to_string()));
         }
@@ -1221,6 +1223,11 @@ impl Process {
         self.handle.as_raw_handle()
     }
 
+    /// Another handle of it.
+    fn try_clone(&self) -> io::Result<Process> {
+        Ok(Process { handle: self.handle.try_clone()? })
+    }
+
     fn ended(&self) -> bool {
         use windows_sys::Win32::Foundation::WAIT_OBJECT_0;
         use windows_sys::Win32::System::Threading::WaitForSingleObject;
@@ -1441,7 +1448,7 @@ struct Worker {
     requests: Sender<Sent>,
     /// Its input, for the bytes of a picture served (written by `feed`,
     /// only while it reads them: never as a request is written).
-    input: Arc<std::fs::File>,
+    input: Arc<Input>,
     replies: Receiver<Result<Reply, Gone>>,
     /// It said hello: it started, and is of this version.
     ready: bool,
@@ -1459,8 +1466,22 @@ struct Feed {
     doc: Arc<Doc>,
     offset: u64,
     len: u32,
-    to: Arc<std::fs::File>,
+    to: Arc<Input>,
     serving: Arc<Serving>,
+}
+
+/// A worker's input, what is written to it written whole: what a player is
+/// told comes between the bytes of its file (see `play`).
+struct Input(std::sync::Mutex<std::fs::File>);
+
+impl Input {
+    fn new(file: std::fs::File) -> Input {
+        Input(std::sync::Mutex::new(file))
+    }
+
+    fn write_all(&self, bytes: &[u8]) -> io::Result<()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).write_all(bytes)
+    }
 }
 
 /// What an exchange with a worker serves it of a picture's file.
@@ -1544,7 +1565,7 @@ fn start_feeder() -> Sender<Feeding> {
 /// A reading of `s` done, the length `last` sent to the worker's input
 /// `to` (`UNREAD`: it could not be): so noted before the worker may ask for
 /// another (once it read this).
-fn reading_done(s: &Serving, mut to: &std::fs::File, last: u32) {
+fn reading_done(s: &Serving, to: &Input, last: u32) {
     if last == UNREAD {
         s.unread.store(true, Ordering::SeqCst);
     }
@@ -1563,8 +1584,8 @@ fn fed(f: &Feed) {
     if !s.live.load(Ordering::SeqCst) {
         return;
     }
-    let mut to = &*f.to;
-    let done = |to: &std::fs::File, last: u32| reading_done(s, to, last);
+    let to = &*f.to;
+    let done = |to: &Input, last: u32| reading_done(s, to, last);
     let Some(_ask) = crate::platform::path_ask(&served.path) else { return done(to, UNREAD) };
     #[cfg(test)]
     slowly(slow_feeds(), &served.path);
@@ -1617,7 +1638,7 @@ impl Worker {
         #[cfg(test)]
         tests::started().lock().unwrap().push((process.id(), job.key));
         let input = match to_it.try_clone() {
-            Ok(input) => Arc::new(input),
+            Ok(input) => Arc::new(Input::new(input)),
             Err(e) => {
                 process.end();
                 return Err(e.to_string());
@@ -1778,7 +1799,7 @@ impl Worker {
 /// read.
 fn read_replies(out: std::fs::File, tx: SyncSender<Result<Reply, Gone>>, read: &std::sync::atomic::AtomicUsize) {
     let mut out = BufReader::with_capacity(1 << 16, out);
-    let hello = match get_hello(&mut out) {
+    let hello = match get_hello(&mut out, HELLO) {
         Ok(Ok(())) => Ok(Reply::Ready),
         Ok(Err(_)) => Err(Gone::OtherVersion),
         Err(e) => Err(Gone::Ended(e.to_string())),
@@ -2724,10 +2745,10 @@ pub mod tests {
     #[test]
     fn a_hello_of_another_version_is_not_taken() {
         let mut ok = io::Cursor::new([b"\nrunning 1 test\n".as_slice(), HELLO].concat());
-        assert_eq!(get_hello(&mut ok).unwrap(), Ok(()), "the lines of the test harness skipped");
+        assert_eq!(get_hello(&mut ok, HELLO).unwrap(), Ok(()), "the lines of the test harness skipped");
         let mut other = io::Cursor::new(b"FileR render worker 0.0.1 2\n".to_vec());
-        assert_eq!(get_hello(&mut other).unwrap(), Err("FileR render worker 0.0.1 2".into()));
-        assert!(get_hello(&mut io::Cursor::new(Vec::new())).is_err());
+        assert_eq!(get_hello(&mut other, HELLO).unwrap(), Err("FileR render worker 0.0.1 2".into()));
+        assert!(get_hello(&mut io::Cursor::new(Vec::new()), HELLO).is_err());
         // Started, it is sent nothing (#614, the second review's 2).
         let dir = scratch("other");
         let mut p = faked("other", &dir.join("sent"));

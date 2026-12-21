@@ -162,6 +162,10 @@ fn main() -> eframe::Result {
     if std::env::args_os().nth(1).is_some_and(|a| a == render::WORKER_ARG) {
         std::process::exit(render::serve());
     }
+    // Started by FileR to play a video in the inspector (see `render::play`).
+    if std::env::args_os().nth(1).is_some_and(|a| a == render::play::PLAY_ARG) {
+        std::process::exit(render::play::serve());
+    }
     platform::init_process();
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     let (request, wait, handed) = instance::parse_args(&args, fsutil::is_folder);
