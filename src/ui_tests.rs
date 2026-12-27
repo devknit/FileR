@@ -11281,6 +11281,62 @@ fn dialogs_of_a_window_that_closes_move_to_the_main_one() {
     }
 }
 
+/// A context menu is as wide as its items need, the submenus open with
+/// them, and no wider than the window: none cut short (#653). Not narrowed
+/// again while open, nor ever narrower than it was (250).
+#[test]
+fn a_context_menu_is_as_wide_as_its_items() {
+    use crate::app::Popup;
+    use crate::shell::MenuItem;
+    let mut h = Harness::new();
+    let item = |text: &str, submenu: Vec<MenuItem>| MenuItem { id: 1, text: text.into(), enabled: true, separator: false, verb: String::new(), submenu, icon: None };
+    let long = "An item of a submenu named at such length that it is cut in 250";
+    let longer = "An item named at such length that no window here is wide enough for it, however it is laid out, and so on and on";
+    let items = vec![item("Open", Vec::new()), item("Send to", vec![item("Short", Vec::new()), item(long, Vec::new())]), item("Copy", Vec::new())];
+    let shown = |h: &mut Harness, items: Vec<MenuItem>, anchor: Pos2| {
+        h.app.overlay.popup = None;
+        let menu = Popup::Context { st: Default::default(), token: 1_000_003, items, stack: Vec::new(), paths: Vec::new(), anchor, icons: Default::default() };
+        let _ = h.app.overlay.open_popup(menu, egui::ViewportId::ROOT);
+        h.step(Vec::new());
+        h.step(Vec::new());
+    };
+    let area = |h: &Harness| h.ctx.memory(|m| m.area_rect(egui::Id::new(("palette", "context")))).expect("the menu");
+    let stack = |h: &mut Harness, open: bool| {
+        if let Some(Popup::Context { stack, .. }) = &mut h.app.overlay.popup {
+            stack.clear();
+            if open {
+                stack.push(vec![1]);
+            }
+        }
+        h.step(Vec::new());
+        h.step(Vec::new());
+    };
+    let text_w = |h: &Harness, s: &str| h.ctx.fonts(|f| f.layout_no_wrap(s.to_string(), egui::FontId::proportional(12.0), egui::Color32::WHITE).size().x);
+    shown(&mut h, items.clone(), Pos2::new(200.0, 120.0));
+    let short = area(&h).width();
+    assert!((250.0..=254.0).contains(&short), "short items: as wide as before ({short})");
+    // The submenu opened: wide enough for its long item, indented one step.
+    stack(&mut h, true);
+    let opened = area(&h).width();
+    let need = 6.0 + 8.0 + 24.0 + 22.0 + text_w(&h, long) + 8.0 + 8.0 + 6.0;
+    assert!(opened >= need, "the long item is not cut ({opened} < {need})");
+    assert!(opened < need + 40.0, "no wider than it needs ({opened})");
+    // Closed again: not narrowed while the menu is open.
+    stack(&mut h, false);
+    assert_eq!(area(&h).width(), opened, "not narrowed while open");
+    // Too long for any window: as wide as the window, inside it.
+    let screen = h.ctx.screen_rect();
+    shown(&mut h, vec![item(longer, Vec::new()), item(&longer.repeat(3), Vec::new())], Pos2::new(200.0, 120.0));
+    let r = area(&h);
+    assert!(r.width() <= screen.width() && r.left() >= screen.left() && r.right() <= screen.right(), "within the window: {r:?} in {screen:?}");
+    assert!(r.width() > screen.width() - 40.0, "as wide as the window allows ({r:?})");
+    // Opened at the window's right edge: moved left to stay inside it.
+    shown(&mut h, items, Pos2::new(screen.right() - 10.0, 120.0));
+    stack(&mut h, true);
+    let r = area(&h);
+    assert!(r.right() <= screen.right() && r.width() >= need, "inside the window, wide enough: {r:?} in {screen:?}");
+}
+
 #[test]
 fn a_context_menu_replaced_from_another_window_is_released() {
     use crate::app::Popup;

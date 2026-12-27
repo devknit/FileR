@@ -399,9 +399,11 @@ impl App {
                 r.icon = icon_of(p);
             }
         }
-        // File Pilot: a fixed-width menu at the pointer's x, below the title bar.
+        // File Pilot: a menu at the pointer's x, below the title bar; as wide
+        // as its items (and the submenus open) need, no narrower than 250.
         let mut spec = self.spec("context", tr("palette.context"), Vec::new(), true);
         spec.width = 250.0;
+        spec.fit = true;
         spec.anchor = Some(anchor);
         let ev = palette::show(ctx, &self.pal, &mut st, &spec, rows.rows());
         let mut invoke: Option<Vec<usize>> = None;

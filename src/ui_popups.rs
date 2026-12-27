@@ -257,6 +257,7 @@ impl App {
             anchor: None,
             inert: false,
             title_h: self.title_h(),
+            fit: false,
         }
     }
 
