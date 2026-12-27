@@ -17,24 +17,26 @@ impl App {
         // Filter box
         let filter_w = (inner.width() * 0.4).clamp(150.0, 320.0);
         let fb = Rect::from_min_size(inner.min, Vec2::new(filter_w, inner.height()));
-        ui.painter().rect_filled(fb, widgets::radius(round, 6), p.chrome);
-        paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, p.text_dim);
         let (total, has_filter, subfolders, loading) = {
             let t = self.panels[pi].tab();
             (t.counts.dirs + t.counts.files, !t.filter.is_empty(), t.subfolders, t.is_loading())
         };
+        let te_id = egui::Id::new(("filter_te", id));
+        let typed_in = ui.memory(|m| m.has_focus(te_id)) || (self.filter_focus && id == self.active_panel);
+        let look = filter_look(&p, has_filter || typed_in);
+        ui.painter().rect_filled(fb, widgets::radius(round, 6), look.fill);
+        paint_glyph(ui, Pos2::new(fb.left() + 14.0, fb.center().y), glyph::SEARCH, 12.0, look.dim);
         let buttons = if has_filter { 5 } else { 1 };
         let btn_w = 26.0;
         let te_rect = Rect::from_min_max(Pos2::new(fb.left() + 26.0, fb.top() + 3.0), Pos2::new(fb.right() - btn_w * buttons as f32 - 4.0, fb.bottom() - 2.0));
         let mut fui = ui.new_child(egui::UiBuilder::new().max_rect(te_rect).id_salt(("filter", id)));
-        let te_id = egui::Id::new(("filter_te", id));
         let mut text = self.panels[pi].tab().filter.clone();
         let resp = fui.add(
             egui::TextEdit::singleline(&mut text)
                 .id(te_id)
                 .frame(false)
                 .font(font.clone())
-                .hint_text(egui::RichText::new(trf("filter.hint", &[("count", &total)])).color(p.text_dim))
+                .hint_text(egui::RichText::new(trf("filter.hint", &[("count", &total)])).color(look.dim))
                 .desired_width(te_rect.width()),
         );
         let menu_changed = widgets::edit_menu(&resp, &mut text, true);
@@ -398,6 +400,27 @@ fn paint_folder_order(ui: &Ui, c: Pos2, order: crate::tab::FolderOrder, color: C
         FolderOrder::Mixed => {
             paint_glyph(ui, c + Vec2::new(-3.0, -2.0), glyph::PAGE, 10.0, color);
             paint_glyph(ui, c + Vec2::new(3.0, 2.0), glyph::FOLDER, 10.0, color);
+        }
+    }
+}
+
+/// How a panel's filter box looks (#654).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct FilterLook {
+    pub fill: Color32,
+    /// The magnifier and the hint.
+    pub dim: Color32,
+}
+
+/// The filter box `lit` (filtering, or typed in) looks as it always did.
+/// Otherwise it is faint: half as far from the bar's color, its magnifier
+/// and hint paler, so a listing filtered stands out.
+pub(crate) fn filter_look(p: &Palette, lit: bool) -> FilterLook {
+    match lit {
+        true => FilterLook { fill: p.chrome, dim: p.text_dim },
+        false => {
+            let fill = p.bg.lerp_to_gamma(p.chrome, 0.5);
+            FilterLook { fill, dim: fill.lerp_to_gamma(p.text_dim, 0.6) }
         }
     }
 }
