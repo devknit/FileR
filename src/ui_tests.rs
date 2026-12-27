@@ -10664,6 +10664,14 @@ fn letters_jump_to_names_and_ctrl_f_alone_goes_to_the_filter() {
     assert_eq!(h.app.tab().filter, "r");
     h.key(egui::Key::E, Modifiers::CTRL);
     assert!(!h.app.tab().subfolders);
+    // So does Ctrl+Shift+F (#655).
+    let ctrl_shift = Modifiers { ctrl: true, shift: true, ..Default::default() };
+    h.key(egui::Key::F, ctrl_shift);
+    assert!(h.app.tab().subfolders);
+    assert!(h.app.filter_focus);
+    assert_eq!(h.app.tab().filter, "r");
+    h.key(egui::Key::F, ctrl_shift);
+    assert!(!h.app.tab().subfolders);
     h.key(egui::Key::Escape, Modifiers::NONE);
     assert!(!h.app.filter_focus);
     assert_eq!(h.app.tab().filter, "r");
