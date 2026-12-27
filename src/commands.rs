@@ -205,7 +205,7 @@ macro_rules! c {
 }
 
 pub static ALL: &[Info] = &[
-    c!(Cmd::ToggleSubfolders, "toggle_subfolders", Quick, ["Ctrl+E"]),
+    c!(Cmd::ToggleSubfolders, "toggle_subfolders", Quick, ["Ctrl+E", "Ctrl+Shift+F"]),
     c!(Cmd::ToggleInspector, "toggle_inspector", Quick, ["Space"]),
     c!(Cmd::SplitRight, "split_right", Quick, ["Ctrl+Shift+S"]),
     c!(Cmd::SplitBottom, "split_bottom", Quick, ["Ctrl+S"]),
@@ -621,6 +621,10 @@ mod tests {
         assert_eq!(lookup(Key::Num3, ctrl), Some(Cmd::SelectTab(3)));
         assert_eq!(lookup(Key::Space, Modifiers::NONE), Some(Cmd::ToggleInspector));
         assert_eq!(lookup(Key::Space, Modifiers::SHIFT), Some(Cmd::ToggleInspectorLayout));
+        // The subfolders by Ctrl+E and Ctrl+Shift+F; Ctrl+F stays the filter's (#655).
+        assert_eq!(lookup(Key::E, ctrl), Some(Cmd::ToggleSubfolders));
+        assert_eq!(lookup(Key::F, ctrl_shift), Some(Cmd::ToggleSubfolders));
+        assert_eq!(lookup(Key::F, ctrl), Some(Cmd::FocusFilter));
     }
 
     #[test]

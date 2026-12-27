@@ -405,8 +405,8 @@ impl App {
         }
         let ctrl_enter = take(Modifiers::COMMAND, Key::Enter);
         let enter = take(Modifiers::NONE, Key::Enter);
-        // The key for the subfolders (Ctrl+E) changes what is filtered: it
-        // works while typing too.
+        // The keys for the subfolders (Ctrl+E, Ctrl+Shift+F) change what is
+        // filtered: they work while typing too.
         let subfolders = ctx.input_mut(|i| {
             let before = i.events.len();
             i.events.retain(|e| !matches!(e, Event::Key { key, pressed: true, modifiers, .. } if commands::lookup(*key, *modifiers) == Some(Cmd::ToggleSubfolders)));
