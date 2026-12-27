@@ -161,6 +161,10 @@ pub struct PaletteState {
     pub anchors: Vec<(usize, Rect)>,
     scroll_to: bool,
     last_query: String,
+    /// The width a palette fitting its rows (`Spec::fit`) was widened to
+    /// while open: never narrowed again, so it does not shift as submenus
+    /// open and close or the query changes.
+    fit_w: f32,
 }
 
 impl PaletteState {
@@ -197,6 +201,9 @@ pub struct Spec<'a> {
     /// larger font (#544): a press there moves the window, it does not close
     /// the palette.
     pub title_h: f32,
+    /// Widened from `width` to the rows shown, as far as the window allows:
+    /// none of them cut short (a context menu and its submenus, #653).
+    pub fit: bool,
 }
 
 /// A row's height: `row_h` (from the font size and the spacing option, as
@@ -300,7 +307,17 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
         ev = PEvent::Back;
     }
 
-    let width = spec.width;
+    let font = FontId::proportional(12.0);
+    let small = FontId::proportional(11.0);
+    let width = if spec.fit {
+        // The frame's stroke and the margins kept from the window's edges.
+        let most = (ctx.screen_rect().width() - 16.0).max(spec.width);
+        let need = rows.iter().map(|r| row_width(ctx, r, &font, &small)).fold(0.0, f32::max) + 12.0;
+        st.fit_w = st.fit_w.max(need).max(spec.width);
+        st.fit_w.min(most)
+    } else {
+        spec.width
+    };
     let rows_h = rows.iter().map(|r| row_height(r, spec.row_h)).sum::<f32>();
     let footer_h = if spec.footer.is_empty() { 0.0 } else { 30.0 };
     // The whole menu's height: from its rows, corrected by how far that was
@@ -330,8 +347,6 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
         }
         None => Pos2::new(spec.center_x - width / 2.0, spec.top),
     };
-    let font = FontId::proportional(12.0);
-    let small = FontId::proportional(11.0);
     let screen = ctx.screen_rect();
     // Context menus may run down to the bottom of the window.
     let max_list_h = if spec.anchor.is_some() {
@@ -506,6 +521,57 @@ pub fn show(ctx: &egui::Context, p: &Palette, st: &mut PaletteState, spec: &Spec
         return PEvent::None;
     }
     ev
+}
+
+/// The width row `r` takes with nothing cut short: its indent, icon, text
+/// and what is on its right, as `paint_row` lays them out.
+fn row_width(ctx: &egui::Context, r: &PRow, font: &FontId, small: &FontId) -> f32 {
+    if r.separator {
+        return 0.0;
+    }
+    let text_w = |s: &str, f: &FontId| ctx.fonts(|fs| fs.layout_no_wrap(s.to_string(), f.clone(), Color32::WHITE).size().x);
+    let mut left = 8.0 + r.indent;
+    if r.category.is_some() {
+        left += 104.0;
+    }
+    left += match r.icon {
+        RowIcon::None if r.header || r.category.is_some() => 0.0,
+        RowIcon::None => 22.0,
+        _ => 24.0,
+    };
+    let mut right: f32 = 8.0;
+    right += match &r.right {
+        RowRight::None => 0.0,
+        RowRight::Chips(chips) => chips.iter().map(|c| text_w(c, small) + 12.0 + 6.0).sum(),
+        RowRight::Switch(_) => 48.0,
+        RowRight::Stepper(_) | RowRight::Choice(_) => 168.0,
+        RowRight::Slider(_) => 164.0,
+    };
+    if r.reset {
+        right += 28.0;
+    }
+    if r.action.is_some() {
+        if r.submenu {
+            right = right.max(28.0);
+        }
+        right += 28.0;
+    }
+    if r.pinned.is_some() {
+        right += 28.0;
+    }
+    if r.submenu || r.header {
+        right = right.max(28.0);
+    }
+    let title_font = if r.header { FontId::proportional(12.5) } else { font.clone() };
+    let mut text = text_w(&r.title, &title_font);
+    if let Some(t) = &r.trail {
+        text += text_w("   ", small) + text_w(t, small);
+    }
+    if let Some(d) = &r.desc {
+        text = text.max(text_w(d, small));
+    }
+    // A little over, so rounding never cuts the last letter.
+    left + text.ceil() + 2.0 + 8.0 + right
 }
 
 #[allow(clippy::too_many_arguments)]
