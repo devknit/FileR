@@ -25,6 +25,8 @@ mod views;
 use column_ui::{column_layout, draw_header, volume_total};
 use views::*;
 
+#[cfg(test)]
+pub(crate) use bottom::filter_look;
 pub(crate) use views::{remember_wheel_max, wheel_lines, wheel_max, wheel_steps};
 
 const UV: Rect = Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0));

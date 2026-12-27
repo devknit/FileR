@@ -11231,6 +11231,63 @@ fn a_click_outside_the_filter_box_leaves_it_and_keeps_its_text() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The filter box looks as it did while it filters or is typed in, and is
+/// faint otherwise (#654): its fill and its magnifier.
+#[test]
+fn the_filter_box_is_faint_unless_it_filters_or_is_typed_in() {
+    use crate::ui_panel::filter_look;
+    let mut h = Harness::new();
+    let (id, dir) = files_in_panel(&mut h, "filter_look", 3);
+    // The magnifier lowest in the window (the panel's, not the sidebar's),
+    // its color, and the fill of the box it is in.
+    let seen = |h: &Harness| -> (egui::Color32, egui::Color32) {
+        fn all(s: &egui::Shape, rects: &mut Vec<egui::epaint::RectShape>, texts: &mut Vec<egui::epaint::TextShape>) {
+            match s {
+                egui::Shape::Rect(r) => rects.push(r.clone()),
+                egui::Shape::Text(t) => texts.push(t.clone()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| all(s, rects, texts)),
+                _ => {}
+            }
+        }
+        let (mut rects, mut texts) = (Vec::new(), Vec::new());
+        h.shapes.iter().for_each(|c| all(&c.shape, &mut rects, &mut texts));
+        let glass = texts
+            .iter()
+            .filter(|t| t.galley.text() == crate::theme::glyph::SEARCH.to_string())
+            .max_by(|a, b| a.pos.y.total_cmp(&b.pos.y))
+            .expect("the magnifier");
+        let at = glass.visual_bounding_rect().center();
+        let fill = rects.iter().rev().find(|r| r.rect.contains(at) && r.fill != h.app.pal.bg).expect("the box").fill;
+        (fill, glass.fallback_color)
+    };
+    let pal = h.app.pal;
+    let look = |lit: bool| {
+        let l = filter_look(&pal, lit);
+        (l.fill, l.dim)
+    };
+    assert_ne!(look(true), look(false));
+    h.step(Vec::new());
+    assert_eq!(seen(&h), look(false), "faint, not filtering");
+    // Typed in: as it was, before anything is typed.
+    h.key(egui::Key::F, Modifiers::CTRL);
+    h.step(Vec::new());
+    assert!(h.app.filter_focus);
+    assert_eq!(seen(&h), look(true), "typed in");
+    h.step(vec![Event::Text("a".into())]);
+    h.step(Vec::new());
+    assert_eq!(h.app.tab().filter, "a");
+    // Left with its text: still filtering.
+    h.click(h.app.panel_rect(id).center());
+    h.step(Vec::new());
+    assert!(!h.app.filter_focus);
+    assert_eq!(seen(&h), look(true), "filtering");
+    // Cleared: faint again.
+    h.app.panel_mut(id).unwrap().tab_mut().set_filter(String::new());
+    h.step(Vec::new());
+    assert_eq!(seen(&h), look(false), "faint again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_main_window_left_without_tabs_gets_one_before_anything_uses_it() {
     let mut h = Harness::new();
